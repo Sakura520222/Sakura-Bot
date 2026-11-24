@@ -105,13 +105,15 @@ func (m *Manager) GetUserSubscriptions(ctx context.Context, userID int64, subTyp
 	)
 	if subType != "" {
 		rows, err = m.DB.QueryContext(ctx, `
-                            SELECT * FROM subscriptions
+                            SELECT id, user_id, channel_id, channel_name, sub_type, enabled, created_at
+                            FROM subscriptions
                             WHERE user_id = ? AND sub_type = ? AND enabled = TRUE
                             ORDER BY created_at DESC
                         `, userID, subType)
 	} else {
 		rows, err = m.DB.QueryContext(ctx, `
-                            SELECT * FROM subscriptions
+                            SELECT id, user_id, channel_id, channel_name, sub_type, enabled, created_at
+                            FROM subscriptions
                             WHERE user_id = ? AND enabled = TRUE
                             ORDER BY created_at DESC
                         `, userID)

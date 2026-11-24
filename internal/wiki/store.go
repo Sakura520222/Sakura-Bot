@@ -527,7 +527,7 @@ func (s *Store) RegisterChannel(ctx context.Context, entity ChannelEntity, confi
 			} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
 				return qErr
 			}
-			if _, err := tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_channel_aliases VALUES (?, ?)", alias, channelID); err != nil {
+			if _, err := tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_channel_aliases (alias, channel_id) VALUES (?, ?)", alias, channelID); err != nil {
 				return err
 			}
 		}

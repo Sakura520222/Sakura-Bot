@@ -298,7 +298,7 @@ func (m *Manager) getChannelProfile(ctx context.Context, channelID string) (*Cha
 		return nil, nil
 	}
 	row := m.querier.QueryRowContext(ctx,
-		"SELECT * FROM channel_profiles WHERE channel_id = ?", channelID)
+		"SELECT channel_id, channel_name, style, topics, keywords_freq, tone, avg_message_length, total_summaries, last_updated FROM channel_profiles WHERE channel_id = ?", channelID)
 
 	p := &ChannelProfile{}
 	var topicsBytes, freqBytes []byte

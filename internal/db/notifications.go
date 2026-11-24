@@ -36,7 +36,8 @@ type Notification struct {
 // 单消费者——QA 只允许单实例轮询，不加 FOR UPDATE SKIP LOCKED。
 func (m *Manager) GetPendingNotifications(ctx context.Context, limit int) ([]Notification, error) {
 	rows, err := m.DB.QueryContext(ctx, `
-                        SELECT * FROM notification_queue
+                        SELECT id, user_id, notification_type, content, status, created_at, sent_at
+                        FROM notification_queue
                         WHERE status = 'pending'
                         ORDER BY created_at ASC
                         LIMIT ?

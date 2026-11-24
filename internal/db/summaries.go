@@ -72,7 +72,11 @@ func (m *Manager) GetSummaries(ctx context.Context, channelID string, limit, off
 	}
 
 	query := fmt.Sprintf(`
-                        SELECT * FROM summaries
+                        SELECT id, channel_id, channel_name, summary_text,
+                               message_count, start_time, end_time, created_at,
+                               ai_model, summary_type, summary_message_ids, poll_message_id,
+                               button_message_id, keywords, topics, sentiment, entities
+                        FROM summaries
                         WHERE %s
                         ORDER BY created_at DESC
                         LIMIT ? OFFSET ?

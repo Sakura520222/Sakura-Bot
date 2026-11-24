@@ -81,7 +81,7 @@ func (m *Manager) GetRequestStatus(ctx context.Context, requestID int64) (*Reque
 		paramsRaw, resRaw []byte
 	)
 	err := m.DB.QueryRowContext(ctx,
-		"SELECT * FROM request_queue WHERE id = ?", requestID).
+		"SELECT id, request_type, requested_by, target_channel, params, status, result, created_at, processed_at FROM request_queue WHERE id = ?", requestID).
 		Scan(&req.ID, &req.RequestType, &req.RequestedBy, &req.TargetChannel,
 			&paramsRaw, &req.Status, &resRaw, &req.CreatedAt, &req.ProcessedAt)
 	if err == sql.ErrNoRows {
