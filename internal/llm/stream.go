@@ -25,15 +25,18 @@ import (
 // Stream 一次流式响应的增量迭代器。
 // 单 goroutine 消费（对齐 Python 单协程消费流对象），非并发安全。
 type Stream struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	timer       *time.Timer
-	idle        time.Duration
-	resp        *http.Response
-	scanner     *bufio.Scanner
-	closed      bool
-	diagnostics StreamDiagnostics
-	result      CompleteResponse
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	timer                  *time.Timer
+	idle                   time.Duration
+	resp                   *http.Response
+	scanner                *bufio.Scanner
+	closed                 bool
+	diagnostics            StreamDiagnostics
+	result                 CompleteResponse
+	promptBytes            int
+	receivedOutputChars    int
+	receivedReasoningChars int
 }
 
 // Next 返回下一个增量分片。
@@ -51,7 +54,10 @@ func (s *Stream) Next() (Delta, error) {
 		}
 		if !s.scanner.Scan() {
 			scanErr := s.scanner.Err()
-			cause := context.Cause(s.ctx)
+			var cause error
+			if s.ctx != nil {
+				cause = context.Cause(s.ctx)
+			}
 			s.Close()
 			if scanErr == nil {
 				// 连接干净关闭但未收到 [DONE]：断流
@@ -115,9 +121,22 @@ func (s *Stream) Next() (Delta, error) {
 					s.diagnostics.FinishReason = "unknown"
 				}
 			}
+			reasonChars := utf8.RuneCountInString(choice.Delta.ReasoningContent)
+			s.receivedOutputChars += utf8.RuneCountInString(choice.Delta.Content)
+			for _, tc := range choice.Delta.ToolCalls {
+				if tc.Function != nil {
+					if tc.Function.Name != nil {
+						s.receivedOutputChars += utf8.RuneCountInString(*tc.Function.Name)
+					}
+					if tc.Function.Arguments != nil {
+						s.receivedOutputChars += utf8.RuneCountInString(*tc.Function.Arguments)
+					}
+				}
+			}
+			s.receivedReasoningChars += reasonChars
 			return Delta{
 				Content: choice.Delta.Content, ToolCalls: choice.Delta.ToolCalls,
-				reasoningChars: utf8.RuneCountInString(choice.Delta.ReasoningContent),
+				reasoningChars: reasonChars,
 			}, nil
 		}
 	}
@@ -183,3 +202,20 @@ type StreamDiagnostics struct {
 }
 
 func (s *Stream) Diagnostics() StreamDiagnostics { return s.diagnostics }
+
+// EffectiveUsage 返回本次流式调用的最终可落账 Token 用量：
+// 若供应商已回报真实 Usage 则直接返回（provider_reported）；
+// 若发生断流、取消或兼容端点未回报 Usage，则基于已发送字节与已接收字符数返回本地估算兜底（estimated_fallback）。
+func (s *Stream) EffectiveUsage() Usage {
+	if s == nil {
+		return Usage{}
+	}
+	if s.result.Usage.HasReportedTokens() {
+		u := s.result.Usage
+		if u.Source == "" {
+			u.Source = UsageSourceProvider
+		}
+		return u
+	}
+	return EstimateUsageFromCounts(s.promptBytes, s.receivedOutputChars, s.receivedReasoningChars)
+}

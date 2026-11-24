@@ -206,13 +206,14 @@ func (c *Client) openChatStream(ctx context.Context, req CompleteRequest, includ
 		bodyReader = io.LimitReader(bodyReader, maxBodyBytes)
 	}
 	s := &Stream{
-		ctx:     reqCtx,
-		cancel:  cancel,
-		timer:   timer,
-		idle:    c.idle,
-		resp:    resp,
-		scanner: bufioScanner(&idleReader{r: bodyReader, timer: timer, idle: c.idle}),
-		result:  CompleteResponse{Model: model},
+		ctx:         reqCtx,
+		cancel:      cancel,
+		timer:       timer,
+		idle:        c.idle,
+		resp:        resp,
+		scanner:     bufioScanner(&idleReader{r: bodyReader, timer: timer, idle: c.idle}),
+		result:      CompleteResponse{Model: model},
+		promptBytes: len(body),
 	}
 	return s, nil
 }

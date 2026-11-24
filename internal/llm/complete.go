@@ -61,13 +61,6 @@ type CompletionProgress struct {
 	OutputChars   int // Visible content only.
 }
 
-// Usage 统计单次模型调用的 token 用量。
-type Usage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
-}
-
 // CompleteResponse /chat/completions 解析结果。
 type CompleteResponse struct {
 	ID           string     `json:"id"`
@@ -158,7 +151,7 @@ func (c *Client) CompleteChat(ctx context.Context, req CompleteRequest) (*Comple
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, &IncompleteStreamError{Cause: err, Usage: stream.EffectiveUsage()}
 		}
 		for _, call := range delta.ToolCalls {
 			AccumulateToolCall(toolCalls, call)
@@ -169,15 +162,19 @@ func (c *Client) CompleteChat(ctx context.Context, req CompleteRequest) (*Comple
 			progress.OutputChars += visible
 			progress.ReceivedChars += visible + delta.reasoningChars
 			if err := req.OnProgress(stream.ctx, progress); err != nil {
-				return nil, err
+				return nil, &IncompleteStreamError{Cause: err, Usage: stream.EffectiveUsage()}
 			}
 		}
 	}
 
 	result := stream.result
+	result.Usage = stream.EffectiveUsage()
 	result.FinishReason = stream.Diagnostics().FinishReason
 	if stream.Diagnostics().MalformedChunks > 0 || result.FinishReason == "" || result.FinishReason == "unknown" {
-		return nil, fmt.Errorf("LLM 流式响应不完整（finish_reason=%q）", result.FinishReason)
+		return nil, &IncompleteStreamError{
+			Cause: fmt.Errorf("LLM 流式响应不完整（finish_reason=%q）", result.FinishReason),
+			Usage: result.Usage,
+		}
 	}
 	result.Content = content.String()
 	if len(toolCalls) > 0 {
