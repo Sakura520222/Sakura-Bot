@@ -63,10 +63,12 @@ func GetLanguage() string {
 	return currentLanguage.Load().(string)
 }
 
-// SetLanguage 设置当前语言；不支持的语言返回 false 并保持不变
-// （对齐 I18nManager.set_language，i18n.py:1942-1958）。
+// SetLanguage 设置当前进程默认语言；不支持的语言返回 false 并保持不变。
+//
+// Deprecated: 3.0 多租户业务代码请改用 WithLanguage / WithPersonalLocale / WithGroupLocale + Text(ctx, ...)，
+// 避免进程级全局语言状态在不同租户/用户请求间串扰（RFC §12.4）。
 func SetLanguage(language string) bool {
-	if language != LangZhCN && language != LangEnUS {
+	if !IsSupportedLocale(language) {
 		return false
 	}
 	currentLanguage.Store(language)
@@ -122,6 +124,10 @@ func dictFor(lang string) map[string]string {
 		return MessagesEnUS
 	case LangZhCN:
 		return MessagesZhCN
+	case LangZhTW:
+		return MessagesZhTW
+	case LangJaJP:
+		return MessagesJaJP
 	default:
 		return nil
 	}
