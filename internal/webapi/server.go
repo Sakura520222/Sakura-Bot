@@ -5,6 +5,7 @@ package webapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"log/slog"
 	"net/http"
 	"os"
@@ -17,9 +18,12 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/embedder"
 	"github.com/Sakura520222/Sakura-Bot/internal/guard"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/sessions"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
@@ -64,6 +68,9 @@ type Deps struct {
 	Onboarding               *tenantstore.OnboardingService
 	ChatBindVerifier         tenantstore.ChatBindVerifier
 	WebhookHandler           *botapi.WebhookHandler
+	Billing                  *billing.Service
+	Payments                 *billing.PaymentRouter
+	BYOK                     *billing.BYOKStore
 	ConsumeLegacyLoginReplay func(context.Context, string, time.Time) (bool, error)
 	Logger                   *slog.Logger
 	StaticDir                string
@@ -81,6 +88,9 @@ type Server struct {
 	tenantRepo     *tenantstore.Repository
 	onboardingSvc  *tenantstore.OnboardingService
 	webhookHandler *botapi.WebhookHandler
+	billingSvc     *billing.Service
+	paymentRouter  *billing.PaymentRouter
+	byokStore      *billing.BYOKStore
 	handler        http.Handler
 	startedAt      time.Time
 	summaryJobs    *summaryJobs
@@ -111,6 +121,13 @@ func New(deps Deps) *Server {
 	idSvc := deps.Identity
 	tenantRepo := deps.TenantRepo
 	onboardingSvc := deps.Onboarding
+	billingSvc := deps.Billing
+	paymentRouter := deps.Payments
+	byokStore := deps.BYOK
+	deployMode := netpolicy.DeployModeSelfHosted
+	if deps.Config != nil && deps.Config.IsSaaSMode() {
+		deployMode = netpolicy.DeployModeSaaS
+	}
 	if deps.DB != nil && deps.DB.DB != nil {
 		if idSvc == nil {
 			idSvc = identity.NewService(deps.DB.PlatformDB(), database.DialectMySQL)
@@ -121,6 +138,28 @@ func New(deps Deps) *Server {
 		if onboardingSvc == nil && tenantRepo != nil {
 			sessStore := sessions.NewStore(deps.DB.ScopedDB(), database.DialectMySQL)
 			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo, sessStore)
+		}
+		if billingSvc == nil {
+			billingSvc = billing.NewService(deps.DB.PlatformDB(), database.DialectMySQL)
+		}
+		if byokStore == nil {
+			if kr := resolveBYOKKeyRing(deps.Config, deployMode); kr != nil {
+				byokStore = billing.NewBYOKStore(deps.DB.ScopedDB(), kr, deployMode)
+			}
+		}
+	}
+	if paymentRouter == nil && billingSvc != nil {
+		paymentRouter = billing.NewPaymentRouter(billingSvc)
+		if deps.Config != nil && deps.Config.Env != nil {
+			for envKey, provName := range map[string]string{
+				"PAYMENT_WEBHOOK_SECRET_STRIPE": billing.PaymentProviderStripe,
+				"PAYMENT_WEBHOOK_SECRET_PADDLE": billing.PaymentProviderPaddle,
+				"PAYMENT_WEBHOOK_SECRET_STARS":  billing.PaymentProviderTelegramStars,
+			} {
+				if sec := strings.TrimSpace(deps.Config.Env.Get(envKey)); sec != "" {
+					paymentRouter.Register(billing.NewHMACPaymentProvider(provName, sec))
+				}
+			}
 		}
 	}
 	whHandler := deps.WebhookHandler
@@ -150,6 +189,9 @@ func New(deps Deps) *Server {
 		tenantRepo:     tenantRepo,
 		onboardingSvc:  onboardingSvc,
 		webhookHandler: whHandler,
+		billingSvc:     billingSvc,
+		paymentRouter:  paymentRouter,
+		byokStore:      byokStore,
 	}
 	if deps.Context != nil && deps.SummaryService != nil {
 		s.summaryJobs = newSummaryJobs(deps.Context, deps.Logger, deps.SummaryService.GenerateChannelSummary)
@@ -247,4 +289,30 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeContent(w, r, "index.html", info.ModTime(), index)
+}
+
+// resolveBYOKKeyRing 优先解析 SAKURA_MASTER_KEK；自部署未显式配置时从独立签名密钥或 BotToken 派生本地 KEK，
+// SaaS 模式严格要求显式配置 SAKURA_MASTER_KEK。
+func resolveBYOKKeyRing(cfg *config.Config, mode netpolicy.DeployMode) *crypto.KeyRing {
+	if cfg != nil && cfg.Env != nil {
+		if rawKEK := strings.TrimSpace(cfg.Env.Get(config.KeyMasterKEK)); rawKEK != "" {
+			if kr, err := crypto.ParseKEKFromEnv(rawKEK); err == nil {
+				return kr
+			}
+		}
+	}
+	if mode == netpolicy.DeployModeSaaS {
+		return nil
+	}
+	seed := "sakura-self-hosted-dev-kek"
+	if cfg != nil && cfg.Env != nil {
+		if s := strings.TrimSpace(cfg.Env.Get(config.KeySessionSigningKey)); s != "" {
+			seed = "sakura-local-kek:" + s
+		} else if tok := strings.TrimSpace(cfg.TelegramBotToken()); tok != "" {
+			seed = "sakura-local-kek:" + tok
+		}
+	}
+	sum := sha256.Sum256([]byte(seed))
+	kr, _ := crypto.NewKeyRing("local-v1", map[string][32]byte{"local-v1": sum})
+	return kr
 }

@@ -83,6 +83,9 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	if s.webhookHandler != nil {
 		mux.Handle("POST /webhooks/telegram/bot/{account_id}", s.webhookHandler)
 	}
+
+	// P2 商业化闭环：套餐、账务与用量、BYOK 加密凭据、统一支付 Webhook
+	s.registerV1BillingRoutes(mux)
 }
 
 func (s *Server) handleHealthLive(w http.ResponseWriter, _ *http.Request) {
