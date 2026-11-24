@@ -21,6 +21,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 var (
@@ -28,7 +30,13 @@ var (
 		"/api/auth/login":             true,
 		"/api/auth/telegram-callback": true,
 		"/api/auth/status":            true,
+		"/api/v1/auth/session":        true,
+		"/api/v1/auth/setup":          true,
+		"/api/v1/auth/login":          true,
+		"/api/v1/auth/logout":         true,
 		"/api/health":                 true,
+		"/api/health/live":            true,
+		"/api/health/ready":           true,
 		"/api/docs":                   true,
 		"/api/redoc":                  true,
 		"/api/openapi.json":           true,
@@ -250,8 +258,8 @@ func (s *Server) accessLogMiddleware(next http.Handler) http.Handler {
 			}
 			elapsedMS := float64(time.Since(started).Microseconds()) / 1000.0
 			msg := fmt.Sprintf("WebUI 请求: %s %s status=%d client=%s elapsed=%.1fms",
-				r.Method, r.URL.Path, rec.status, clientSocketIP(r), elapsedMS)
-			if r.URL.Path == "/api/health" {
+				r.Method, r.URL.Path, rec.status, s.realClientIP(r), elapsedMS)
+			if r.URL.Path == "/api/health" || r.URL.Path == "/api/health/live" {
 				s.logger.Debug(msg)
 			} else {
 				s.logger.Info(msg)
@@ -261,22 +269,29 @@ func (s *Server) accessLogMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// corsMiddleware 实施 RFC §2.5 严格 CORS 基线：
+// 彻底废除无条件反射任意 Origin + Allow-Credentials: true 的高危行为；
+// 默认严格同源（不输出 ACAO），仅对显式配置的 ALLOWED_ORIGINS 白名单放行。
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			origin = "*"
-		}
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD")
-		reqHdrs := r.Header.Get("Access-Control-Request-Headers")
-		if reqHdrs == "" {
-			reqHdrs = "Authorization, Content-Type, X-Wiki-Request, If-None-Match"
-		}
-		w.Header().Set("Access-Control-Allow-Headers", reqHdrs)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusOK)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		w.Header().Set("X-Frame-Options", "DENY")
+
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin != "" && s.isOriginAllowed(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Add("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-CSRF-Token, X-Tenant-ID, X-Wiki-Request, If-None-Match")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		} else if r.Method == http.MethodOptions && origin != "" {
+			// 未在 ALLOWED_ORIGINS 白名单内的跨站预检直接拒绝，不返回任何 ACAO 头。
+			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -306,7 +321,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// 2. 第一方 Cookie 保护的 Wiki 账户 / 助手 / 社区接口（剥离 CORS 响应头并注入安全响应头）
 		if IsWikiFirstPartyCookieRequest(r.Method, path) {
 			if strings.HasSuffix(path, "/start") || strings.HasSuffix(path, "/callback") {
-				if !s.wikiLoginRL.Allow(clientSocketIP(r), now) {
+				if !s.wikiLoginRL.Allow(s.realClientIP(r), now) {
 					w.Header().Set("Cache-Control", "no-store")
 					w.Header().Set("Retry-After", "60")
 					writeHTTPError(w, http.StatusTooManyRequests, "Wiki 登录请求过于频繁")
@@ -331,7 +346,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 		// 3. 公开只读 Wiki 接口与爬虫预览（120/min IP 限流 + ETag 条件缓存）
 		if IsPublicWikiReadRequest(r.Method, path) {
-			if !s.wikiPublicRL.Allow(clientSocketIP(r), now) {
+			if !s.wikiPublicRL.Allow(s.realClientIP(r), now) {
 				w.Header().Set("Cache-Control", "no-store")
 				w.Header().Set("Retry-After", "60")
 				writeHTTPError(w, http.StatusTooManyRequests, "Wiki 请求过于频繁")
@@ -389,21 +404,31 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// 6. 管理端 JWT 认证校验
-		rawTok := ExtractBearerOrQueryToken(r)
-		if rawTok == "" {
-			writeHTTPError(w, http.StatusUnauthorized, "未提供认证 Token")
+		// 6. 管理端双栈认证校验（HttpOnly Cookie 会话或 Bearer JWT）并注入 TenantContext
+		user, tc, ok, viaCookie := s.resolveRequestAuth(r, now)
+		if !ok {
+			if strings.HasPrefix(path, "/api/v1/") {
+				writeV1Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "未登录或会话已过期", nil)
+			} else {
+				writeHTTPError(w, http.StatusUnauthorized, "Token 无效或已过期")
+			}
 			return
 		}
-		user, err := VerifyAccessToken(rawTok, s.botToken(), s.devMode(), now)
-		if err != nil {
-			writeHTTPError(w, http.StatusUnauthorized, "Token 无效或已过期")
+		// 通过 Cookie 认证的状态修改请求强制校验同源 Origin / Sec-Fetch-Site 防御 CSRF。
+		if viaCookie && isStateChangingMethod(r.Method) && !s.isSameOriginRequest(r) {
+			if strings.HasPrefix(path, "/api/v1/") {
+				writeV1Error(w, http.StatusForbidden, "CSRF_ORIGIN_REJECTED", "跨站状态修改请求被拒绝", nil)
+			} else {
+				writeHTTPError(w, http.StatusForbidden, "跨站请求被拒绝")
+			}
 			return
 		}
-		if strings.HasPrefix(path, "/api/wiki/admin") {
+		if strings.HasPrefix(path, "/api/wiki/admin") || strings.HasPrefix(path, "/api/v1/admin") {
 			w.Header().Set("Cache-Control", "no-store")
 		}
-		next.ServeHTTP(w, r.WithContext(ContextWithUser(r.Context(), user)))
+		ctx := ContextWithUser(r.Context(), user)
+		ctx = tenant.WithContext(ctx, tc)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

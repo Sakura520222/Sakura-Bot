@@ -88,11 +88,12 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	botTok := s.botToken()
 
 	if s.devMode() && inputTok == "dev" {
-		jwtStr, err := CreateAccessToken("dev", botTok, now)
+		jwtStr, err := CreateAccessToken("dev", s.sessionSigningKey(), now)
 		if err != nil {
 			writeHTTPError(w, http.StatusInternalServerError, "签发 Token 失败")
 			return
 		}
+		s.setSessionCookie(w, r, jwtStr, jwtTTLSeconds)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success":      true,
 			"access_token": jwtStr,
@@ -103,11 +104,12 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 
 	expectedAdmin := ComputeAdminToken(botTok)
 	if expectedAdmin != "" && subtle.ConstantTimeCompare([]byte(inputTok), []byte(expectedAdmin)) == 1 {
-		jwtStr, err := CreateAccessToken("admin", botTok, now)
+		jwtStr, err := CreateAccessToken("admin", s.sessionSigningKey(), now)
 		if err != nil {
 			writeHTTPError(w, http.StatusInternalServerError, "签发 Token 失败")
 			return
 		}
+		s.setSessionCookie(w, r, jwtStr, jwtTTLSeconds)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success":      true,
 			"access_token": jwtStr,
@@ -193,16 +195,13 @@ func (s *Server) handleAuthTelegramCallback(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
-	raw := ExtractBearerOrQueryToken(r)
-	if raw != "" {
-		if u, err := VerifyAccessToken(raw, s.botToken(), s.devMode(), time.Now().UTC()); err == nil {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"authenticated": true,
-				"user_id":       u.UserID,
-				"dev_mode":      s.devMode(),
-			})
-			return
-		}
+	if u, _, ok, _ := s.resolveRequestAuth(r, time.Now().UTC()); ok {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authenticated": true,
+			"user_id":       u.UserID,
+			"dev_mode":      s.devMode(),
+		})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": false,

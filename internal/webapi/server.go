@@ -17,8 +17,10 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/embedder"
 	"github.com/Sakura520222/Sakura-Bot/internal/guard"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
 	"github.com/Sakura520222/Sakura-Bot/internal/scheduler"
 	"github.com/Sakura520222/Sakura-Bot/internal/summary"
@@ -54,19 +56,24 @@ type Deps struct {
 	WikiAvatars              *wiki.AvatarService
 	DirectBotAPI             *tg.DirectBotAPI
 	UpstreamHTTP             *http.Client
+	Identity                 *identity.Service
 	ConsumeLegacyLoginReplay func(context.Context, string, time.Time) (bool, error)
 	Logger                   *slog.Logger
 	StaticDir                string
 }
 
 type Server struct {
-	deps         Deps
-	logger       *slog.Logger
-	wikiLoginRL  *IPRateLimiter
-	wikiPublicRL *IPRateLimiter
-	handler      http.Handler
-	startedAt    time.Time
-	summaryJobs  *summaryJobs
+	deps           Deps
+	logger         *slog.Logger
+	wikiLoginRL    *IPRateLimiter
+	wikiPublicRL   *IPRateLimiter
+	authLoginRL    *IPRateLimiter
+	trustedProxies *TrustedProxySet
+	allowedOrigins map[string]struct{}
+	identitySvc    *identity.Service
+	handler        http.Handler
+	startedAt      time.Time
+	summaryJobs    *summaryJobs
 }
 
 // New builds the handler for both the API and the Vue application.
@@ -86,12 +93,25 @@ func New(deps Deps) *Server {
 	if deps.WikiAccounts != nil && deps.ConsumeLegacyLoginReplay == nil {
 		deps.ConsumeLegacyLoginReplay = deps.WikiAccounts.ConsumeLegacyReplay
 	}
+	var rawProxies, rawOrigins string
+	if deps.Config != nil && deps.Config.Env != nil {
+		rawProxies = deps.Config.Env.Get(config.KeyTrustedProxies)
+		rawOrigins = deps.Config.Env.Get(config.KeyAllowedOrigins)
+	}
+	idSvc := deps.Identity
+	if idSvc == nil && deps.DB != nil && deps.DB.DB != nil {
+		idSvc = identity.NewService(deps.DB.PlatformDB(), database.DialectMySQL)
+	}
 	s := &Server{
-		deps:         deps,
-		logger:       deps.Logger,
-		startedAt:    deps.StartedAt,
-		wikiLoginRL:  NewIPRateLimiter(60, time.Minute, 4096),
-		wikiPublicRL: NewIPRateLimiter(120, time.Minute, 4096),
+		deps:           deps,
+		logger:         deps.Logger,
+		startedAt:      deps.StartedAt,
+		wikiLoginRL:    NewIPRateLimiter(60, time.Minute, 4096),
+		wikiPublicRL:   NewIPRateLimiter(120, time.Minute, 4096),
+		authLoginRL:    NewIPRateLimiter(30, time.Minute, 4096),
+		trustedProxies: ParseTrustedProxies(rawProxies),
+		allowedOrigins: parseAllowedOrigins(rawOrigins),
+		identitySvc:    idSvc,
 	}
 	if deps.Context != nil && deps.SummaryService != nil {
 		s.summaryJobs = newSummaryJobs(deps.Context, deps.Logger, deps.SummaryService.GenerateChannelSummary)
@@ -109,6 +129,7 @@ func (s *Server) StopSummaryJobs() {
 
 func (s *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
+	s.registerV1Routes(mux)
 	s.registerCoreRoutes(mux)
 	s.registerDocsRoutes(mux)
 	s.registerAIRoutes(mux)

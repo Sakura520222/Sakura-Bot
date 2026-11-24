@@ -23,6 +23,8 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/configstore"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
 	"github.com/Sakura520222/Sakura-Bot/internal/process"
 	"github.com/Sakura520222/Sakura-Bot/internal/rag"
@@ -64,6 +66,19 @@ func runBot(
 	defer release()
 	if err := manager.InitMainDatabase(ctx); err != nil {
 		return fmt.Errorf("初始化 MySQL: %w", err)
+	}
+	// P0/P1 平滑兼容：启动时幂等将本地历史配置文件同步至默认租户的 MySQL configstore（只读不改写原文件）。
+	cfgStore := configstore.NewStore(manager.ScopedDB(), configstore.Options{})
+	defer cfgStore.Close()
+	bootstrapCtx := tenant.WithContext(ctx, tenant.DefaultSelfHostedContext("system", cfg.Language()))
+	if importRep, importErr := configstore.ImportLegacyDataDir(bootstrapCtx, cfgStore, cfg.DataDirectory(), false); importErr != nil {
+		logger.Warn("同步历史本地配置至 MySQL configstore 失败（不影响继续运行）", "error", importErr)
+	} else if importRep.ConfigImported || importRep.WatermarksImported > 0 || importRep.PollsImported {
+		logger.Info("历史本地配置已幂等同步至默认租户 MySQL configstore",
+			"config_imported", importRep.ConfigImported,
+			"watermarks_imported", importRep.WatermarksImported,
+			"polls_imported", importRep.PollsImported,
+		)
 	}
 
 	botPeers, err := mtproto.NewPeerCache(botOpts.SessionPath)

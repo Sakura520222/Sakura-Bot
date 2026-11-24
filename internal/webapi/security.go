@@ -1,0 +1,284 @@
+// Copyright 2026 Sakura-Bot
+//
+// 本项目采用 GNU Affero General Public License Version 3.0 (AGPL-3.0) 许可
+//
+// - 署名：必须提供本项目的原始来源链接
+// - 相同方式共享：衍生作品必须采用相同的许可证
+//
+// 本项目源代码：https://github.com/Sakura520222/Sakura-Bot
+// 许可证全文：参见 LICENSE 文件
+
+package webapi
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"time"
+)
+
+const (
+	// HTTPS 强制使用 __Host- 前缀 Cookie（RFC §2.5），自部署纯 HTTP 环境安全降级。
+	cookieNameHTTPS = "__Host-sakura_session"
+	cookieNameHTTP  = "sakura_session"
+
+	deployModeSelfHosted = "self_hosted"
+	deployModeSaaS       = "saas"
+)
+
+// TrustedProxySet 解析并匹配 TRUSTED_PROXIES（逗号分隔 IP 或 CIDR），防客户端伪造 X-Forwarded-For。
+type TrustedProxySet struct {
+	prefixes []netip.Prefix
+}
+
+// ParseTrustedProxies 解析 TRUSTED_PROXIES 配置；无效项安全忽略。
+func ParseTrustedProxies(raw string) *TrustedProxySet {
+	set := &TrustedProxySet{}
+	for _, item := range strings.Split(raw, ",") {
+		s := strings.TrimSpace(item)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			if p, err := netip.ParsePrefix(s); err == nil {
+				set.prefixes = append(set.prefixes, p)
+			}
+			continue
+		}
+		if addr, err := netip.ParseAddr(s); err == nil {
+			addr = addr.Unmap()
+			set.prefixes = append(set.prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return set
+}
+
+// Contains 判断给定 IP 是否命中可信反代列表。
+func (t *TrustedProxySet) Contains(ipStr string) bool {
+	if t == nil || len(t.prefixes) == 0 {
+		return false
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range t.prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// RealClientIP 按 RFC §2.5 解析真实客户端 IP：
+// 仅当直连 Socket IP 命中 TRUSTED_PROXIES 时才信任 CF-Connecting-IP 或按右向左顺序解析 X-Forwarded-For。
+func (t *TrustedProxySet) RealClientIP(r *http.Request) string {
+	sockIP := clientSocketIP(r)
+	if r == nil || !t.Contains(sockIP) {
+		return sockIP
+	}
+	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+		if addr, err := netip.ParseAddr(cf); err == nil {
+			return addr.Unmap().String()
+		}
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		parts := strings.Split(xff, ",")
+		// 右向左跳过可信反代节点，取首个非可信公网/客户端 IP，防止客户端前置伪造。
+		for i := len(parts) - 1; i >= 0; i-- {
+			cand := strings.TrimSpace(parts[i])
+			if addr, err := netip.ParseAddr(cand); err == nil {
+				norm := addr.Unmap().String()
+				if !t.Contains(norm) {
+					return norm
+				}
+			}
+		}
+	}
+	return sockIP
+}
+
+// parseAllowedOrigins 解析显式允许的 CORS Origin 白名单（严格精确匹配，绝不反射任意 Origin）。
+func parseAllowedOrigins(raw string) map[string]struct{} {
+	out := make(map[string]struct{})
+	for _, item := range strings.Split(raw, ",") {
+		o := strings.TrimRight(strings.TrimSpace(item), "/")
+		if o != "" && o != "*" {
+			out[o] = struct{}{}
+		}
+	}
+	return out
+}
+
+func (s *Server) deployMode() string {
+	if s.deps.Config != nil && s.deps.Config.Env != nil {
+		if m := strings.ToLower(strings.TrimSpace(s.deps.Config.Env.Get("SAKURA_DEPLOY_MODE"))); m == deployModeSaaS {
+			return deployModeSaaS
+		}
+	}
+	return deployModeSelfHosted
+}
+
+func (s *Server) allowLegacyQueryToken() bool {
+	if s.deps.Config != nil && s.deps.Config.Env != nil {
+		if _, set := s.deps.Config.Env.Lookup("ALLOW_LEGACY_QUERY_TOKEN"); set {
+			return s.deps.Config.Env.GetBoolDef("ALLOW_LEGACY_QUERY_TOKEN", false)
+		}
+	}
+	// SaaS 模式默认禁止 ?token= URL Query 认证；自部署迁移期默认兼容。
+	return s.deployMode() != deployModeSaaS
+}
+
+func (s *Server) sessionSigningKey() string {
+	if s.deps.Config != nil && s.deps.Config.Env != nil {
+		if k := strings.TrimSpace(s.deps.Config.Env.Get("SESSION_SIGNING_KEY")); k != "" {
+			return k
+		}
+	}
+	return s.botToken()
+}
+
+func (s *Server) realClientIP(r *http.Request) string {
+	if s.trustedProxies != nil {
+		return s.trustedProxies.RealClientIP(r)
+	}
+	return clientSocketIP(r)
+}
+
+func (s *Server) isOriginAllowed(origin string) bool {
+	if origin == "" || len(s.allowedOrigins) == 0 {
+		return false
+	}
+	_, ok := s.allowedOrigins[strings.TrimRight(strings.TrimSpace(origin), "/")]
+	return ok
+}
+
+func (s *Server) isRequestHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	// 在可信反代或自部署本机反代后识别 X-Forwarded-Proto: https。
+	proto := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")))
+	if proto == "https" {
+		sockIP := clientSocketIP(r)
+		if s.trustedProxies.Contains(sockIP) || isPrivateOrLoopbackIP(sockIP) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPrivateOrLoopbackIP(ipStr string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate()
+}
+
+// isSameOriginRequest 校验状态修改请求的 Origin / Sec-Fetch-Site，防止跨站 CSRF。
+func (s *Server) isSameOriginRequest(r *http.Request) bool {
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		if sfs == "cross-site" {
+			return s.isOriginAllowed(r.Header.Get("Origin"))
+		}
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	if s.isOriginAllowed(origin) {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	reqHost := strings.TrimSpace(r.Host)
+	if reqHost == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, reqHost)
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, maxAgeSeconds int) {
+	isHTTPS := s.isRequestHTTPS(r)
+	name := cookieNameHTTP
+	if isHTTPS {
+		name = cookieNameHTTPS
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   maxAgeSeconds,
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *Server) clearSessionCookies(w http.ResponseWriter, r *http.Request) {
+	isHTTPS := s.isRequestHTTPS(r)
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieNameHTTP,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0),
+		HttpOnly: true,
+		Secure:   false,
+		SameSite: http.SameSiteLaxMode,
+	})
+	if isHTTPS {
+		http.SetCookie(w, &http.Cookie{
+			Name:     cookieNameHTTPS,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			Expires:  time.Unix(0, 0),
+			HttpOnly: true,
+			Secure:   true,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
+}
+
+func extractSessionCookie(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if c, err := r.Cookie(cookieNameHTTPS); err == nil && strings.TrimSpace(c.Value) != "" {
+		return strings.TrimSpace(c.Value)
+	}
+	if c, err := r.Cookie(cookieNameHTTP); err == nil && strings.TrimSpace(c.Value) != "" {
+		return strings.TrimSpace(c.Value)
+	}
+	return ""
+}
+
+func isStateChangingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func newRequestID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return hex.EncodeToString([]byte(net.JoinHostPort("req", "0")))
+	}
+	return hex.EncodeToString(b[:])
+}

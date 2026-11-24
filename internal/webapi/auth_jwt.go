@@ -36,10 +36,15 @@ const (
 
 type ctxUserKey struct{}
 
-// WebUIUser 表示通过 WebUI JWT 或开发模式认证的管理端会话身份（对齐 core/web_api/auth.py:WebUIUser）。
+// WebUIUser 表示通过 WebUI 统一会话、JWT 或开发模式认证的管理端身份。
 type WebUIUser struct {
-	UserID string `json:"user_id"`
-	IsDev  bool   `json:"is_dev"`
+	UserID          string   `json:"user_id"`
+	Username        string   `json:"username,omitempty"`
+	DisplayName     string   `json:"display_name,omitempty"`
+	IsDev           bool     `json:"is_dev"`
+	IsPlatformOwner bool     `json:"is_platform_owner,omitempty"`
+	Roles           []string `json:"roles,omitempty"`
+	CSRFToken       string   `json:"csrf_token,omitempty"`
 }
 
 // ContextWithUser 将认证用户绑定到请求 Context。
