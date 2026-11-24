@@ -40,6 +40,9 @@ var (
 	ErrAlreadyInitialized = errors.New("平台本地管理员账户已完成初始化")
 	ErrInvalidUsername    = errors.New("用户名仅允许 3~32 位字母、数字、下划线或短横线")
 	ErrSessionInvalid     = errors.New("会话无效、已过期或已注销")
+	// ErrNoTenantMembership 表示平台账号当前不属于任何有效租户（成员关系被移除、租户被删除或尚未初始化）。
+	// 账号权限一律失败关闭，绝不回退为默认租户 tenant_owner。
+	ErrNoTenantMembership = errors.New("账户未关联任何有效租户，请联系租户管理员或平台所有者")
 
 	validUsernameRE = regexp.MustCompile(`^[A-Za-z0-9_-]{3,32}$`)
 )
@@ -204,7 +207,11 @@ func (s *Service) LoginWithPassword(ctx context.Context, username, password, cli
 		return nil, ErrInvalidCredentials
 	}
 
-	tenantID, role := s.resolvePrimaryMembership(ctx, userID)
+	// 密码校验通过后才解析主租户；账号不属于任何有效租户时拒绝签发会话（失败关闭）。
+	tenantID, role, err := s.resolveMembership(ctx, userID, "")
+	if err != nil {
+		return nil, err
+	}
 	roles := buildRoles(role, isOwner)
 	principal := Principal{
 		UserID:          userID,
@@ -250,7 +257,12 @@ func (s *Service) VerifyAccessSession(ctx context.Context, rawAccessToken string
 		return nil, ErrSessionInvalid
 	}
 
-	_, role := s.resolvePrimaryMembership(ctx, userID)
+	// 角色必须取自会话所绑定租户内的有效成员关系：成员关系被移除即会话失效，
+	// 且绝不借用该账号在其他租户的角色（防止跨租户角色错配提权）。
+	_, role, membershipErr := s.resolveMembership(ctx, userID, tenantID)
+	if membershipErr != nil {
+		return nil, ErrSessionInvalid
+	}
 	return &Principal{
 		UserID:          userID,
 		Username:        username,
@@ -339,14 +351,44 @@ func (s *Service) issueSession(ctx context.Context, principal Principal, clientI
 	}, nil
 }
 
-func (s *Service) resolvePrimaryMembership(ctx context.Context, userID string) (tenantID, role string) {
-	tenantID = tenant.DefaultTenantID
-	role = tenant.RoleTenantOwner
-	_ = s.platform.Raw().QueryRowContext(ctx,
-		`SELECT tenant_id, role FROM tenant_members WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC LIMIT 1`,
+// resolveMembership 解析平台账号的有效租户成员关系（RFC §4.2.1 Fail-Closed）：
+//
+//   - tenantID 非空（会话校验 / Refresh）：必须在该租户内持有 active 成员关系，
+//     保证角色始终与会话绑定的租户一致；
+//   - tenantID 为空（登录入口）：取最早加入的有效成员关系作为会话主租户。
+//
+// 没有任何有效成员关系时返回 ErrNoTenantMembership，数据库错误原样上抛；
+// 任何情况下都不会回退为默认租户的 tenant_owner。
+func (s *Service) resolveMembership(ctx context.Context, userID, tenantID string) (resolvedTenantID, role string, err error) {
+	if s == nil || s.platform == nil || s.platform.Raw() == nil {
+		return "", "", ErrNoTenantMembership
+	}
+	userID = strings.TrimSpace(userID)
+	if tenantID = strings.TrimSpace(tenantID); tenantID != "" {
+		err = s.platform.Raw().QueryRowContext(ctx,
+			`SELECT role FROM tenant_members WHERE user_id = ? AND tenant_id = ? AND status = 'active'`,
+			userID, tenantID,
+		).Scan(&role)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", "", ErrNoTenantMembership
+		}
+		if err != nil {
+			return "", "", err
+		}
+		return tenantID, role, nil
+	}
+
+	err = s.platform.Raw().QueryRowContext(ctx,
+		`SELECT tenant_id, role FROM tenant_members WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC, tenant_id ASC LIMIT 1`,
 		userID,
-	).Scan(&tenantID, &role)
-	return tenantID, role
+	).Scan(&resolvedTenantID, &role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrNoTenantMembership
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return resolvedTenantID, role, nil
 }
 
 func buildRoles(tenantRole string, isPlatformOwner bool) []string {

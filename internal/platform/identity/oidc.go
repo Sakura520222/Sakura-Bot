@@ -90,7 +90,11 @@ func (s *Service) UpsertTelegramOIDCUser(ctx context.Context, profile TelegramOI
 			`UPDATE user_identities SET metadata = ?, updated_at = ? WHERE provider = ? AND subject = ?`,
 			string(metaBytes), nowStr, ProviderTelegramOIDC, subject,
 		)
-		tenantID, role := s.resolvePrimaryMembership(ctx, userID)
+		// 失败关闭：账号已不属于任何有效租户时不得回退为默认租户角色。
+		tenantID, role, err := s.resolveMembership(ctx, userID, "")
+		if err != nil {
+			return nil, err
+		}
 		return &Principal{
 			UserID:          userID,
 			Username:        username,

@@ -63,7 +63,12 @@ func (s *Service) RefreshSession(ctx context.Context, rawRefreshToken, clientIP,
 		WHERE s.refresh_hash = ?
 	`, hash).Scan(&sessID, &userID, &tenantID, &refreshUntilRaw, &revoked, &username, &displayName, &status, &locale, &isOwner)
 	if err != nil {
-		return nil, ErrSessionInvalid
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrSessionInvalid
+		}
+		// 存储层故障不等于「刷新令牌无效」：原样上抛，由接口层返回 503 且不清除客户端 Cookie，
+		// 避免数据库瞬时抖动把所有在线用户的登录态一并清掉。
+		return nil, err
 	}
 	if revoked.Valid && strings.TrimSpace(revoked.String) != "" {
 		return nil, ErrSessionInvalid
@@ -89,7 +94,11 @@ func (s *Service) RefreshSession(ctx context.Context, rawRefreshToken, clientIP,
 		return nil, ErrSessionInvalid
 	}
 
-	_, role := s.resolvePrimaryMembership(ctx, userID)
+	// 角色严格取自旧会话所绑定租户内的有效成员关系；成员关系已失效则拒绝续期（失败关闭）。
+	_, role, membershipErr := s.resolveMembership(ctx, userID, tenantID)
+	if membershipErr != nil {
+		return nil, ErrSessionInvalid
+	}
 	principal := Principal{
 		UserID:          userID,
 		Username:        username,
