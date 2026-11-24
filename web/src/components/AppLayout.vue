@@ -80,6 +80,13 @@
           </div>
         </div>
         <div class="header-tools">
+          <span
+            v-if="session && !session.https"
+            class="http-warn-chip"
+            title="当前通过非 HTTPS 访问，仅推荐局域网/自部署调试；公网请启用 HTTPS 反代"
+          >
+            HTTP
+          </span>
           <div
             class="status-chip"
             :class="{ online: botOnline }"
@@ -125,6 +132,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Component } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { version as webuiVersion } from "../../package.json";
+import { logoutV1, useAuthSession } from "@/api/auth";
 import { useI18n, type SupportedLocale } from "@/i18n";
 import {
   AutoAwesomeOutlined,
@@ -145,6 +153,7 @@ import {
 
 const router = useRouter();
 const route = useRoute();
+const { session, fetchSession } = useAuthSession();
 const { locale, locales, setLocale, t } = useI18n();
 const mobileViewport = window.matchMedia("(max-width: 760px)");
 const isMobile = ref(mobileViewport.matches);
@@ -225,10 +234,20 @@ const menuGroups = computed<MenuGroupDef[]>(() => [
     label: t("platform.nav.settings"),
     items: [
       { key: "/userbot", label: t("platform.nav.telegram_accounts"), icon: UserOutlined },
-      { key: "/system", label: t("platform.nav.admin_runtime"), icon: BuildOutlined },
-      { key: "/commands", label: "命令中心", icon: TerminalOutlined },
     ],
   },
+  ...(session.value?.is_platform_owner !== false
+    ? [
+        {
+          key: "group-platform-admin",
+          label: "平台运维 (/admin)",
+          items: [
+            { key: "/admin/runtime", label: t("platform.nav.admin_runtime"), icon: BuildOutlined },
+            { key: "/admin/commands", label: "命令中心", icon: TerminalOutlined },
+          ],
+        },
+      ]
+    : []),
 ]);
 
 const currentGroup = computed(() => menuGroups.value.find((group) => group.items.some((item) => item.key === route.path)));
@@ -285,9 +304,9 @@ watch(() => route.path, async () => {
   focusContent();
 });
 
-function handleLogout() {
-  localStorage.removeItem("sakura_bot_token");
-  router.push("/login");
+async function handleLogout() {
+  await logoutV1();
+  void router.push("/login");
 }
 
 function syncTheme(event: Event) {
@@ -314,6 +333,7 @@ async function checkBotStatus() {
 onMounted(() => {
   mobileViewport.addEventListener("change", handleViewportChange);
   window.addEventListener("theme-change", syncTheme);
+  void fetchSession();
   void checkBotStatus();
   healthTimer = setInterval(checkBotStatus, 30_000);
 });
@@ -626,6 +646,18 @@ onUnmounted(() => {
 }
 
 .status-chip.online { color: var(--sb-success); background: var(--sb-success-soft); }
+
+.http-warn-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 2px 8px;
+  border-radius: var(--sb-radius-pill);
+  color: var(--sb-warning);
+  background: var(--sb-warning-soft);
+  font-size: 11px;
+  font-weight: 700;
+}
 
 .status-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 

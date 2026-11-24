@@ -1,0 +1,101 @@
+import { readonly, ref } from "vue";
+import apiClient from "./client";
+
+export interface AuthSessionData {
+  authenticated: boolean;
+  user_id?: string;
+  username?: string;
+  display_name?: string;
+  tenant_id?: string;
+  community_id?: string;
+  roles?: string[];
+  is_platform_owner?: boolean;
+  csrf_token?: string;
+  https: boolean;
+  deploy_mode: string;
+  dev_mode: boolean;
+  local_auth_ready: boolean;
+  needs_local_setup: boolean;
+  legacy_token_auth: boolean;
+}
+
+interface V1Envelope<T> {
+  code: string;
+  message?: string;
+  data?: T;
+  request_id?: string;
+}
+
+const sessionState = ref<AuthSessionData | null>(null);
+let inflight: Promise<AuthSessionData> | null = null;
+
+export async function fetchSession(force = false): Promise<AuthSessionData> {
+  if (!force && sessionState.value !== null) {
+    return sessionState.value;
+  }
+  if (!force && inflight) {
+    return inflight;
+  }
+  inflight = apiClient
+    .get<V1Envelope<AuthSessionData>>("/v1/auth/session")
+    .then((res) => {
+      const data: AuthSessionData = res.data?.data ?? {
+        authenticated: false,
+        https: false,
+        deploy_mode: "self_hosted",
+        dev_mode: false,
+        local_auth_ready: false,
+        needs_local_setup: false,
+        legacy_token_auth: true,
+      };
+      sessionState.value = data;
+      return data;
+    })
+    .finally(() => {
+      inflight = null;
+    });
+  return inflight;
+}
+
+export function clearCachedSession() {
+  sessionState.value = null;
+}
+
+export async function setupLocalAdmin(payload: {
+  username: string;
+  display_name?: string;
+  password: string;
+}): Promise<V1Envelope<Record<string, unknown>>> {
+  const res = await apiClient.post<V1Envelope<Record<string, unknown>>>("/v1/auth/setup", payload);
+  localStorage.removeItem("sakura_bot_token");
+  clearCachedSession();
+  return res.data;
+}
+
+export async function loginV1(payload: {
+  username?: string;
+  password?: string;
+  token?: string;
+}): Promise<V1Envelope<Record<string, unknown>>> {
+  const res = await apiClient.post<V1Envelope<Record<string, unknown>>>("/v1/auth/login", payload);
+  localStorage.removeItem("sakura_bot_token");
+  clearCachedSession();
+  return res.data;
+}
+
+export async function logoutV1(): Promise<void> {
+  try {
+    await apiClient.post("/v1/auth/logout");
+  } finally {
+    localStorage.removeItem("sakura_bot_token");
+    clearCachedSession();
+  }
+}
+
+export function useAuthSession() {
+  return {
+    session: readonly(sessionState),
+    fetchSession,
+    clearCachedSession,
+  };
+}

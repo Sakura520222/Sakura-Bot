@@ -96,21 +96,33 @@ export const appRoutes: RouteRecordRaw[] = [
         meta: { public: false },
       },
 
-      // 六、账号与平台运维（P1 将平台运维进一步隔离至 /admin/*）
+      // 六、租户账号设置（Tenant Settings）
       {
         path: "userbot",
         name: "UserBot",
         component: () => import("../views/UserBotView.vue"),
       },
+
+      // 独立平台运维后台（/admin/*，仅 platform_owner 可访问，与租户工作台物理分域）
+      {
+        path: "admin/runtime",
+        name: "AdminRuntime",
+        component: () => import("../views/SystemView.vue"),
+        meta: { requiresPlatformOwner: true, adminArea: true },
+      },
+      {
+        path: "admin/commands",
+        name: "AdminCommands",
+        component: () => import("../views/CommandsView.vue"),
+        meta: { requiresPlatformOwner: true, adminArea: true },
+      },
       {
         path: "system",
-        name: "System",
-        component: () => import("../views/SystemView.vue"),
+        redirect: "/admin/runtime",
       },
       {
         path: "commands",
-        name: "Commands",
-        component: () => import("../views/CommandsView.vue"),
+        redirect: "/admin/commands",
       },
 
       // RFC §11.4 P0：租户控制台彻底下线危险的裸库编辑页面 DatabaseView

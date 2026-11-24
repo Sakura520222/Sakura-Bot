@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from "vue-router";
+import { fetchSession } from "../api/auth";
 import { appRoutes } from "./routes.ts";
 
 const router = createRouter({
@@ -9,25 +10,31 @@ const router = createRouter({
   routes: appRoutes,
 });
 
-// 路由守卫 - 检查认证
-router.beforeEach((to, _from, next) => {
-  const token = localStorage.getItem("sakura_bot_token");
+// P1 路由守卫：以服务端 HttpOnly Cookie 会话（/api/v1/auth/session）为权威真相源，
+// 并对 /admin/* 强制校验 platform_owner 权限。
+router.beforeEach(async (to) => {
   if (to.meta.public) {
-    next();
-    return;
+    return true;
   }
-  // 没有 token 直接跳转登录
-  if (!token) {
-    const proposal = to.query.proposal;
-    next(
-      to.name === "WikiAdmin" && typeof proposal === "string" && /^[a-f0-9]{32}$/.test(proposal)
+  try {
+    const session = await fetchSession();
+    if (!session.authenticated) {
+      const proposal = to.query.proposal;
+      return to.name === "WikiAdmin" && typeof proposal === "string" && /^[a-f0-9]{32}$/.test(proposal)
         ? { name: "Login", query: { wiki_proposal: proposal } }
-        : "/login",
-    );
-    return;
+        : "/login";
+    }
+    if (to.meta.requiresPlatformOwner && !session.is_platform_owner) {
+      return "/";
+    }
+    return true;
+  } catch {
+    // 后端暂不可达时：仅在本地存在历史令牌时放行（由接口层提示网络错误），否则回登录页。
+    if (localStorage.getItem("sakura_bot_token")) {
+      return true;
+    }
+    return "/login";
   }
-  // token 存在则放行，401 由 API 拦截器处理
-  next();
 });
 
 export default router;

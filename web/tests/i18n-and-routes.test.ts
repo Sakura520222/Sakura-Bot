@@ -70,9 +70,17 @@ test("P0 WebUI routes split Security, unify Communities, and remove DatabaseView
   assert.equal(router.resolve("/security/policies").name, "SecurityPolicies");
   assert.equal(router.resolve("/security/ai-learning").name, "SecurityAILearning");
 
+  // P1 物理分域：平台运维后台隔离至 /admin/* 并要求 platform_owner 权限。
+  assert.equal(router.resolve("/admin/runtime").name, "AdminRuntime");
+  assert.equal(router.resolve("/admin/runtime").meta.requiresPlatformOwner, true);
+  assert.equal(router.resolve("/admin/commands").name, "AdminCommands");
+  assert.equal(router.resolve("/admin/commands").meta.requiresPlatformOwner, true);
+
   // 历史入口重定向保持兼容，租户工作区不再暴露 DatabaseView。
   assert.equal(router.resolve("/guard").matched.at(-1)?.redirect, "/security/queue");
   assert.equal(router.resolve("/database").matched.at(-1)?.redirect, "/");
+  assert.equal(router.resolve("/system").matched.at(-1)?.redirect, "/admin/runtime");
+  assert.equal(router.resolve("/commands").matched.at(-1)?.redirect, "/admin/commands");
   assert.equal(router.resolve("/channels").matched.at(-1)?.redirect, "/communities");
   assert.deepEqual(router.resolve("/bot-chats").matched.at(-1)?.redirect, {
     path: "/communities",

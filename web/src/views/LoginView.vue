@@ -4,11 +4,13 @@
       <header class="login-heading">
         <div class="login-brand"><span class="login-logo" aria-hidden="true">🌸</span><span>Sakura-Bot</span></div>
         <h1 class="login-title">登录控制台</h1>
-        <p class="login-subtitle">使用启动日志中的管理 Token</p>
+        <p class="login-subtitle">支持平台账号密码（Argon2id）与管理 Token 双栈安全会话</p>
+        <n-alert v-if="sessionChecked && !isHTTPS" type="warning" :bordered="false" class="http-banner">
+          当前通过非 HTTPS 访问，已启用自部署 HTTP 兼容模式；公网环境请配置 HTTPS 反代。
+        </n-alert>
       </header>
 
       <div class="login-content">
-        <!-- 行内错误：提交失败直接呈现在卡片内，输入修改后自动消除 -->
         <n-alert
           v-if="errorMessage"
           type="error"
@@ -19,39 +21,101 @@
           {{ errorMessage }}
         </n-alert>
 
-        <n-form
-          ref="formRef"
-          :model="formData"
-          :rules="rules"
-          :show-require-mark="false"
-          class="login-form"
-        >
-          <n-form-item label="管理 Token" path="token">
-            <n-input
-              ref="tokenInputRef"
-              v-model:value="formData.token"
-              type="password"
-              show-password-on="click"
-              placeholder="请输入管理 Token"
-              size="large"
-              :input-props="{ autocomplete: 'current-password' }"
-              @keyup.enter="handleLogin"
-            />
-          </n-form-item>
-          <n-button type="primary" block size="large" :loading="loading" @click="handleLogin">
-            登录
-          </n-button>
-        </n-form>
+        <n-tabs v-model:value="activeTab" type="segment" animated>
+          <!-- Tab 1: 本地管理员密码 / 首次初始化 -->
+          <n-tab-pane v-if="localAuthReady" name="password" :tab="needsLocalSetup ? '首次设置管理员' : '账号密码'">
+            <n-form
+              v-if="needsLocalSetup"
+              ref="setupFormRef"
+              :model="setupForm"
+              :rules="setupRules"
+              :show-require-mark="false"
+              class="login-form mt-sm"
+            >
+              <n-alert type="info" :bordered="false" class="login-alert">
+                首次使用 3.0 控制台，可创建本地管理员账户（Argon2id 哈希存储），或切至「管理 Token」继续使用旧方式。
+              </n-alert>
+              <n-form-item label="管理员用户名" path="username">
+                <n-input v-model:value="setupForm.username" placeholder="如 admin（3-32 位字母/数字/_/-）" size="large" />
+              </n-form-item>
+              <n-form-item label="管理员密码" path="password">
+                <n-input
+                  v-model:value="setupForm.password"
+                  type="password"
+                  show-password-on="click"
+                  placeholder="至少 8 位强密码"
+                  size="large"
+                  @keyup.enter="handleSetup"
+                />
+              </n-form-item>
+              <n-button type="primary" block size="large" :loading="loading" @click="handleSetup">
+                创建管理员并登录
+              </n-button>
+            </n-form>
 
-        <!-- 开发模式入口：仅在后端声明可用时出现 -->
+            <n-form
+              v-else
+              ref="pwdFormRef"
+              :model="pwdForm"
+              :rules="pwdRules"
+              :show-require-mark="false"
+              class="login-form mt-sm"
+            >
+              <n-form-item label="用户名" path="username">
+                <n-input v-model:value="pwdForm.username" placeholder="请输入管理员用户名" size="large" />
+              </n-form-item>
+              <n-form-item label="密码" path="password">
+                <n-input
+                  v-model:value="pwdForm.password"
+                  type="password"
+                  show-password-on="click"
+                  placeholder="请输入密码"
+                  size="large"
+                  :input-props="{ autocomplete: 'current-password' }"
+                  @keyup.enter="handlePasswordLogin"
+                />
+              </n-form-item>
+              <n-button type="primary" block size="large" :loading="loading" @click="handlePasswordLogin">
+                登录
+              </n-button>
+            </n-form>
+          </n-tab-pane>
+
+          <!-- Tab 2: 过渡期管理 Token 登录（同样签发 HttpOnly 会话 Cookie） -->
+          <n-tab-pane name="token" tab="管理 Token">
+            <n-form
+              ref="formRef"
+              :model="formData"
+              :rules="rules"
+              :show-require-mark="false"
+              class="login-form mt-sm"
+            >
+              <n-form-item label="管理 Token" path="token">
+                <n-input
+                  ref="tokenInputRef"
+                  v-model:value="formData.token"
+                  type="password"
+                  show-password-on="click"
+                  placeholder="请输入管理 Token"
+                  size="large"
+                  :input-props="{ autocomplete: 'current-password' }"
+                  @keyup.enter="handleTokenLogin"
+                />
+              </n-form-item>
+              <n-button type="primary" block size="large" :loading="loading" @click="handleTokenLogin">
+                登录
+              </n-button>
+            </n-form>
+            <p class="login-hint">管理 Token 为主 Bot Token 的 SHA256 前 16 位（迁移期兼容，登录后使用 HttpOnly 会话 Cookie）。</p>
+          </n-tab-pane>
+        </n-tabs>
+
         <template v-if="devModeAvailable">
           <n-divider class="login-divider">或者</n-divider>
           <n-button block secondary size="large" :loading="devLoading" @click="handleDevLogin">
             开发模式
           </n-button>
         </template>
-
-        <p class="login-hint">管理 Token 为 Bot Token 的 SHA256 前 16 位</p>
       </div>
     </main>
   </div>
@@ -61,64 +125,130 @@
 import { ref, reactive, watch, onMounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMessage, type FormInst, type FormRules, type InputInst } from "naive-ui";
-import { loginWithToken, checkAuthStatus } from "@/api/modules";
+import { fetchSession, loginV1, setupLocalAdmin } from "@/api/auth";
 
 const router = useRouter();
 const route = useRoute();
+const message = useMessage();
+
 function afterLogin() {
   const proposal = route.query.wiki_proposal;
-  return router.push(typeof proposal === "string" && /^[a-f0-9]{32}$/.test(proposal)
-    ? { name: "WikiAdmin", query: { proposal } } : "/");
+  return router.push(
+    typeof proposal === "string" && /^[a-f0-9]{32}$/.test(proposal)
+      ? { name: "WikiAdmin", query: { proposal } }
+      : "/",
+  );
 }
-const message = useMessage();
+
 const loading = ref(false);
 const devLoading = ref(false);
+const sessionChecked = ref(false);
+const isHTTPS = ref(true);
 const devModeAvailable = ref(false);
-// 行内错误文案：与右上角 message 同步展示，失败原因一目了然
+const localAuthReady = ref(false);
+const needsLocalSetup = ref(false);
+const activeTab = ref<"password" | "token">("token");
 const errorMessage = ref("");
+
 const formRef = ref<FormInst | null>(null);
+const pwdFormRef = ref<FormInst | null>(null);
+const setupFormRef = ref<FormInst | null>(null);
 const tokenInputRef = ref<InputInst | null>(null);
 
-const formData = reactive({
-  token: "",
-});
+const formData = reactive({ token: "" });
+const pwdForm = reactive({ username: "", password: "" });
+const setupForm = reactive({ username: "admin", password: "" });
 
-// 空 Token 的拦截从"点按钮才提示"改为表单规则：错误内联在字段下方
 const rules: FormRules = {
   token: [{ required: true, message: "请输入管理 Token", trigger: ["input", "blur"] }],
 };
+const pwdRules: FormRules = {
+  username: [{ required: true, message: "请输入用户名", trigger: ["input", "blur"] }],
+  password: [{ required: true, message: "请输入密码", trigger: ["input", "blur"] }],
+};
+const setupRules: FormRules = {
+  username: [{ required: true, message: "请输入管理员用户名", trigger: ["input", "blur"] }],
+  password: [
+    { required: true, message: "请输入管理员密码", trigger: ["input", "blur"] },
+    { min: 8, message: "密码长度至少 8 位", trigger: ["input", "blur"] },
+  ],
+};
 
-// 重新输入时清掉上一次的行内错误，避免旧信息误导
-watch(
-  () => formData.token,
-  () => {
-    errorMessage.value = "";
+watch([() => formData.token, () => pwdForm.username, () => pwdForm.password, () => setupForm.password], () => {
+  errorMessage.value = "";
+});
+
+function extractApiError(err: unknown, fallback: string): string {
+  const resp = (err as { response?: { data?: { message?: string; detail?: string } } })?.response?.data;
+  return resp?.message || resp?.detail || fallback;
+}
+
+async function handleSetup() {
+  if (loading.value) return;
+  errorMessage.value = "";
+  try {
+    await setupFormRef.value?.validate();
+  } catch {
+    return;
   }
-);
+  loading.value = true;
+  try {
+    await setupLocalAdmin({
+      username: setupForm.username.trim(),
+      display_name: setupForm.username.trim(),
+      password: setupForm.password,
+    });
+    await fetchSession(true);
+    message.success("管理员初始化成功，已登录");
+    void afterLogin();
+  } catch (err) {
+    const text = extractApiError(err, "初始化管理员失败");
+    errorMessage.value = text;
+    message.error(text);
+  } finally {
+    loading.value = false;
+  }
+}
 
-async function handleLogin() {
+async function handlePasswordLogin() {
+  if (loading.value) return;
+  errorMessage.value = "";
+  try {
+    await pwdFormRef.value?.validate();
+  } catch {
+    return;
+  }
+  loading.value = true;
+  try {
+    await loginV1({ username: pwdForm.username.trim(), password: pwdForm.password });
+    await fetchSession(true);
+    message.success("登录成功");
+    void afterLogin();
+  } catch (err) {
+    const text = extractApiError(err, "用户名或密码错误");
+    errorMessage.value = text;
+    message.error(text);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function handleTokenLogin() {
   if (loading.value) return;
   errorMessage.value = "";
   try {
     await formRef.value?.validate();
   } catch {
-    // 校验失败：错误已内联在字段下方，无需额外提示
     return;
   }
   loading.value = true;
   try {
-    const res = await loginWithToken(formData.token);
-    if (res.success && res.access_token) {
-      localStorage.setItem("sakura_bot_token", res.access_token);
-      message.success("登录成功");
-      void afterLogin();
-    } else {
-      const text = res.message || "认证失败";
-      errorMessage.value = text;
-      message.error(text);
-    }
-  } catch {
-    const text = "登录失败，请检查 Token 是否正确";
+    await loginV1({ token: formData.token.trim() });
+    await fetchSession(true);
+    message.success("登录成功");
+    void afterLogin();
+  } catch (err) {
+    const text = extractApiError(err, "登录失败，请检查 Token 是否正确");
     errorMessage.value = text;
     message.error(text);
   } finally {
@@ -131,43 +261,40 @@ async function handleDevLogin() {
   errorMessage.value = "";
   devLoading.value = true;
   try {
-    const res = await loginWithToken("dev");
-    if (res.success && res.access_token) {
-      localStorage.setItem("sakura_bot_token", res.access_token);
-      message.info("已进入开发模式");
-      void afterLogin();
-    } else {
-      const text = res.message || "开发模式认证失败";
-      errorMessage.value = text;
-      message.error(text);
-    }
-  } catch {
-    // 仅开发模式允许 fallback
-    if (devModeAvailable.value) {
-      localStorage.setItem("sakura_bot_token", "dev");
-      message.info("已进入开发模式（后端不可用）");
-      void afterLogin();
-    } else {
-      const text = "无法连接到服务器，请检查网络或稍后重试";
-      errorMessage.value = text;
-      message.error(text);
-    }
+    await loginV1({ token: "dev" });
+    await fetchSession(true);
+    message.info("已进入开发模式");
+    void afterLogin();
+  } catch (err) {
+    const text = extractApiError(err, "开发模式登录失败");
+    errorMessage.value = text;
+    message.error(text);
   } finally {
     devLoading.value = false;
   }
 }
 
 onMounted(async () => {
-  // 自动聚焦 Token 输入框：登录页的唯一主任务，进来即可直接输入
-  tokenInputRef.value?.focus();
-
   try {
-    const res = await checkAuthStatus();
-    devModeAvailable.value = !!res.dev_mode;
+    const s = await fetchSession(true);
+    sessionChecked.value = true;
+    isHTTPS.value = s.https;
+    devModeAvailable.value = !!s.dev_mode;
+    localAuthReady.value = !!s.local_auth_ready;
+    needsLocalSetup.value = !!s.needs_local_setup;
+    if (s.authenticated) {
+      void afterLogin();
+      return;
+    }
+    if (s.local_auth_ready && !s.needs_local_setup) {
+      activeTab.value = "password";
+    } else {
+      activeTab.value = s.legacy_token_auth ? "token" : "password";
+    }
   } catch {
-    // 后端不可用时，开发环境仍显示按钮
     devModeAvailable.value = !!import.meta.env.DEV;
   }
+  tokenInputRef.value?.focus();
 });
 </script>
 
@@ -186,7 +313,7 @@ onMounted(async () => {
   grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr);
   align-items: center;
   gap: clamp(24px, 5vw, 64px);
-  width: min(100%, 780px);
+  width: min(100%, 820px);
   padding: clamp(24px, 5vw, 48px);
   background: var(--sb-surface);
   border: 1px solid var(--sb-border);
@@ -230,12 +357,17 @@ onMounted(async () => {
   line-height: 1.5;
 }
 
+.http-banner {
+  margin-top: 16px;
+  font-size: 12px;
+}
+
 .login-content {
   min-width: 0;
 }
 
 .login-alert {
-  margin-bottom: 16px;
+  margin-bottom: 14px;
 }
 
 .login-divider {
@@ -243,7 +375,7 @@ onMounted(async () => {
 }
 
 .login-hint {
-  margin: 18px 0 0;
+  margin: 14px 0 0;
   color: var(--sb-text-3);
   font-size: 12px;
   line-height: 1.6;
