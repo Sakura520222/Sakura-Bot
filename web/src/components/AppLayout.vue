@@ -224,7 +224,8 @@ const menuGroups = computed<MenuGroupDef[]>(() => [
     key: "group-ai",
     label: t("platform.nav.ai_knowledge"),
     items: [
-      { key: "/ai-config", label: t("platform.nav.ai_config"), icon: AutoAwesomeOutlined },
+      { key: "/ai/models", label: t("platform.nav.ai_models"), icon: AutoAwesomeOutlined },
+      { key: "/ai/assistant", label: t("platform.nav.ai_assistant"), icon: AutoAwesomeOutlined },
       { key: "/vector-store", label: t("platform.nav.vector_store"), icon: DatabaseOutlined },
       { key: "/wiki/admin", label: t("platform.nav.wiki_admin"), icon: AutoAwesomeOutlined },
     ],
@@ -234,6 +235,7 @@ const menuGroups = computed<MenuGroupDef[]>(() => [
     label: t("platform.nav.settings"),
     items: [
       { key: "/userbot", label: t("platform.nav.telegram_accounts"), icon: UserOutlined },
+      { key: "/billing", label: t("platform.nav.billing"), icon: BarChartOutlined },
     ],
   },
   ...(session.value?.is_platform_owner !== false

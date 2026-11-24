@@ -78,11 +78,20 @@ export const appRoutes: RouteRecordRaw[] = [
         component: () => import("../views/InteractionView.vue"),
       },
 
-      // 五、AI 与知识库（AI & Knowledge）
+      // 五、AI 与知识库（AI & Knowledge：P2 彻底拆解为 Models & Prompts + AI Assistant）
+      {
+        path: "ai/models",
+        name: "ModelsAndPrompts",
+        component: () => import("../views/ai/ModelsAndPromptsView.vue"),
+      },
+      {
+        path: "ai/assistant",
+        name: "AIAssistant",
+        component: () => import("../views/ai/AIAssistantView.vue"),
+      },
       {
         path: "ai-config",
-        name: "AIConfig",
-        component: () => import("../views/AIConfigView.vue"),
+        redirect: "/ai/models",
       },
       {
         path: "vector-store",
@@ -96,11 +105,16 @@ export const appRoutes: RouteRecordRaw[] = [
         meta: { public: false },
       },
 
-      // 六、租户账号设置（Tenant Settings）
+      // 六、租户账号设置与商业化（Tenant Settings & Billing）
       {
         path: "userbot",
         name: "UserBot",
         component: () => import("../views/UserBotView.vue"),
+      },
+      {
+        path: "billing",
+        name: "Billing",
+        component: () => import("../views/billing/BillingView.vue"),
       },
 
       // 独立平台运维后台（/admin/*，仅 platform_owner 可访问，与租户工作台物理分域）

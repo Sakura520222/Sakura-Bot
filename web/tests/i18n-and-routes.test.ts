@@ -76,6 +76,12 @@ test("P0 WebUI routes split Security, unify Communities, and remove DatabaseView
   assert.equal(router.resolve("/admin/commands").name, "AdminCommands");
   assert.equal(router.resolve("/admin/commands").meta.requiresPlatformOwner, true);
 
+  // P2 AI 与商业域拆解：Models & Prompts + AI Assistant + Billing & Usage。
+  assert.equal(router.resolve("/ai/models").name, "ModelsAndPrompts");
+  assert.equal(router.resolve("/ai/assistant").name, "AIAssistant");
+  assert.equal(router.resolve("/billing").name, "Billing");
+  assert.equal(router.resolve("/ai-config").matched.at(-1)?.redirect, "/ai/models");
+
   // 历史入口重定向保持兼容，租户工作区不再暴露 DatabaseView。
   assert.equal(router.resolve("/guard").matched.at(-1)?.redirect, "/security/queue");
   assert.equal(router.resolve("/database").matched.at(-1)?.redirect, "/");
