@@ -111,7 +111,18 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 
 ---
 
-## 5. 本轮实测验证结果（2026-11-24）
+## 5. 本轮提交清单与实测验证结果（2026-11-24）
+
+### 分支 `feat/saas-3.0` 阶段提交记录
+| Commit | 类型 | 说明 |
+|---|---|---|
+| `26aed05` | `docs(rfc)` | 纳管 `Sakura-Bot 3.0 Architecture RFC.md` 并建立本交接记录 |
+| `1ee33de` | `feat(db)` | 版本化 `schema_migrations`、UUIDv7、`ScopedDB`/`PlatformDB`、`tenant-sql-lint`、移除 `sql_mode=''` 与 `DROP TABLE`、参数化连接池、接入 CI 门禁 |
+| `f27509f` | `feat(platform)` | `Tenant/Community/ManagedChat` 领域模型、规范 `telegram_chat_id` 解析与清洗、P0 版本化迁移、防抢注仓储、`configstore` 与 2.6.x 本地状态自动导入器 |
+| `ba3ce54` | `feat(i18n)` | 四语种 JSON 单源词典、双套场景语言解析链与 CI 完整性门禁 |
+| `d624fe4` | `refactor(webui)` | 拆解 `GuardView` 至安全中心三子页、合并 `Communities & Chats`、移除 `AIConfigView` 旧版双保存、租户端移除 `DatabaseView`、接入 4 语种切换器与门禁单测 |
+
+### 实测验证结果
 
 | 检查项 | 命令 | 结果 |
 |---|---|---|
