@@ -12,7 +12,7 @@
 |---|---|---|---|
 | **P0** | 架构地基与现有顽疾先行治理（DB 迁移框架、规范 `telegram_chat_id`、`Tenant/Community/ManagedChat` + `ScopedDB` + SQL Linter、`configstore` + 本地配置导入、4 语种 `ctx` i18n、WebUI 核心减负） | 🟢 **已完成（已上生产实测验收）** | 完成 M0.1 ~ M0.5，V1~V3 迁移生产实测零损耗 |
 | **P1** | 双栈统一身份认证、封堵 CORS/反代安全漏洞、`/api/v1/*` 契约、`ObjectStorage` + 信封加密、共享 Bot 防噪声邻居限流、Webhook 安全入站、`/admin/*` 物理分域隔离、RBAC/ABAC + Telegram 端内权限映射、Bot-First 防抢注接入、拆解 `sakura-main`/`sakura-qa` 单机耦合 | 🟢 **已完成（全部 M1.1 ~ M1.8 落地并部署实测）** | 准备进入 P2 商业化 MVP 闭环 |
-| **P2** | SaaS 商业化 MVP（LLM 扩展 Usage + 断流估算、无单次 Token 硬截断、在途敞口保护 + 幂等账本、BYOK SSRF 分模式校验、Plans/PaymentProvider） | ⬜ 待启动 | 依赖 P1 认证与隔离 |
+| **P2** | SaaS 商业化 MVP（LLM 扩展 Usage + 断流估算、无单次 Token 硬截断、在途敞口保护 + 幂等账本、BYOK SSRF 分模式校验、Plans/PaymentProvider、WebUI AI 与商业域拆分） | 🟢 **已完成（M2.1 ~ M2.4 落地并部署实测）** | 准备进入 P3 多副本向量库、知识网络、Custom Bot 与 UserBot Worker |
 | **P3** | 多副本 `VectorStore`（Qdrant / 分区 SQLite）、三层知识网络、Custom Bot、独立 `sakura-worker` + UserBot 托管池/Edge Relay、三模式转发同步 | ⬜ 待启动 | — |
 | **P4** | 持久化 Outbox（`SKIP LOCKED` + 分区锁保序）、AI Agent Runtime + Policy Engine、可视化 Workflow Engine | ⬜ 待启动 | — |
 | **P5** | 开放公开注册、外部 REST API / Webhook、跨频道知识图谱裁剪、数据导出与租户彻底注销、全链路压测与安全审计 | ⬜ 待启动 | — |
@@ -120,6 +120,36 @@
 
 ---
 
+## 2.6 P2 阶段性交付（M2.1 ~ M2.4：SaaS 商业化 MVP 闭环）
+
+### M2.1 LLM 扩展多维 Usage、SSE 断流兜底估算与分模式 BYOK SSRF 防护
+- `internal/llm/usage.go` & `complete.go` & `stream.go`：
+  - 扩展 `llm.Usage` 支持 `cache_read_tokens`、`cache_write_tokens`、`reasoning_tokens`、`image_tokens`、`audio_tokens` 与 `usage_source`（`provider_reported` / `estimated_fallback`），自定义 `UnmarshalJSON` 统一归一化 OpenAI / DeepSeek / Anthropic / OpenRouter 差异字段。
+  - `Stream` 实时跟踪 `promptBytes`、已接收输出字符与推理思考字符，`EffectiveUsage()` 在 SSE 断流、取消或兼容端点缺失 `usage` 时自动生成保守估算兜底（`IncompleteStreamError` 附带可落账 `Usage`），堵住坏账黑洞。
+  - 新增 `SplitMessagesForContextWindow` 仅在逼近模型物理 `context_window` 时安全分块降级，严禁对单次推理施加人为 `max_tokens` 硬截断。
+- `internal/netpolicy/byok.go`：实现分 `saas` / `self_hosted` 模式的 `ValidateBYOKEndpoint` 与 `NewBYOKHTTPClient`（防 DNS Rebinding）：SaaS 严格拦截内网/回环/云元数据/明文 HTTP，自部署放行本地 Ollama / 内网 vLLM 但始终阻断 `169.254.169.254` 云元数据段。
+
+### M2.2 V5 商业化迁移与信用分层防刷穿计费引擎
+- `internal/platform/tenant/store/migrations.go`（V5 `p2_billing_plans_and_byok`）：新增 `plans`（种子化 Free/Pro/Team/Enterprise 4 档）、`tenant_subscriptions`、`billing_accounts`（账户行级锁主体，彻底淘汰 `qa_billing_lock` 全局单行锁）、`billing_exposures`、`model_prices`、`ai_usage_records`、`usage_ledger`（追加式不可篡改账本）、`payment_orders`、`ai_byok_credentials`。
+- `internal/platform/billing/`：
+  - `types.go` & `ledger.go`：统一 `micros`（`$1 = 1,000,000 micros`）整型计量；新租户默认 `ai_enabled = false`；`AdmitAndReserve` 按信用分层（`prepaid` / `trusted` / `enterprise`）与账户行级 `SELECT ... FOR UPDATE` 登记在途软预占（实测 `$0.01` 并发 200 请求攻击精准拦截 198 笔，100% 阻断并发刷穿）；`SettleUsage` 幂等落账真实/断流估算用量并释放软预占，BYOK 永远零平台 Token 收费。
+  - `plans.go`：实现 `Plans & Entitlements` 权益执行引擎与到期 7 天宽限期状态机（`active` → `grace_period` → `downgraded_readonly`，超期只读降级绝不删库）。
+  - `payment.go`：实现统一 `PaymentProvider` 抽象（Stripe / Paddle / Telegram Stars / RedeemCode）与基于 HMAC-SHA256 验签 + `(provider, external_order_id)` 唯一键的幂等入账路由器。
+  - `byok.go`：基于 `crypto.KeyRing`（AES-256-GCM + AAD 绑定 `tenant_id + resource_type + cred_id`）实现信封加密 BYOK 凭据库，列表仅回显掩码 `key_hint`。
+
+### M2.3 WebAPI `/api/v1/plans`、`/api/v1/billing/*`、`/api/v1/byok/*` 与支付 Webhook
+- `internal/webapi/routes_v1_billing.go` & `server.go` & `middleware.go`：
+  - 公开 `GET /api/v1/plans`；租户态 `GET /api/v1/billing/overview`、`PUT /api/v1/billing/settings`、`GET /api/v1/billing/{usage,ledger}`（仅暴露 UUIDv7 `public_id`）、`POST /api/v1/billing/redeem`、`GET/POST/DELETE /api/v1/byok/credentials`；支付回调 `POST /api/v1/payments/webhook/{provider}`。
+
+### M2.4 WebUI P2 AI 与商业域拆解
+- 按 RFC §11.4 将原 `AIConfigView.vue` 彻底拆分为 3 个专职视图（保留 `/ai-config` → `/ai/models` 重定向兼容）：
+  - `/ai/models`（[ModelsAndPromptsView.vue](../web/src/views/ai/ModelsAndPromptsView.vue)）：厂商/模型池、用途绑定、信封加密 BYOK 托管与提示词模板库。
+  - `/ai/assistant`（[AIAssistantView.vue](../web/src/views/ai/AIAssistantView.vue)）：智能助手 Bot 每日配额与运营策略（与模型密钥彻底解耦）。
+  - `/billing`（[BillingView.vue](../web/src/views/billing/BillingView.vue)）：套餐与 7 天宽限期状态、Credits 余额与在途敞口、AI 总开关、余额提醒/自动充值策略、人工幂等入账、真实用量与不可篡改账本表。
+- 同步扩充 4 语种 Go & Web 单源词典并升级路由门禁单测。
+
+---
+
 ## 3. 架构决策与依赖层次约束（交接必读）
 
 为防止包循环依赖，3.0 代码库严格遵循以下有向无环依赖层（DAG）：
@@ -142,18 +172,12 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 
 ## 4. 下一步待办清单（交接入口）
 
-### 下一阶段入口：P2 商业化 MVP 闭环（可收款、可计量、防刷穿、零硬截断）
-1. **AI 扩展 Usage + 断流兜底 + 安全分块**：
-   - 升级 `internal/llm` 扩展 `Usage`（cache / reasoning / 多模态字段）；
-   - 实现 SSE 断流/取消/供应商缺 Usage 时的本地估算兜底与 `context_window` 超限安全分块降级。
-2. **AI 默认关闭策略 + BYOK 信封凭据 + 分模式 `netpolicy` SSRF 校验**：
-   - SaaS 模式下严格阻断内网/元数据端点与 DNS Rebinding，自部署模式允许显式放行本地内网 Ollama/vLLM 端点。
-3. **无单次 Token 硬截断 + 信用分层在途软预占敞口保护 + 幂等后结账本**：
-   - 上线 `billing_accounts` 行锁结算、`billing_exposures` 在途并发敞口保护、`ai_usage_records` & `usage_ledger` 幂等账本，淘汰 `qa_billing_lock` 全局单行锁。
-4. **Plans & Entitlements + PaymentProvider + WebUI 商业域拆分**：
-   - 上线套餐权益引擎、统一支付抽象（Stripe / Paddle / Telegram Stars / 兑换码）、Credits 钱包与 7 天宽限期只读降级；
-   - 拆解 `AIConfigView` 为 **Models & Prompts** + **AI Assistant** + **Billing & Usage**。
-5. **渐进杂项**：逐步将 `internal/botcmd`、`internal/guard`、`internal/handlers` 存量全局 `i18n.T(...)` 替换为 `i18n.Text(ctx, ...)`。
+### 下一阶段入口：P3 多副本向量库、三层知识网络、Custom Bot 与内容分发/UserBot 托管
+1. **抽象多形态 `VectorStore`**：SaaS 托管直连 Qdrant（可选 pgvector，多副本读写 + `tenant_id` Payload 过滤）；自部署升级为按空间/模型分区的 SQLite WAL + LRU 内存控制。
+2. **三层知识体系与安全围栏**：Platform Shared Knowledge（统一模型 + 准入配额 + 不可信数据围栏防间接 Prompt Injection）、Private Knowledge（BYOK Embedding 独立集合）、Public Wiki（`wiki_spaces` + 自定义域名 OIDC 票据交换）与共享毫秒级撤销闭环。
+3. **统一 `TelegramExecutor` 与 Custom Bot**：租户自有白标 Custom Bot（独立限流池）接入统一 Webhook 路由 `/webhooks/telegram/bot/{account_id}`。
+4. **独立 `sakura-worker` 与 UserBot 托管池 / Edge Relay**：租约分片管理多租户 UserBot 连接、共享 `mtproto_peer_cache` 持久化、Web 扫码/2FA 有状态登录流及可选轻量 Edge Relay 推送协议。
+5. **转发引擎与剩余 WebUI 业务域升级**：Canonical Message Model + Native/Copy/AI Smart 三模式 + 版本 CAS 编辑同步；拆分 `InteractionView`、`SchedulesView`、`WikiAdminView` 及 `Telegram Accounts`。
 
 ---
 
@@ -178,6 +202,11 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 | `d759415` | `chore(lint)` | 在 `tenant-sql-lint` 中新增无列名位置 `INSERT ... VALUES` 静态拦截，防 Expand 扩列回归 Error 1136 |
 | `e58ffb1` | `feat(platform)` | 落地 9 角色 RBAC/ABAC 与 Telegram 端内权限映射、多副本共享 `interactive_sessions`、Bot-First 防抢注接入、Refresh 轮换、内测邀请码注册与 Telegram OIDC 融合 |
 | `7c8f4ba` | `feat(p1)` | 拆除 `sakura-main` ↔ `sakura-qa` 单机回环与单活租约限制、挂载 `/webhooks/telegram/bot/{account_id}`、`/api/v1/auth/{refresh,register,logout-all}`、`/api/v1/admin/invites`、`/api/v1/communities/*` 与 SaaS 模式宿主机重启防护 |
+| `cae6fc0` | `docs(handoff)` | 标记 P1 全部收尾完成并记录 P2 交接入口 |
+| `3e8e651` | `feat(llm)` | 扩展多维 `llm.Usage`、SSE 断流/取消兜底估算、`context_window` 安全分块与分模式 BYOK SSRF 防护 |
+| `d563b0a` | `feat(billing)` | 新增 V5 商业化表迁移、信用分层在途软预占防刷穿、幂等账本、Plans 7 天宽限期、PaymentProvider 与信封加密 BYOK 凭据库 |
+| `4c70fee` | `feat(webapi)` | 挂载 `/api/v1/plans`、`/api/v1/billing/*`、`/api/v1/byok/*` 与 `/api/v1/payments/webhook/{provider}` |
+| `503e1cc` | `feat(webui)` | 拆解 `AIConfigView` 为 `/ai/models`、`/ai/assistant`、`/billing` 三视图，同步 4 语种词典与路由单测 |
 
 ### 本地与生产服务器（`linux-server`）实测验证结果
 
