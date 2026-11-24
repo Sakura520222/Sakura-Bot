@@ -186,8 +186,11 @@ func run() int {
 	botOpts := []bot.Option{
 		// 全 update 类型（对齐 run_polling(allowed_updates=Update.ALL_TYPES)）。
 		bot.WithAllowedUpdates(bot.AllowedUpdates(allUpdateTypes)),
-		// P1 解除单 worker 硬编码：默认 1（保持单机向后兼容），高并发/SaaS 可通过 QA_BOT_WORKERS 水平提升并发。
+		// 默认 1（保持单机向后兼容）；高并发部署可通过 QA_BOT_WORKERS 提升并发，但属于实验性开关。
 		bot.WithWorkers(workers),
+		// 无论 worker 数为多少，单条 update 的处理器链都必须同步顺序执行：分发链按「处理器依次返回后
+		// 才进入下一个处理器」编写，异步处理器会在状态写回之前就让后续处理器读到旧值。
+		bot.WithNotAsyncHandlers(),
 		// 长轮询错误经 slog（库默认 log.Printf 与组件日志格式不一致）。
 		bot.WithErrorsHandler(func(err error) {
 			logger.Error(fmt.Sprintf("TG 长轮询错误: %v", err))
@@ -196,8 +199,8 @@ func run() int {
 			disp.HandleUpdate(ctx, upd)
 		}),
 	}
-	if workers == 1 {
-		botOpts = append(botOpts, bot.WithNotAsyncHandlers())
+	if workers > 1 {
+		logger.Warn(fmt.Sprintf("QA_BOT_WORKERS=%d 为实验性并发：不同 update 将被并行处理，处理器链按串行分发编写，请确认共享状态可安全并发", workers))
 	}
 	qaBot, err := bot.New(token, botOpts...)
 	if err != nil {
@@ -260,7 +263,7 @@ func run() int {
 	queryStream := withResearch(internalSecret, cfg.WikiResearchURL(), qaEngine.ProcessQueryStream)
 	if webui, assistant := cfg.Env.Get("WEBUI_ENABLED"), cfg.Env.Get("WIKI_ASSISTANT_ENABLED"); strings.EqualFold(webui, "true") || webui == "1" || strings.EqualFold(assistant, "true") || assistant == "1" {
 		address := cfg.WikiAssistantBind()
-		closeWeb, err := startWikiWeb(ctx, address, internalSecret, &wikiWeb{quota: quota, pool: aiPool,
+		closeWeb, err := startWikiWeb(ctx, address, internalSecret, cfg.InternalServiceSecret() != "", &wikiWeb{quota: quota, pool: aiPool,
 			stream: queryStream, subscription: community.WebSubscription, log: logger})
 		if err != nil {
 			logger.Error("Wiki 助手桥接未启动", "error", err)

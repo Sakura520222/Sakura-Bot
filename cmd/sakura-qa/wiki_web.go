@@ -83,18 +83,13 @@ func (t *webTurn) signal() {
 	t.changed = make(chan struct{})
 }
 
-func startWikiWeb(ctx context.Context, address, secretOrToken string, service *wikiWeb) (func(), error) {
-	host, port, err := net.SplitHostPort(strings.TrimSpace(address))
-	if err != nil || port == "" {
-		return nil, errors.New("Wiki assistant bind address must be host:port")
+// startWikiWeb 启动内部 Wiki 助手桥接。hasIndependentSecret 表示 secretOrToken 来自独立的 INTERNAL_SERVICE_SECRET，
+// 而非由 QA Bot Token 回退派生；绑定非回环地址时必须为 true。
+func startWikiWeb(ctx context.Context, address, secretOrToken string, hasIndependentSecret bool, service *wikiWeb) (func(), error) {
+	if _, _, err := validateWikiWebBind(address, hasIndependentSecret); err != nil {
+		return nil, err
 	}
-	// 默认自部署仅绑定本机回环；仅当配置独立内网鉴权密钥（或明确内网服务地址）时允许非 127.0.0.1 绑定。
-	if host != "127.0.0.1" && host != "::1" && host != "0.0.0.0" && host != "" {
-		if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() && !ip.IsPrivate() {
-			return nil, errors.New("Wiki assistant must bind to loopback or private internal address")
-		}
-	}
-	listener, err := net.Listen("tcp", address)
+	listener, err := net.Listen("tcp", strings.TrimSpace(address))
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +120,36 @@ func startWikiWeb(ctx context.Context, address, secretOrToken string, service *w
 		}
 	}()
 	return func() { _ = srv.Close() }, nil
+}
+
+// validateWikiWebBind 校验内部助手桥接的监听地址是否处于允许边界内，返回解析后的主机与端口。
+//
+// 默认自部署仅绑定本机回环。绑定其他地址会让桥接对容器网络或宿主机开放，此时鉴权密钥必须来自
+// 独立的 INTERNAL_SERVICE_SECRET：若仍回退为由 QA Bot Token 派生，Bot Token 一旦外泄即可同时打通桥接。
+// 非回环绑定时也只接受未指定地址或内网/容器网段地址（含容器服务名），不得直接暴露在公网地址上。
+func validateWikiWebBind(address string, hasIndependentSecret bool) (host, port string, err error) {
+	host, port, err = net.SplitHostPort(strings.TrimSpace(address))
+	if err != nil || port == "" {
+		return "", "", errors.New("Wiki assistant bind address must be host:port")
+	}
+	if !isLoopbackBindHost(host) && !hasIndependentSecret {
+		return "", "", errors.New("WIKI_ASSISTANT_BIND binds a non-loopback address and requires a dedicated INTERNAL_SERVICE_SECRET")
+	}
+	if host != "127.0.0.1" && host != "::1" && host != "0.0.0.0" && host != "" {
+		if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() && !ip.IsPrivate() {
+			return "", "", errors.New("Wiki assistant must bind to loopback or private internal address")
+		}
+	}
+	return host, port, nil
+}
+
+// isLoopbackBindHost 判断监听主机是否为本机回环地址。
+func isLoopbackBindHost(host string) bool {
+	if host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func webJSON(w http.ResponseWriter, status int, body any) {
