@@ -275,7 +275,7 @@ func (k *Knowledge) ResolveEntity(ctx context.Context, tx *sql.Tx, channelID, na
 		var existingPage string
 		aErr := tx.QueryRowContext(ctx, "SELECT page_id FROM wiki_entity_aliases WHERE channel_id=? AND alias_key=?", channelID, ak).Scan(&existingPage)
 		if aErr == nil && existingPage != "" {
-			_, _ = tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_entity_aliases VALUES (?, ?, ?, ?, FALSE)",
+			_, _ = tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_entity_aliases (channel_id, alias_key, name, page_id, `manual`) VALUES (?, ?, ?, ?, FALSE)",
 				channelID, key, truncateRunesSimple(name, 160), existingPage)
 			return existingPage, nil
 		}
@@ -298,7 +298,7 @@ func (k *Knowledge) ResolveEntity(ctx context.Context, tx *sql.Tx, channelID, na
 		if al == "" {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_entity_aliases VALUES (?, ?, ?, ?, FALSE)",
+		if _, err := tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_entity_aliases (channel_id, alias_key, name, page_id, `manual`) VALUES (?, ?, ?, ?, FALSE)",
 			channelID, EntityKey(al), truncateRunesSimple(al, 160), pageID); err != nil {
 			return "", err
 		}
@@ -421,7 +421,7 @@ func (k *Knowledge) ApplyExtraction(ctx context.Context, job *JobRecord, chunk C
 			return err
 		}
 		for pid := range affected {
-			if _, err := tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_dirty_pages VALUES (?, ?)", job.ChannelID, pid); err != nil {
+			if _, err := tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_dirty_pages (channel_id, page_id) VALUES (?, ?)", job.ChannelID, pid); err != nil {
 				return err
 			}
 		}
@@ -590,7 +590,7 @@ func (k *Knowledge) ApplyAlbum(ctx context.Context, job *JobRecord, group string
 					firstAnchorChunk = chkID
 					firstSourceHash = src.ContentHash
 				}
-				if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_facts VALUES (?, ?, ?, ?, ?, ?)",
+				if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_facts (id, channel_id, page_id, chunk_id, source_hash, fact) VALUES (?, ?, ?, ?, ?, ?)",
 					Digest(pageID, f["key"]), channelID, pageID, chkID, src.ContentHash, EncodeJSON(f)); err != nil {
 					return err
 				}
@@ -618,7 +618,7 @@ func (k *Knowledge) ApplyAlbum(ctx context.Context, job *JobRecord, group string
 		}
 
 		for pid := range affected {
-			if _, err := tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_dirty_pages VALUES (?, ?)", channelID, pid); err != nil {
+			if _, err := tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_dirty_pages (channel_id, page_id) VALUES (?, ?)", channelID, pid); err != nil {
 				return err
 			}
 		}
@@ -872,7 +872,7 @@ func (k *Knowledge) BuildPage(ctx context.Context, job *JobRecord, page PageReco
 					srcCreated = t
 				}
 			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_revision_claims VALUES (?, ?, ?, ?, ?)",
+			if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_revision_claims (revision_id, ordinal, occurred_at, source_created_at, payload) VALUES (?, ?, ?, ?, ?)",
 				revisionID, ordinal, occArg, db.MysqlDatetime6(srcCreated), EncodeJSON(f)); err != nil {
 				return err
 			}
@@ -1514,7 +1514,7 @@ func (k *Knowledge) Publish(ctx context.Context, channelID, jobID, actor string,
 				return err
 			}
 			for _, cand := range candidates {
-				if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_publication_pages VALUES (?, ?, ?)", publicationID, cand.PageID, cand.RevisionID); err != nil {
+				if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_publication_pages (publication_id, page_id, revision_id) VALUES (?, ?, ?)", publicationID, cand.PageID, cand.RevisionID); err != nil {
 					return err
 				}
 			}
@@ -1657,7 +1657,7 @@ func (k *Knowledge) publishPageEditTx(ctx context.Context, tx *sql.Tx, ch *Chann
 	`, publicationID, previous, pageID); err != nil {
 		return "", err
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_publication_pages VALUES (?, ?, ?)", publicationID, pageID, revisionID); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_publication_pages (publication_id, page_id, revision_id) VALUES (?, ?, ?)", publicationID, pageID, revisionID); err != nil {
 		return "", err
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -1862,7 +1862,7 @@ func (k *Knowledge) CreateCorrection(ctx context.Context, tx *sql.Tx, channelID,
 				srcCreated = t
 			}
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_revision_claims VALUES (?, ?, ?, ?, ?)",
+		if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_revision_claims (revision_id, ordinal, occurred_at, source_created_at, payload) VALUES (?, ?, ?, ?, ?)",
 			newID, idx, occArg, db.MysqlDatetime6(srcCreated), EncodeJSON(cm)); err != nil {
 			return "", err
 		}
@@ -1872,7 +1872,7 @@ func (k *Knowledge) CreateCorrection(ctx context.Context, tx *sql.Tx, channelID,
 		if _, err := tx.ExecContext(ctx, "UPDATE wiki_pages SET locked=TRUE WHERE id=?", pageID); err != nil {
 			return "", err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_dirty_pages VALUES (?, ?)", channelID, pageID); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_dirty_pages (channel_id, page_id) VALUES (?, ?)", channelID, pageID); err != nil {
 			return "", err
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE wiki_channels SET source_generation=source_generation+1, dirty_at=UTC_TIMESTAMP(6) WHERE id=?", channelID); err != nil {
@@ -1997,7 +1997,7 @@ func (k *Knowledge) ManagePage(ctx context.Context, channelID, pageID, action, a
 				return errors.New("该链接已被其他页面或其历史版本占用")
 			}
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO wiki_slug_aliases VALUES (?, ?, ?)
+				INSERT INTO wiki_slug_aliases (channel_id, slug, page_id) VALUES (?, ?, ?)
 				ON DUPLICATE KEY UPDATE page_id=VALUES(page_id)
 			`, channelID, oldSlug, pageID); err != nil {
 				return err
@@ -2012,7 +2012,7 @@ func (k *Knowledge) ManagePage(ctx context.Context, channelID, pageID, action, a
 			if alias == "" {
 				return errors.New("Alias is required")
 			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_entity_aliases VALUES (?, ?, ?, ?, TRUE) ON DUPLICATE KEY UPDATE page_id=VALUES(page_id), `manual`=TRUE",
+			if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_entity_aliases (channel_id, alias_key, name, page_id, `manual`) VALUES (?, ?, ?, ?, TRUE) ON DUPLICATE KEY UPDATE page_id=VALUES(page_id), `manual`=TRUE",
 				channelID, EntityKey(alias), truncateRunesSimple(alias, 160), pageID); err != nil {
 				return err
 			}
@@ -2042,7 +2042,7 @@ func (k *Knowledge) ManagePage(ctx context.Context, channelID, pageID, action, a
 			return errors.New("Unknown page action")
 		}
 
-		if _, err := tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_dirty_pages VALUES (?, ?)", channelID, pageID); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT IGNORE INTO wiki_dirty_pages (channel_id, page_id) VALUES (?, ?)", channelID, pageID); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE wiki_channels SET source_generation=source_generation+1, dirty_at=UTC_TIMESTAMP(6) WHERE id=?", channelID); err != nil {

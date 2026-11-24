@@ -771,7 +771,7 @@ func (e *Engine) extractManyOnce(ctx context.Context, job *JobRecord, cfg WikiCo
 			if err != nil {
 				return nil, err
 			}
-			_, _ = e.Store.DB.ExecContext(ctx, "INSERT IGNORE INTO wiki_profile_cache VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))",
+			_, _ = e.Store.DB.ExecContext(ctx, "INSERT IGNORE INTO wiki_profile_cache (cache_key, channel_id, narrative, review, created_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))",
 				rawKey, job.ChannelID, EncodeJSON(map[string]any{"text": batchText}), EncodeJSON(map[string]any{"mode": "markdown_batch"}))
 		}
 
@@ -885,7 +885,7 @@ func (e *Engine) PlanTopics(ctx context.Context, job *JobRecord, channel *Channe
 							batchTopics = append(batchTopics, cleaned)
 						}
 					}
-					_, _ = e.Store.DB.ExecContext(gCtx, "INSERT IGNORE INTO wiki_profile_cache VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))",
+					_, _ = e.Store.DB.ExecContext(gCtx, "INSERT IGNORE INTO wiki_profile_cache (cache_key, channel_id, narrative, review, created_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))",
 						key, channel.ID, EncodeJSON(map[string]any{"topics": batchTopics}), EncodeJSON(map[string]any{"purpose": "topic_planning"}))
 				}
 
@@ -1344,7 +1344,7 @@ func (e *Engine) GenerateAlbum(ctx context.Context, job *JobRecord, cfg WikiConf
 					}
 					return reqErr
 				}
-				_, _ = e.Store.DB.ExecContext(ctx, "INSERT IGNORE INTO wiki_profile_cache VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))",
+				_, _ = e.Store.DB.ExecContext(ctx, "INSERT IGNORE INTO wiki_profile_cache (cache_key, channel_id, narrative, review, created_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))",
 					key, job.ChannelID, EncodeJSON(map[string]any{"text": text}), EncodeJSON(map[string]any{"mode": "telegram_album"}))
 			}
 
@@ -2214,7 +2214,7 @@ func (e *Engine) DescribeChannel(ctx context.Context, job *JobRecord, channel *C
 			"style":       "",
 			"limitations": "",
 		}
-		_, _ = e.Store.DB.ExecContext(ctx, "INSERT IGNORE INTO wiki_profile_cache VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))",
+		_, _ = e.Store.DB.ExecContext(ctx, "INSERT IGNORE INTO wiki_profile_cache (cache_key, channel_id, narrative, review, created_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))",
 			key, channel.ID, EncodeJSON(narrative), EncodeJSON(map[string]any{"mode": "direct"}))
 	}
 

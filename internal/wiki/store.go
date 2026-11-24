@@ -321,7 +321,7 @@ func (s *Store) Initialize(ctx context.Context) error {
 			return fmt.Errorf("wiki additive migration failed: %w", alterErr)
 		}
 	}
-	_, err = s.DB.ExecContext(ctx, "INSERT IGNORE INTO wiki_schema VALUES (?, UTC_TIMESTAMP(6))", SchemaVersion)
+	_, err = s.DB.ExecContext(ctx, "INSERT IGNORE INTO wiki_schema (version, applied_at) VALUES (?, UTC_TIMESTAMP(6))", SchemaVersion)
 	return err
 }
 
@@ -2012,7 +2012,7 @@ func (s *Store) ConsumeLegacyReplay(ctx context.Context, signatureHex string, no
 		now = NowUTC()
 	}
 	expiresAt := db.MysqlDatetime6(now.UTC().Add(10 * time.Minute))
-	res, err := s.exec(ctx).ExecContext(ctx, "INSERT IGNORE INTO wiki_legacy_login_replays VALUES (?, ?)", sigBytes, expiresAt)
+	res, err := s.exec(ctx).ExecContext(ctx, "INSERT IGNORE INTO wiki_legacy_login_replays (signature, expires_at) VALUES (?, ?)", sigBytes, expiresAt)
 	if err != nil {
 		return false, err
 	}
