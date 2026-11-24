@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
 )
 
@@ -227,7 +228,7 @@ func (s *Server) wikiAccountCallback(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) wikiFinishAccountLogin(r *http.Request, cfg wiki.LoginConfig, flow *wiki.LoginFlow, code string) (*wiki.SessionTokens, error) {
 	ctx := r.Context()
-	identity, err := wiki.ExchangeCode(ctx, cfg, code, flow.Verifier, flow.Nonce)
+	tgIdentity, err := wiki.ExchangeCode(ctx, cfg, code, flow.Verifier, flow.Nonce)
 	if err != nil {
 		var failure *wiki.TelegramLoginError
 		if errors.As(err, &failure) {
@@ -235,8 +236,24 @@ func (s *Server) wikiFinishAccountLogin(r *http.Request, cfg wiki.LoginConfig, f
 		}
 		return nil, err
 	}
-	avatar, mime := wiki.LoadProfileAvatar(ctx, s.deps.DirectBotAPI, s.deps.Config.QABotToken(), identity.TelegramID, identity.PictureURL)
-	return s.deps.WikiAccounts.CompleteLogin(ctx, *identity, avatar, mime, flow.RefreshSession, wikiCookie(r, wiki.CookieLogout))
+	avatar, mime := wiki.LoadProfileAvatar(ctx, s.deps.DirectBotAPI, s.deps.Config.QABotToken(), tgIdentity.TelegramID, tgIdentity.PictureURL)
+	tokens, err := s.deps.WikiAccounts.CompleteLogin(ctx, *tgIdentity, avatar, mime, flow.RefreshSession, wikiCookie(r, wiki.CookieLogout))
+	if err != nil {
+		return nil, err
+	}
+	// P1 统一身份融合（RFC §2.5）：将 Telegram OIDC 登录平滑同步至 platform_users / user_identities。
+	if s.identitySvc != nil && tgIdentity.TelegramID > 0 {
+		isOwner := s.deps.Config != nil && s.deps.Config.IsAdmin(tgIdentity.TelegramID)
+		if _, syncErr := s.identitySvc.UpsertTelegramOIDCUser(ctx, identity.TelegramOIDCProfile{
+			TelegramID:      tgIdentity.TelegramID,
+			Username:        tgIdentity.Username,
+			DisplayName:     tgIdentity.DisplayName,
+			IsPlatformOwner: isOwner,
+		}); syncErr != nil {
+			s.logger.Warn("同步 Telegram OIDC 身份至平台统一用户表失败（不影响 Wiki 登录）", "error", syncErr)
+		}
+	}
+	return tokens, nil
 }
 
 func (s *Server) wikiAccountRefresh(w http.ResponseWriter, r *http.Request) {

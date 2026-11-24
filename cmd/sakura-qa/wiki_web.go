@@ -83,16 +83,22 @@ func (t *webTurn) signal() {
 	t.changed = make(chan struct{})
 }
 
-func startWikiWeb(ctx context.Context, address, token string, service *wikiWeb) (func(), error) {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil || host != "127.0.0.1" {
-		return nil, errors.New("Wiki assistant must bind to 127.0.0.1")
+func startWikiWeb(ctx context.Context, address, secretOrToken string, service *wikiWeb) (func(), error) {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(address))
+	if err != nil || port == "" {
+		return nil, errors.New("Wiki assistant bind address must be host:port")
+	}
+	// 默认自部署仅绑定本机回环；仅当配置独立内网鉴权密钥（或明确内网服务地址）时允许非 127.0.0.1 绑定。
+	if host != "127.0.0.1" && host != "::1" && host != "0.0.0.0" && host != "" {
+		if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() && !ip.IsPrivate() {
+			return nil, errors.New("Wiki assistant must bind to loopback or private internal address")
+		}
 	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return nil, err
 	}
-	secret := sha256.Sum256([]byte("sakura-wiki-assistant:v1:" + token))
+	secret := sha256.Sum256([]byte("sakura-wiki-assistant:v1:" + secretOrToken))
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", service.status)
 	mux.HandleFunc("POST /checkin", service.checkin)

@@ -15,12 +15,19 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/engine"
 )
 
-func withResearch(token, port string, stream func(context.Context, string, int64, string) <-chan engine.Chunk) func(context.Context, string, int64, string) <-chan engine.Chunk {
-	n, err := strconv.ParseUint(port, 10, 16)
-	if err != nil || n == 0 {
+func withResearch(secretOrToken, target string, stream func(context.Context, string, int64, string) <-chan engine.Chunk) func(context.Context, string, int64, string) <-chan engine.Chunk {
+	baseURL := strings.TrimRight(strings.TrimSpace(target), "/")
+	if baseURL == "" {
 		return stream
 	}
-	secret := sha256.Sum256([]byte("sakura-wiki-research:v1:" + token))
+	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
+		n, err := strconv.ParseUint(baseURL, 10, 16)
+		if err != nil || n == 0 {
+			return stream
+		}
+		baseURL = "http://127.0.0.1:" + baseURL
+	}
+	secret := sha256.Sum256([]byte("sakura-wiki-research:v1:" + secretOrToken))
 	client := &http.Client{Timeout: 35 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return func(ctx context.Context, text string, user int64, hint string) <-chan engine.Chunk {
 		ctx = engine.WithWebResearch(ctx, func(ctx context.Context, tool, value string) string {
@@ -29,7 +36,7 @@ func withResearch(token, port string, stream func(context.Context, string, int64
 				return unavailable
 			}
 			body, _ := json.Marshal(map[string]string{"value": value})
-			request, err := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:"+port+"/api/internal/wiki-research?operation="+strings.TrimPrefix(tool, "web_"), bytes.NewReader(body))
+			request, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/api/internal/wiki-research?operation="+strings.TrimPrefix(tool, "web_"), bytes.NewReader(body))
 			if err != nil {
 				return unavailable
 			}

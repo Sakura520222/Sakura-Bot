@@ -35,7 +35,7 @@ func (s *Server) registerWikiResearchRoutes(mux *http.ServeMux) {
 }
 
 func (s *Server) wikiResearch(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Config == nil || !wiki.VerifyInternalBearer(r.Header.Get("Authorization"), s.deps.Config.QABotToken()) {
+	if s.deps.Config == nil || !wiki.VerifyInternalBearer(r.Header.Get("Authorization"), s.internalServiceSecret()) {
 		writeHTTPError(w, http.StatusUnauthorized, "Unauthorized")
 		return
 	}

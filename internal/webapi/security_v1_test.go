@@ -140,8 +140,10 @@ func TestV1DualStackCookieAuthCSRFAndAdminGuard(t *testing.T) {
 		t.Fatalf("初始化失败: %d %s", sw.Code, sw.Body.String())
 	}
 	cookies := sw.Result().Cookies()
-	if len(cookies) != 1 || cookies[0].Name != cookieNameHTTPS || !cookies[0].HttpOnly || !cookies[0].Secure {
-		t.Fatalf("HTTPS 下应下发 __Host- HttpOnly Secure Cookie: %+v", cookies)
+	if len(cookies) != 2 ||
+		cookies[0].Name != cookieNameHTTPS || !cookies[0].HttpOnly || !cookies[0].Secure ||
+		cookies[1].Name != cookieRefreshHTTPS || !cookies[1].HttpOnly || !cookies[1].Secure {
+		t.Fatalf("HTTPS 下应同时下发 __Host- session 与 refresh HttpOnly Secure Cookie: %+v", cookies)
 	}
 	sessCookie := cookies[0]
 
@@ -196,8 +198,10 @@ func TestV1DualStackCookieAuthCSRFAndAdminGuard(t *testing.T) {
 		t.Fatalf("HTTP 密码登录失败: %d %s", hw.Code, hw.Body.String())
 	}
 	httpCookies := hw.Result().Cookies()
-	if len(httpCookies) != 1 || httpCookies[0].Name != cookieNameHTTP || httpCookies[0].Secure || !httpCookies[0].HttpOnly {
-		t.Fatalf("纯 HTTP 自部署应降级为 sakura_session (Secure=false, HttpOnly=true): %+v", httpCookies)
+	if len(httpCookies) != 2 ||
+		httpCookies[0].Name != cookieNameHTTP || httpCookies[0].Secure || !httpCookies[0].HttpOnly ||
+		httpCookies[1].Name != cookieRefreshHTTP || httpCookies[1].Secure || !httpCookies[1].HttpOnly {
+		t.Fatalf("纯 HTTP 自部署应降级为 sakura_session 与 sakura_refresh (Secure=false, HttpOnly=true): %+v", httpCookies)
 	}
 
 	// 8. liveness & readiness 探针返回标准 v1 契约。

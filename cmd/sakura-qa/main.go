@@ -152,12 +152,16 @@ func run() int {
 		logger.Error("初始化消息计费失败", "error", err)
 		return 1
 	}
-	releaseLease, err := dbMgr.HoldAssistantLease(ctx, stop)
-	if err != nil {
-		logger.Error("助手运行锁获取失败", "error", err)
-		return 1
+	if cfg.MultiReplicaEnabled() {
+		logger.Info("多副本无状态模式运行：已跳过助手单活运行锁")
+	} else {
+		releaseLease, err := dbMgr.HoldAssistantLease(ctx, stop)
+		if err != nil {
+			logger.Error("助手运行锁获取失败", "error", err)
+			return 1
+		}
+		defer releaseLease()
 	}
-	defer releaseLease()
 	if err := dbMgr.RecoverReservations(ctx); err != nil {
 		logger.Error("恢复消息计费失败", "error", err)
 		return 1
@@ -173,14 +177,12 @@ func run() int {
 
 	// ── 8/9. Bot 构造 + 分发链注册。
 	disp := tg.NewDispatcher(slogBridge{logger})
-	qaBot, err := bot.New(
-		token,
+	workers := cfg.QABotWorkers()
+	botOpts := []bot.Option{
 		// 全 update 类型（对齐 run_polling(allowed_updates=Update.ALL_TYPES)）。
 		bot.WithAllowedUpdates(bot.AllowedUpdates(allUpdateTypes)),
-		// README 硬规则 1：单 worker + 同步 handler = 串行分发（对齐 PTB 默认，
-		// 对抗评审 B-1；缺 WithNotAsyncHandlers 时库对每条 update 起 goroutine）。
-		bot.WithWorkers(1),
-		bot.WithNotAsyncHandlers(),
+		// P1 解除单 worker 硬编码：默认 1（保持单机向后兼容），高并发/SaaS 可通过 QA_BOT_WORKERS 水平提升并发。
+		bot.WithWorkers(workers),
 		// 长轮询错误经 slog（库默认 log.Printf 与组件日志格式不一致）。
 		bot.WithErrorsHandler(func(err error) {
 			logger.Error(fmt.Sprintf("TG 长轮询错误: %v", err))
@@ -188,7 +190,11 @@ func run() int {
 		bot.WithDefaultHandler(func(ctx context.Context, _ *bot.Bot, upd *models.Update) {
 			disp.HandleUpdate(ctx, upd)
 		}),
-	)
+	}
+	if workers == 1 {
+		botOpts = append(botOpts, bot.WithNotAsyncHandlers())
+	}
+	qaBot, err := bot.New(token, botOpts...)
 	if err != nil {
 		logger.Error(fmt.Sprintf("Bot 初始化失败: %v", err))
 		return 1
@@ -242,10 +248,14 @@ func run() int {
 	aiPool.InboxCapacity = assistantSettings.InboxCapacity
 	aiPool.PerUser = assistantSettings.PerUserConcurrency
 	community := &handlers.Community{Config: cfg, DB: dbMgr, TG: tgClient}
-	queryStream := withResearch(token, cfg.Env.GetDefault("WEBUI_PORT", "8080"), qaEngine.ProcessQueryStream)
+	internalSecret := cfg.InternalServiceSecret()
+	if internalSecret == "" {
+		internalSecret = token
+	}
+	queryStream := withResearch(internalSecret, cfg.WikiResearchURL(), qaEngine.ProcessQueryStream)
 	if webui, assistant := cfg.Env.Get("WEBUI_ENABLED"), cfg.Env.Get("WIKI_ASSISTANT_ENABLED"); strings.EqualFold(webui, "true") || webui == "1" || strings.EqualFold(assistant, "true") || assistant == "1" {
-		address := "127.0.0.1:" + cfg.Env.GetDefault("WIKI_ASSISTANT_PORT", "8091")
-		closeWeb, err := startWikiWeb(ctx, address, token, &wikiWeb{quota: quota, pool: aiPool,
+		address := cfg.WikiAssistantBind()
+		closeWeb, err := startWikiWeb(ctx, address, internalSecret, &wikiWeb{quota: quota, pool: aiPool,
 			stream: queryStream, subscription: community.WebSubscription, log: logger})
 		if err != nil {
 			logger.Error("Wiki 助手桥接未启动", "error", err)

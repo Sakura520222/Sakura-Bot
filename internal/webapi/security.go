@@ -23,8 +23,10 @@ import (
 
 const (
 	// HTTPS 强制使用 __Host- 前缀 Cookie（RFC §2.5），自部署纯 HTTP 环境安全降级。
-	cookieNameHTTPS = "__Host-sakura_session"
-	cookieNameHTTP  = "sakura_session"
+	cookieNameHTTPS    = "__Host-sakura_session"
+	cookieNameHTTP     = "sakura_session"
+	cookieRefreshHTTPS = "__Host-sakura_refresh"
+	cookieRefreshHTTP  = "sakura_refresh"
 
 	deployModeSelfHosted = "self_hosted"
 	deployModeSaaS       = "saas"
@@ -227,29 +229,53 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, value 
 	})
 }
 
-func (s *Server) clearSessionCookies(w http.ResponseWriter, r *http.Request) {
+func (s *Server) setRefreshCookie(w http.ResponseWriter, r *http.Request, value string, maxAgeSeconds int) {
+	if strings.TrimSpace(value) == "" {
+		return
+	}
 	isHTTPS := s.isRequestHTTPS(r)
+	name := cookieRefreshHTTP
+	if isHTTPS {
+		name = cookieRefreshHTTPS
+	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     cookieNameHTTP,
-		Value:    "",
+		Name:     name,
+		Value:    value,
 		Path:     "/",
-		MaxAge:   -1,
-		Expires:  time.Unix(0, 0),
+		MaxAge:   maxAgeSeconds,
 		HttpOnly: true,
-		Secure:   false,
+		Secure:   isHTTPS,
 		SameSite: http.SameSiteLaxMode,
 	})
-	if isHTTPS {
+}
+
+func (s *Server) clearSessionCookies(w http.ResponseWriter, r *http.Request) {
+	isHTTPS := s.isRequestHTTPS(r)
+	for _, name := range []string{cookieNameHTTP, cookieRefreshHTTP} {
 		http.SetCookie(w, &http.Cookie{
-			Name:     cookieNameHTTPS,
+			Name:     name,
 			Value:    "",
 			Path:     "/",
 			MaxAge:   -1,
 			Expires:  time.Unix(0, 0),
 			HttpOnly: true,
-			Secure:   true,
+			Secure:   false,
 			SameSite: http.SameSiteLaxMode,
 		})
+	}
+	if isHTTPS {
+		for _, name := range []string{cookieNameHTTPS, cookieRefreshHTTPS} {
+			http.SetCookie(w, &http.Cookie{
+				Name:     name,
+				Value:    "",
+				Path:     "/",
+				MaxAge:   -1,
+				Expires:  time.Unix(0, 0),
+				HttpOnly: true,
+				Secure:   true,
+				SameSite: http.SameSiteLaxMode,
+			})
+		}
 	}
 }
 
@@ -262,6 +288,29 @@ func extractSessionCookie(r *http.Request) string {
 	}
 	if c, err := r.Cookie(cookieNameHTTP); err == nil && strings.TrimSpace(c.Value) != "" {
 		return strings.TrimSpace(c.Value)
+	}
+	return ""
+}
+
+func extractRefreshCookie(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if c, err := r.Cookie(cookieRefreshHTTPS); err == nil && strings.TrimSpace(c.Value) != "" {
+		return strings.TrimSpace(c.Value)
+	}
+	if c, err := r.Cookie(cookieRefreshHTTP); err == nil && strings.TrimSpace(c.Value) != "" {
+		return strings.TrimSpace(c.Value)
+	}
+	return ""
+}
+
+func (s *Server) internalServiceSecret() string {
+	if s.deps.Config != nil {
+		if sec := s.deps.Config.InternalServiceSecret(); sec != "" {
+			return sec
+		}
+		return s.deps.Config.QABotToken()
 	}
 	return ""
 }

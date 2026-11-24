@@ -313,6 +313,126 @@ func (e *Env) WikiAssistantPort() int {
 // WikiAssistantPort 转发 Env.WikiAssistantPort。
 func (c *Config) WikiAssistantPort() int { return c.Env.WikiAssistantPort() }
 
+// ────────────────────────────── 3.0 SaaS 解耦与多副本开关 ──────────────────────────────
+
+// DeployMode 返回运行模式（self_hosted 或 saas，默认 self_hosted）。
+func (e *Env) DeployMode() string {
+	if e != nil && strings.EqualFold(strings.TrimSpace(e.Get(KeyDeployMode)), "saas") {
+		return "saas"
+	}
+	return "self_hosted"
+}
+
+// DeployMode 转发 Env.DeployMode。
+func (c *Config) DeployMode() string { return c.Env.DeployMode() }
+
+// IsSaaSMode 判断当前是否运行于多租户 SaaS 模式。
+func (c *Config) IsSaaSMode() bool { return c.Env.DeployMode() == "saas" }
+
+// MultiReplicaEnabled 判断是否启用无状态多副本模式（跳过单机租约锁）。
+func (e *Env) MultiReplicaEnabled() bool {
+	if e == nil {
+		return false
+	}
+	if _, set := e.Lookup(KeyMultiReplica); set {
+		return e.GetBoolDef(KeyMultiReplica, false)
+	}
+	return e.DeployMode() == "saas"
+}
+
+// MultiReplicaEnabled 转发 Env.MultiReplicaEnabled。
+func (c *Config) MultiReplicaEnabled() bool { return c.Env.MultiReplicaEnabled() }
+
+// QABotExternal 判断 sakura-qa 是否由外部容器编排独立运行（不通过主进程子进程拉起）。
+func (e *Env) QABotExternal() bool {
+	if e == nil {
+		return false
+	}
+	if m := strings.ToLower(strings.TrimSpace(e.Get(KeyQABotExecMode))); m != "" {
+		return m == "external"
+	}
+	return e.DeployMode() == "saas"
+}
+
+// QABotExternal 转发 Env.QABotExternal。
+func (c *Config) QABotExternal() bool { return c.Env.QABotExternal() }
+
+// QABotWorkers 返回 QA Bot 并发 worker 数（默认 1 保向后兼容，范围 1..64）。
+func (e *Env) QABotWorkers() int {
+	w := e.GetNativeIntDef(KeyQABotWorkers, 1)
+	if w < 1 {
+		return 1
+	}
+	if w > 64 {
+		return 64
+	}
+	return w
+}
+
+// QABotWorkers 转发 Env.QABotWorkers。
+func (c *Config) QABotWorkers() int { return c.Env.QABotWorkers() }
+
+// InternalServiceSecret 返回独立内网服务鉴权密钥（解耦 QABotToken 派生；未配置时返回空以平滑回退）。
+func (e *Env) InternalServiceSecret() string {
+	if e == nil {
+		return ""
+	}
+	return strings.TrimSpace(e.Get(KeyInternalServiceSecret))
+}
+
+// InternalServiceSecret 转发 Env.InternalServiceSecret。
+func (c *Config) InternalServiceSecret() string { return c.Env.InternalServiceSecret() }
+
+// TelegramWebhookSecret 返回平台主 Bot Webhook Header 校验密钥（X-Telegram-Bot-Api-Secret-Token）。
+func (e *Env) TelegramWebhookSecret() string {
+	if e == nil {
+		return ""
+	}
+	return strings.TrimSpace(e.Get(KeyTelegramWebhookSecret))
+}
+
+// TelegramWebhookSecret 转发 Env.TelegramWebhookSecret。
+func (c *Config) TelegramWebhookSecret() string { return c.Env.TelegramWebhookSecret() }
+
+// WikiAssistantURL 返回 sakura-qa 内部助手服务基址（SaaS 拆分模式可指向独立服务，默认回退本机端口）。
+func (e *Env) WikiAssistantURL() string {
+	if e != nil {
+		if u := strings.TrimRight(strings.TrimSpace(e.Get(KeyWikiAssistantURL)), "/"); u != "" {
+			return u
+		}
+	}
+	return "http://127.0.0.1:" + strconv.Itoa(e.WikiAssistantPort())
+}
+
+// WikiAssistantURL 转发 Env.WikiAssistantURL。
+func (c *Config) WikiAssistantURL() string { return c.Env.WikiAssistantURL() }
+
+// WikiAssistantBind 返回 sakura-qa 内部助手监听地址（默认 127.0.0.1:<WIKI_ASSISTANT_PORT>）。
+func (e *Env) WikiAssistantBind() string {
+	if e != nil {
+		if b := strings.TrimSpace(e.Get(KeyWikiAssistantBind)); b != "" {
+			return b
+		}
+	}
+	return "127.0.0.1:" + strconv.Itoa(e.WikiAssistantPort())
+}
+
+// WikiAssistantBind 转发 Env.WikiAssistantBind。
+func (c *Config) WikiAssistantBind() string { return c.Env.WikiAssistantBind() }
+
+// WikiResearchURL 返回 sakura-main 内部联网检索服务基址（默认回退本机 WEBUI_PORT）。
+func (e *Env) WikiResearchURL() string {
+	if e != nil {
+		if u := strings.TrimRight(strings.TrimSpace(e.Get(KeyWikiResearchURL)), "/"); u != "" {
+			return u
+		}
+	}
+	return "http://127.0.0.1:" + strconv.Itoa(e.WebUIPort())
+}
+
+// WikiResearchURL 转发 Env.WikiResearchURL。
+func (c *Config) WikiResearchURL() string { return c.Env.WikiResearchURL() }
+
 // ────────────────────────────── Vector & Media ──────────────────────────────
 
 // VectorDBPath 返回 VECTOR_DB_PATH（默认 "data/vectors"）。

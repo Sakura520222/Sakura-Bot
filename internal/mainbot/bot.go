@@ -59,11 +59,15 @@ func runBot(
 		return fmt.Errorf("连接 MySQL: %w", err)
 	}
 	defer manager.Close()
-	release, err := manager.HoldMainBotLease(ctx, stop)
-	if err != nil {
-		return err
+	if cfg.MultiReplicaEnabled() {
+		logger.Info("多副本无状态模式运行：已跳过单机主 Bot 租约锁")
+	} else {
+		release, err := manager.HoldMainBotLease(ctx, stop)
+		if err != nil {
+			return err
+		}
+		defer release()
 	}
-	defer release()
 	if err := manager.InitMainDatabase(ctx); err != nil {
 		return fmt.Errorf("初始化 MySQL: %w", err)
 	}
@@ -345,7 +349,9 @@ func runBot(
 			return fmt.Errorf("启动 Sakura Guard: %w", err)
 		}
 		tasks.Start(runCtx)
-		if cfg.QABotEnabled() && cfg.QABotToken() != "" {
+		if cfg.QABotExternal() {
+			logger.Info("问答 Bot 运行于外部独立服务模式（QA_BOT_EXEC_MODE=external），跳过本地子进程拉起")
+		} else if cfg.QABotEnabled() && cfg.QABotToken() != "" {
 			if result := assistant.Start(); !result.Success {
 				logger.Warn("启动助手失败", "message", result.Message)
 			}

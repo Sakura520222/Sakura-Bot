@@ -34,6 +34,8 @@ var (
 		"/api/v1/auth/setup":          true,
 		"/api/v1/auth/login":          true,
 		"/api/v1/auth/logout":         true,
+		"/api/v1/auth/refresh":        true,
+		"/api/v1/auth/register":       true,
 		"/api/health":                 true,
 		"/api/health/live":            true,
 		"/api/health/ready":           true,
@@ -311,8 +313,9 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		path := r.URL.Path
 		now := time.Now().UTC()
 
-		// 1. 内部 Wiki 搜索/网页抓取桥接：跳过 WebUI JWT，由路由自行校验内部 HMAC Bearer
-		if r.Method == http.MethodPost && path == "/api/internal/wiki-research" {
+		// 1. 内部 Wiki 搜索/网页抓取桥接与 Telegram Webhook 入口：跳过 WebUI 会话，由各自恒定时间密钥鉴权
+		if (r.Method == http.MethodPost && path == "/api/internal/wiki-research") ||
+			(r.Method == http.MethodPost && strings.HasPrefix(path, "/webhooks/telegram/bot/")) {
 			w.Header().Set("Cache-Control", "no-store")
 			next.ServeHTTP(w, r)
 			return

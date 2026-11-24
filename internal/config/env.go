@@ -56,11 +56,19 @@ const (
 
 	// 3.0 部署模式与安全边界。
 	KeyDeployMode            = "SAKURA_DEPLOY_MODE" // self_hosted | saas
+	KeyMultiReplica          = "SAKURA_MULTI_REPLICA"
 	KeyTrustedProxies        = "TRUSTED_PROXIES"
 	KeyAllowedOrigins        = "ALLOWED_ORIGINS"
 	KeySessionSigningKey     = "SESSION_SIGNING_KEY"
 	KeyMasterKEK             = "SAKURA_MASTER_KEK"
 	KeyAllowLegacyQueryToken = "ALLOW_LEGACY_QUERY_TOKEN"
+	KeyInternalServiceSecret = "INTERNAL_SERVICE_SECRET"
+	KeyTelegramWebhookSecret = "TELEGRAM_WEBHOOK_SECRET"
+	KeyWikiAssistantURL      = "WIKI_ASSISTANT_URL"
+	KeyWikiAssistantBind     = "WIKI_ASSISTANT_BIND"
+	KeyWikiResearchURL       = "WIKI_RESEARCH_URL"
+	KeyQABotExecMode         = "QA_BOT_EXEC_MODE" // subprocess | external
+	KeyQABotWorkers          = "QA_BOT_WORKERS"
 
 	// LLM（LLM_API_KEY 缺失时回退 DEEPSEEK_API_KEY）。
 	KeyLLMAPIKey      = "LLM_API_KEY"

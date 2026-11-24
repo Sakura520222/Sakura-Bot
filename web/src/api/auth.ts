@@ -83,9 +83,38 @@ export async function loginV1(payload: {
   return res.data;
 }
 
+export async function registerWithInviteV1(payload: {
+  invite_code: string;
+  username: string;
+  display_name?: string;
+  password: string;
+  tenant_name?: string;
+  locale?: string;
+}): Promise<V1Envelope<Record<string, unknown>>> {
+  const res = await apiClient.post<V1Envelope<Record<string, unknown>>>("/v1/auth/register", payload);
+  localStorage.removeItem("sakura_bot_token");
+  clearCachedSession();
+  return res.data;
+}
+
+export async function refreshSessionV1(): Promise<V1Envelope<Record<string, unknown>>> {
+  const res = await apiClient.post<V1Envelope<Record<string, unknown>>>("/v1/auth/refresh");
+  clearCachedSession();
+  return res.data;
+}
+
 export async function logoutV1(): Promise<void> {
   try {
     await apiClient.post("/v1/auth/logout");
+  } finally {
+    localStorage.removeItem("sakura_bot_token");
+    clearCachedSession();
+  }
+}
+
+export async function logoutAllV1(): Promise<void> {
+  try {
+    await apiClient.post("/v1/auth/logout-all");
   } finally {
     localStorage.removeItem("sakura_bot_token");
     clearCachedSession();

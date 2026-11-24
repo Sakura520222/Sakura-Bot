@@ -80,7 +80,7 @@ func (s *Server) wikiAssistant(w http.ResponseWriter, r *http.Request) {
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/wiki/assistant")
 	settings := wiki.LoginSettingsFrom(s.deps.Config)
-	token := wiki.AssistantBearer(s.deps.Config.QABotToken())
+	token := wiki.AssistantBearer(s.internalServiceSecret())
 	if path == "/checkin" && !settings.AssistantCheckin {
 		writeHTTPError(w, http.StatusForbidden, "Wiki 签到未启用")
 		return
@@ -113,7 +113,7 @@ func (s *Server) wikiAssistant(w http.ResponseWriter, r *http.Request) {
 	}
 	timer := time.AfterFunc(timeout, cancel)
 	defer timer.Stop()
-	upstreamURL := "http://127.0.0.1:" + strconv.Itoa(s.deps.Config.WikiAssistantPort()) + path
+	upstreamURL := s.deps.Config.WikiAssistantURL() + path
 	req, err := http.NewRequestWithContext(ctx, r.Method, upstreamURL, body)
 	if err != nil {
 		writeHTTPError(w, http.StatusServiceUnavailable, "Go 助手暂不可用，请稍后重试")

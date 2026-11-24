@@ -21,9 +21,12 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/sessions"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
 	"github.com/Sakura520222/Sakura-Bot/internal/scheduler"
 	"github.com/Sakura520222/Sakura-Bot/internal/summary"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/Sakura520222/Sakura-Bot/internal/vectors"
 	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
@@ -57,6 +60,10 @@ type Deps struct {
 	DirectBotAPI             *tg.DirectBotAPI
 	UpstreamHTTP             *http.Client
 	Identity                 *identity.Service
+	TenantRepo               *tenantstore.Repository
+	Onboarding               *tenantstore.OnboardingService
+	ChatBindVerifier         tenantstore.ChatBindVerifier
+	WebhookHandler           *botapi.WebhookHandler
 	ConsumeLegacyLoginReplay func(context.Context, string, time.Time) (bool, error)
 	Logger                   *slog.Logger
 	StaticDir                string
@@ -71,6 +78,9 @@ type Server struct {
 	trustedProxies *TrustedProxySet
 	allowedOrigins map[string]struct{}
 	identitySvc    *identity.Service
+	tenantRepo     *tenantstore.Repository
+	onboardingSvc  *tenantstore.OnboardingService
+	webhookHandler *botapi.WebhookHandler
 	handler        http.Handler
 	startedAt      time.Time
 	summaryJobs    *summaryJobs
@@ -99,8 +109,33 @@ func New(deps Deps) *Server {
 		rawOrigins = deps.Config.Env.Get(config.KeyAllowedOrigins)
 	}
 	idSvc := deps.Identity
-	if idSvc == nil && deps.DB != nil && deps.DB.DB != nil {
-		idSvc = identity.NewService(deps.DB.PlatformDB(), database.DialectMySQL)
+	tenantRepo := deps.TenantRepo
+	onboardingSvc := deps.Onboarding
+	if deps.DB != nil && deps.DB.DB != nil {
+		if idSvc == nil {
+			idSvc = identity.NewService(deps.DB.PlatformDB(), database.DialectMySQL)
+		}
+		if tenantRepo == nil {
+			tenantRepo = tenantstore.NewRepository(deps.DB.PlatformDB())
+		}
+		if onboardingSvc == nil && tenantRepo != nil {
+			sessStore := sessions.NewStore(deps.DB.ScopedDB(), database.DialectMySQL)
+			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo, sessStore)
+		}
+	}
+	whHandler := deps.WebhookHandler
+	if whHandler == nil {
+		cfg := deps.Config
+		whHandler = botapi.NewWebhookHandler(func(_ context.Context, accountID string) (string, bool, error) {
+			if cfg == nil {
+				return "", false, nil
+			}
+			sec := cfg.TelegramWebhookSecret()
+			if sec == "" || accountID != "main" {
+				return "", false, nil
+			}
+			return sec, true, nil
+		}, nil)
 	}
 	s := &Server{
 		deps:           deps,
@@ -112,6 +147,9 @@ func New(deps Deps) *Server {
 		trustedProxies: ParseTrustedProxies(rawProxies),
 		allowedOrigins: parseAllowedOrigins(rawOrigins),
 		identitySvc:    idSvc,
+		tenantRepo:     tenantRepo,
+		onboardingSvc:  onboardingSvc,
+		webhookHandler: whHandler,
 	}
 	if deps.Context != nil && deps.SummaryService != nil {
 		s.summaryJobs = newSummaryJobs(deps.Context, deps.Logger, deps.SummaryService.GenerateChannelSummary)

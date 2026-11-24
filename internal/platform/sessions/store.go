@@ -27,9 +27,9 @@ import (
 )
 
 const (
-	KindSubmissionFSM    = "submission_fsm"
-	KindAppealInput      = "appeal_input"
-	KindImageContext     = "image_context"
+	KindSubmissionFSM     = "submission_fsm"
+	KindAppealInput       = "appeal_input"
+	KindImageContext      = "image_context"
 	KindChatBindChallenge = "chat_bind_challenge"
 )
 

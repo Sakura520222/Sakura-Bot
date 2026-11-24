@@ -63,11 +63,26 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/auth/session", s.handleV1AuthSession)
 	mux.HandleFunc("POST /api/v1/auth/setup", s.handleV1AuthSetup)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleV1AuthLogin)
+	mux.HandleFunc("POST /api/v1/auth/refresh", s.handleV1AuthRefresh)
+	mux.HandleFunc("POST /api/v1/auth/register", s.handleV1AuthRegister)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handleV1AuthLogout)
+	mux.HandleFunc("POST /api/v1/auth/logout-all", s.handleV1AuthLogoutAll)
 
-	// 租户上下文与平台运维物理分域接口（/api/v1/tenants/*, /api/v1/admin/*）
+	// 租户上下文、Bot-First 防抢注社区接入与平台运维物理分域接口（/api/v1/*）
 	mux.HandleFunc("GET /api/v1/tenants/current", s.handleV1CurrentTenant)
+	mux.HandleFunc("GET /api/v1/communities", s.handleV1ListCommunities)
+	mux.HandleFunc("GET /api/v1/communities/{community_id}/managed-chats", s.handleV1ListManagedChats)
+	mux.HandleFunc("POST /api/v1/communities/{community_id}/bind-challenges", s.handleV1CreateBindChallenge)
+	mux.HandleFunc("POST /api/v1/communities/{community_id}/managed-chats/verify", s.handleV1VerifyAndBindChat)
 	mux.HandleFunc("GET /api/v1/admin/overview", s.handleV1AdminOverview)
+	mux.HandleFunc("GET /api/v1/admin/invites", s.handleV1AdminListInvites)
+	mux.HandleFunc("POST /api/v1/admin/invites", s.handleV1AdminCreateInvite)
+	mux.HandleFunc("DELETE /api/v1/admin/invites/{code}", s.handleV1AdminDisableInvite)
+
+	// 3.0 统一 Telegram Bot API Webhook 安全入站（Header X-Telegram-Bot-Api-Secret-Token 恒定时间校验）
+	if s.webhookHandler != nil {
+		mux.Handle("POST /webhooks/telegram/bot/{account_id}", s.webhookHandler)
+	}
 }
 
 func (s *Server) handleHealthLive(w http.ResponseWriter, _ *http.Request) {
@@ -265,6 +280,7 @@ func (s *Server) handleV1AuthSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setSessionCookie(w, r, sess.AccessToken, int(identity.AccessTokenTTL.Seconds()))
+	s.setRefreshCookie(w, r, sess.RefreshToken, int(identity.RefreshTokenTTL.Seconds()))
 	writeV1OK(w, http.StatusCreated, map[string]any{
 		"user_id":           sess.Principal.UserID,
 		"username":          sess.Principal.Username,
@@ -305,6 +321,7 @@ func (s *Server) handleV1AuthLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.setSessionCookie(w, r, sess.AccessToken, int(identity.AccessTokenTTL.Seconds()))
+		s.setRefreshCookie(w, r, sess.RefreshToken, int(identity.RefreshTokenTTL.Seconds()))
 		writeV1OK(w, http.StatusOK, map[string]any{
 			"user_id":           sess.Principal.UserID,
 			"username":          sess.Principal.Username,

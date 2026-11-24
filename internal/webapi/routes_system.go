@@ -168,6 +168,10 @@ func (s *Server) handleSystemLogLevel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSystemRestart(w http.ResponseWriter, _ *http.Request) {
+	if s.deployMode() == deployModeSaaS {
+		writeHTTPError(w, http.StatusForbidden, "SaaS 托管模式由容器编排接管，禁止宿主机单机重启或自升级")
+		return
+	}
 	if s.deps.TriggerRestart == nil {
 		writeHTTPError(w, http.StatusServiceUnavailable, "Bot 进程控制器不可用")
 		return
@@ -177,6 +181,10 @@ func (s *Server) handleSystemRestart(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSystemDatabaseClear(w http.ResponseWriter, r *http.Request) {
+	if s.deployMode() == deployModeSaaS {
+		writeHTTPError(w, http.StatusForbidden, "SaaS 多租户模式禁止全库清空操作")
+		return
+	}
 	start := time.Now()
 	store := s.deps.DB
 	if store == nil || store.DB == nil {
@@ -214,6 +222,10 @@ func (s *Server) handleSystemDatabaseClear(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleQAAction(action string, invoke func(QAProcess) process.QAActionResult, includePID bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if s.deployMode() == deployModeSaaS || (s.deps.Config != nil && s.deps.Config.QABotExternal()) {
+			writeHTTPError(w, http.StatusForbidden, "问答 Bot 运行于外部编排模式，禁止通过本地子进程接口操作")
+			return
+		}
 		start := time.Now()
 		if s.deps.QAManager == nil {
 			writeHTTPError(w, http.StatusServiceUnavailable, "QA 管理器不可用")
