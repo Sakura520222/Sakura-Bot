@@ -167,41 +167,53 @@ func (s *Service) GetAccount(ctx context.Context) (*Account, error) {
 }
 
 // UpdateAccountSettings 更新租户 AI 总开关、低余额提醒与自动充值阈值。
+// 只改写请求中显式给出的列：整行「读-改-写」会让两个并发请求互相覆盖对方刚保存的字段
+// （例如一个页签刚开启 AI，另一个页签保存提醒阈值时又把 AI 写回关闭）。
 func (s *Service) UpdateAccountSettings(ctx context.Context, patch AccountSettingsPatch) (*Account, error) {
-	acc, err := s.EnsureAccount(ctx)
+	if _, err := s.EnsureAccount(ctx); err != nil {
+		return nil, err
+	}
+	tenantID, err := s.scoped.TenantID(ctx)
 	if err != nil {
 		return nil, err
 	}
+
+	// 未提供或为负值的字段传入 NULL，经 COALESCE 保留库中现值。
+	var aiEnabled, autoTopUp any
+	var autoThreshold, autoAmount, alertThreshold any
 	if patch.AIEnabled != nil {
-		acc.AIEnabled = *patch.AIEnabled
+		aiEnabled = *patch.AIEnabled
 	}
 	if patch.AutoTopUpEnabled != nil {
-		acc.AutoTopUpEnabled = *patch.AutoTopUpEnabled
+		autoTopUp = *patch.AutoTopUpEnabled
 	}
 	if patch.AutoTopUpThresholdMicros != nil && *patch.AutoTopUpThresholdMicros >= 0 {
-		acc.AutoTopUpThresholdMicros = *patch.AutoTopUpThresholdMicros
+		autoThreshold = *patch.AutoTopUpThresholdMicros
 	}
 	if patch.AutoTopUpAmountMicros != nil && *patch.AutoTopUpAmountMicros >= 0 {
-		acc.AutoTopUpAmountMicros = *patch.AutoTopUpAmountMicros
+		autoAmount = *patch.AutoTopUpAmountMicros
 	}
 	if patch.LowBalanceAlertMicros != nil && *patch.LowBalanceAlertMicros >= 0 {
-		acc.LowBalanceAlertMicros = *patch.LowBalanceAlertMicros
+		alertThreshold = *patch.LowBalanceAlertMicros
 	}
 
 	unlock := s.lockIfSQLite()
 	defer unlock()
 
 	nowStr := s.nowFn().Format("2006-01-02 15:04:05.000000")
-	_, err = s.scoped.ExecContext(ctx, `
+	if _, err := s.scoped.ExecContext(ctx, `
 		UPDATE billing_accounts
-		SET ai_enabled = ?, auto_topup_enabled = ?, auto_topup_threshold_micros = ?,
-		    auto_topup_amount_micros = ?, low_balance_alert_micros = ?, updated_at = ?
+		SET ai_enabled = COALESCE(?, ai_enabled),
+		    auto_topup_enabled = COALESCE(?, auto_topup_enabled),
+		    auto_topup_threshold_micros = COALESCE(?, auto_topup_threshold_micros),
+		    auto_topup_amount_micros = COALESCE(?, auto_topup_amount_micros),
+		    low_balance_alert_micros = COALESCE(?, low_balance_alert_micros),
+		    updated_at = ?
 		WHERE tenant_id = ?
-	`, acc.AIEnabled, acc.AutoTopUpEnabled, acc.AutoTopUpThresholdMicros, acc.AutoTopUpAmountMicros, acc.LowBalanceAlertMicros, nowStr, acc.TenantID)
-	if err != nil {
+	`, aiEnabled, autoTopUp, autoThreshold, autoAmount, alertThreshold, nowStr, tenantID); err != nil {
 		return nil, fmt.Errorf("更新账务设置失败: %w", err)
 	}
-	return acc, nil
+	return s.GetAccount(ctx)
 }
 
 // SetCreditTier 由平台控制面调整租户信用层级、后付授信额度与最大在途槽位数。
@@ -280,6 +292,25 @@ func (s *Service) AdmitAndReserve(ctx context.Context, req AdmitRequest) (*Admit
 		return nil, ErrAIDisabled
 	}
 
+	now := s.nowFn()
+	nowStr := now.Format("2006-01-02 15:04:05.000000")
+
+	// 自愈回收：进程崩溃或重启会遗留再也不会结算的在途预占。它们 10 分钟后不再计入并发槽位，
+	// 却仍占着 reserved_exposure_micros，最终把账户永久压到「余额不足」。此处已持有账户行锁，
+	// 与结算/释放天然串行：先把过期 open 敞口收敛为 expired，再按仍有效的敞口刷新在途总额。
+	if expired, err := s.reconcileExpiredExposures(ctx, tx, tenantID, nowStr); err != nil {
+		return nil, err
+	} else if expired > 0 {
+		refRow, err := tx.QueryRowContext(ctx,
+			`SELECT reserved_exposure_micros FROM billing_accounts WHERE tenant_id = ?`, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		if err := refRow.Scan(&acc.ReservedExposureMicros); err != nil {
+			return nil, err
+		}
+	}
+
 	// BYOK 模式：平台零收费、不扣 Credits、不占用平台敞口槽位。
 	if mode == BillingModeBYOK {
 		if err := tx.Commit(); err != nil {
@@ -309,9 +340,6 @@ func (s *Service) AdmitAndReserve(ctx context.Context, req AdmitRequest) (*Admit
 	if minReserve <= 0 {
 		minReserve = DefaultMinReserveMicros
 	}
-
-	now := s.nowFn()
-	nowStr := now.Format("2006-01-02 15:04:05.000000")
 
 	// 统计当前活跃在途槽位数。
 	var openCount int
@@ -422,6 +450,7 @@ func (s *Service) SettleUsage(ctx context.Context, req SettleRequest) (*SettleRe
 	if err := accRow.Scan(&balance, &reserved, &creditLimit, &autoTopUp, &autoThreshold, &alertThreshold); err != nil {
 		return nil, err
 	}
+	nowStr := s.nowFn().Format("2006-01-02 15:04:05.000000")
 
 	// 2. 幂等校验：若同一 idempotency_key 已落账，直接原样返回，绝不二次扣费！
 	var prevPublicID string
@@ -434,6 +463,11 @@ func (s *Service) SettleUsage(ctx context.Context, req SettleRequest) (*SettleRe
 		return nil, err
 	}
 	if scanErr := dupRow.Scan(&prevPublicID, &prevCost); scanErr == nil {
+		// 幂等重放：同一 idempotency_key 若还挂着未关闭的在途敞口（例如请求结算后又被同键重新
+		// AdmitAndReserve），一并释放，否则这笔预占永远不会被结算、持续占用账户可用额度。
+		if _, err := s.releaseOpenExposures(ctx, tx, tenantID, idem, nowStr); err != nil {
+			return nil, err
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
@@ -444,8 +478,6 @@ func (s *Service) SettleUsage(ctx context.Context, req SettleRequest) (*SettleRe
 			AlreadySettled:     true,
 		}, nil
 	}
-
-	nowStr := s.nowFn().Format("2006-01-02 15:04:05.000000")
 
 	// 3. 若存在对应在途软预占，原子释放之。
 	var openExpID string
@@ -743,6 +775,59 @@ func (s *Service) ListLedgerEntries(ctx context.Context, limit int) ([]LedgerEnt
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// reconcileExpiredExposures 把已过期的在途软预占收敛为 expired，并把账户在途总额对齐到仍有效的敞口之和，
+// 返回被回收的敞口数量。必须在持有 billing_accounts 行锁的事务内调用，从而与结算/释放串行执行。
+func (s *Service) reconcileExpiredExposures(ctx context.Context, tx *database.TenantTx, tenantID, nowStr string) (int64, error) {
+	res, err := tx.ExecContext(ctx, `
+		UPDATE billing_exposures SET status = 'expired', updated_at = ?
+		WHERE tenant_id = ? AND status = 'open' AND expires_at <= ?
+	`, nowStr, tenantID, nowStr)
+	if err != nil {
+		return 0, err
+	}
+	expired, err := res.RowsAffected()
+	if err != nil || expired == 0 {
+		return 0, err
+	}
+	return expired, syncReservedExposure(ctx, tx, tenantID, nowStr)
+}
+
+// releaseOpenExposures 释放指定幂等键下仍为 open 的在途敞口，返回释放数量，并同步账户在途总额。
+func (s *Service) releaseOpenExposures(ctx context.Context, tx *database.TenantTx, tenantID, idempotencyKey, nowStr string) (int64, error) {
+	res, err := tx.ExecContext(ctx, `
+		UPDATE billing_exposures SET status = 'released', updated_at = ?
+		WHERE tenant_id = ? AND idempotency_key = ? AND status = 'open'
+	`, nowStr, tenantID, idempotencyKey)
+	if err != nil {
+		return 0, err
+	}
+	released, err := res.RowsAffected()
+	if err != nil || released == 0 {
+		return 0, err
+	}
+	return released, syncReservedExposure(ctx, tx, tenantID, nowStr)
+}
+
+// syncReservedExposure 以仍为 open 的敞口之和为准刷新账户在途总额，修复任何来源造成的漂移。
+func syncReservedExposure(ctx context.Context, tx *database.TenantTx, tenantID, nowStr string) error {
+	var openSum int64
+	row, err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(reserved_micros), 0) FROM billing_exposures
+		WHERE tenant_id = ? AND status = 'open'
+	`, tenantID)
+	if err != nil {
+		return err
+	}
+	if err := row.Scan(&openSum); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE billing_accounts SET reserved_exposure_micros = ?, updated_at = ?
+		WHERE tenant_id = ?
+	`, openSum, nowStr, tenantID)
+	return err
 }
 
 func parseDBTime(raw string) (time.Time, bool) {

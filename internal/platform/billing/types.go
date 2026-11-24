@@ -102,7 +102,9 @@ type ModelPrice struct {
 
 // CalculateCostMicros 按真实或兜底估算 Token 明细计算应付费用（单位：micros，向上取整防止零成本刷量）。
 //   - PromptTokens 若包含 CacheReadTokens，按非缓存输入 + 缓存命中折扣价分别计费；
-//   - CompletionTokens 若包含 ReasoningTokens 且配置了独立推理单价，则按推理单价计费，否则按输出单价计费。
+//   - CompletionTokens 若包含 ReasoningTokens 且配置了独立推理单价，则按推理单价计费，否则按输出单价计费；
+//   - ImageTokens / AudioTokens 是 PromptTokens 的组成部分（供应商在 prompt_tokens_details 等细分字段中给出），
+//     已随 nonCachedInput 按输入单价计入，不再单独加收，否则带图片/音频的请求会被重复计费。
 func CalculateCostMicros(u llm.Usage, p ModelPrice) int64 {
 	nonCachedInput := u.PromptTokens - u.CacheReadTokens
 	if nonCachedInput < 0 {
@@ -131,8 +133,6 @@ func CalculateCostMicros(u llm.Usage, p ModelPrice) int64 {
 	totalFloat += float64(u.CacheWriteTokens) * float64(cacheWritePrice) / 1_000_000.0
 	totalFloat += float64(normalOutput) * float64(p.OutputMicrosPer1M) / 1_000_000.0
 	totalFloat += float64(u.ReasoningTokens) * float64(reasoningPrice) / 1_000_000.0
-	// 多模态图像/音频 token 按输入费率计入（未单独定价时）。
-	totalFloat += float64(u.ImageTokens+u.AudioTokens) * float64(p.InputMicrosPer1M) / 1_000_000.0
 
 	if totalFloat <= 0 {
 		return 0

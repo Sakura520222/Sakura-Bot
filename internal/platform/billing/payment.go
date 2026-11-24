@@ -174,13 +174,18 @@ func (r *PaymentRouter) ApplyPaidEvent(ctx context.Context, ev PaymentWebhookEve
 	}
 
 	// 1. 检查或幂等插入 payment_orders（唯一键 provider + external_order_id 防重入）。
-	var orderID, existingStatus string
+	// 已存在的订单必须属于同一租户：入账幂等键是按租户唯一的，若放行其他租户复用同一订单号，
+	// 同一笔付款会被分别记到两个租户的账本上。
+	var orderID, existingStatus, existingTenant string
 	//nolint:tenantsql // 支付订单幂等去重按 (provider, external_order_id) 全平台唯一键检索
 	err := r.billing.platform.Raw().QueryRowContext(ctx, `
-		SELECT id, status FROM payment_orders
+		SELECT id, status, tenant_id FROM payment_orders
 		WHERE provider = ? AND external_order_id = ?
-	`, provider, extOrder).Scan(&orderID, &existingStatus)
+	`, provider, extOrder).Scan(&orderID, &existingStatus, &existingTenant)
 	if err == nil {
+		if existingTenant != tenantID {
+			return nil, fmt.Errorf("订单 %s 已归属其他租户，不能重复入账", extOrder)
+		}
 		if existingStatus == "paid" {
 			acc, aErr := r.billing.GetAccount(tenantCtx)
 			bal := int64(0)

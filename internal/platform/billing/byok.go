@@ -222,9 +222,13 @@ func (b *BYOKStore) DeleteCredential(ctx context.Context, credID string) error {
 	return nil
 }
 
+// maskAPIKeyHint 生成返回给前端的密钥摘要。
+// 仅当密钥足够长、暴露首尾 4 位后剩余部分仍不可枚举时才显示首尾；短密钥一律只返回掩码，
+// 否则 9~12 位的密钥会直接泄露其中 8 位。
 func maskAPIKeyHint(raw string) string {
+	const minLenToShowEnds = 16
 	n := len(raw)
-	if n <= 8 {
+	if n < minLenToShowEnds {
 		return "****"
 	}
 	return raw[:4] + "****" + raw[n-4:]
