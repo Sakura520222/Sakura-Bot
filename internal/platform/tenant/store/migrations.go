@@ -281,6 +281,175 @@ func P0Migrations() []database.Migration {
 				"-- 回滚参考：停用 v1 认证后可保留表作为只读归档",
 			},
 		},
+		{
+			Version:     5,
+			Name:        "p2_billing_plans_and_byok",
+			Description: "创建 P2 商业化闭环核心表：plans、tenant_subscriptions、billing_accounts、billing_exposures、model_prices、ai_usage_records、usage_ledger、payment_orders 与 ai_byok_credentials（RFC §8.4 / §8.5 / §14.1）",
+			UpStatements: []string{
+				`CREATE TABLE IF NOT EXISTS plans (
+					code VARCHAR(32) PRIMARY KEY,
+					name VARCHAR(64) NOT NULL,
+					monthly_price_micros BIGINT NOT NULL DEFAULT 0,
+					monthly_grant_micros BIGINT NOT NULL DEFAULT 0,
+					grace_period_days INT NOT NULL DEFAULT 7,
+					entitlements JSON NOT NULL,
+					active BOOLEAN NOT NULL DEFAULT TRUE,
+					created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+					updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				`CREATE TABLE IF NOT EXISTS tenant_subscriptions (
+					tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+					plan_code VARCHAR(32) NOT NULL DEFAULT 'free',
+					status VARCHAR(32) NOT NULL DEFAULT 'active',
+					current_period_start DATETIME(6) NOT NULL,
+					current_period_end DATETIME(6) NULL,
+					grace_until DATETIME(6) NULL,
+					updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+					INDEX idx_tenant_subscriptions_status (status, grace_until),
+					CONSTRAINT fk_tenant_subscriptions_tenant FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
+					CONSTRAINT fk_tenant_subscriptions_plan FOREIGN KEY (plan_code) REFERENCES plans(code)
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				`CREATE TABLE IF NOT EXISTS billing_accounts (
+					tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+					available_balance_micros BIGINT NOT NULL DEFAULT 0,
+					reserved_exposure_micros BIGINT NOT NULL DEFAULT 0,
+					credit_limit_micros BIGINT NOT NULL DEFAULT 0,
+					credit_tier VARCHAR(24) NOT NULL DEFAULT 'prepaid',
+					max_inflight_platform INT NOT NULL DEFAULT 4,
+					ai_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+					auto_topup_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+					auto_topup_threshold_micros BIGINT NOT NULL DEFAULT 0,
+					auto_topup_amount_micros BIGINT NOT NULL DEFAULT 0,
+					low_balance_alert_micros BIGINT NOT NULL DEFAULT 1000000,
+					updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+					CONSTRAINT fk_billing_accounts_tenant FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				`CREATE TABLE IF NOT EXISTS billing_exposures (
+					id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+					tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					idempotency_key VARCHAR(128) NOT NULL,
+					model VARCHAR(128) NOT NULL DEFAULT '',
+					reserved_micros BIGINT NOT NULL DEFAULT 0,
+					status VARCHAR(24) NOT NULL DEFAULT 'open',
+					expires_at DATETIME(6) NOT NULL,
+					created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+					updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+					UNIQUE KEY uq_billing_exposures_tenant_idem (tenant_id, idempotency_key),
+					INDEX idx_billing_exposures_tenant_status (tenant_id, status, expires_at),
+					CONSTRAINT fk_billing_exposures_tenant FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				`CREATE TABLE IF NOT EXISTS model_prices (
+					id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+					provider VARCHAR(64) NOT NULL,
+					model VARCHAR(128) NOT NULL,
+					price_version VARCHAR(32) NOT NULL,
+					input_micros_per_1m BIGINT NOT NULL DEFAULT 0,
+					output_micros_per_1m BIGINT NOT NULL DEFAULT 0,
+					cache_read_micros_per_1m BIGINT NOT NULL DEFAULT 0,
+					cache_write_micros_per_1m BIGINT NOT NULL DEFAULT 0,
+					reasoning_micros_per_1m BIGINT NOT NULL DEFAULT 0,
+					min_reserve_micros BIGINT NOT NULL DEFAULT 5000,
+					context_window INT NOT NULL DEFAULT 128000,
+					active BOOLEAN NOT NULL DEFAULT TRUE,
+					created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+					UNIQUE KEY uq_model_prices_version (provider, model, price_version),
+					INDEX idx_model_prices_active (model, active)
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				`CREATE TABLE IF NOT EXISTS ai_usage_records (
+					id BIGINT AUTO_INCREMENT PRIMARY KEY,
+					public_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+					tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					community_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+					actor_user_id VARCHAR(64) NOT NULL DEFAULT '',
+					feature_code VARCHAR(64) NOT NULL DEFAULT '',
+					idempotency_key VARCHAR(128) NOT NULL,
+					billing_mode VARCHAR(16) NOT NULL DEFAULT 'platform',
+					provider VARCHAR(64) NOT NULL DEFAULT '',
+					model VARCHAR(128) NOT NULL DEFAULT '',
+					usage_source VARCHAR(32) NOT NULL DEFAULT 'provider_reported',
+					input_tokens INT NOT NULL DEFAULT 0,
+					output_tokens INT NOT NULL DEFAULT 0,
+					cache_read_tokens INT NOT NULL DEFAULT 0,
+					cache_write_tokens INT NOT NULL DEFAULT 0,
+					reasoning_tokens INT NOT NULL DEFAULT 0,
+					image_tokens INT NOT NULL DEFAULT 0,
+					audio_tokens INT NOT NULL DEFAULT 0,
+					price_version VARCHAR(32) NOT NULL DEFAULT '',
+					total_cost_micros BIGINT NOT NULL DEFAULT 0,
+					settlement_status VARCHAR(24) NOT NULL DEFAULT 'settled',
+					created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+					UNIQUE KEY uq_ai_usage_tenant_idem (tenant_id, idempotency_key),
+					INDEX idx_ai_usage_tenant_created (tenant_id, created_at),
+					INDEX idx_ai_usage_tenant_feature (tenant_id, feature_code, created_at),
+					CONSTRAINT fk_ai_usage_records_tenant FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				`CREATE TABLE IF NOT EXISTS usage_ledger (
+					id BIGINT AUTO_INCREMENT PRIMARY KEY,
+					public_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+					tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					entry_type VARCHAR(32) NOT NULL,
+					amount_micros BIGINT NOT NULL,
+					balance_after_micros BIGINT NOT NULL,
+					idempotency_key VARCHAR(128) NOT NULL,
+					reference_id VARCHAR(64) NOT NULL DEFAULT '',
+					note VARCHAR(255) NOT NULL DEFAULT '',
+					created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+					UNIQUE KEY uq_usage_ledger_tenant_idem (tenant_id, idempotency_key),
+					INDEX idx_usage_ledger_tenant_created (tenant_id, created_at),
+					CONSTRAINT fk_usage_ledger_tenant FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				`CREATE TABLE IF NOT EXISTS payment_orders (
+					id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+					tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					provider VARCHAR(32) NOT NULL,
+					external_order_id VARCHAR(128) NOT NULL,
+					external_event_id VARCHAR(128) NOT NULL DEFAULT '',
+					amount_micros BIGINT NOT NULL DEFAULT 0,
+					currency VARCHAR(16) NOT NULL DEFAULT 'USD',
+					credits_micros BIGINT NOT NULL DEFAULT 0,
+					status VARCHAR(24) NOT NULL DEFAULT 'pending',
+					created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+					updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+					UNIQUE KEY uq_payment_orders_provider_ext (provider, external_order_id),
+					INDEX idx_payment_orders_tenant_created (tenant_id, created_at),
+					CONSTRAINT fk_payment_orders_tenant FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				`CREATE TABLE IF NOT EXISTS ai_byok_credentials (
+					id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+					tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					name VARCHAR(64) NOT NULL,
+					provider VARCHAR(64) NOT NULL DEFAULT 'openai_compatible',
+					base_url VARCHAR(512) NOT NULL,
+					encrypted_api_key TEXT NOT NULL,
+					key_hint VARCHAR(32) NOT NULL DEFAULT '',
+					context_window INT NOT NULL DEFAULT 128000,
+					enabled BOOLEAN NOT NULL DEFAULT TRUE,
+					created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+					updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+					UNIQUE KEY uq_byok_tenant_name (tenant_id, name),
+					INDEX idx_byok_tenant_enabled (tenant_id, enabled),
+					CONSTRAINT fk_byok_credentials_tenant FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				// 种子化默认 4 档套餐（RFC §8.5：全档位支持 BYOK 与无单次 Token 硬截断）。
+				`INSERT IGNORE INTO plans (code, name, monthly_price_micros, monthly_grant_micros, grace_period_days, entitlements, active) VALUES
+					('free', 'Free', 0, 1000000, 7, '{"max_communities":1,"max_managed_chats":3,"max_members":2,"max_userbots":0,"custom_bot":false,"edge_relay":false,"max_forwarding_rules":3,"max_workflows":2,"max_wiki_spaces":1,"custom_domain":false,"storage_mb":512,"retention_days":30}', TRUE),
+					('pro', 'Pro', 9900000, 5000000, 7, '{"max_communities":5,"max_managed_chats":20,"max_members":5,"max_userbots":1,"custom_bot":true,"edge_relay":true,"max_forwarding_rules":30,"max_workflows":20,"max_wiki_spaces":5,"custom_domain":true,"storage_mb":10240,"retention_days":180}', TRUE),
+					('team', 'Team', 29900000, 20000000, 7, '{"max_communities":20,"max_managed_chats":100,"max_members":25,"max_userbots":5,"custom_bot":true,"edge_relay":true,"max_forwarding_rules":200,"max_workflows":100,"max_wiki_spaces":20,"custom_domain":true,"storage_mb":51200,"retention_days":365}', TRUE),
+					('enterprise', 'Enterprise', 99000000, 100000000, 14, '{"max_communities":200,"max_managed_chats":1000,"max_members":200,"max_userbots":50,"custom_bot":true,"edge_relay":true,"max_forwarding_rules":2000,"max_workflows":1000,"max_wiki_spaces":200,"custom_domain":true,"storage_mb":512000,"retention_days":1095}', TRUE)`,
+			},
+			DownStatements: []string{
+				"-- 回滚参考：商业化表为增量新增，停用计费功能后保留为只读历史审计快照",
+			},
+		},
 	}
 }
 
