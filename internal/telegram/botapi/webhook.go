@@ -95,11 +95,15 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.enqueue != nil {
-		if err := h.enqueue(r.Context(), accountID, envelope.UpdateID, json.RawMessage(raw)); err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
+	// 未接入异步事件总线时不能回 200：Telegram 会把该 update 视为已送达并永久丢弃，造成静默丢消息。
+	// 返回 503 让 Telegram 按退避策略重试，直到事件总线接线完成。
+	if h.enqueue == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if err := h.enqueue(r.Context(), accountID, envelope.UpdateID, json.RawMessage(raw)); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)

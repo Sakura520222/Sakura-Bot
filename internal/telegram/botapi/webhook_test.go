@@ -61,4 +61,25 @@ func TestWebhookSecretVerificationAndAsyncEnqueue(t *testing.T) {
 	if w.Code != http.StatusOK || gotAccount != "bot_acc_1" || gotUpdateID != 98765 {
 		t.Fatalf("合法 Webhook 处理异常: code=%d account=%q updateID=%d", w.Code, gotAccount, gotUpdateID)
 	}
+
+	// 3. 未接入异步事件总线时，验签通过的 update 不得回 200：Telegram 会视其为已送达并永久丢弃。
+	// 必须返回 503 让 Telegram 重试。
+	noBus := NewWebhookHandler(
+		func(_ context.Context, accountID string) (string, bool, error) {
+			if accountID == "bot_acc_1" {
+				return "super-secret-header-token", true, nil
+			}
+			return "", false, nil
+		},
+		nil,
+	)
+	noBusMux := http.NewServeMux()
+	noBusMux.Handle("POST /webhooks/telegram/bot/{account_id}", noBus)
+	req = httptest.NewRequest(http.MethodPost, "/webhooks/telegram/bot/bot_acc_1", strings.NewReader(`{"update_id":98766}`))
+	req.Header.Set(HeaderSecretToken, "super-secret-header-token")
+	w = httptest.NewRecorder()
+	noBusMux.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("未接入事件总线时必须返回 503 以便 Telegram 重试，实际 %d", w.Code)
+	}
 }
