@@ -125,7 +125,7 @@
 import { ref, reactive, watch, onMounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMessage, type FormInst, type FormRules, type InputInst } from "naive-ui";
-import { fetchSession, loginV1, setupLocalAdmin } from "@/api/auth";
+import { fetchSession, loginV1, refreshSessionV1, setupLocalAdmin } from "@/api/auth";
 
 const router = useRouter();
 const route = useRoute();
@@ -276,7 +276,7 @@ async function handleDevLogin() {
 
 onMounted(async () => {
   try {
-    const s = await fetchSession(true);
+    let s = await fetchSession(true);
     sessionChecked.value = true;
     isHTTPS.value = s.https;
     devModeAvailable.value = !!s.dev_mode;
@@ -285,6 +285,20 @@ onMounted(async () => {
     if (s.authenticated) {
       void afterLogin();
       return;
+    }
+    // 访问令牌刚过期但刷新令牌仍有效（例如隔天重新打开控制台）：静默续期后直接进入，无需重新输入密码。
+    // 续期失败说明刷新令牌也已失效，正常停留在登录页。
+    if (s.local_auth_ready) {
+      try {
+        await refreshSessionV1();
+        s = await fetchSession(true);
+        if (s.authenticated) {
+          void afterLogin();
+          return;
+        }
+      } catch {
+        // 续期失败：保留上方已读取的会话状态，展示登录表单。
+      }
     }
     if (s.local_auth_ready && !s.needs_local_setup) {
       activeTab.value = "password";

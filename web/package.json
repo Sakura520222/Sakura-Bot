@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --experimental-strip-types --test tests/guard-autosave.test.ts tests/ai-profiles-form.test.ts tests/ai-providers-form.test.ts tests/wiki.test.ts tests/wiki-store.test.ts tests/i18n-and-routes.test.ts",
+    "test": "node --experimental-strip-types --test tests/guard-autosave.test.ts tests/ai-profiles-form.test.ts tests/ai-providers-form.test.ts tests/wiki.test.ts tests/wiki-store.test.ts tests/i18n-and-routes.test.ts tests/session-refresh.test.ts",
     "test:guard": "node --experimental-strip-types --test tests/guard-autosave.test.ts",
     "test:assistant:browser": "node tests/qa-assistant-browser.mjs",
     "test:wiki:browser": "node tests/wiki-browser.mjs",
