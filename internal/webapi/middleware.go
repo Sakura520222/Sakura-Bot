@@ -239,9 +239,12 @@ func (bw *etagBufferWriter) Write(p []byte) (int, error) {
 // ────────────────────────────── 中间件链 ──────────────────────────────
 
 func (s *Server) wrapMiddlewares(router http.Handler) http.Handler {
-	withCORS := s.corsMiddleware(router)
-	withAuth := s.authMiddleware(withCORS)
-	return s.accessLogMiddleware(withAuth)
+	// 安全响应头与 CORS 白名单放在认证中间件之外：被认证拒绝的 401/403 响应同样必须携带
+	// X-Content-Type-Options / X-Frame-Options 等基线响应头，白名单 Origin 的跨域前端也必须能读到
+	// 401 才能触发续期或跳转登录（否则浏览器会把它当成不可读的 CORS 网络错误）。
+	withAuth := s.authMiddleware(router)
+	withCORS := s.corsMiddleware(withAuth)
+	return s.accessLogMiddleware(withCORS)
 }
 
 func (s *Server) accessLogMiddleware(next http.Handler) http.Handler {
@@ -430,6 +433,20 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 		if strings.HasPrefix(path, "/api/wiki/admin") || strings.HasPrefix(path, "/api/v1/admin") {
 			w.Header().Set("Cache-Control", "no-store")
+		}
+		// 2.x 遗留管理接口（非 /api/v1/）是单租户时代的全量运维面：它们直接读写默认租户的数据，
+		// 且没有逐接口的租户/角色校验。只有默认租户的所有者/管理员（或迁移期管理 Token 身份）才能进入；
+		// 受邀租户的会话必须走 /api/v1/* 的租户隔离路径，否则会越权读写平台所有者的数据。
+		if !strings.HasPrefix(path, "/api/v1/") && !s.canAccessLegacyAdminAPI(user, tc) {
+			writeHTTPError(w, http.StatusForbidden, "当前账号无权访问该管理接口（仅限默认租户所有者或管理员）")
+			return
+		}
+		// 宿主机运维与裸库编辑接口属于平台运维后台（RFC §11.3 的 /admin/*），仅平台所有者可用；
+		// 其中裸表在线编辑在 SaaS 模式下彻底下线。
+		if s.isPlatformOperationRequest(r) &&
+			(!s.isPlatformOperator(user, tc) || (s.deployMode() == deployModeSaaS && strings.HasPrefix(path, "/api/tables/"))) {
+			writeHTTPError(w, http.StatusForbidden, "该接口仅限平台所有者使用")
+			return
 		}
 		ctx := ContextWithUser(r.Context(), user)
 		ctx = tenant.WithContext(ctx, tc)

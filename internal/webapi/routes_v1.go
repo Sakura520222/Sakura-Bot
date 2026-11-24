@@ -221,7 +221,8 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	hasLocalAdmin := false
 	localAuthReady := false
-	if s.identitySvc != nil {
+	selfHosted := s.deployMode() != deployModeSaaS
+	if selfHosted && s.identitySvc != nil {
 		if exists, err := s.identitySvc.HasLocalAdmin(r.Context()); err == nil {
 			localAuthReady = true
 			hasLocalAdmin = exists
@@ -252,6 +253,13 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleV1AuthSetup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	// 首次引导创建的是平台超级管理员（is_platform_owner）。自部署实例只有部署者能访问，先到先得是预期行为；
+	// 但 SaaS 实例上该接口对全网开放，而托管模式下通常永远不会创建本地管理员，
+	// 一旦放行就等于任何人都能自助注册成平台所有者。
+	if s.deployMode() == deployModeSaaS {
+		writeV1Error(w, http.StatusForbidden, "LOCAL_SETUP_DISABLED", "SaaS 托管模式已禁用本地管理员自助初始化", nil)
+		return
+	}
 	if s.identitySvc == nil {
 		writeV1Error(w, http.StatusServiceUnavailable, "AUTH_DB_UNAVAILABLE", "身份数据库服务尚未就绪", nil)
 		return
@@ -320,6 +328,10 @@ func (s *Server) handleV1AuthLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		sess, err := s.identitySvc.LoginWithPassword(r.Context(), body.Username, body.Password, s.realClientIP(r), r.UserAgent())
 		if err != nil {
+			if errors.Is(err, identity.ErrNoTenantMembership) {
+				writeV1Error(w, http.StatusForbidden, "NO_TENANT_MEMBERSHIP", err.Error(), nil)
+				return
+			}
 			writeV1Error(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "用户名或密码错误", nil)
 			return
 		}

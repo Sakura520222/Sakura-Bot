@@ -55,6 +55,11 @@ func (s *Server) handleV1AuthRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, err := s.identitySvc.RefreshSession(r.Context(), rawRefresh, s.realClientIP(r), r.UserAgent())
 	if err != nil {
+		if !errors.Is(err, identity.ErrSessionInvalid) {
+			// 会话存储暂时不可用：此时无法判断刷新令牌是否有效，不得清除客户端 Cookie 或判定为未登录。
+			writeV1Error(w, http.StatusServiceUnavailable, "AUTH_STORE_UNAVAILABLE", "会话存储暂时不可用，请稍后重试", nil)
+			return
+		}
 		s.clearSessionCookies(w, r)
 		writeV1Error(w, http.StatusUnauthorized, "SESSION_INVALID", "会话已失效，请重新登录", nil)
 		return
@@ -321,6 +326,18 @@ func (s *Server) handleV1VerifyAndBindChat(w http.ResponseWriter, r *http.Reques
 	}
 	if err := rbac.Authorize(s.rbacSubject(r), rbac.PermChatBind, rbac.Resource{TenantID: tc.TenantID}); err != nil {
 		writeV1Error(w, http.StatusForbidden, "FORBIDDEN", err.Error(), nil)
+		return
+	}
+	// Bot-First 绑定的安全前提是「发起请求的平台账号就是该 Telegram 群的管理员」。
+	// 深链 bind_<token> 的 Bot 侧回执流尚未接线（主 Bot 仍走 MTProto，没有对应的分发处理器），
+	// 下面的 telegram_user_id 完全由客户端自报，getChatMember 只能证明「某个 Telegram 用户是管理员」，
+	// 无法证明其就是当前登录账号——受邀租户因此可以填入他人群组的真实管理员 ID 完成抢注。
+	// 在回执流落地前，仅部署所有者（其本就掌控实例与默认租户数据）允许以自报身份完成绑定；
+	// 该判断放在消费一次性令牌之前，被拒的请求不会烧掉令牌。
+	u, _ := UserFromContext(r.Context())
+	if !s.canAccessLegacyAdminAPI(u, tc) {
+		writeV1Error(w, http.StatusForbidden, "BIND_RECEIPT_REQUIRED",
+			"绑定受管群组需要 Bot 侧回执确认操作者的 Telegram 身份，该流程尚未开放给普通租户", nil)
 		return
 	}
 	if s.onboardingSvc == nil {

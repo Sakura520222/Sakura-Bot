@@ -172,12 +172,15 @@ func TestP2BillingAPIsBYOKSSRFAndPaymentWebhook(t *testing.T) {
 		t.Fatalf("GET /api/v1/plans 期望 200，got=%d", plansRec.Code)
 	}
 
-	// 2. 初始化管理员并获取 Cookie。
+	// 2. SaaS 模式禁用本地管理员自助初始化，平台所有者以管理 Token 登录换取会话 Cookie。
 	setupReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/setup", bytes.NewBufferString(`{"username":"owner","password":"OwnerStrong!2026"}`))
 	setupReq.Header.Set("Content-Type", "application/json")
 	setupRec := httptest.NewRecorder()
 	srv.ServeHTTP(setupRec, setupReq)
-	cookies := setupRec.Result().Cookies()
+	if setupRec.Code != http.StatusForbidden {
+		t.Fatalf("SaaS 模式下 /api/v1/auth/setup 必须返回 403，got=%d body=%s", setupRec.Code, setupRec.Body.String())
+	}
+	cookies := saasOwnerCookies(t, srv, "123456:tok")
 
 	// 3. 支付 Webhook：错误签名 401；正确签名 200 幂等入账 $5.00；重放不二次入账。
 	payPayload := []byte(fmt.Sprintf(`{"external_order_id":"ord_stripe_88","external_event_id":"evt_88","tenant_id":%q,"amount_micros":5000000,"currency":"USD","credits_micros":5000000}`, tenant.DefaultTenantID))

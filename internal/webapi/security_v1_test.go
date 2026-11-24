@@ -95,6 +95,89 @@ func TestStrictCORSBlocksArbitraryOriginReflection(t *testing.T) {
 	}
 }
 
+func TestAuthRejectedResponsesCarrySecurityHeadersAndAllowedCORS(t *testing.T) {
+	t.Setenv("ALLOWED_ORIGINS", "https://console.sakura.test")
+	server := New(Deps{Config: webTestConfig(t), Logger: webTestLogger()})
+
+	// 安全响应头与 CORS 白名单位于认证中间件之外：未登录的 401 与旧版接口同样携带基线响应头，
+	// 否则跨域部署的前端读不到 401，无法触发续期或跳转登录。
+	for _, tc := range []struct {
+		name   string
+		origin string
+		wantAC string
+	}{
+		{name: "白名单 Origin", origin: "https://console.sakura.test", wantAC: "https://console.sakura.test"},
+		{name: "非白名单 Origin", origin: "https://evil.attacker.test", wantAC: ""},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/tenants/current", nil)
+		req.Header.Set("Origin", tc.origin)
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: 未登录访问受保护接口应返回 401，实际 %d %s", tc.name, w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("Access-Control-Allow-Origin"); got != tc.wantAC {
+			t.Fatalf("%s: 401 响应的 ACAO 应为 %q，实际 %q", tc.name, tc.wantAC, got)
+		}
+		for _, header := range []string{"X-Content-Type-Options", "X-Frame-Options", "Referrer-Policy"} {
+			if w.Header().Get(header) == "" {
+				t.Fatalf("%s: 401 响应缺少安全响应头 %s: %v", tc.name, header, w.Header())
+			}
+		}
+	}
+}
+
+// TestRefreshWithUnavailableStoreKeepsCookies 确认「会话存储暂时不可用」不会被误判为「刷新令牌无效」：
+// 前端在收到 401 时会先续期，若存储抖动也返回 401 并清除 Cookie，一次数据库抖动就会把所有在线用户清出登录态。
+func TestRefreshWithUnavailableStoreKeepsCookies(t *testing.T) {
+	const envText = "TELEGRAM_BOT_TOKEN=123456:test-token\nSESSION_SIGNING_KEY=test-signing-key\n"
+	refresh := func(srv *Server) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+		req.AddCookie(&http.Cookie{Name: cookieRefreshHTTP, Value: "some-refresh-token"})
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	cleared := func(rec *httptest.ResponseRecorder) int {
+		n := 0
+		for _, c := range rec.Result().Cookies() {
+			if c.MaxAge < 0 {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 1. 存储故障：返回 503，且不清除任何客户端 Cookie。
+	closed, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	unavailable := refresh(New(Deps{
+		Config:   newTestConfigWithEnv(t, envText),
+		Identity: identity.NewService(database.NewPlatformDB(closed), database.DialectSQLite),
+		Logger:   webTestLogger(),
+	}))
+	if unavailable.Code != http.StatusServiceUnavailable || cleared(unavailable) != 0 {
+		t.Fatalf("会话存储不可用时应返回 503 且保留客户端 Cookie: code=%d cleared=%d body=%s",
+			unavailable.Code, cleared(unavailable), unavailable.Body.String())
+	}
+
+	// 2. 存储正常但没有有效刷新令牌：才是真正的 401，并清除残留 Cookie。
+	invalid := refresh(New(Deps{
+		Config:   newTestConfigWithEnv(t, envText),
+		Identity: setupTestIdentityService(t),
+		Logger:   webTestLogger(),
+	}))
+	if invalid.Code != http.StatusUnauthorized || cleared(invalid) == 0 {
+		t.Fatalf("刷新令牌无效时应返回 401 并清除 Cookie: code=%d cleared=%d body=%s",
+			invalid.Code, cleared(invalid), invalid.Body.String())
+	}
+}
+
 func TestTrustedProxiesRealClientIP(t *testing.T) {
 	tp := ParseTrustedProxies("127.0.0.1/32,172.16.0.0/12")
 

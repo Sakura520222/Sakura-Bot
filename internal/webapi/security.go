@@ -19,6 +19,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 const (
@@ -176,6 +178,35 @@ func (s *Server) isRequestHTTPS(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+// canAccessLegacyAdminAPI 判断当前会话能否访问 2.x 遗留的单租户管理接口（非 /api/v1/）。
+// 遗留接口只操作默认租户的数据且无逐接口 RBAC，因此必须是默认租户内的所有者/管理员；
+// 迁移期管理 Token 与开发模式身份本身即部署所有者。
+func (s *Server) canAccessLegacyAdminAPI(u WebUIUser, tc tenant.Context) bool {
+	if u.IsDev || u.UserID == "admin" || u.IsPlatformOwner {
+		// 平台所有者仍需在其会话所绑定的默认租户内操作，避免带着其他租户的会话进入遗留接口。
+		return tc.TenantID == tenant.DefaultTenantID
+	}
+	if tc.TenantID != tenant.DefaultTenantID {
+		return false
+	}
+	return tc.HasRole(tenant.RoleTenantOwner, tenant.RoleTenantAdmin)
+}
+
+// isPlatformOperationRequest 判断请求是否属于平台运维后台能力（宿主机进程/日志/清库与裸表编辑）。
+// 只读的运行状态探针除外，它由工作台总览展示给默认租户管理者。
+func (s *Server) isPlatformOperationRequest(r *http.Request) bool {
+	path := r.URL.Path
+	if strings.HasPrefix(path, "/api/tables/") {
+		return true
+	}
+	return strings.HasPrefix(path, "/api/system/") && path != "/api/system/status"
+}
+
+// isPlatformOperator 判断当前会话是否为平台所有者或平台运维角色。
+func (s *Server) isPlatformOperator(u WebUIUser, tc tenant.Context) bool {
+	return u.IsDev || u.IsPlatformOwner || tc.HasRole(tenant.RolePlatformOwner, tenant.RolePlatformOps)
 }
 
 func isPrivateOrLoopbackIP(ipStr string) bool {

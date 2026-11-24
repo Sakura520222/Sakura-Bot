@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -267,15 +268,34 @@ func TestP1InviteFlowMultiTenantAntiHijackAndRefresh(t *testing.T) {
 		"username":         "@alphatech",
 		"telegram_user_id": 777001,
 	})
-	bindReq := httptest.NewRequest(http.MethodPost, "/api/v1/communities/"+commAID+"/managed-chats/verify", bytes.NewReader(bindBody))
-	bindReq.Header.Set("Content-Type", "application/json")
-	for _, c := range cookiesA {
-		bindReq.AddCookie(c)
+
+	// 受邀租户以自报的 telegram_user_id 完成绑定必须被拒绝：在 Bot 侧回执流接线前，服务端无法证明
+	// 该 Telegram 用户就是当前登录账号，放行等于允许填入他人群组的真实管理员 ID 完成抢注。
+	// 身份门禁位于消费一次性令牌之前，因此用同一令牌重试仍因缺少回执被拒，而不是令牌已失效。
+	for attempt := 1; attempt <= 2; attempt++ {
+		bindReq := httptest.NewRequest(http.MethodPost, "/api/v1/communities/"+commAID+"/managed-chats/verify", bytes.NewReader(bindBody))
+		bindReq.Header.Set("Content-Type", "application/json")
+		for _, c := range cookiesA {
+			bindReq.AddCookie(c)
+		}
+		bindRec := httptest.NewRecorder()
+		srv.ServeHTTP(bindRec, bindReq)
+		if bindRec.Code != http.StatusForbidden || !strings.Contains(bindRec.Body.String(), `"BIND_RECEIPT_REQUIRED"`) {
+			t.Fatalf("受邀租户自报 Telegram 身份绑定必须返回 403 BIND_RECEIPT_REQUIRED（第 %d 次），got=%d body=%s", attempt, bindRec.Code, bindRec.Body.String())
+		}
 	}
-	bindRec := httptest.NewRecorder()
-	srv.ServeHTTP(bindRec, bindReq)
-	if bindRec.Code != http.StatusCreated {
-		t.Fatalf("租户 A 绑定频道期望 201，got=%d body=%s", bindRec.Code, bindRec.Body.String())
+
+	// 受邀租户的会话同样不得进入 2.x 遗留管理接口：它们直接读写默认租户（平台所有者）的数据。
+	for _, ep := range []string{"/api/channels", "/api/system/status"} {
+		legacyReq := httptest.NewRequest(http.MethodGet, ep, nil)
+		for _, c := range cookiesA {
+			legacyReq.AddCookie(c)
+		}
+		legacyRec := httptest.NewRecorder()
+		srv.ServeHTTP(legacyRec, legacyReq)
+		if legacyRec.Code != http.StatusForbidden {
+			t.Fatalf("受邀租户访问遗留接口 %s 必须返回 403，got=%d body=%s", ep, legacyRec.Code, legacyRec.Body.String())
+		}
 	}
 
 	// 6. 租户 B 使用同一邀请码注册，试图抢注租户 A 的同一频道，必须返回 409 Conflict！
@@ -328,8 +348,72 @@ func TestP1InviteFlowMultiTenantAntiHijackAndRefresh(t *testing.T) {
 	}
 	hijackRec := httptest.NewRecorder()
 	srv.ServeHTTP(hijackRec, hijackReq)
-	if hijackRec.Code != http.StatusConflict {
-		t.Fatalf("租户 B 抢注频道必须返回 409 Conflict，got=%d body=%s", hijackRec.Code, hijackRec.Body.String())
+	if hijackRec.Code != http.StatusForbidden || !strings.Contains(hijackRec.Body.String(), `"BIND_RECEIPT_REQUIRED"`) {
+		t.Fatalf("租户 B 冒用他人管理员身份抢注频道必须在身份核验处被拒，got=%d body=%s", hijackRec.Code, hijackRec.Body.String())
+	}
+
+	// 7. 部署所有者可为默认社区手动核验绑定；同一 telegram_chat_id 的二次绑定必须返回 409（全局唯一归属）。
+	commOwnerReq := httptest.NewRequest(http.MethodGet, "/api/v1/communities", nil)
+	for _, c := range ownerCookies {
+		commOwnerReq.AddCookie(c)
+	}
+	commOwnerRec := httptest.NewRecorder()
+	srv.ServeHTTP(commOwnerRec, commOwnerReq)
+	var commOwnerResp struct {
+		Data struct {
+			Items []tenant.Community `json:"items"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(commOwnerRec.Body.Bytes(), &commOwnerResp)
+	if len(commOwnerResp.Data.Items) != 1 {
+		t.Fatalf("平台所有者应仅看到默认租户的 1 个社区，got=%d body=%s", len(commOwnerResp.Data.Items), commOwnerRec.Body.String())
+	}
+	commOwnerID := commOwnerResp.Data.Items[0].ID
+
+	ownerBind := func() *httptest.ResponseRecorder {
+		chReq := httptest.NewRequest(http.MethodPost, "/api/v1/communities/"+commOwnerID+"/bind-challenges", bytes.NewBufferString(`{}`))
+		chReq.Header.Set("Content-Type", "application/json")
+		for _, c := range ownerCookies {
+			chReq.AddCookie(c)
+		}
+		chRec := httptest.NewRecorder()
+		srv.ServeHTTP(chRec, chReq)
+		var chResp struct {
+			Data tenantstore.BindChallenge `json:"data"`
+		}
+		_ = json.Unmarshal(chRec.Body.Bytes(), &chResp)
+		body, _ := json.Marshal(map[string]any{
+			"token":            chResp.Data.Token,
+			"telegram_chat_id": -1001125107539,
+			"chat_type":        "channel",
+			"title":            "Owner Channel",
+			"telegram_user_id": 777001,
+		})
+		bindReq := httptest.NewRequest(http.MethodPost, "/api/v1/communities/"+commOwnerID+"/managed-chats/verify", bytes.NewReader(body))
+		bindReq.Header.Set("Content-Type", "application/json")
+		for _, c := range ownerCookies {
+			bindReq.AddCookie(c)
+		}
+		bindRec := httptest.NewRecorder()
+		srv.ServeHTTP(bindRec, bindReq)
+		return bindRec
+	}
+	if rec := ownerBind(); rec.Code != http.StatusCreated {
+		t.Fatalf("部署所有者手动绑定频道期望 201，got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := ownerBind(); rec.Code != http.StatusConflict {
+		t.Fatalf("同一频道二次绑定必须返回 409 Conflict，got=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 8. 平台所有者会话可以进入遗留管理接口（状态探针不因门禁被拒）。
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/system/status", nil)
+	for _, c := range ownerCookies {
+		statusReq.AddCookie(c)
+	}
+	statusRec := httptest.NewRecorder()
+	srv.ServeHTTP(statusRec, statusReq)
+	if statusRec.Code == http.StatusForbidden {
+		t.Fatalf("平台所有者访问 /api/system/status 不应被权限门禁拒绝: %s", statusRec.Body.String())
 	}
 }
 
@@ -360,11 +444,28 @@ func TestP1WebhookAuthAndSaaSHostRestartBlocked(t *testing.T) {
 	}
 
 	// 3. SaaS 模式下宿主机重启接口必须返回 403 Forbidden（RFC §3.2 / §15.1）。
-	setupReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/setup", bytes.NewBufferString(`{"username":"owner","password":"OwnerStrong!2026"}`))
+	//    托管实例上不存在「先到先得」的本地管理员引导：/api/v1/auth/setup 对全网开放，
+	//    而它创建的是平台超级管理员，因此必须整体禁用；平台所有者改用管理 Token 登录。
+	setupReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/setup", bytes.NewBufferString(`{"username":"attacker","password":"AttackerStrong!2026"}`))
 	setupReq.Header.Set("Content-Type", "application/json")
 	setupRec := httptest.NewRecorder()
 	srv.ServeHTTP(setupRec, setupReq)
-	cookies := setupRec.Result().Cookies()
+	if setupRec.Code != http.StatusForbidden || len(setupRec.Result().Cookies()) != 0 {
+		t.Fatalf("SaaS 模式下 /api/v1/auth/setup 必须返回 403 且不得签发任何会话 Cookie，got=%d body=%s", setupRec.Code, setupRec.Body.String())
+	}
+	sessionRec := httptest.NewRecorder()
+	srv.ServeHTTP(sessionRec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/session", nil))
+	if strings.Contains(sessionRec.Body.String(), `"needs_local_setup":true`) {
+		t.Fatalf("SaaS 模式不得提示首次初始化本地管理员: %s", sessionRec.Body.String())
+	}
+	hasLocalAdmin, err := srv.identitySvc.HasLocalAdmin(context.Background())
+	if err != nil {
+		t.Fatalf("查询本地管理员失败: %v", err)
+	}
+	if hasLocalAdmin {
+		t.Fatalf("被拒的 setup 请求不得创建任何本地管理员账户")
+	}
+	cookies := saasOwnerCookies(t, srv, "123456:test-token")
 
 	restartReq := httptest.NewRequest(http.MethodPost, "/api/system/restart", nil)
 	for _, c := range cookies {
@@ -375,4 +476,31 @@ func TestP1WebhookAuthAndSaaSHostRestartBlocked(t *testing.T) {
 	if restartRec.Code != http.StatusForbidden {
 		t.Fatalf("SaaS 模式下 /api/system/restart 必须返回 403，got=%d body=%s", restartRec.Code, restartRec.Body.String())
 	}
+
+	// 4. SaaS 模式下裸表在线编辑接口（已从租户工作台下线的 DatabaseView 后端）同样必须拒绝，即使请求者是平台所有者。
+	for _, ep := range []string{"/api/tables/summaries/rows", "/api/tables/summaries"} {
+		rawReq := httptest.NewRequest(http.MethodGet, ep, nil)
+		for _, c := range cookies {
+			rawReq.AddCookie(c)
+		}
+		rawRec := httptest.NewRecorder()
+		srv.ServeHTTP(rawRec, rawReq)
+		if rawRec.Code != http.StatusForbidden {
+			t.Fatalf("SaaS 模式下裸库接口 %s 必须返回 403，got=%d body=%s", ep, rawRec.Code, rawRec.Body.String())
+		}
+	}
+}
+
+// saasOwnerCookies 在禁用本地管理员引导的 SaaS 模式下，以平台所有者的管理 Token 登录换取会话 Cookie。
+func saasOwnerCookies(t *testing.T, srv *Server, botToken string) []*http.Cookie {
+	t.Helper()
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login",
+		bytes.NewBufferString(`{"token":"`+ComputeAdminToken(botToken)+`"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	srv.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK || len(loginRec.Result().Cookies()) == 0 {
+		t.Fatalf("平台所有者管理 Token 登录失败: code=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+	return loginRec.Result().Cookies()
 }
