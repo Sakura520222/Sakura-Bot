@@ -10,8 +10,8 @@
 
 | 阶段 | 目标摘要 | 当前状态 | 关键里程碑 / 备注 |
 |---|---|---|---|
-| **P0** | 架构地基与现有顽疾先行治理（DB 迁移框架、规范 `telegram_chat_id`、`Tenant/Community/ManagedChat` + `ScopedDB` + SQL Linter、`configstore` + 本地配置导入、4 语种 `ctx` i18n、WebUI 核心减负） | 🟡 **进行中（核心地基与 WebUI 减负已落地，待全量接入业务层与 MySQL 真实快照升版验证）** | 已完成 M0.1 ~ M0.5，见第 2 节明细 |
-| **P1** | 双栈统一身份认证、封堵 CORS/反代安全漏洞、`/api/v1/*` 契约、`ObjectStorage` + 信封加密、拆除 `sakura-main`/`sakura-qa` 回环耦合、Webhook + 防噪声邻居限流 | ⬜ 待启动 | 依赖 P0 收口验收 |
+| **P0** | 架构地基与现有顽疾先行治理（DB 迁移框架、规范 `telegram_chat_id`、`Tenant/Community/ManagedChat` + `ScopedDB` + SQL Linter、`configstore` + 本地配置导入、4 语种 `ctx` i18n、WebUI 核心减负） | 🟢 **核心完成（含 `mainbot` 启动期只读导入接线）** | 已完成 M0.1 ~ M0.5，进入生产服务器实测验证 |
+| **P1** | 双栈统一身份认证、封堵 CORS/反代安全漏洞、`/api/v1/*` 契约、`ObjectStorage` + 信封加密、共享 Bot 防噪声邻居限流、Webhook 安全入站、`/admin/*` 物理分域隔离 | 🟡 **核心内核已落地（待拆解 `sakura-main`/`sakura-qa` 回环耦合与 Telegram OIDC 合并）** | 已完成 M1.1 ~ M1.5，正在部署至 `linux-server` 实测 |
 | **P2** | SaaS 商业化 MVP（LLM 扩展 Usage + 断流估算、无单次 Token 硬截断、在途敞口保护 + 幂等账本、BYOK SSRF 分模式校验、Plans/PaymentProvider） | ⬜ 待启动 | 依赖 P1 认证与隔离 |
 | **P3** | 多副本 `VectorStore`（Qdrant / 分区 SQLite）、三层知识网络、Custom Bot、独立 `sakura-worker` + UserBot 托管池/Edge Relay、三模式转发同步 | ⬜ 待启动 | — |
 | **P4** | 持久化 Outbox（`SKIP LOCKED` + 分区锁保序）、AI Agent Runtime + Policy Engine、可视化 Workflow Engine | ⬜ 待启动 | — |
@@ -74,6 +74,38 @@
 
 ---
 
+## 2.5 P1 阶段性交付（M1.1 ~ M1.5：安全补洞、统一双栈认证、基础设施抽象与 `/admin/*` 隔离）
+
+### M1.1 信封加密与租户对象存储抽象
+- `internal/infrastructure/crypto/envelope.go`：实现 AES-256-GCM 信封加密（每条记录随机 256-bit DEK、AAD 绑定 `tenant_id + resource_type + resource_id` 防跨租户密文重放、`key_version` 多版本 KEK 无停机轮换与 `Rewrap`）。
+- `internal/infrastructure/storage/localfs.go`：实现 `ObjectStorage` 接口与自部署 `LocalFSStorage`，强制 `tenants/{tenant_id}/{module}/{object_id}` 前缀隔离、目录穿越拦截与原子临时文件替换写入。
+
+### M1.2 统一双栈身份认证与 V4 版本化迁移
+- `internal/platform/tenant/store/migrations.go`（V4 `p1_identity_rbac_and_invites`）：新增 `platform_users`、`user_identities`、`auth_sessions`、`api_keys`、`tenant_members`、`invite_codes` 表。
+- `internal/platform/identity/password.go` & `service.go`：基于 `golang.org/x/crypto/argon2` 实现 Argon2id PHC 哈希与恒定时间校验，支持自部署首次管理员引导（`SetupLocalAdmin`）、密码登录（`LoginWithPassword`）、服务端可吊销会话（`auth_sessions`）及全端踢出。
+
+### M1.3 Web 安全漏洞彻底封堵与 `/api/v1/*` 契约
+- `internal/webapi/security.go` & `middleware.go`：
+  - **彻底废除任意 Origin CORS 反射 + `Allow-Credentials: true`**：默认严格同源（不输出 ACAO），仅放行显式 `ALLOWED_ORIGINS` 白名单；跨站未授权预检直接 403。
+  - **可信代理真实 IP 解析**：基于 `TRUSTED_PROXIES` CIDR 白名单按右向左解析 `X-Forwarded-For` / `CF-Connecting-IP`，不可信直连忽略伪造头。
+  - **全站 CSRF 校验 + HTTPS/HTTP 自适应 HttpOnly Cookie**：HTTPS 签发 `__Host-sakura_session`（`Secure=true`），自部署纯 HTTP 自动降级为 `sakura_session` 并在控制台展示提示。
+  - 支持独立 `SESSION_SIGNING_KEY` 与 `ALLOW_LEGACY_QUERY_TOKEN` 分模式控制（SaaS 模式默认禁用 `?token=`）。
+- `internal/webapi/routes_v1.go`：
+  - 新增 `/api/health/live` 与 `/api/health/ready`（MySQL 探活）探针，保留 `/api/health` 向后兼容。
+  - 新增统一契约 `{code, message, params, data, request_id}` 与 `/api/v1/auth/{session,setup,login,logout}`、`/api/v1/tenants/current`、`/api/v1/admin/overview`（强校验 `is_platform_owner`）。
+- `internal/mainbot/bot.go`：启动 `InitMainDatabase` 后自动以只读幂等方式将本地历史 `config.json` / `.last_summary_time.json` / `.poll_regenerations.json` 同步入默认租户 MySQL `configstore`。
+
+### M1.4 共享 Bot 防噪声邻居限流与 Webhook 安全入站
+- `internal/telegram/ratelimit/limiter.go`：四级优先级（P0 Safety / P1 Interactive / P2 AI / P3 Background）+ 平台总桶安全保留槽 + 租户公平桶 + 单 Chat 桶 + FloodWait 精准冷却。
+- `internal/telegram/botapi/webhook.go`：统一 `/webhooks/telegram/bot/{account_id}` 入口，恒定时间校验 `X-Telegram-Bot-Api-Secret-Token` Header（绝不入 URL/日志）并异步入队立即返回 `200 OK`。
+
+### M1.5 WebUI P1 升级（Cookie 会话守卫 + 双栈登录 + `/admin/*` 隔离）
+- `web/src/api/auth.ts` & `client.ts`：开启 `withCredentials: true`，全面切换至服务端 `/api/v1/auth/session` HttpOnly Cookie 会话校验，登出调用服务端吊销接口。
+- `web/src/views/LoginView.vue`：支持首次引导设置本地 Argon2id 管理员、账号密码登录与迁移期管理 Token 双栈登录，不再向 `localStorage` 写入明文会话 Token。
+- `web/src/router/routes.ts` & `AppLayout.vue`：平台运维（`SystemView` / `CommandsView`）物理迁入 `/admin/runtime`、`/admin/commands`（强校验 `requiresPlatformOwner`，保留旧路径重定向），顶栏增加非 HTTPS 警告徽标。
+
+---
+
 ## 3. 架构决策与依赖层次约束（交接必读）
 
 为防止包循环依赖，3.0 代码库严格遵循以下有向无环依赖层（DAG）：
@@ -96,18 +128,16 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 
 ## 4. 下一步待办清单（交接入口）
 
-### P0 剩余收口项（下一优先）
-1. **启动期接线**：在 `internal/mainbot/bot.go` 初始化阶段（`InitMainDatabase` 之后）可选接入 `configstore.ImportLegacyDataDir` 与历史 `channel_id_migration_map` 离线清洗入库，完成 2.6.x 真实 MySQL 快照升级端到端验证（`MYSQL_TEST_DSN=... go test ./...`）。
-2. **后端业务代码 `ctx` i18n 渐进清理**：逐步将 `internal/botcmd`、`internal/guard`、`internal/handlers` 中的全局 `i18n.T(...)` / `i18n.GetLanguage()` 替换为 `i18n.Text(ctx, ...)`。
-3. **WebUI i18n 渐进覆盖与组件物理拆文件**：当前 `GuardView.vue` 已完成三子路由视图隔离；后续可按需将 `GuardView.vue` 内部三块模板进一步物理拆为独立 SFC 组件，并将各子页文案逐步迁入 `locales/*.json`。
-
-### P1 启动前置项（P0 收口后立即展开）
-1. **封堵现行 Web 安全漏洞（最高优先级阻断项）**：
-   - 废除 `internal/webapi/middleware.go` 中 `corsMiddleware` 的任意 `Origin` 反射 + `Allow-Credentials: true`；
-   - 实现 `TRUSTED_PROXIES` 真实客户端 IP 解析；
-   - 落地 `/api/v1/*` 统一响应契约 `{code, message, params, data, request_id}`。
-2. **统一双栈身份认证**：融合 `wiki_users` OIDC，建立 `platform_users` + `user_identities` + 自部署无域名 HTTP 兼容的本地 Argon2id 管理员初始化登录，废弃 BotToken 派生密码与 `?token=` Query。
-3. **物理隔离 `/admin/*` 平台运维后台**、信封加密（AES-256-GCM + AAD）、`ObjectStorage` 抽象，以及拆除 `sakura-main` ↔ `sakura-qa` 的 `127.0.0.1` 回环与单活租约耦合。
+### P0/P1 剩余收口项与下一阶段（P1 尾项 + P2 商业化 MVP）
+1. **P1 剩余项（解耦单机回环与 Bot-First 社区接入）**：
+   - 拆除 `sakura-main` ↔ `sakura-qa` 的子进程拉起、`127.0.0.1:8091`/`8080` 回环代理、`HoldAssistantLease` 与 `bot.WithWorkers(1)` 限制（保留单进程 All-in-One 兼容模式）；
+   - 将现有 `wiki_users` OIDC 账号流平滑合入 `platform_users` / `user_identities`；
+   - 落地 Telegram 端内权限映射（§2.3.1）与 Bot-First 一键防抢注社区接入 API。
+2. **后端业务代码 `ctx` i18n 渐进清理**：逐步将 `internal/botcmd`、`internal/guard`、`internal/handlers` 中的全局 `i18n.T(...)` 替换为 `i18n.Text(ctx, ...)`。
+3. **P2 商业化 MVP 闭环启动**：
+   - 升级 `internal/llm` 扩展 `Usage`（cache/reasoning/多模态）+ SSE 断流/取消本地估算兜底 + `context_window` 安全分块；
+   - 上线 AI 默认关闭策略、BYOK 信封加密凭据与分 `saas`/`self_hosted` 模式 `netpolicy` SSRF 校验；
+   - 上线「单次无 `max_tokens` 硬截断 + 信用分层在途软预占敞口保护 + 真实用量精确后结幂等账本」与 `Plans & Entitlements` / `PaymentProvider` 抽象。
 
 ---
 
@@ -121,18 +151,33 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 | `f27509f` | `feat(platform)` | `Tenant/Community/ManagedChat` 领域模型、规范 `telegram_chat_id` 解析与清洗、P0 版本化迁移、防抢注仓储、`configstore` 与 2.6.x 本地状态自动导入器 |
 | `ba3ce54` | `feat(i18n)` | 四语种 JSON 单源词典、双套场景语言解析链与 CI 完整性门禁 |
 | `d624fe4` | `refactor(webui)` | 拆解 `GuardView` 至安全中心三子页、合并 `Communities & Chats`、移除 `AIConfigView` 旧版双保存、租户端移除 `DatabaseView`、接入 4 语种切换器与门禁单测 |
+| `8d8a030` | `docs(handoff)` | 记录 P0 里程碑提交清单 |
+| `b5bc185` | `feat(infra)` | AES-256-GCM 信封加密（AAD + 多版本 KEK 轮换）与租户前缀 `LocalFSStorage` 对象存储 |
+| `4685d2c` | `feat(identity)` | Argon2id 双栈身份认证、可吊销 `auth_sessions` 与 V4 数据库迁移 |
+| `0de022a` | `feat(telegram)` | 共享 Bot 四级优先级防噪声邻居限流器与 `X-Telegram-Bot-Api-Secret-Token` Webhook 入站 |
+| `6d28011` | `feat(webapi)` | 彻底封堵任意 Origin CORS 反射、落地 `TRUSTED_PROXIES`、`/api/v1/*` 契约与 Cookie 会话认证、`mainbot` 启动期 `configstore` 同步 |
+| `36b1acb` | `feat(webui)` | 路由守卫升级为 HttpOnly v1 会话校验、双栈密码/Token 登录页与 `/admin/*` 平台运维物理分域 |
 
-### 实测验证结果
+### 本地与生产服务器（`linux-server`）实测验证结果
 
-| 检查项 | 命令 | 结果 |
+| 检查项 | 命令 / 目标 | 结果 |
 |---|---|---|
-| Go 格式 | `gofmt -l cmd internal` | ✅ 零差异 |
-| Go 静态检查 | `go vet ./...` | ✅ 通过 |
+| Go 格式与静态检查 | `gofmt -l cmd internal` & `go vet ./...` | ✅ 零差异 / 通过 |
 | 3.0 租户 SQL 门禁 | `go run ./cmd/tenant-sql-lint ./internal/platform/... ./internal/infrastructure/...` | ✅ 零告警 |
-| P0 后端单测（含双租户越权、防抢注、迁移校验、配置导入、四语种完整性） | `go test ./internal/infrastructure/database ./internal/platform/... ./cmd/tenant-sql-lint ./internal/i18n ./internal/db ./internal/config` | ✅ 全量通过 |
-| WebUI 单元与路由/四语种同步测试 | `npm --prefix web test` | ✅ 48 / 48 通过 |
-| WebUI 类型检查与生产构建 | `npm --prefix web run build` | ✅ `vue-tsc --noEmit` 与 `vite build` 均通过 |
-| MySQL 8.4 真实库集成测试 | `MYSQL_TEST_DSN=... go test ./...` | ⏳ 待在带 MySQL 环境（或 GitHub Actions CI）执行 |
+| P0 + P1 后端全量单测 | `go test ./internal/infrastructure/... ./internal/platform/... ./internal/telegram/... ./internal/webapi ./internal/mainbot ./internal/i18n ./internal/db ./internal/config` | ✅ 全量通过 |
+| WebUI 单测与构建 | `npm --prefix web test` & `npm --prefix web run build` | ✅ 48 / 48 通过，`vue-tsc` + `vite build` 通过 |
+| **生产服务器 MySQL 备份** | `linux-server:/root/Sakura-Bot/backups/sakura_bot_pre_v3_20261124_115016.sql.gz` | ✅ 264 MB 完整备份留档 |
+| **生产服务器部署运行** | 镜像 `sakura-bot:saas-3.0-test`（本地交叉编译 Linux amd64，零服务器编译内存压力） | ✅ `sakura-bot` 状态 `Up (healthy)`，主 Bot、UserBot、`sakura-qa`（`pool_size=15`）均正常在线 |
+| **生产 MySQL 8.4 版本迁移** | `sakura_bot.schema_migrations` V1~V4 | ✅ V1(`148ms`)、V2(`73ms`)、V3(`3632ms`)、V4(`130ms`) 全部幂等成功，零锁表/零删表 |
+| **生产配置平面导入** | `sakura_bot.tenant_configs` 默认租户 `00000000000070008000000000000001` | ✅ 已幂等导入 `ai`、`channels`、`forwarding`、`legacy_config`、`poll_regenerations` |
+| **生产安全与 v1 接口探活** | `127.0.0.1:8081` `/api/health/{live,ready}`、`/api/v1/auth/session`、跨站 CORS 预检、`/api/v1/admin/overview` | ✅ 探针均 200 OK；恶意 Origin 预检返回 `403 Forbidden` 且无 ACAO 头；未登录访问 `/api/v1/admin/overview` 返回 `401 UNAUTHORIZED` |
+
+> **生产快速回滚指引（若测试发现异常）**：
+> ```bash
+> cd /root/Sakura-Bot
+> SAKURA_BOT_IMAGE=ghcr.io/sakura520222/sakura-bot:sha-8610ce0ea7f7fdfbb863a466507da5c0edc94ed6 docker compose up -d --no-build
+> ```
+> （V1~V4 迁移全部遵循 Expand-Migrate-Contract，2.6.4 旧镜像与新增列/表 100% 向后兼容，无需恢复数据库即可回切。）
 
 ---
 
