@@ -55,9 +55,12 @@ const (
 	KeyMySQLConnMaxIdleTime = "MYSQL_CONN_MAX_IDLE_SEC"
 
 	// 3.0 部署模式与安全边界。
-	KeyDeployMode     = "SAKURA_DEPLOY_MODE" // self_hosted | saas
-	KeyTrustedProxies = "TRUSTED_PROXIES"
-	KeyAllowedOrigins = "ALLOWED_ORIGINS"
+	KeyDeployMode            = "SAKURA_DEPLOY_MODE" // self_hosted | saas
+	KeyTrustedProxies        = "TRUSTED_PROXIES"
+	KeyAllowedOrigins        = "ALLOWED_ORIGINS"
+	KeySessionSigningKey     = "SESSION_SIGNING_KEY"
+	KeyMasterKEK             = "SAKURA_MASTER_KEK"
+	KeyAllowLegacyQueryToken = "ALLOW_LEGACY_QUERY_TOKEN"
 
 	// LLM（LLM_API_KEY 缺失时回退 DEEPSEEK_API_KEY）。
 	KeyLLMAPIKey      = "LLM_API_KEY"
