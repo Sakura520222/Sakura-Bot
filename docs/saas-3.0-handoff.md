@@ -10,8 +10,8 @@
 
 | 阶段 | 目标摘要 | 当前状态 | 关键里程碑 / 备注 |
 |---|---|---|---|
-| **P0** | 架构地基与现有顽疾先行治理（DB 迁移框架、规范 `telegram_chat_id`、`Tenant/Community/ManagedChat` + `ScopedDB` + SQL Linter、`configstore` + 本地配置导入、4 语种 `ctx` i18n、WebUI 核心减负） | 🟢 **核心完成（含 `mainbot` 启动期只读导入接线）** | 已完成 M0.1 ~ M0.5，进入生产服务器实测验证 |
-| **P1** | 双栈统一身份认证、封堵 CORS/反代安全漏洞、`/api/v1/*` 契约、`ObjectStorage` + 信封加密、共享 Bot 防噪声邻居限流、Webhook 安全入站、`/admin/*` 物理分域隔离 | 🟡 **核心内核已落地（待拆解 `sakura-main`/`sakura-qa` 回环耦合与 Telegram OIDC 合并）** | 已完成 M1.1 ~ M1.5，正在部署至 `linux-server` 实测 |
+| **P0** | 架构地基与现有顽疾先行治理（DB 迁移框架、规范 `telegram_chat_id`、`Tenant/Community/ManagedChat` + `ScopedDB` + SQL Linter、`configstore` + 本地配置导入、4 语种 `ctx` i18n、WebUI 核心减负） | 🟢 **已完成（已上生产实测验收）** | 完成 M0.1 ~ M0.5，V1~V3 迁移生产实测零损耗 |
+| **P1** | 双栈统一身份认证、封堵 CORS/反代安全漏洞、`/api/v1/*` 契约、`ObjectStorage` + 信封加密、共享 Bot 防噪声邻居限流、Webhook 安全入站、`/admin/*` 物理分域隔离、RBAC/ABAC + Telegram 端内权限映射、Bot-First 防抢注接入、拆解 `sakura-main`/`sakura-qa` 单机耦合 | 🟢 **已完成（全部 M1.1 ~ M1.8 落地并部署实测）** | 准备进入 P2 商业化 MVP 闭环 |
 | **P2** | SaaS 商业化 MVP（LLM 扩展 Usage + 断流估算、无单次 Token 硬截断、在途敞口保护 + 幂等账本、BYOK SSRF 分模式校验、Plans/PaymentProvider） | ⬜ 待启动 | 依赖 P1 认证与隔离 |
 | **P3** | 多副本 `VectorStore`（Qdrant / 分区 SQLite）、三层知识网络、Custom Bot、独立 `sakura-worker` + UserBot 托管池/Edge Relay、三模式转发同步 | ⬜ 待启动 | — |
 | **P4** | 持久化 Outbox（`SKIP LOCKED` + 分区锁保序）、AI Agent Runtime + Policy Engine、可视化 Workflow Engine | ⬜ 待启动 | — |
@@ -100,9 +100,23 @@
 - `internal/telegram/botapi/webhook.go`：统一 `/webhooks/telegram/bot/{account_id}` 入口，恒定时间校验 `X-Telegram-Bot-Api-Secret-Token` Header（绝不入 URL/日志）并异步入队立即返回 `200 OK`。
 
 ### M1.5 WebUI P1 升级（Cookie 会话守卫 + 双栈登录 + `/admin/*` 隔离）
-- `web/src/api/auth.ts` & `client.ts`：开启 `withCredentials: true`，全面切换至服务端 `/api/v1/auth/session` HttpOnly Cookie 会话校验，登出调用服务端吊销接口。
+- `web/src/api/auth.ts` & `client.ts`：开启 `withCredentials: true`，全面切换至服务端 `/api/v1/auth/session` HttpOnly Cookie 会话校验，补齐 `refreshSessionV1` / `registerWithInviteV1` / `logoutAllV1` 封装，登出调用服务端吊销接口。
 - `web/src/views/LoginView.vue`：支持首次引导设置本地 Argon2id 管理员、账号密码登录与迁移期管理 Token 双栈登录，不再向 `localStorage` 写入明文会话 Token。
 - `web/src/router/routes.ts` & `AppLayout.vue`：平台运维（`SystemView` / `CommandsView`）物理迁入 `/admin/runtime`、`/admin/commands`（强校验 `requiresPlatformOwner`，保留旧路径重定向），顶栏增加非 HTTPS 警告徽标。
+
+### M1.6 RBAC + ABAC 权限引擎与 Telegram 端内权限真相源（RFC §2.3 / §2.3.1）
+- `internal/platform/rbac/rbac.go`：实现 9 大标准角色静态权限矩阵与资源级 ABAC 判定（强制 `subject.TenantID == resource.TenantID`，平台所有者默认不含跨租户私有数据直读权）。
+- `internal/platform/rbac/telegram_auth.go`：`TelegramPermissionResolver` 支持 `sync_moderator`（短 TTL 缓存 + `InvalidateChatMember` 撤权秒级失效）与 `strict_webui_only` 双策略；强阻断匿名管理员与频道马甲（`UserID <= 0` / `SenderChatID != 0`）；所有高危资产操作（计费、绑群、BYOK、删规则、L3 审批、成员管理）永远强制要求认证 `platform_user` RBAC 角色。
+
+### M1.7 共享 `interactive_sessions`、Bot-First 防抢注接入、邀请制注册、Refresh 轮换与 OIDC 融合
+- `internal/platform/sessions/store.go`：基于 V2 `interactive_sessions` 表与 `ScopedDB` 实现多副本共享交互态存储（含原子消费 `Consume` 防重放与内存回退），支撑投稿 FSM、申诉输入、临时图片上下文及绑定 Challenge 多副本共享。
+- `internal/platform/tenant/store/onboarding.go`：实现 Bot-First 一次性防抢注接入闭环（`CreateBindChallenge` 生成 `startgroup`/`startchannel` Deep Link → `VerifyAndBindChat` 原子消费令牌 + 实时 `getChatMember` 校验群主/授权群管与 Bot 就绪状态 + 全局 `telegram_chat_id` 唯一归属校验，跨租户抢注返回 `409 Conflict`）。
+- `internal/platform/identity/invites.go` & `oidc.go`：落地 Refresh Token 原子轮换（`RefreshSession`）、内测邀请码签发/停用与原子扣减注册独立租户（`RegisterWithInvite`）、以及 `wiki_users` Telegram OIDC 登录身份平滑融合至 `platform_users` / `user_identities`（`UpsertTelegramOIDCUser` + `routes_wiki_account.go` 自动同步）。
+
+### M1.8 拆除 `sakura-main` ↔ `sakura-qa` 单机回环与单活耦合 + 统一 Webhook 挂载
+- `internal/config/env.go` & `env_accessors.go`：新增 `SAKURA_MULTI_REPLICA`、`QA_BOT_EXEC_MODE`（`subprocess`/`external`）、`QA_BOT_WORKERS`、`INTERNAL_SERVICE_SECRET`、`WIKI_ASSISTANT_URL`、`WIKI_ASSISTANT_BIND`、`WIKI_RESEARCH_URL`、`TELEGRAM_WEBHOOK_SECRET`。
+- `internal/mainbot/bot.go` & `cmd/sakura-qa/{main.go,wiki_research.go,wiki_web.go}`：多副本/SaaS 模式下自动跳过单活租约锁（`HoldMainBotLease` / `HoldAssistantLease`）与子进程拉起，解除 `bot.WithWorkers(1)` 硬编码限制；内部助手/联网检索桥接支持可配置服务基址与独立内网密钥（彻底解耦 `127.0.0.1` 硬编码与 `QABotToken` 密钥耦合，自部署默认零配置平滑兼容）。
+- `internal/webapi/{server.go,routes_v1.go,routes_v1_tenant.go,routes_system.go}`：正式挂载 `POST /webhooks/telegram/bot/{account_id}`、`POST /api/v1/auth/{refresh,register,logout-all}`、`/api/v1/admin/invites` 与 `/api/v1/communities/*`（含 `DirectBotAPI` 实时 `getChatMember` 绑定核验适配器）；`SAKURA_DEPLOY_MODE=saas` 下强制返回 `403 Forbidden` 禁用宿主机重启/清库/子进程接口。
 
 ---
 
@@ -128,16 +142,18 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 
 ## 4. 下一步待办清单（交接入口）
 
-### P0/P1 剩余收口项与下一阶段（P1 尾项 + P2 商业化 MVP）
-1. **P1 剩余项（解耦单机回环与 Bot-First 社区接入）**：
-   - 拆除 `sakura-main` ↔ `sakura-qa` 的子进程拉起、`127.0.0.1:8091`/`8080` 回环代理、`HoldAssistantLease` 与 `bot.WithWorkers(1)` 限制（保留单进程 All-in-One 兼容模式）；
-   - 将现有 `wiki_users` OIDC 账号流平滑合入 `platform_users` / `user_identities`；
-   - 落地 Telegram 端内权限映射（§2.3.1）与 Bot-First 一键防抢注社区接入 API。
-2. **后端业务代码 `ctx` i18n 渐进清理**：逐步将 `internal/botcmd`、`internal/guard`、`internal/handlers` 中的全局 `i18n.T(...)` 替换为 `i18n.Text(ctx, ...)`。
-3. **P2 商业化 MVP 闭环启动**：
-   - 升级 `internal/llm` 扩展 `Usage`（cache/reasoning/多模态）+ SSE 断流/取消本地估算兜底 + `context_window` 安全分块；
-   - 上线 AI 默认关闭策略、BYOK 信封加密凭据与分 `saas`/`self_hosted` 模式 `netpolicy` SSRF 校验；
-   - 上线「单次无 `max_tokens` 硬截断 + 信用分层在途软预占敞口保护 + 真实用量精确后结幂等账本」与 `Plans & Entitlements` / `PaymentProvider` 抽象。
+### 下一阶段入口：P2 商业化 MVP 闭环（可收款、可计量、防刷穿、零硬截断）
+1. **AI 扩展 Usage + 断流兜底 + 安全分块**：
+   - 升级 `internal/llm` 扩展 `Usage`（cache / reasoning / 多模态字段）；
+   - 实现 SSE 断流/取消/供应商缺 Usage 时的本地估算兜底与 `context_window` 超限安全分块降级。
+2. **AI 默认关闭策略 + BYOK 信封凭据 + 分模式 `netpolicy` SSRF 校验**：
+   - SaaS 模式下严格阻断内网/元数据端点与 DNS Rebinding，自部署模式允许显式放行本地内网 Ollama/vLLM 端点。
+3. **无单次 Token 硬截断 + 信用分层在途软预占敞口保护 + 幂等后结账本**：
+   - 上线 `billing_accounts` 行锁结算、`billing_exposures` 在途并发敞口保护、`ai_usage_records` & `usage_ledger` 幂等账本，淘汰 `qa_billing_lock` 全局单行锁。
+4. **Plans & Entitlements + PaymentProvider + WebUI 商业域拆分**：
+   - 上线套餐权益引擎、统一支付抽象（Stripe / Paddle / Telegram Stars / 兑换码）、Credits 钱包与 7 天宽限期只读降级；
+   - 拆解 `AIConfigView` 为 **Models & Prompts** + **AI Assistant** + **Billing & Usage**。
+5. **渐进杂项**：逐步将 `internal/botcmd`、`internal/guard`、`internal/handlers` 存量全局 `i18n.T(...)` 替换为 `i18n.Text(ctx, ...)`。
 
 ---
 
@@ -159,6 +175,9 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 | `36b1acb` | `feat(webui)` | 路由守卫升级为 HttpOnly v1 会话校验、双栈密码/Token 登录页与 `/admin/*` 平台运维物理分域 |
 | `26a0f8f` | `docs(handoff)` | 记录 P1 里程碑与 `linux-server` 首轮实测验证 |
 | `6582e2a` | `fix(db)` | 修复 V3 Expand 扩列后 6 处历史位置 SQL（`wiki_channel_aliases` 无列名 `INSERT` 及 `summaries`/`notification_queue`/`request_queue`/`subscriptions`/`channel_profiles` 的 `SELECT *` 位置扫描），恢复 Wiki 频道与信息流 |
+| `d759415` | `chore(lint)` | 在 `tenant-sql-lint` 中新增无列名位置 `INSERT ... VALUES` 静态拦截，防 Expand 扩列回归 Error 1136 |
+| `e58ffb1` | `feat(platform)` | 落地 9 角色 RBAC/ABAC 与 Telegram 端内权限映射、多副本共享 `interactive_sessions`、Bot-First 防抢注接入、Refresh 轮换、内测邀请码注册与 Telegram OIDC 融合 |
+| `7c8f4ba` | `feat(p1)` | 拆除 `sakura-main` ↔ `sakura-qa` 单机回环与单活租约限制、挂载 `/webhooks/telegram/bot/{account_id}`、`/api/v1/auth/{refresh,register,logout-all}`、`/api/v1/admin/invites`、`/api/v1/communities/*` 与 SaaS 模式宿主机重启防护 |
 
 ### 本地与生产服务器（`linux-server`）实测验证结果
 
