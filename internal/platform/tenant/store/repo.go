@@ -1,0 +1,291 @@
+// Copyright 2026 Sakura-Bot
+//
+// 本项目采用 GNU Affero General Public License Version 3.0 (AGPL-3.0) 许可
+//
+// - 署名：必须提供本项目的原始来源链接
+// - 相同方式共享：衍生作品必须采用相同的许可证
+//
+// 本项目源代码：https://github.com/Sakura520222/Sakura-Bot
+// 许可证全文：参见 LICENSE 文件
+
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+)
+
+var (
+	// ErrNotFound 表示在当前租户作用域内未找到目标资源（不暴露跨租户存在性）。
+	ErrNotFound = errors.New("资源不存在")
+	// ErrChatAlreadyBound 表示目标 telegram_chat_id 已被其他社区/租户绑定（防抢注保护）。
+	ErrChatAlreadyBound = errors.New("该 Telegram 频道/群组已归属其他社区，禁止重复绑定")
+)
+
+// Repository 提供 Tenant / Community / ManagedChat 的强隔离仓储操作。
+// 租户域读写全部走 ScopedDB，平台级唯一防抢注校验与租户注册走显式 PlatformDB。
+type Repository struct {
+	scoped   *database.ScopedDB
+	platform *database.PlatformDB
+}
+
+// NewRepository 构造租户域仓储。
+func NewRepository(platformDB *database.PlatformDB) *Repository {
+	return &Repository{
+		scoped:   platformDB.Scoped(),
+		platform: platformDB,
+	}
+}
+
+// CreateTenant 创建新租户并初始化其默认社区（平台控制面操作）。
+func (r *Repository) CreateTenant(ctx context.Context, slug, name, defaultLocale, timezone string) (*tenant.Tenant, *tenant.Community, error) {
+	slug = strings.ToLower(strings.TrimSpace(slug))
+	name = strings.TrimSpace(name)
+	if slug == "" || name == "" {
+		return nil, nil, errors.New("租户 slug 与名称不能为空")
+	}
+	if strings.TrimSpace(defaultLocale) == "" {
+		defaultLocale = "zh-CN"
+	}
+	if strings.TrimSpace(timezone) == "" {
+		timezone = "UTC"
+	}
+
+	now := time.Now().UTC()
+	t := &tenant.Tenant{
+		ID:            database.NewUUIDv7Hex(),
+		Slug:          slug,
+		Name:          name,
+		Status:        tenant.TenantStatusActive,
+		DefaultLocale: defaultLocale,
+		Timezone:      timezone,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	c := &tenant.Community{
+		ID:              database.NewUUIDv7Hex(),
+		TenantID:        t.ID,
+		Slug:            "default",
+		Name:            name,
+		Locale:          defaultLocale,
+		AdminSyncPolicy: tenant.AdminSyncModerator,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+
+	tx, err := r.platform.Raw().BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	nowStr := now.Format("2006-01-02 15:04:05.000000")
+	//nolint:tenantsql // 平台控制面创建租户记录
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO tenants (id, slug, name, status, default_locale, timezone, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.Slug, t.Name, string(t.Status), t.DefaultLocale, t.Timezone, nowStr, nowStr,
+	); err != nil {
+		return nil, nil, fmt.Errorf("创建租户失败: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO communities (id, tenant_id, slug, name, locale, telegram_admin_sync_policy, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ID, c.TenantID, c.Slug, c.Name, c.Locale, string(c.AdminSyncPolicy), nowStr, nowStr,
+	); err != nil {
+		return nil, nil, fmt.Errorf("初始化默认社区失败: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return t, c, nil
+}
+
+// ListCommunities 仅列出当前 TenantContext 所属租户下的社区。
+func (r *Repository) ListCommunities(ctx context.Context) ([]tenant.Community, error) {
+	tenantID, err := r.scoped.TenantID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := r.scoped.QueryContext(ctx,
+		`SELECT id, tenant_id, slug, name, locale, telegram_admin_sync_policy FROM communities WHERE tenant_id = ? ORDER BY id ASC`,
+		tenantID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []tenant.Community
+	for rows.Next() {
+		var c tenant.Community
+		var policy string
+		if err := rows.Scan(&c.ID, &c.TenantID, &c.Slug, &c.Name, &c.Locale, &policy); err != nil {
+			return nil, err
+		}
+		c.AdminSyncPolicy = tenant.AdminSyncPolicy(policy)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// BindManagedChat 将规范化 telegram_chat_id 绑定到当前租户的指定社区。
+// 若该 telegram_chat_id 已归属其他租户或社区，触发防抢注拒绝（ErrChatAlreadyBound）。
+func (r *Repository) BindManagedChat(ctx context.Context, communityID string, rawChatID int64, chatType tenant.ChatType, title, username string) (*tenant.ManagedChat, error) {
+	tenantID, err := r.scoped.TenantID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	canonicalID, err := tenant.ToCanonicalChannelID(rawChatID)
+	if err != nil {
+		return nil, err
+	}
+	if chatType == "" {
+		chatType = tenant.InferChatType(canonicalID)
+	}
+
+	row, err := r.scoped.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM communities WHERE id = ? AND tenant_id = ?`,
+		communityID, tenantID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var owned int
+	if err := row.Scan(&owned); err != nil {
+		return nil, err
+	}
+	if owned == 0 {
+		return nil, ErrNotFound
+	}
+
+	var existingTenant string
+	//nolint:tenantsql // 平台级全局资产唯一归属校验（RFC §2.4）
+	err = r.platform.Raw().QueryRowContext(ctx,
+		`SELECT tenant_id FROM managed_chats WHERE telegram_chat_id = ?`,
+		canonicalID,
+	).Scan(&existingTenant)
+	if err == nil {
+		if existingTenant != tenantID {
+			return nil, ErrChatAlreadyBound
+		}
+		return nil, fmt.Errorf("%w: 当前租户已绑定该 Chat (%d)", ErrChatAlreadyBound, canonicalID)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	nowStr := now.Format("2006-01-02 15:04:05.000000")
+	mc := &tenant.ManagedChat{
+		ID:             database.NewUUIDv7Hex(),
+		TenantID:       tenantID,
+		CommunityID:    communityID,
+		TelegramChatID: canonicalID,
+		ChatType:       chatType,
+		Title:          strings.TrimSpace(title),
+		Username:       tenant.ExtractUsernameAlias(username),
+		Enabled:        true,
+		VerifiedAt:     now,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+
+	var unameArg any
+	if mc.Username != "" {
+		unameArg = mc.Username
+	}
+	_, err = r.scoped.ExecContext(ctx,
+		`INSERT INTO managed_chats (id, tenant_id, community_id, telegram_chat_id, chat_type, title, username, enabled, verified_at, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		mc.ID, mc.TenantID, mc.CommunityID, mc.TelegramChatID, string(mc.ChatType),
+		mc.Title, unameArg, mc.Enabled, nowStr, nowStr, nowStr,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("绑定受管 Chat 失败: %w", err)
+	}
+	return mc, nil
+}
+
+// GetManagedChat 按 ID 在当前租户作用域内查询受管 Chat；跨租户查询一律返回 ErrNotFound。
+func (r *Repository) GetManagedChat(ctx context.Context, managedChatID string) (*tenant.ManagedChat, error) {
+	tenantID, err := r.scoped.TenantID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	row, err := r.scoped.QueryRowContext(ctx,
+		`SELECT id, tenant_id, community_id, telegram_chat_id, chat_type, title, COALESCE(username, ''), enabled
+		 FROM managed_chats WHERE id = ? AND tenant_id = ?`,
+		managedChatID, tenantID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var mc tenant.ManagedChat
+	var ct string
+	if err := row.Scan(&mc.ID, &mc.TenantID, &mc.CommunityID, &mc.TelegramChatID, &ct, &mc.Title, &mc.Username, &mc.Enabled); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	mc.ChatType = tenant.ChatType(ct)
+	return &mc, nil
+}
+
+// ListManagedChats 仅返回当前租户拥有的受管 Chat 列表。
+func (r *Repository) ListManagedChats(ctx context.Context) ([]tenant.ManagedChat, error) {
+	tenantID, err := r.scoped.TenantID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := r.scoped.QueryContext(ctx,
+		`SELECT id, tenant_id, community_id, telegram_chat_id, chat_type, title, COALESCE(username, ''), enabled
+		 FROM managed_chats WHERE tenant_id = ? ORDER BY id ASC`,
+		tenantID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []tenant.ManagedChat
+	for rows.Next() {
+		var mc tenant.ManagedChat
+		var ct string
+		if err := rows.Scan(&mc.ID, &mc.TenantID, &mc.CommunityID, &mc.TelegramChatID, &ct, &mc.Title, &mc.Username, &mc.Enabled); err != nil {
+			return nil, err
+		}
+		mc.ChatType = tenant.ChatType(ct)
+		out = append(out, mc)
+	}
+	return out, rows.Err()
+}
+
+// ResolveChatOwner 供平台级 Webhook / Bot 路由层按规范 telegram_chat_id 解析归属租户与社区。
+func (r *Repository) ResolveChatOwner(ctx context.Context, rawChatID int64) (*tenant.ManagedChat, error) {
+	canonicalID, err := tenant.ToCanonicalChannelID(rawChatID)
+	if err != nil {
+		return nil, err
+	}
+	var mc tenant.ManagedChat
+	var ct string
+	//nolint:tenantsql // 平台级入站事件路由解析（RFC §4.2 PlatformDB 白名单）
+	err = r.platform.Raw().QueryRowContext(ctx,
+		`SELECT id, tenant_id, community_id, telegram_chat_id, chat_type, title, COALESCE(username, ''), enabled
+		 FROM managed_chats WHERE telegram_chat_id = ?`,
+		canonicalID,
+	).Scan(&mc.ID, &mc.TenantID, &mc.CommunityID, &mc.TelegramChatID, &ct, &mc.Title, &mc.Username, &mc.Enabled)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	mc.ChatType = tenant.ChatType(ct)
+	return &mc, nil
+}
