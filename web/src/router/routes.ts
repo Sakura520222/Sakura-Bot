@@ -1,0 +1,123 @@
+import type { RouteRecordRaw } from "vue-router";
+import { wikiRoutes } from "./wiki-routes.ts";
+
+export const appRoutes: RouteRecordRaw[] = [
+  wikiRoutes,
+  {
+    path: "/login",
+    name: "Login",
+    component: () => import("../views/LoginView.vue"),
+    meta: { public: true },
+  },
+  {
+    path: "/",
+    component: () => import("../components/AppLayout.vue"),
+    children: [
+      // 一、总览（Overview）
+      {
+        path: "",
+        name: "Dashboard",
+        component: () => import("../views/DashboardView.vue"),
+      },
+      {
+        path: "stats",
+        name: "Stats",
+        component: () => import("../views/StatsView.vue"),
+      },
+
+      // 二、社区资产（Communities & Chats：统一收敛原 Channels + BotChats）
+      {
+        path: "communities",
+        name: "Communities",
+        component: () => import("../views/CommunitiesView.vue"),
+      },
+      {
+        path: "channels",
+        redirect: "/communities",
+      },
+      {
+        path: "bot-chats",
+        redirect: { path: "/communities", query: { tab: "bot-chats" } },
+      },
+
+      // 三、安全中心（Security · Sakura Guard：拆分为三专注子路由）
+      {
+        path: "security/queue",
+        name: "SecurityQueue",
+        component: () => import("../views/security/SecurityQueueView.vue"),
+      },
+      {
+        path: "security/policies",
+        name: "SecurityPolicies",
+        component: () => import("../views/security/SecurityPoliciesView.vue"),
+      },
+      {
+        path: "security/ai-learning",
+        name: "SecurityAILearning",
+        component: () => import("../views/security/SecurityAILearningView.vue"),
+      },
+      {
+        path: "guard",
+        redirect: "/security/queue",
+      },
+
+      // 四、内容与互动（Content & Engagement）
+      {
+        path: "schedules",
+        name: "Schedules",
+        component: () => import("../views/SchedulesView.vue"),
+      },
+      {
+        path: "forwarding",
+        name: "Forwarding",
+        component: () => import("../views/ForwardingView.vue"),
+      },
+      {
+        path: "interaction",
+        name: "Interaction",
+        component: () => import("../views/InteractionView.vue"),
+      },
+
+      // 五、AI 与知识库（AI & Knowledge）
+      {
+        path: "ai-config",
+        name: "AIConfig",
+        component: () => import("../views/AIConfigView.vue"),
+      },
+      {
+        path: "vector-store",
+        name: "VectorStore",
+        component: () => import("../views/VectorStoreView.vue"),
+      },
+      {
+        path: "wiki/admin",
+        name: "WikiAdmin",
+        component: () => import("../views/wiki/WikiAdminView.vue"),
+        meta: { public: false },
+      },
+
+      // 六、账号与平台运维（P1 将平台运维进一步隔离至 /admin/*）
+      {
+        path: "userbot",
+        name: "UserBot",
+        component: () => import("../views/UserBotView.vue"),
+      },
+      {
+        path: "system",
+        name: "System",
+        component: () => import("../views/SystemView.vue"),
+      },
+      {
+        path: "commands",
+        name: "Commands",
+        component: () => import("../views/CommandsView.vue"),
+      },
+
+      // RFC §11.4 P0：租户控制台彻底下线危险的裸库编辑页面 DatabaseView
+      {
+        path: "database",
+        redirect: "/",
+      },
+    ],
+  },
+];

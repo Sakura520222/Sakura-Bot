@@ -86,8 +86,17 @@
             title="后端健康状态，每 30 秒自动刷新"
           >
             <span class="status-dot" aria-hidden="true"></span>
-            <span>{{ botOnline ? "运行中" : "已停止" }}</span>
+            <span>{{ botOnline ? t("platform.header.status_online") : t("platform.header.status_offline") }}</span>
           </div>
+          <select
+            class="locale-select"
+            :aria-label="t('platform.header.language')"
+            :title="t('platform.header.language')"
+            :value="locale"
+            @change="handleLocaleChange"
+          >
+            <option v-for="item in locales" :key="item.code" :value="item.code">{{ item.label }}</option>
+          </select>
           <button
             type="button"
             class="header-action theme-toggle"
@@ -97,7 +106,7 @@
           >
             <component :is="isDark ? SunOutlined : MoonOutlined" aria-hidden="true" />
           </button>
-          <button type="button" class="header-action logout-button" @click="handleLogout">退出</button>
+          <button type="button" class="header-action logout-button" @click="handleLogout">{{ t("platform.header.logout") }}</button>
         </div>
       </header>
 
@@ -116,6 +125,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Component } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { version as webuiVersion } from "../../package.json";
+import { useI18n, type SupportedLocale } from "@/i18n";
 import {
   AutoAwesomeOutlined,
   BarChartOutlined,
@@ -125,10 +135,8 @@ import {
   DatabaseOutlined,
   LikeOutlined,
   MoonOutlined,
-  RobotOutlined,
   ScheduleOutlined,
   SecurityOutlined,
-  StorageOutlined,
   SunOutlined,
   SwapOutlined,
   TerminalOutlined,
@@ -137,6 +145,7 @@ import {
 
 const router = useRouter();
 const route = useRoute();
+const { locale, locales, setLocale, t } = useI18n();
 const mobileViewport = window.matchMedia("(max-width: 760px)");
 const isMobile = ref(mobileViewport.matches);
 const navigation = ref<HTMLElement | null>(null);
@@ -146,6 +155,13 @@ const drawerOpen = ref(false);
 const botOnline = ref(false);
 const isDark = ref(document.documentElement.classList.contains("dark"));
 let healthTimer: ReturnType<typeof setInterval> | null = null;
+
+function handleLocaleChange(event: Event) {
+  const target = event.target as HTMLSelectElement | null;
+  if (target?.value) {
+    setLocale(target.value as SupportedLocale);
+  }
+}
 
 interface MenuItemDef {
   key: string;
@@ -160,60 +176,62 @@ interface MenuGroupDef {
   items: MenuItemDef[];
 }
 
-const menuGroups: MenuGroupDef[] = [
+// RFC §11.3：重构为 6 个边界清晰的一级功能域，移除租户端危险裸库编辑入口 DatabaseView。
+const menuGroups = computed<MenuGroupDef[]>(() => [
   {
     key: "group-overview",
-    label: "概览",
+    label: t("platform.nav.overview"),
     items: [
-      { key: "/", label: "仪表板", icon: DashboardOutlined },
-      { key: "/stats", label: "统计数据", icon: BarChartOutlined },
+      { key: "/", label: t("platform.nav.dashboard"), icon: DashboardOutlined },
+      { key: "/stats", label: t("platform.nav.analytics"), icon: BarChartOutlined },
+    ],
+  },
+  {
+    key: "group-communities",
+    label: t("platform.nav.communities"),
+    items: [
+      { key: "/communities", label: t("platform.nav.communities_chats"), icon: ChannelOutlined },
+    ],
+  },
+  {
+    key: "group-security",
+    label: t("platform.nav.security"),
+    items: [
+      { key: "/security/queue", label: t("platform.nav.security_queue"), icon: SecurityOutlined },
+      { key: "/security/policies", label: t("platform.nav.security_policies"), icon: SecurityOutlined },
+      { key: "/security/ai-learning", label: t("platform.nav.security_ai_learning"), icon: AutoAwesomeOutlined },
     ],
   },
   {
     key: "group-content",
-    label: "频道与内容",
+    label: t("platform.nav.content"),
     items: [
-      { key: "/channels", label: "频道管理", icon: ChannelOutlined },
-      {
-        key: "/bot-chats",
-        label: "机器人群组与频道",
-        header: "机器人所在群组与频道",
-        icon: RobotOutlined,
-      },
-      { key: "/forwarding", label: "转发规则", icon: SwapOutlined },
+      { key: "/schedules", label: t("platform.nav.schedules"), icon: ScheduleOutlined },
+      { key: "/forwarding", label: t("platform.nav.forwarding"), icon: SwapOutlined },
+      { key: "/interaction", label: t("platform.nav.interaction"), icon: LikeOutlined },
     ],
   },
   {
     key: "group-ai",
-    label: "AI 与知识库",
+    label: t("platform.nav.ai_knowledge"),
     items: [
-      { key: "/ai-config", label: "AI 配置", icon: AutoAwesomeOutlined },
-      { key: "/vector-store", label: "向量存储", icon: DatabaseOutlined },
-      { key: "/wiki/admin", label: "Sakura Wiki", icon: AutoAwesomeOutlined },
+      { key: "/ai-config", label: t("platform.nav.ai_config"), icon: AutoAwesomeOutlined },
+      { key: "/vector-store", label: t("platform.nav.vector_store"), icon: DatabaseOutlined },
+      { key: "/wiki/admin", label: t("platform.nav.wiki_admin"), icon: AutoAwesomeOutlined },
     ],
   },
   {
-    key: "group-automation",
-    label: "自动化",
+    key: "group-settings",
+    label: t("platform.nav.settings"),
     items: [
-      { key: "/schedules", label: "定时任务", icon: ScheduleOutlined },
-      { key: "/interaction", label: "互动设置", icon: LikeOutlined },
+      { key: "/userbot", label: t("platform.nav.telegram_accounts"), icon: UserOutlined },
+      { key: "/system", label: t("platform.nav.admin_runtime"), icon: BuildOutlined },
       { key: "/commands", label: "命令中心", icon: TerminalOutlined },
     ],
   },
-  {
-    key: "group-system",
-    label: "系统",
-    items: [
-      { key: "/guard", label: "Sakura Guard", icon: SecurityOutlined },
-      { key: "/database", label: "数据库管理", icon: StorageOutlined },
-      { key: "/userbot", label: "UserBot", header: "UserBot 管理", icon: UserOutlined },
-      { key: "/system", label: "系统运维", icon: BuildOutlined },
-    ],
-  },
-];
+]);
 
-const currentGroup = computed(() => menuGroups.find((group) => group.items.some((item) => item.key === route.path)));
+const currentGroup = computed(() => menuGroups.value.find((group) => group.items.some((item) => item.key === route.path)));
 const currentItem = computed(() => currentGroup.value?.items.find((item) => item.key === route.path));
 const pageTitle = computed(() => currentItem.value?.header ?? currentItem.value?.label ?? "Sakura-Bot");
 const headerSubtitle = computed(() => currentGroup.value?.label ?? "Sakura-Bot WebUI");
@@ -529,6 +547,22 @@ onUnmounted(() => {
 
 .theme-toggle {
   border: 1px solid var(--sb-border);
+}
+
+.locale-select {
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--sb-border);
+  border-radius: var(--sb-radius-pill);
+  background: var(--sb-surface);
+  color: var(--sb-text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.locale-select:hover {
+  background: var(--sb-surface-2);
 }
 
 .logout-button {

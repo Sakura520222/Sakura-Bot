@@ -3,8 +3,8 @@
     <!-- 页头：标题 + 一句话用途 + 状态徽标 + 主操作（重新加载全部配置） -->
     <header class="page-head">
       <div>
-        <h2 class="page-title">Sakura Guard · 樱花智能群管</h2>
-        <p class="page-subtitle">按群管理入群验证、消息过滤与处罚审核，全部设置自动保存。</p>
+        <h2 class="page-title">{{ sectionTitle }}</h2>
+        <p class="page-subtitle">{{ sectionSubtitle }}</p>
       </div>
       <div class="head-actions">
         <span class="gpill" :class="configLoaded && managedCount > 0 ? 'accent' : 'neutral'">
@@ -16,8 +16,14 @@
       </div>
     </header>
 
-    <!-- 使用说明：保留原页顶的完整能力说明，弱化为信息卡 -->
-    <div class="intro-card">
+    <nav v-if="props.section !== 'all'" class="security-subnav" aria-label="安全中心分区">
+      <RouterLink to="/security/queue" class="security-subnav-link" :class="{ active: props.section === 'queue' }">案件审核台</RouterLink>
+      <RouterLink to="/security/policies" class="security-subnav-link" :class="{ active: props.section === 'policies' }">防护策略</RouterLink>
+      <RouterLink to="/security/ai-learning" class="security-subnav-link" :class="{ active: props.section === 'ai-learning' }">AI 风控学习</RouterLink>
+    </nav>
+
+    <!-- 使用说明：仅在防护策略视图或完整视图展示，减少高频审核台视觉干扰 -->
+    <div v-if="showPolicies" class="intro-card">
       <span class="gpdot dot-info"></span>
       <p>
         每个群独立启用，默认关闭。主 Bot 需要删除消息、限制/封禁成员权限；自动批准入群还需要邀请用户权限。
@@ -53,7 +59,7 @@
       </n-alert>
 
       <!-- ==================== 全局昵称关键词 ==================== -->
-      <n-card title="全局昵称关键词" :bordered="true">
+      <n-card v-if="showPolicies" title="全局昵称关键词" :bordered="true">
         <template #header-extra>
           <span v-if="nicknameEditor" class="gpill neutral">{{ nicknameEditor.values.nickname_keywords.length }} 个关键词</span>
         </template>
@@ -75,7 +81,7 @@
       </n-card>
 
       <!-- ==================== 群组设置 ==================== -->
-      <n-card title="群组设置" :bordered="true">
+      <n-card v-if="showPolicies" title="群组设置" :bordered="true">
         <!-- 工具栏：选择已管群组 / 从已加入群组挑选 / 输入新群 ID -->
         <div class="page-toolbar">
           <div class="toolbar-left">
@@ -298,7 +304,7 @@
       </n-card>
 
       <!-- ==================== AI 智能风控与学习 ==================== -->
-      <n-card title="AI 智能风控与学习" :bordered="true">
+      <n-card v-if="showAILearning" title="AI 智能风控与学习" :bordered="true">
         <template #header-extra>
           <span class="gpill" :class="aiLearningEditor?.values.enabled ? 'accent' : 'neutral'">
             <span class="gpdot"></span>{{ aiLearningEditor?.values.enabled ? '学习中' : '未启用' }}
@@ -418,7 +424,7 @@
       </n-card>
 
       <!-- ==================== 案件、名单与处罚日志 ==================== -->
-      <n-card title="案件、名单与处罚日志" :bordered="true">
+      <n-card v-if="showQueue" title="案件、名单与处罚日志" :bordered="true">
         <template #header-extra>
           <span class="gpill neutral">共 {{ total }} 条</span>
         </template>
@@ -475,7 +481,7 @@
       </n-card>
 
       <!-- ==================== 审计留存 ==================== -->
-      <n-card title="审计留存" :bordered="true">
+      <n-card v-if="showPolicies" title="审计留存" :bordered="true">
         <p class="section-hint">仅清理过期的已结束案件和验证；永久名单、待审核和恢复中的操作持续保留。</p>
         <div v-if="retentionEditor" class="retention-row">
           <span class="retention-label">保留天数</span>
@@ -652,6 +658,41 @@ import {
   guardLabels, guardSwitches, immediateGuardFields, integerError, validateAILearningField,
   validateGuardField, validateNicknameKeywords,
 } from "@/composables/guard-form";
+
+const props = withDefaults(
+  defineProps<{ section?: "all" | "queue" | "policies" | "ai-learning" }>(),
+  { section: "all" },
+);
+
+const showQueue = computed(() => props.section === "all" || props.section === "queue");
+const showPolicies = computed(() => props.section === "all" || props.section === "policies");
+const showAILearning = computed(() => props.section === "all" || props.section === "ai-learning");
+
+const sectionTitle = computed(() => {
+  switch (props.section) {
+    case "queue":
+      return "安全中心 · 案件审核台";
+    case "policies":
+      return "安全中心 · 防护策略";
+    case "ai-learning":
+      return "安全中心 · AI 风控学习";
+    default:
+      return "Sakura Guard · 樱花智能群管";
+  }
+});
+
+const sectionSubtitle = computed(() => {
+  switch (props.section) {
+    case "queue":
+      return "高频值班工作台：集中处理待审举报、黑/白名单与处罚执行记录。";
+    case "policies":
+      return "配置租户全局昵称词表、逐群入群验证与反垃圾过滤策略及审计留存周期，全部自动保存。";
+    case "ai-learning":
+      return "管理 AI 自适应风控总开关、动态候选规则、学习样本与后台分析任务。";
+    default:
+      return "按群管理入群验证、消息过滤与处罚审核，全部设置自动保存。";
+  }
+});
 
 const message = useMessage();
 const dialog = useDialog();
@@ -1504,6 +1545,10 @@ onUnmounted(() => {
 <style scoped>
 /* 页面骨架：纵向卡片流 */
 .guard-page { display: flex; flex-direction: column; gap: 16px; }
+.security-subnav { display: inline-flex; flex-wrap: wrap; gap: 6px; padding: 4px; border: 1px solid var(--sb-border); border-radius: var(--sb-radius-pill); background: var(--sb-surface); align-self: flex-start; }
+.security-subnav-link { padding: 6px 14px; border-radius: var(--sb-radius-pill); color: var(--sb-text-2); font-size: 13px; font-weight: 550; text-decoration: none; transition: background-color 150ms ease, color 150ms ease; }
+.security-subnav-link:hover { color: var(--sb-text); background: var(--sb-surface-2); }
+.security-subnav-link.active { color: var(--sb-on-accent); background: var(--sb-accent); }
 
 /* 页头：标题 20px/650 + 副标题 + 状态徽标 + 刷新 */
 .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
