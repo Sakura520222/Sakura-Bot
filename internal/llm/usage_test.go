@@ -86,6 +86,45 @@ func TestStreamDisconnectAndMissingUsageFallbackEstimation(t *testing.T) {
 	}
 }
 
+// TestPromptEstimateExcludesInlineImagePayload 确认兜底估算不会把内联 base64 图片的编码串当成文本 token：
+// 图片识别与 Guard 视觉都会把图片以 data: URL 内联进请求体，按原始字节数估算会让一张几百 KB 的图片
+// 被算成十几万 token，进而在供应商未回报 usage 时被严重高估计费。
+func TestPromptEstimateExcludesInlineImagePayload(t *testing.T) {
+	text := "请识别这张图片中的文字"
+	inline := "data:image/png;base64," + strings.Repeat("A", 500_000)
+	remote := "https://cdn.example.com/photos/12345.png"
+	messages := []Message{
+		{Role: "system", Content: &text},
+		{Role: "user", Parts: []ContentPart{
+			{Type: "text", Text: text},
+			{Type: "image_url", ImageURL: &ImageURL{URL: inline}},
+		}},
+		{Role: "user", Parts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: remote}}}},
+	}
+
+	// 纯文本请求：字节数原样计入。
+	if got := promptEstimateBytes(600, []Message{{Role: "user", Content: &text}}); got != 600 {
+		t.Fatalf("无内联图片时不应改写字节数，got=%d", got)
+	}
+
+	// 含内联图片：请求体约 50 万字节，但估算只应比纯文本部分多出每张图片的固定额度。
+	bodyBytes := 40 + 3*len(text) + len(inline) + len(remote)
+	got := promptEstimateBytes(bodyBytes, messages)
+	want := bodyBytes - len(inline) + inlineImageEstimateBytes
+	if got != want {
+		t.Fatalf("内联图片应折算为固定额度: got=%d want=%d", got, want)
+	}
+	if usage := EstimateUsageFromCounts(got, 0, 0); usage.PromptTokens > 2*inlineImageEstimateBytes/3 {
+		t.Fatalf("含一张内联图片的短提示不应被估成大量 token: %+v", usage)
+	}
+
+	// 远程 URL 图片在请求体中本来就只有短短一段地址，保持原样计入，不重复折算。
+	withRemoteOnly := []Message{{Role: "user", Parts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: remote}}}}}
+	if got := promptEstimateBytes(300, withRemoteOnly); got != 300 {
+		t.Fatalf("仅含远程 URL 图片时不应改写字节数，got=%d", got)
+	}
+}
+
 func TestSplitMessagesForContextWindow(t *testing.T) {
 	sys := Message{Role: "system", Content: Str("系统指令")}
 	m1 := Message{Role: "user", Content: Str(strings.Repeat("甲", 300))}

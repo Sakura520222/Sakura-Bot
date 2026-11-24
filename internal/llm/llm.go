@@ -213,7 +213,7 @@ func (c *Client) openChatStream(ctx context.Context, req CompleteRequest, includ
 		resp:        resp,
 		scanner:     bufioScanner(&idleReader{r: bodyReader, timer: timer, idle: c.idle}),
 		result:      CompleteResponse{Model: model},
-		promptBytes: len(body),
+		promptBytes: promptEstimateBytes(len(body), req.Messages),
 	}
 	return s, nil
 }

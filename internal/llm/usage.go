@@ -13,6 +13,7 @@ package llm
 import (
 	"encoding/json"
 	"math"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -129,6 +130,32 @@ func firstPositive(vals ...int) int {
 		}
 	}
 	return 0
+}
+
+// inlineImageEstimateBytes 是估算输入 token 时每张内联图片折算的字节数（约 256 token，与 EstimateMessageTokens 一致）。
+const inlineImageEstimateBytes = 256 * 3
+
+// promptEstimateBytes 把请求体字节数换算为适合估算输入 token 的有效字节数。
+// JSON 结构与文本原样计入；内联 base64 图片（data: URL）的编码串不代表文本 token，
+// 若按原始字节数估算，一张几百 KB 的图片会被算成十几万 token，因此每张图片折算为固定小额度。
+func promptEstimateBytes(bodyBytes int, messages []Message) int {
+	inline, inlineBytes := 0, 0
+	for _, m := range messages {
+		for _, p := range m.Parts {
+			if p.ImageURL != nil && strings.HasPrefix(strings.ToLower(p.ImageURL.URL), "data:") {
+				inline++
+				inlineBytes += len(p.ImageURL.URL)
+			}
+		}
+	}
+	if inline == 0 {
+		return bodyBytes
+	}
+	estimate := bodyBytes - inlineBytes + inline*inlineImageEstimateBytes
+	if estimate < 0 {
+		return 0
+	}
+	return estimate
 }
 
 // EstimateUsageFromCounts 在 SSE 断流、取消或兼容端点未回报 usage 时执行本地保守估算（RFC §8.4）。
