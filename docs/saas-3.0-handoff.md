@@ -11,8 +11,8 @@
 | 阶段 | 目标摘要 | 当前状态 | 关键里程碑 / 备注 |
 |---|---|---|---|
 | **P0** | 架构地基与现有顽疾先行治理（DB 迁移框架、规范 `telegram_chat_id`、`Tenant/Community/ManagedChat` + `ScopedDB` + SQL Linter、`configstore` + 本地配置导入、4 语种 `ctx` i18n、WebUI 核心减负） | 🟢 **已完成（已上生产实测验收）** | 完成 M0.1 ~ M0.5，V1~V3 迁移生产实测零损耗 |
-| **P1** | 双栈统一身份认证、封堵 CORS/反代安全漏洞、`/api/v1/*` 契约、`ObjectStorage` + 信封加密、共享 Bot 防噪声邻居限流、Webhook 安全入站、`/admin/*` 物理分域隔离、RBAC/ABAC + Telegram 端内权限映射、Bot-First 防抢注接入、拆解 `sakura-main`/`sakura-qa` 单机耦合 | 🟢 **已完成（全部 M1.1 ~ M1.8 落地并部署实测）** | 准备进入 P2 商业化 MVP 闭环 |
-| **P2** | SaaS 商业化 MVP（LLM 扩展 Usage + 断流估算、无单次 Token 硬截断、在途敞口保护 + 幂等账本、BYOK SSRF 分模式校验、Plans/PaymentProvider、WebUI AI 与商业域拆分） | 🟢 **已完成（M2.1 ~ M2.4 落地并部署实测）** | 准备进入 P3 多副本向量库、知识网络、Custom Bot 与 UserBot Worker |
+| **P1** | 双栈统一身份认证、封堵 CORS/反代安全漏洞、`/api/v1/*` 契约、`ObjectStorage` + 信封加密、共享 Bot 防噪声邻居限流、Webhook 安全入站、`/admin/*` 物理分域隔离、RBAC/ABAC + Telegram 端内权限映射、Bot-First 防抢注接入、拆解 `sakura-main`/`sakura-qa` 单机耦合 | 🟢 **已完成（全部 M1.1 ~ M1.8 落地并部署实测）** ⚠️ 限流器、端内权限映射、Webhook 队列、Bot-First 绑定回执流目前**只有库实现、未接线**，见 §5.5.1 | 准备进入 P2 商业化 MVP 闭环 |
+| **P2** | SaaS 商业化 MVP（LLM 扩展 Usage + 断流估算、无单次 Token 硬截断、在途敞口保护 + 幂等账本、BYOK SSRF 分模式校验、Plans/PaymentProvider、WebUI AI 与商业域拆分） | 🟢 **已完成（M2.1 ~ M2.4 落地并部署实测）** ⚠️ 计费引擎与 BYOK 凭据尚无生产调用方，见 §5.5.1 | 准备进入 P3 多副本向量库、知识网络、Custom Bot 与 UserBot Worker |
 | **P3** | 多副本 `VectorStore`（Qdrant / 分区 SQLite）、三层知识网络、Custom Bot、独立 `sakura-worker` + UserBot 托管池/Edge Relay、三模式转发同步 | ⬜ 待启动 | — |
 | **P4** | 持久化 Outbox（`SKIP LOCKED` + 分区锁保序）、AI Agent Runtime + Policy Engine、可视化 Workflow Engine | ⬜ 待启动 | — |
 | **P5** | 开放公开注册、外部 REST API / Webhook、跨频道知识图谱裁剪、数据导出与租户彻底注销、全链路压测与安全审计 | ⬜ 待启动 | — |
@@ -232,6 +232,75 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 
 ---
 
+## 5.5 全面代码审查修复记录（2026-11-24）
+
+对分支做了一次全面代码审查并直接修复。本节记录**行为发生变化**的部分，以及审查发现的**文档与实现不一致**之处，供接手者校准预期。除两处只能在 MySQL 上执行的改动（V3 扩列收敛、`forwarded_messages` 索引补齐）与 `sakura-qa` 的处理器装配外，其余修复均带回归测试；涉及 MySQL 方言的改动（迁移、`FOR UPDATE`、`COALESCE` 部分更新）因本地无 MySQL 只经过代码审查与 SQLite 等价验证，**首次部署前请在 CI 的 MySQL 集成任务或预发库上复核**。
+
+### 5.5.1 需要校准的认知：已实现 ≠ 已接线
+
+下列组件目前只作为库存在，**没有接入任何生产调用路径**。§1 与 §2.5 中对应的「已上线 / 已落地」表述应理解为「库已实现并通过单测」：
+
+| 组件 | 现状 | 影响 |
+|---|---|---|
+| `internal/telegram/ratelimit.SharedBotLimiter` | 没有任何发送路径经过它 | 共享 Bot 的防噪声邻居限流实际未生效，P1 验收项「单租户高频压测不影响其他租户」目前不成立 |
+| `internal/platform/rbac.TelegramPermissionResolver` | 未被 Guard 或命令处理调用 | Telegram 端内权限仍沿用全局 `cfg.IsAdmin`；撤权即时失效、匿名管理员拦截均未生效 |
+| `billing.AdmitAndReserve` / `SettleUsage` | 无生产调用方 | AI 调用不经准入与结算，在途敞口保护与断流估算入账只存在于库与单测中 |
+| `billing.SetCreditTier` / `UpsertSubscription` / `CheckResourceEntitlement` | 无调用方；绑定受管 Chat 时不校验套餐配额 | 套餐权益尚未强制执行 |
+| `BYOKStore.ResolveDecryptedCredential` / `netpolicy.NewBYOKHTTPClient` | 推理仍读取 `config.json` | BYOK 凭据只做加密存储，不参与实际调用 |
+| `internal/infrastructure/storage.LocalFSStorage` | 媒体仍写入 `data/images` | 对象存储抽象未被使用，`MEDIUMBLOB` 外迁未开始 |
+| Bot API Webhook | 处理器已挂载并校验密钥，但没有任何代码调用 `setWebhook`，也没有事件总线 | 未接入队列时现在返回 `503` 让 Telegram 重试（原先返回 `200` 并静默丢弃 update） |
+| `identity.IssueSessionForPrincipal` | 无调用方 | Telegram OIDC 登录只同步到 `platform_users`：不签发控制台会话，也未与本地密码账号关联 |
+| Bot-First 绑定 | `bind_<token>` 深链载荷没有 Bot 侧处理，WebUI 也没有调用这两个接口 | 见 5.5.2 第 4 条 |
+
+另有两处与 RFC 不同：访问令牌有效期为 24 小时（RFC §2.5 为 15 分钟）；`tenant_configs` 是启动时导入的只读快照，`config.json` 仍是运行期真相源。
+
+### 5.5.2 行为变更：安全修复
+
+1. **旧版 `/api/*` 管理接口按租户门禁**（`internal/webapi/middleware.go`）。这些接口直接读写默认租户数据且没有逐接口的角色校验，原先任何已登录会话都能访问——包括通过邀请码注册的其他租户。现在只有默认租户的所有者/管理员（或迁移期管理 Token 身份）可以进入；`/api/system/*` 与裸表编辑 `/api/tables/*` 进一步要求平台所有者，且 `/api/tables/*` 在 SaaS 模式下一律 `403`。受邀租户访问旧版接口会得到 `403`，在 WebUI 业务域完成多租户改造（P3）之前，受邀租户可用的只有 `/api/v1/*`。
+2. **成员关系解析失败关闭**（`internal/platform/identity/service.go`）。`resolvePrimaryMembership` 在账号没有有效租户成员关系（或查询出错）时会回退成默认租户的 `tenant_owner`，且角色取自「任意租户中最早加入的成员关系」，与实际会话绑定的租户可能不是同一个。现在会话校验与续期只认会话所绑定租户内的 `active` 成员关系，缺失即 `401`；登录时账号不属于任何租户返回 `NO_TENANT_MEMBERSHIP`。
+3. **SaaS 模式禁用本地管理员自助初始化**。`/api/v1/auth/setup` 是公开接口且创建的是平台超级管理员；自部署先到先得是预期行为，但托管实例上通常永远不会创建本地管理员，放行等于任何人都能自助成为平台所有者。现在 `SAKURA_DEPLOY_MODE=saas` 下返回 `403 LOCAL_SETUP_DISABLED`，`/api/v1/auth/session` 也不再报告 `needs_local_setup`。
+4. **绑定接口暂只对部署所有者开放**。`managed-chats/verify` 的 `telegram_user_id` 完全由客户端自报，`getChatMember` 只能证明「某个 Telegram 用户是该群管理员」，无法证明其就是当前登录账号——受邀租户填入他人群组的真实管理员 ID 即可抢注「平台 Bot 已是管理员但尚未登记」的群。在 Bot 侧回执流落地之前，非部署所有者调用返回 `403 BIND_RECEIPT_REQUIRED`（判断在消费一次性令牌之前，不会烧掉令牌）。**P3 需先实现回执流**：主 Bot 收到 `startgroup` / `startchannel` 深链产生的 `/start bind_<token>` 后核验发送者并把回执写入 `interactive_sessions`，`verify` 接口只信任服务端回执，届时才能对普通租户开放。
+5. **配置导入脱敏**（`internal/platform/configstore/importer.go`）。导入器把整份 `config.json` 原样写入 MySQL，其中包含 `ai_profiles[].api_key` 与 `ai_providers[].api_key`。现在导入前把这些凭据字段置空，并在每次启动时清洗早期版本已明文写入的旧快照（只处理 `updated_by = legacy_importer` 的行，业务代码接管后的命名空间不受影响）。**已部署过本分支早期构建的实例（含生产测试实例）下次启动会自动完成清洗**，日志会打印 `namespaces_redacted`；此前生成的数据库备份中仍含有明文密钥，请按需轮换密钥并清理旧备份。
+6. **助手桥接的非回环监听要求独立密钥**（`cmd/sakura-qa/wiki_web.go`）。`WIKI_ASSISTANT_BIND` 不是回环地址时必须配置 `INTERNAL_SERVICE_SECRET`，否则拒绝监听并记录错误（原先 `0.0.0.0` 无条件放行，鉴权密钥回退为由 QA Bot Token 派生）。
+
+### 5.5.3 正确性修复
+
+- **计费**（`internal/platform/billing/`）：图像/音频 token 已包含在 `prompt_tokens` 内，不再重复加收；每次准入前回收已过期的在途软预占并把在途总额对齐到有效敞口之和（进程崩溃遗留的预占原先会永久占用额度）；同键重放结算时顺带释放残留的敞口；账务设置改为只更新请求给出的列，消除并发保存时的丢更新；同一支付订单号不得给不同租户重复入账；短 BYOK 密钥的摘要不再泄露首尾字符。
+- **迁移**：V3 扩列执行时 Wiki、Guard 与 QA 计费表尚未建表，全新安装会永久缺少 `tenant_id` 列。现在主进程与 `sakura-qa` 在各自建表完成后都会调用 `EnsureLegacyTenantColumns` 收敛一次（幂等、可多实例并发，重复的「列/索引已存在」视为成功）；存量升级实例上是空操作。`forwarded_messages` 的非破坏式迁移补回三字段唯一键与配套索引。
+- **SQL 门禁覆盖全部包**：`tenant-sql-lint` 原先只扫描 `internal/platform` 与 `internal/infrastructure`，出过 Error 1136 的 `internal/wiki` 不在范围内。`internal/wiki` 中 19 处无列名的位置 `INSERT` 已改为显式列名，CI 改为 `go run ./cmd/tenant-sql-lint ./...`。这些语句不在任何本地测试的执行路径上，因此新增 `internal/wiki/insert_columns_test.go`：从真实源码提取每条 `INSERT ... VALUES` 并对照 DDL 校验列名与列数（当前覆盖 50 条）。
+- **LLM 用量估算**：供应商未回报 usage 时，兜底估算不再把内联 base64 图片的编码串当作文本 token。
+- **`sakura-qa`**：`QA_BOT_WORKERS>1` 时仍保留同步处理器（`WithNotAsyncHandlers`），分发链按处理器串行返回编写；启用时打印实验性告警。
+- **WebUI**：收到 `401` 时先用刷新 Cookie 续期一次再重放请求（`web/src/api/client.ts`），登录页在访问令牌过期但刷新令牌有效时自动续期进入；刷新令牌此前从未被前端使用。会话存储暂时不可用时续期接口返回 `503` 且不清除 Cookie（原先数据库故障也会返回 `401` 并清除），前端此时不跳转登录页。被认证拒绝的响应现在同样带安全响应头与白名单 CORS 头。
+- `SET SESSION sql_mode` 改为校验后内联字面量，不再依赖预编译语句对系统变量赋值。
+
+### 5.5.4 审查发现、本轮未改（需要决策或真实环境验证）
+
+- **支付回调按载荷入账**：`/api/v1/payments/webhook/{provider}` 入账的租户与金额直接取自回调 JSON。接入 Stripe / Paddle 等真实网关前必须改为「回调只携带订单号 → 按平台自己创建的订单落账」；当前的通用 HMAC 适配器与 Stripe / Paddle 的真实签名格式也不兼容。
+- **自部署 KEK 回退**：未配置 `SAKURA_MASTER_KEK` 时 BYOK 密钥环由 Bot Token 派生，更换 Bot Token 会导致已存凭据无法解密。
+- **OIDC 身份同步**：`is_platform_owner` 只升不降；非管理员的 Telegram 用户登录 Wiki 后会被挂为默认租户的 `analyst` 成员，与 RFC「每个用户独立租户」的模型不一致。在 OIDC 开始签发控制台会话之前需要先设计账号关联流程。
+- **`ScopedDB` 的运行时守卫**只检查 SQL 文本是否出现 `tenant_id` 子串，不校验它是否真正作为过滤条件或绑定值；静态门禁同理。真正的隔离仍取决于各业务模块迁移到 `ScopedDB` 时逐条编写正确的租户谓词与跨租户集成测试。
+- `DatabaseView.vue` 与 `AIConfigView.vue` 已无任何引用，属于死代码；`DatabaseView` 按 RFC §11.3 应彻底删除。
+- `SetupLocalAdmin` 的「是否已初始化」检查与插入不在同一把锁内，首次启动瞬间若有两个请求同时到达理论上可能创建两个管理员（需要外部能在所有者完成初始化前访问到该实例）。
+
+### 5.5.5 审查修复对应提交
+
+按领域拆分，每个提交都可独立构建并通过所涉包的测试（已在隔离 worktree 中逐个验证）。
+
+| Commit | 类型 | 说明 |
+|---|---|---|
+| `479d5c3` | `fix(identity)` | 成员关系解析失败关闭；会话角色只取会话所绑定租户；续期时区分存储故障与令牌无效 |
+| `ff6eac1` | `fix(webapi)` | 旧版 `/api/*` 按租户门禁；宿主机与裸库接口仅平台所有者；SaaS 禁用 setup；绑定接口仅部署所有者；续期存储故障返回 503；CORS 与安全头移到认证之外 |
+| `7dd4eb6` | `fix(configstore)` | 导入前脱敏凭据，并清洗早期版本已明文写入的快照 |
+| `582f9d7` | `fix(db)` | 建表后收敛 V3 扩列；转发表补齐唯一键与索引；`SET sql_mode` 内联字面量 |
+| `e9f072d` | `fix(sakura-qa)` | 非回环监听要求独立密钥；`QA_BOT_WORKERS>1` 时仍同步执行处理器 |
+| `623b8e8` | `fix(billing)` | 多模态不重复计费；回收过期敞口；重放结算释放残留敞口；设置部分更新；订单不跨租户入账；短密钥摘要不泄露 |
+| `c3c992b` | `fix(llm)` | 兜底估算不计入内联 base64 图片 |
+| `d3d1e83` | `fix(wiki)` | 19 处位置 `INSERT` 改显式列名；新增对照 DDL 的静态一致性测试；CI 门禁扩到全部包 |
+| `7f9bd41` | `fix(webui)` | 收到 401 先续期再重放；存储不可用时不登出 |
+| `8702485` | `fix(botapi)` | 未接入事件总线时 Webhook 返回 503 |
+
+---
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash
@@ -240,8 +309,8 @@ gofmt -l cmd internal
 go vet ./...
 go test ./...
 
-# 2. 3.0 租户 SQL 静态门禁
-go run ./cmd/tenant-sql-lint ./internal/platform/... ./internal/infrastructure/...
+# 2. 3.0 租户 SQL 静态门禁（覆盖全部包，见 §5.5.3）
+go run ./cmd/tenant-sql-lint ./...
 
 # 3. MySQL 集成测试（需要本地/测试 MySQL，切勿指向生产库）
 MYSQL_TEST_DSN='root@tcp(127.0.0.1:3306)/sakura_go_test' go test ./...
