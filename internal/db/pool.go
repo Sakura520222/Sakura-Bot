@@ -23,6 +23,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -314,6 +315,16 @@ func (m *Manager) RunVersionedMigrations(ctx context.Context) error {
 		return fmt.Errorf("执行版本化数据库迁移失败: %w", err)
 	}
 	return nil
+}
+
+// EnsureLegacyTenantColumns 在本进程全部子系统建表完成后收敛一次存量表的租户扩列。
+// 版本化迁移执行时 Wiki / Guard / QA 计费表可能尚未创建（全新安装），必须在建表后再次收敛，
+// 否则这些表会永久缺少 tenant_id；该操作幂等，并允许与 sakura-qa 进程或多副本并发执行。
+func (m *Manager) EnsureLegacyTenantColumns(ctx context.Context) error {
+	if m == nil || m.DB == nil {
+		return errors.New("MySQL 连接池尚未初始化")
+	}
+	return tenantstore.ExpandHighRiskLegacyTables(ctx, m.DB)
 }
 
 // HoldMainBotLease 获取主进程单实例 MySQL 命名锁（main_runtime:<db>），

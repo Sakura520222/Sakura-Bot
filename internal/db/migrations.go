@@ -18,6 +18,8 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 )
 
 // ForwardingMigrationResult 转发消息表迁移结果（对齐 migrate_forwarding_table_v1.py）。
@@ -138,6 +140,28 @@ func (m *Manager) MigrateForwardingTable(ctx context.Context) (*ForwardingMigrat
 		}
 		if _, err := conn.ExecContext(ctx, col.ddl); err != nil {
 			return nil, fmt.Errorf("扩展 forwarded_messages.%s 失败: %w", col.name, err)
+		}
+	}
+
+	// 补齐三字段唯一键与配套索引：这一分支只会在表缺少扩展列时进入，即尚未完成 v1.8.4 表结构迁移的旧表
+	// （旧表只有 (message_id, target_channel) 两列唯一键）。只加列不建索引会让 INSERT IGNORE 去重与
+	// 来源/目标维度查询失去预期索引。唯一键若因历史重复数据无法建立，保留旧键的去重语义并告警，不阻断启动。
+	forwardingIndexes := []struct {
+		name    string
+		unique  bool
+		columns string
+	}{
+		{"unique_message", true, "`message_id`(191), `source_channel`(191), `target_channel`(191)"},
+		{"idx_source", false, "`source_channel`(191)"},
+		{"idx_target", false, "`target_channel`(191)"},
+		{"idx_timestamp", false, "`timestamp`"},
+	}
+	for _, idx := range forwardingIndexes {
+		if err := database.EnsureIndex(ctx, conn, "forwarded_messages", idx.name, idx.unique, idx.columns); err != nil {
+			if !idx.unique {
+				return nil, fmt.Errorf("补齐 forwarded_messages 索引 %s 失败: %w", idx.name, err)
+			}
+			slog.Warn(fmt.Sprintf("forwarded_messages 无法建立三字段唯一键 %s（保留旧唯一键去重，请检查历史重复数据）: %v", idx.name, err))
 		}
 	}
 

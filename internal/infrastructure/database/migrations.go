@@ -22,6 +22,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 // Dialect 标识迁移执行器的 SQL 方言（生产为 MySQL，单测可切 SQLite）。
@@ -49,6 +51,8 @@ var (
 var (
 	reDropTable   = regexp.MustCompile(`(?i)\bdrop\s+table\b`)
 	reClearSQLMod = regexp.MustCompile(`(?i)\bset\s+(?:session\s+)?sql_mode\s*=\s*['"]\s*['"]`)
+	// reSQLModeValue 约束允许内联进 SET sql_mode 的取值：仅由逗号分隔的字母、数字、下划线与空格组成。
+	reSQLModeValue = regexp.MustCompile(`^[A-Za-z0-9_, ]+$`)
 )
 
 // Migration 描述一个不可变编号的版本化数据库迁移单元。
@@ -269,11 +273,16 @@ func (r *MigrationRunner) ensureStrictMode(ctx context.Context, conn *sql.Conn) 
 	if strings.Contains(upper, "STRICT_TRANS_TABLES") || strings.Contains(upper, "STRICT_ALL_TABLES") {
 		return nil
 	}
+	// 该 SET 只作用于迁移专用的单条连接，且值取自同一服务器刚返回的 sql_mode 或固定常量，
+	// 不含任何外部输入；校验字符集后以内联字面量下发，避免依赖预编译语句对系统变量赋值的方言差异。
 	next := "STRICT_TRANS_TABLES"
 	if strings.TrimSpace(mode.String) != "" {
 		next = mode.String + ",STRICT_TRANS_TABLES"
 	}
-	if _, err := conn.ExecContext(ctx, `SET SESSION sql_mode = ?`, next); err != nil {
+	if !reSQLModeValue.MatchString(next) {
+		return fmt.Errorf("MySQL sql_mode 含无法安全下发的字符，拒绝启用严格模式: %q", mode.String)
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION sql_mode = '%s'", next)); err != nil {
 		return fmt.Errorf("启用 MySQL 严格模式失败: %w", err)
 	}
 	return nil
@@ -358,6 +367,7 @@ func IndexExists(ctx context.Context, conn *sql.Conn, table, indexName string) (
 }
 
 // EnsureColumn 若表存在且列不存在，则幂等执行 ADD COLUMN。
+// 多实例同时收敛时，另一个实例可能已抢先补列：该「列已存在」错误视为成功。
 func EnsureColumn(ctx context.Context, conn *sql.Conn, table, column, columnDef string) error {
 	exists, err := TableExists(ctx, conn, table)
 	if err != nil || !exists {
@@ -368,11 +378,17 @@ func EnsureColumn(ctx context.Context, conn *sql.Conn, table, column, columnDef 
 		return err
 	}
 	stmt := fmt.Sprintf("ALTER TABLE `%s` ADD COLUMN `%s` %s", table, column, columnDef)
-	_, err = conn.ExecContext(ctx, stmt)
-	return err
+	if _, err := conn.ExecContext(ctx, stmt); err != nil {
+		if isDuplicateDDLError(err) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // EnsureIndex 若表存在且索引不存在，则幂等执行 ADD [UNIQUE] INDEX。
+// 多实例同时收敛时，另一个实例可能已抢先建索引：该「索引已存在」错误视为成功。
 func EnsureIndex(ctx context.Context, conn *sql.Conn, table, indexName string, unique bool, columnsExpr string) error {
 	exists, err := TableExists(ctx, conn, table)
 	if err != nil || !exists {
@@ -387,6 +403,25 @@ func EnsureIndex(ctx context.Context, conn *sql.Conn, table, indexName string, u
 		kind = "UNIQUE INDEX"
 	}
 	stmt := fmt.Sprintf("ALTER TABLE `%s` ADD %s `%s` (%s)", table, kind, indexName, columnsExpr)
-	_, err = conn.ExecContext(ctx, stmt)
-	return err
+	if _, err := conn.ExecContext(ctx, stmt); err != nil {
+		if isDuplicateDDLError(err) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+const (
+	mysqlDuplicateColumn = 1060 // ER_DUP_FIELDNAME
+	mysqlDuplicateKey    = 1061 // ER_DUP_KEYNAME
+)
+
+// isDuplicateDDLError 判断错误是否为「列/索引已存在」：并发扩列时属于幂等成功，而非迁移失败。
+func isDuplicateDDLError(err error) bool {
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) {
+		return mysqlErr.Number == mysqlDuplicateColumn || mysqlErr.Number == mysqlDuplicateKey
+	}
+	return false
 }

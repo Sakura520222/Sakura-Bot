@@ -171,6 +171,11 @@ func run() int {
 		logger.Error(fmt.Sprintf("Guard schema 初始化失败: %v", err))
 		return 1
 	}
+	// QA 计费表与 Guard 表由本进程创建，晚于主进程执行的版本化迁移：全新安装（或外部编排下本进程先启动）时
+	// 它们尚未拿到 tenant_id 扩列，在此收敛一次。该操作幂等且可并发；失败不阻断助手启动，下次启动会重试。
+	if err := dbMgr.EnsureLegacyTenantColumns(ctx); err != nil {
+		logger.Warn("收敛存量表租户扩列失败（将在下次启动重试）", "error", err)
+	}
 	// SQL-backed readers capture the pool pointer, so assemble them only after Open.
 	qaEngine := assembleEngine(cfg, dbMgr, conversations, vecStore, logger)
 	logger.Info("问答Bot初始化完成（向量检索、Wiki、会话与用户系统）")

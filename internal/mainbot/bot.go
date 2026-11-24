@@ -235,6 +235,11 @@ func runBot(
 	if err := guardRepo.Initialize(ctx); err != nil {
 		return fmt.Errorf("初始化 Sakura Guard: %w", err)
 	}
+	// Wiki 与 Guard 的建表都晚于版本化迁移：全新安装时 V3 执行的瞬间这些表尚不存在，
+	// 必须在全部子系统建表之后收敛一次租户扩列，否则它们将永久缺少 tenant_id。
+	if err := manager.EnsureLegacyTenantColumns(ctx); err != nil {
+		return fmt.Errorf("收敛存量表租户扩列: %w", err)
+	}
 	guardService := guard.NewService(guardRepo, cfg, guard.NewMTProtoTelegramOps(bot, directBot), newLLM("guard"), logger,
 		guard.WithVisionCompleter(newLLM("guard_vision")),
 	)

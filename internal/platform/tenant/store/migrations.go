@@ -14,6 +14,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
@@ -451,6 +452,24 @@ func P0Migrations() []database.Migration {
 			},
 		},
 	}
+}
+
+// ExpandHighRiskLegacyTables 在全部子系统建表完成后重新收敛执行 V3 的 Expand 扩列。
+//
+// 版本化迁移在启动早期执行，而 Wiki、Guard 与 QA 计费表由各子系统稍后才建（QA 表甚至由另一个进程创建）：
+// 全新安装时这些表在 V3 执行的瞬间尚不存在，EnsureColumn 会跳过它们，而 V3 仍被记为已应用，
+// 于是同一份代码在全新安装与存量升级上得到不同的表结构（前者永久缺少 tenant_id）。
+// 本函数与 V3 共用同一份扩列清单，幂等且允许多实例并发执行，用于在每次启动时把结构收敛到一致。
+func ExpandHighRiskLegacyTables(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return errors.New("数据库连接池不能为空")
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("获取扩列数据库连接失败: %w", err)
+	}
+	defer conn.Close() //nolint:errcheck // 归还池连接
+	return expandHighRiskLegacyTables(ctx, conn)
 }
 
 // expandHighRiskLegacyTables 对 RFC §14.2 识别的全部高危存量表与核心业务表执行
