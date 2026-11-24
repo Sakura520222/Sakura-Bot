@@ -1,0 +1,131 @@
+// Copyright 2026 Sakura-Bot
+//
+// 本项目采用 GNU Affero General Public License Version 3.0 (AGPL-3.0) 许可
+//
+// - 署名：必须提供本项目的原始来源链接
+// - 相同方式共享：衍生作品必须采用相同的许可证
+//
+// 本项目源代码：https://github.com/Sakura520222/Sakura-Bot
+// 许可证全文：参见 LICENSE 文件
+
+// Package main 提供 Sakura-Bot 3.0 CI 静态门禁工具 tenant-sql-lint（RFC §4.2）：
+// 扫描 Go 源码中面向租户作用域表的 SQL 字符串字面量，检测遗漏 tenant_id 过滤条件的查询/写入。
+//
+// 用法：
+//
+//	go run ./cmd/tenant-sql-lint ./internal/platform/... ./internal/modules/...
+package main
+
+import (
+	"go/ast"
+	"go/token"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/analysis/singlechecker"
+)
+
+// tenantScopedTables 列出受租户隔离约束的核心表（随模块迁入持续扩充）。
+var tenantScopedTables = map[string]struct{}{
+	"communities":              {},
+	"managed_chats":            {},
+	"external_source_chats":    {},
+	"channel_id_migration_map": {},
+	"tenant_configs":           {},
+	"summary_watermarks":       {},
+	"interactive_sessions":     {},
+	"forwarding_rules":         {},
+	"forward_message_mappings": {},
+	"knowledge_spaces":         {},
+	"channel_sharing_policies": {},
+	"ai_usage_records":         {},
+	"usage_ledger":             {},
+	"billing_accounts":         {},
+	"billing_exposures":        {},
+	"agents":                   {},
+	"workflows":                {},
+}
+
+var (
+	reSQLVerb  = regexp.MustCompile(`(?i)\b(select|insert|update|delete)\b`)
+	reDDL      = regexp.MustCompile(`(?i)^\s*(create|alter|drop)\s+table\b`)
+	reTableRef = regexp.MustCompile(`(?i)\b(?:from|into|update|join)\s+` + "`?" + `([a-z_][a-z0-9_]*)` + "`?")
+)
+
+var Analyzer = &analysis.Analyzer{
+	Name: "tenantsql",
+	Doc:  "检查访问租户作用域表的 SQL 语句是否显式包含 tenant_id 过滤或写入条件",
+	Run:  run,
+}
+
+func main() {
+	singlechecker.Main(Analyzer)
+}
+
+func run(pass *analysis.Pass) (any, error) {
+	for _, file := range pass.Files {
+		filename := pass.Fset.Position(file.Pos()).Filename
+		if strings.HasSuffix(filename, "_test.go") {
+			continue
+		}
+		ignoredLines := collectIgnoredLines(pass.Fset, file)
+
+		ast.Inspect(file, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			val, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				return true
+			}
+			table, violation := inspectSQL(val)
+			if !violation {
+				return true
+			}
+			line := pass.Fset.Position(lit.Pos()).Line
+			if ignoredLines[line] || ignoredLines[line-1] {
+				return true
+			}
+			pass.Reportf(lit.Pos(), "SQL 访问租户表 %q 但未包含 tenant_id 隔离条件（如确为平台级白名单查询请使用 PlatformDB 并注明 //nolint:tenantsql）", table)
+			return true
+		})
+	}
+	return nil, nil
+}
+
+func inspectSQL(sqlText string) (string, bool) {
+	trimmed := strings.TrimSpace(sqlText)
+	if trimmed == "" || reDDL.MatchString(trimmed) || !reSQLVerb.MatchString(trimmed) {
+		return "", false
+	}
+	matches := reTableRef.FindAllStringSubmatch(trimmed, -1)
+	if len(matches) == 0 {
+		return "", false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, m := range matches {
+		tbl := strings.ToLower(m[1])
+		if _, scoped := tenantScopedTables[tbl]; scoped {
+			if !strings.Contains(lower, "tenant_id") {
+				return tbl, true
+			}
+		}
+	}
+	return "", false
+}
+
+func collectIgnoredLines(fset *token.FileSet, file *ast.File) map[int]bool {
+	out := make(map[int]bool)
+	for _, cg := range file.Comments {
+		for _, c := range cg.List {
+			if strings.Contains(c.Text, "nolint:tenantsql") {
+				line := fset.Position(c.Pos()).Line
+				out[line] = true
+			}
+		}
+	}
+	return out
+}

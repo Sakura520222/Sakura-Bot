@@ -40,15 +40,24 @@ const (
 	// LOG_FILE_BACKUP_COUNT / LOG_TO_CONSOLE / LOG_COLORIZE）。
 
 	// MySQL。
-	KeyMySQLHost        = "MYSQL_HOST"
-	KeyMySQLPort        = "MYSQL_PORT"
-	KeyMySQLUser        = "MYSQL_USER"
-	KeyMySQLPassword    = "MYSQL_PASSWORD"
-	KeyMySQLDatabase    = "MYSQL_DATABASE"
-	KeyMySQLCharset     = "MYSQL_CHARSET"
-	KeyMySQLPoolSize    = "MYSQL_POOL_SIZE"
-	KeyMySQLMaxOverflow = "MYSQL_MAX_OVERFLOW"
-	KeyMySQLPoolTimeout = "MYSQL_POOL_TIMEOUT"
+	KeyMySQLHost            = "MYSQL_HOST"
+	KeyMySQLPort            = "MYSQL_PORT"
+	KeyMySQLUser            = "MYSQL_USER"
+	KeyMySQLPassword        = "MYSQL_PASSWORD"
+	KeyMySQLDatabase        = "MYSQL_DATABASE"
+	KeyMySQLCharset         = "MYSQL_CHARSET"
+	KeyMySQLPoolSize        = "MYSQL_POOL_SIZE"
+	KeyMySQLMaxOverflow     = "MYSQL_MAX_OVERFLOW"
+	KeyMySQLQAPoolSize      = "MYSQL_QA_POOL_SIZE"
+	KeyMySQLQAPoolIdle      = "MYSQL_QA_POOL_IDLE"
+	KeyMySQLPoolTimeout     = "MYSQL_POOL_TIMEOUT"
+	KeyMySQLConnMaxLifetime = "MYSQL_CONN_MAX_LIFETIME_SEC"
+	KeyMySQLConnMaxIdleTime = "MYSQL_CONN_MAX_IDLE_SEC"
+
+	// 3.0 部署模式与安全边界。
+	KeyDeployMode     = "SAKURA_DEPLOY_MODE" // self_hosted | saas
+	KeyTrustedProxies = "TRUSTED_PROXIES"
+	KeyAllowedOrigins = "ALLOWED_ORIGINS"
 
 	// LLM（LLM_API_KEY 缺失时回退 DEEPSEEK_API_KEY）。
 	KeyLLMAPIKey      = "LLM_API_KEY"

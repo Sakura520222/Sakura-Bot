@@ -34,15 +34,17 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 )
 
-// 池参数（设计 §4.1 / 调研 §3【B】：空闲连接常驻、避免 churn；
-// MaxIdle ≤ MaxOpen，避开 go-sql-driver#1279）。
+// 默认池参数（RFC §4.3.1：废除仅支持硬编码 6 连接的限制，全部支持按进程角色环境变量覆写；
+// 未配置时保留轻量默认值以兼容低内存自部署，MaxIdle ≤ MaxOpen 避开 go-sql-driver#1279）。
 const (
-	maxOpenConns    = 6
-	maxIdleConns    = 3
-	connMaxLifetime = 30 * time.Minute
-	connMaxIdleTime = 10 * time.Minute
+	defaultQAOpenConns = 6
+	defaultQAIdleConns = 3
+	connMaxLifetime    = 30 * time.Minute
+	connMaxIdleTime    = 10 * time.Minute
 )
 
 // DSN 连接超时参数（对齐 mysql.py:105 的 connect_timeout=pool_timeout(30)
@@ -126,14 +128,56 @@ type Manager struct {
 	cfg *config.Config
 }
 
-// New 构造管理器并记录与 Python 版一致的初始化日志（mysql.py:86-89）。
+// New 构造管理器并按环境配置记录池参数日志。
 func New(cfg *config.Config) *Manager {
 	mc := MySQLConfigFromEnv(cfg.Env)
+	maxOpen, _ := qaPoolParams(cfg)
 	slog.Info(fmt.Sprintf(
 		"MySQL管理器初始化: %s@%s:%s/%s (charset=%s, pool_size=%d)",
-		mc.User, mc.Host, mc.Port, mc.Database, mc.Charset, maxOpenConns,
+		mc.User, mc.Host, mc.Port, mc.Database, mc.Charset, maxOpen,
 	))
 	return &Manager{cfg: cfg}
+}
+
+func qaPoolParams(cfg *config.Config) (maxOpen, maxIdle int) {
+	maxOpen = defaultQAOpenConns
+	maxIdle = defaultQAIdleConns
+	if cfg != nil && cfg.Env != nil {
+		if v := cfg.Env.GetNativeIntDef(config.KeyMySQLQAPoolSize, 0); v > 0 {
+			maxOpen = v
+		} else if v := cfg.Env.GetNativeIntDef(config.KeyMySQLPoolSize, 0); v > 0 {
+			overflow := cfg.Env.GetNativeIntDef(config.KeyMySQLMaxOverflow, 0)
+			if overflow < 0 {
+				overflow = 0
+			}
+			maxOpen = v + overflow
+			maxIdle = v
+		}
+		if v := cfg.Env.GetNativeIntDef(config.KeyMySQLQAPoolIdle, 0); v > 0 {
+			maxIdle = v
+		}
+	}
+	if maxIdle > maxOpen {
+		maxIdle = maxOpen
+	}
+	if maxIdle <= 0 {
+		maxIdle = 1
+	}
+	return maxOpen, maxIdle
+}
+
+func poolLifetimes(cfg *config.Config) (maxLifetime, maxIdleTime time.Duration) {
+	maxLifetime = connMaxLifetime
+	maxIdleTime = connMaxIdleTime
+	if cfg != nil && cfg.Env != nil {
+		if sec := cfg.Env.GetIntDef(config.KeyMySQLConnMaxLifetime, 0); sec > 0 {
+			maxLifetime = time.Duration(sec) * time.Second
+		}
+		if sec := cfg.Env.GetIntDef(config.KeyMySQLConnMaxIdleTime, 0); sec > 0 {
+			maxIdleTime = time.Duration(sec) * time.Second
+		}
+	}
+	return maxLifetime, maxIdleTime
 }
 
 // NewMain 构造主 Bot MySQL 管理器，按 MYSQL_POOL_SIZE / MYSQL_MAX_OVERFLOW 记录日志。
@@ -166,11 +210,10 @@ func newFromDB(db *sql.DB, cfg *config.Config) *Manager {
 	return &Manager{DB: db, cfg: cfg}
 }
 
-// Open 建立 *sql.DB 连接池并验证连通性。
-// 池参数按冻结规格设置；失败返回与 Python 版逐字一致的连接错误文案
-// （mysql.py:119-133：连接失败 → 启动失败，由 main 以非零码退出）。
+// Open 建立 *sql.DB 连接池并验证连通性（支持 MYSQL_QA_POOL_SIZE / MYSQL_POOL_SIZE 覆写）。
 func (m *Manager) Open(ctx context.Context) error {
-	return m.OpenWithPoolSize(ctx, maxOpenConns, maxIdleConns)
+	maxOpen, maxIdle := qaPoolParams(m.cfg)
+	return m.OpenWithPoolSize(ctx, maxOpen, maxIdle)
 }
 
 // OpenMain 按主 Bot 环境变量 MYSQL_POOL_SIZE + MYSQL_MAX_OVERFLOW 打开连接池。
@@ -201,14 +244,15 @@ func (m *Manager) OpenWithPoolSize(ctx context.Context, maxOpen, maxIdle int) er
 		maxIdle = maxOpen
 	}
 
+	maxLife, maxIdleTime := poolLifetimes(m.cfg)
 	db, err := sql.Open("mysql", BuildDSN(mc))
 	if err != nil {
 		return fmt.Errorf("MySQL 连接失败: %s\n请检查 MySQL 服务是否运行，确认配置是否正确", err)
 	}
 	db.SetMaxOpenConns(maxOpen)
 	db.SetMaxIdleConns(maxIdle)
-	db.SetConnMaxLifetime(connMaxLifetime)
-	db.SetConnMaxIdleTime(connMaxIdleTime)
+	db.SetConnMaxLifetime(maxLife)
+	db.SetConnMaxIdleTime(maxIdleTime)
 
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
@@ -217,6 +261,16 @@ func (m *Manager) OpenWithPoolSize(ctx context.Context, maxOpen, maxIdle int) er
 	m.DB = db
 	slog.Info("MySQL连接池创建成功（时区: UTC, autocommit=True）")
 	return nil
+}
+
+// ScopedDB 返回强租户隔离数据库句柄（业务层推荐入口）。
+func (m *Manager) ScopedDB() *database.ScopedDB {
+	return database.NewScopedDB(m.DB)
+}
+
+// PlatformDB 返回显式白名单化的平台级跨租户数据库句柄。
+func (m *Manager) PlatformDB() *database.PlatformDB {
+	return database.NewPlatformDB(m.DB)
 }
 
 // Close 关闭连接池（幂等）。
@@ -235,8 +289,7 @@ func (m *Manager) InitDatabase(ctx context.Context) error {
 	return initSchema(ctx, m.DB)
 }
 
-// InitMainDatabase 幂等初始化主 Bot 全部核心表/媒体表并执行增量迁移
-// （对齐 core/initializers/database_initializer.py DatabaseInitializer.initialize）。
+// InitMainDatabase 幂等初始化主 Bot 全部核心表/媒体表、运行历史兼容迁移并执行 3.0 版本化 schema_migrations。
 func (m *Manager) InitMainDatabase(ctx context.Context) error {
 	if err := m.InitDatabase(ctx); err != nil {
 		return err
@@ -245,7 +298,22 @@ func (m *Manager) InitMainDatabase(ctx context.Context) error {
 	if err := m.InitComments(ctx); err != nil {
 		return err
 	}
-	return m.RunMigrations(ctx)
+	if err := m.RunMigrations(ctx); err != nil {
+		return err
+	}
+	return m.RunVersionedMigrations(ctx)
+}
+
+// RunVersionedMigrations 通过带分布式锁的 schema_migrations 框架执行 3.0 版本化数据库迁移。
+func (m *Manager) RunVersionedMigrations(ctx context.Context) error {
+	runner, err := database.NewMigrationRunner(tenantstore.P0Migrations()...)
+	if err != nil {
+		return fmt.Errorf("构造版本化迁移执行器失败: %w", err)
+	}
+	if _, err := runner.Apply(ctx, m.DB); err != nil {
+		return fmt.Errorf("执行版本化数据库迁移失败: %w", err)
+	}
+	return nil
 }
 
 // HoldMainBotLease 获取主进程单实例 MySQL 命名锁（main_runtime:<db>），

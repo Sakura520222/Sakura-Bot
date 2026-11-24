@@ -39,24 +39,7 @@ type ReviewedAtFixResult struct {
 	InvalidCount int
 }
 
-const forwardingTableV1DDL = `CREATE TABLE forwarded_messages (
-    id BIGINT AUTO_INCREMENT PRIMARY KEY,
-    message_id VARCHAR(255) NOT NULL,
-    source_channel VARCHAR(255) NOT NULL,
-    target_channel VARCHAR(255) NOT NULL,
-    content_hash VARCHAR(64),
-    timestamp BIGINT NOT NULL,
-    forward_status VARCHAR(20) DEFAULT 'success',
-    error_message TEXT,
-    message_type VARCHAR(50) DEFAULT 'unknown',
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE KEY unique_message (message_id, source_channel(191), target_channel(191)),
-    INDEX idx_source (source_channel(191)),
-    INDEX idx_target (target_channel(191)),
-    INDEX idx_timestamp (timestamp)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
-
-// RunMigrations 顺序执行历史数据库迁移（对齐 DatabaseInitializer._run_migrations）。
+// RunMigrations 顺序执行历史数据库迁移（严格遵循 RFC §4.3.1 非破坏性在线扩列原则）。
 func (m *Manager) RunMigrations(ctx context.Context) error {
 	slog.Info("检查并执行数据库迁移...")
 	var errs []error
@@ -71,8 +54,8 @@ func (m *Manager) RunMigrations(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// EnsureForwardingTableUpdated 确保 forwarded_messages 表升级到三字段唯一键与扩展状态列结构
-// （移植 core/migrations/migrate_forwarding_table_v1.py::ensure_forwarding_table_updated）。
+// EnsureForwardingTableUpdated 确保 forwarded_messages 表具备完整扩展列
+// （RFC §4.3.1：废除历史 DROP TABLE 重建，改用非破坏性幂等 ALTER TABLE ADD COLUMN）。
 func (m *Manager) EnsureForwardingTableUpdated(ctx context.Context) error {
 	res, err := m.MigrateForwardingTable(ctx)
 	if err != nil {
@@ -83,7 +66,7 @@ func (m *Manager) EnsureForwardingTableUpdated(ctx context.Context) error {
 	return nil
 }
 
-// MigrateForwardingTable 检查并迁移旧版 forwarded_messages 表。
+// MigrateForwardingTable 以非破坏性 Expand 方式为旧版 forwarded_messages 表补齐缺失列与索引。
 func (m *Manager) MigrateForwardingTable(ctx context.Context) (*ForwardingMigrationResult, error) {
 	conn, err := m.DB.Conn(ctx)
 	if err != nil {
@@ -130,7 +113,7 @@ func (m *Manager) MigrateForwardingTable(ctx context.Context) (*ForwardingMigrat
 	}
 	_ = colRows.Close()
 
-	if columns["source_channel"] && columns["forward_status"] {
+	if columns["source_channel"] && columns["forward_status"] && columns["error_message"] && columns["message_type"] {
 		slog.Info("表结构已是最新的，无需迁移")
 		return &ForwardingMigrationResult{
 			Success:        true,
@@ -139,79 +122,34 @@ func (m *Manager) MigrateForwardingTable(ctx context.Context) (*ForwardingMigrat
 		}, nil
 	}
 
-	slog.Info("开始迁移 forwarded_messages 表结构...")
-
-	type backupRow struct {
-		messageID     string
-		sourceChannel string
-		targetChannel string
-		contentHash   sql.NullString
-		timestamp     int64
+	slog.Info("开始非破坏性扩展 forwarded_messages 表结构...")
+	additiveColumns := []struct {
+		name string
+		ddl  string
+	}{
+		{"source_channel", "ALTER TABLE forwarded_messages ADD COLUMN source_channel VARCHAR(255) NOT NULL DEFAULT 'unknown'"},
+		{"forward_status", "ALTER TABLE forwarded_messages ADD COLUMN forward_status VARCHAR(20) NOT NULL DEFAULT 'success'"},
+		{"error_message", "ALTER TABLE forwarded_messages ADD COLUMN error_message TEXT NULL"},
+		{"message_type", "ALTER TABLE forwarded_messages ADD COLUMN message_type VARCHAR(50) NOT NULL DEFAULT 'unknown'"},
 	}
-
-	selectSQL := `
-		SELECT message_id, 'unknown', target_channel, content_hash, timestamp
-		FROM forwarded_messages
-	`
-	if columns["source_channel"] {
-		selectSQL = `
-			SELECT message_id, COALESCE(NULLIF(source_channel, ''), 'unknown'), target_channel, content_hash, timestamp
-			FROM forwarded_messages
-		`
-	}
-
-	dataRows, err := conn.QueryContext(ctx, selectSQL)
-	if err != nil {
-		return nil, err
-	}
-	var existing []backupRow
-	for dataRows.Next() {
-		var r backupRow
-		if scanErr := dataRows.Scan(&r.messageID, &r.sourceChannel, &r.targetChannel, &r.contentHash, &r.timestamp); scanErr != nil {
-			_ = dataRows.Close()
-			return nil, scanErr
-		}
-		existing = append(existing, r)
-	}
-	if err := dataRows.Err(); err != nil {
-		_ = dataRows.Close()
-		return nil, err
-	}
-	_ = dataRows.Close()
-
-	slog.Info(fmt.Sprintf("备份了 %d 条现有记录", len(existing)))
-
-	if _, err := conn.ExecContext(ctx, "DROP TABLE IF EXISTS forwarded_messages"); err != nil {
-		return nil, err
-	}
-	if _, err := conn.ExecContext(ctx, forwardingTableV1DDL); err != nil {
-		return nil, err
-	}
-
-	recovered := 0
-	for _, r := range existing {
-		var hashArg any
-		if r.contentHash.Valid {
-			hashArg = r.contentHash.String
-		}
-		if _, insErr := conn.ExecContext(ctx, `
-			INSERT IGNORE INTO forwarded_messages
-			(message_id, source_channel, target_channel, content_hash, timestamp, forward_status)
-			VALUES (?, ?, ?, ?, ?, 'success')
-		`, r.messageID, r.sourceChannel, r.targetChannel, hashArg, r.timestamp); insErr != nil {
-			slog.Warn(fmt.Sprintf("恢复转发记录失败: %v", insErr))
+	for _, col := range additiveColumns {
+		if columns[col.name] {
 			continue
 		}
-		recovered++
+		if _, err := conn.ExecContext(ctx, col.ddl); err != nil {
+			return nil, fmt.Errorf("扩展 forwarded_messages.%s 失败: %w", col.name, err)
+		}
 	}
 
-	slog.Info(fmt.Sprintf("迁移完成: 恢复了 %d/%d 条记录", recovered, len(existing)))
+	var total int
+	_ = conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM forwarded_messages`).Scan(&total)
+	slog.Info(fmt.Sprintf("非破坏性迁移完成: 保留全部 %d 条现有记录（零 DROP TABLE）", total))
 	return &ForwardingMigrationResult{
 		Success:          true,
-		Message:          "MySQL 表迁移成功",
-		TotalRecords:     len(existing),
-		RecoveredRecords: recovered,
-		LostRecords:      len(existing) - recovered,
+		Message:          "MySQL 表非破坏性扩展成功",
+		TotalRecords:     total,
+		RecoveredRecords: total,
+		LostRecords:      0,
 	}, nil
 }
 

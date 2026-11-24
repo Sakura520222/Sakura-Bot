@@ -311,9 +311,8 @@ var submissionAlters = []submissionAlter{
 // mysqlDuplicateColumn 即 MySQL ER_DUP_FIELDNAME（"Duplicate column name"）。
 const mysqlDuplicateColumn = 1060
 
-// initSchema 在同一连接上执行全部 DDL（对齐 _create_tables 的执行方式）：
-// 先保存并临时清空 sql_mode 以抑制“表已存在”警告，结束后无论成败都恢复
-// （mysql.py:140-146 与 finally 恢复 :455-460）。
+// initSchema 在同一连接上于严格 SQL 模式下幂等执行全部基础建表 DDL（RFC §4.3.1：
+// 彻底废除历史 SET SESSION sql_mode = ” 行为，保持 STRICT_TRANS_TABLES）。
 func initSchema(ctx context.Context, db *sql.DB) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -326,32 +325,13 @@ func initSchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 
-	// 保存当前 sql_mode，稍后恢复（mysql.py:141-142）。
-	var original sql.NullString
-	if err := conn.QueryRowContext(ctx, "SELECT @@SESSION.sql_mode").Scan(&original); err != nil {
-		return fmt.Errorf("初始化MySQL数据库失败: %w", err)
-	}
-	// finally：恢复原始 sql_mode；空串与 Python 的 if original_sql_mode 一致跳过。
-	if original.Valid && original.String != "" {
-		defer func() {
-			// 参数化恢复，避免 SQL 注入（mysql.py:456-459 注释）。
-			_, _ = conn.ExecContext(ctx, "SET SESSION sql_mode = ?", original.String)
-		}()
-	}
-
-	// 临时禁用 sql_mode，避免表已存在时的警告/严格模式干扰（mysql.py:146）。
-	if err := exec("SET SESSION sql_mode = ''"); err != nil {
-		return fmt.Errorf("初始化MySQL数据库失败: %w", err)
-	}
-
 	for _, ddl := range ddlStatements {
 		if err := exec(ddl); err != nil {
 			return fmt.Errorf("初始化MySQL数据库失败: %w", err)
 		}
 	}
 
-	// 幂等补列：Duplicate column name 视为已存在（debug），其余告警后继续
-	//（对齐 mysql.py:382-428 的 try/except 分支）。
+	// 幂等补列：Duplicate column name 视为已存在（debug），其余告警后继续。
 	for _, alt := range submissionAlters {
 		_, err := conn.ExecContext(ctx, alt.query)
 		switch {
