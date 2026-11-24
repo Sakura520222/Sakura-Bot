@@ -185,6 +185,102 @@ func P0Migrations() []database.Migration {
 				"-- Expand 阶段向后兼容：2.6.x 与 3.0 读写双兼容，无需破坏性删列",
 			},
 		},
+		{
+			Version:     4,
+			Name:        "p1_identity_rbac_and_invites",
+			Description: "创建平台统一身份（platform_users / user_identities / auth_sessions / api_keys）、租户成员与内测邀请码表（RFC §2.5 / §14.1）",
+			UpStatements: []string{
+				`CREATE TABLE IF NOT EXISTS platform_users (
+					id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+					username VARCHAR(64) NOT NULL UNIQUE,
+					display_name VARCHAR(128) NOT NULL,
+					status VARCHAR(24) NOT NULL DEFAULT 'active',
+					locale VARCHAR(16) NOT NULL DEFAULT 'zh-CN',
+					timezone VARCHAR(64) NOT NULL DEFAULT 'UTC',
+					is_platform_owner BOOLEAN NOT NULL DEFAULT FALSE,
+					mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+					created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+					updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+					INDEX idx_platform_users_status (status)
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				`CREATE TABLE IF NOT EXISTS user_identities (
+					id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+					user_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					provider VARCHAR(32) NOT NULL,
+					subject VARCHAR(191) NOT NULL,
+					secret_hash VARCHAR(255) NOT NULL DEFAULT '',
+					metadata JSON NULL,
+					created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+					updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+					UNIQUE KEY uq_user_identities_provider_subject (provider, subject),
+					INDEX idx_user_identities_user (user_id),
+					CONSTRAINT fk_user_identities_user FOREIGN KEY (user_id) REFERENCES platform_users(id) ON DELETE CASCADE
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				`CREATE TABLE IF NOT EXISTS auth_sessions (
+					id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+					user_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					access_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+					refresh_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+					csrf_token CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					client_ip VARCHAR(64) NOT NULL DEFAULT '',
+					user_agent VARCHAR(255) NOT NULL DEFAULT '',
+					access_until DATETIME(6) NOT NULL,
+					refresh_until DATETIME(6) NOT NULL,
+					revoked_at DATETIME(6) NULL,
+					created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+					INDEX idx_auth_sessions_user (user_id, revoked_at),
+					INDEX idx_auth_sessions_expiry (refresh_until),
+					CONSTRAINT fk_auth_sessions_user FOREIGN KEY (user_id) REFERENCES platform_users(id) ON DELETE CASCADE
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				`CREATE TABLE IF NOT EXISTS api_keys (
+					id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+					tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					user_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					name VARCHAR(128) NOT NULL,
+					key_prefix VARCHAR(16) NOT NULL,
+					key_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+					scopes JSON NOT NULL,
+					allowed_ips JSON NULL,
+					expires_at DATETIME(6) NULL,
+					revoked_at DATETIME(6) NULL,
+					last_used_at DATETIME(6) NULL,
+					created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+					INDEX idx_api_keys_tenant (tenant_id, revoked_at),
+					CONSTRAINT fk_api_keys_tenant FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
+					CONSTRAINT fk_api_keys_user FOREIGN KEY (user_id) REFERENCES platform_users(id) ON DELETE CASCADE
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				`CREATE TABLE IF NOT EXISTS tenant_members (
+					tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					user_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					role VARCHAR(32) NOT NULL DEFAULT 'member',
+					status VARCHAR(24) NOT NULL DEFAULT 'active',
+					created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+					updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+					PRIMARY KEY (tenant_id, user_id),
+					INDEX idx_tenant_members_user (user_id, status),
+					CONSTRAINT fk_tenant_members_tenant FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
+					CONSTRAINT fk_tenant_members_user FOREIGN KEY (user_id) REFERENCES platform_users(id) ON DELETE CASCADE
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+				`CREATE TABLE IF NOT EXISTS invite_codes (
+					code VARCHAR(64) PRIMARY KEY,
+					created_by CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL,
+					max_uses INT NOT NULL DEFAULT 1,
+					used_count INT NOT NULL DEFAULT 0,
+					expires_at DATETIME(6) NULL,
+					disabled BOOLEAN NOT NULL DEFAULT FALSE,
+					created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+			},
+			DownStatements: []string{
+				"-- 回滚参考：停用 v1 认证后可保留表作为只读归档",
+			},
+		},
 	}
 }
 

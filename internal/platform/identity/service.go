@@ -1,0 +1,397 @@
+// Copyright 2026 Sakura-Bot
+//
+// 本项目采用 GNU Affero General Public License Version 3.0 (AGPL-3.0) 许可
+//
+// - 署名：必须提供本项目的原始来源链接
+// - 相同方式共享：衍生作品必须采用相同的许可证
+//
+// 本项目源代码：https://github.com/Sakura520222/Sakura-Bot
+// 许可证全文：参见 LICENSE 文件
+
+package identity
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+)
+
+const (
+	ProviderLocalPassword = "local_password"
+	ProviderTelegramOIDC  = "telegram_oidc"
+
+	AccessTokenTTL  = 24 * time.Hour      // 管理会话滑动有效期
+	RefreshTokenTTL = 14 * 24 * time.Hour // 14 天可轮换刷新期
+)
+
+var (
+	ErrInvalidCredentials = errors.New("用户名或密码错误")
+	ErrAlreadyInitialized = errors.New("平台本地管理员账户已完成初始化")
+	ErrInvalidUsername    = errors.New("用户名仅允许 3~32 位字母、数字、下划线或短横线")
+	ErrSessionInvalid     = errors.New("会话无效、已过期或已注销")
+
+	validUsernameRE = regexp.MustCompile(`^[A-Za-z0-9_-]{3,32}$`)
+)
+
+// Principal 表示通过平台统一认证后的请求主体身份。
+type Principal struct {
+	UserID          string   `json:"user_id"`
+	Username        string   `json:"username"`
+	DisplayName     string   `json:"display_name"`
+	TenantID        string   `json:"tenant_id"`
+	Roles           []string `json:"roles"`
+	IsPlatformOwner bool     `json:"is_platform_owner"`
+	Locale          string   `json:"locale"`
+	SessionID       string   `json:"session_id,omitempty"`
+	CSRFToken       string   `json:"csrf_token,omitempty"`
+}
+
+// SessionTokens 是登录/刷新成功后签发的明文高熵令牌对（仅返回给 Set-Cookie，库中只存 SHA-256 哈希）。
+type SessionTokens struct {
+	SessionID    string
+	AccessToken  string
+	RefreshToken string
+	CSRFToken    string
+	AccessUntil  time.Time
+	RefreshUntil time.Time
+	Principal    Principal
+}
+
+// Service 提供平台统一用户、本地 Argon2id 密码与可撤销会话管理（使用显式 PlatformDB）。
+type Service struct {
+	platform *database.PlatformDB
+	dialect  database.Dialect
+}
+
+// NewService 构造统一身份认证服务。
+func NewService(platform *database.PlatformDB, dialect database.Dialect) *Service {
+	if dialect == "" {
+		dialect = database.DialectMySQL
+	}
+	return &Service{platform: platform, dialect: dialect}
+}
+
+// HasLocalAdmin 判断是否已存在至少一个 local_password 管理员身份（用于自部署首次启动引导）。
+func (s *Service) HasLocalAdmin(ctx context.Context) (bool, error) {
+	if s == nil || s.platform == nil || s.platform.Raw() == nil {
+		return false, nil
+	}
+	var count int
+	err := s.platform.Raw().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM user_identities WHERE provider = ?`,
+		ProviderLocalPassword,
+	).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// SetupLocalAdmin 执行自部署首次引导：创建平台超级管理员并绑定至默认租户（幂等防并发重复初始化）。
+func (s *Service) SetupLocalAdmin(ctx context.Context, username, displayName, password string) (*Principal, error) {
+	username = strings.ToLower(strings.TrimSpace(username))
+	if !validUsernameRE.MatchString(username) {
+		return nil, ErrInvalidUsername
+	}
+	displayName = strings.TrimSpace(displayName)
+	if displayName == "" {
+		displayName = username
+	}
+	hash, err := HashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+
+	exists, err := s.HasLocalAdmin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		return nil, ErrAlreadyInitialized
+	}
+
+	tx, err := s.platform.Raw().BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_identities WHERE provider = ?`, ProviderLocalPassword).Scan(&count); err != nil {
+		return nil, err
+	}
+	if count > 0 {
+		return nil, ErrAlreadyInitialized
+	}
+
+	userID := database.NewUUIDv7Hex()
+	identityID := database.NewUUIDv7Hex()
+	now := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO platform_users (id, username, display_name, status, locale, timezone, is_platform_owner, created_at, updated_at)
+		 VALUES (?, ?, ?, 'active', 'zh-CN', 'UTC', TRUE, ?, ?)`,
+		userID, username, displayName, now, now,
+	); err != nil {
+		return nil, fmt.Errorf("创建平台用户失败: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO user_identities (id, user_id, provider, subject, secret_hash, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		identityID, userID, ProviderLocalPassword, username, hash, now, now,
+	); err != nil {
+		return nil, fmt.Errorf("绑定本地密码身份失败: %w", err)
+	}
+	// 绑定为默认租户 tenant_owner。
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO tenant_members (tenant_id, user_id, role, status, created_at, updated_at)
+		 VALUES (?, ?, ?, 'active', ?, ?)`,
+		tenant.DefaultTenantID, userID, tenant.RoleTenantOwner, now, now,
+	); err != nil {
+		return nil, fmt.Errorf("绑定默认租户成员失败: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &Principal{
+		UserID:          userID,
+		Username:        username,
+		DisplayName:     displayName,
+		TenantID:        tenant.DefaultTenantID,
+		Roles:           []string{tenant.RolePlatformOwner, tenant.RoleTenantOwner},
+		IsPlatformOwner: true,
+		Locale:          "zh-CN",
+	}, nil
+}
+
+// LoginWithPassword 验证用户名与 Argon2id 密码并签发可撤销会话令牌。
+func (s *Service) LoginWithPassword(ctx context.Context, username, password, clientIP, userAgent string) (*SessionTokens, error) {
+	username = strings.ToLower(strings.TrimSpace(username))
+	if username == "" || password == "" {
+		return nil, ErrInvalidCredentials
+	}
+	var userID, displayName, status, locale, secretHash string
+	var isOwner bool
+	err := s.platform.Raw().QueryRowContext(ctx, `
+		SELECT u.id, u.display_name, u.status, u.locale, u.is_platform_owner, ui.secret_hash
+		FROM user_identities ui
+		JOIN platform_users u ON u.id = ui.user_id
+		WHERE ui.provider = ? AND ui.subject = ?
+	`, ProviderLocalPassword, username).Scan(&userID, &displayName, &status, &locale, &isOwner, &secretHash)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrInvalidCredentials
+		}
+		return nil, err
+	}
+	if status != "active" {
+		return nil, ErrInvalidCredentials
+	}
+	ok, err := VerifyPassword(password, secretHash)
+	if err != nil || !ok {
+		return nil, ErrInvalidCredentials
+	}
+
+	tenantID, role := s.resolvePrimaryMembership(ctx, userID)
+	roles := buildRoles(role, isOwner)
+	principal := Principal{
+		UserID:          userID,
+		Username:        username,
+		DisplayName:     displayName,
+		TenantID:        tenantID,
+		Roles:           roles,
+		IsPlatformOwner: isOwner,
+		Locale:          locale,
+	}
+	return s.issueSession(ctx, principal, clientIP, userAgent)
+}
+
+// VerifyAccessSession 验证 HttpOnly Cookie 中的访问令牌，返回 Principal。
+func (s *Service) VerifyAccessSession(ctx context.Context, rawAccessToken string) (*Principal, error) {
+	tok := strings.TrimSpace(rawAccessToken)
+	if tok == "" || s == nil || s.platform == nil || s.platform.Raw() == nil {
+		return nil, ErrSessionInvalid
+	}
+	hash := sha256Hex(tok)
+	var sessID, userID, tenantID, csrfToken, accessUntilRaw string
+	var revoked sql.NullString
+	var username, displayName, status, locale string
+	var isOwner bool
+	err := s.platform.Raw().QueryRowContext(ctx, `
+		SELECT s.id, s.user_id, s.tenant_id, s.csrf_token, CAST(s.access_until AS CHAR), CAST(s.revoked_at AS CHAR),
+		       u.username, u.display_name, u.status, u.locale, u.is_platform_owner
+		FROM auth_sessions s
+		JOIN platform_users u ON u.id = s.user_id
+		WHERE s.access_hash = ?
+	`, hash).Scan(&sessID, &userID, &tenantID, &csrfToken, &accessUntilRaw, &revoked, &username, &displayName, &status, &locale, &isOwner)
+	if err != nil {
+		return nil, ErrSessionInvalid
+	}
+	if revoked.Valid && strings.TrimSpace(revoked.String) != "" {
+		return nil, ErrSessionInvalid
+	}
+	if status != "active" {
+		return nil, ErrSessionInvalid
+	}
+	until, ok := parseDBTime(accessUntilRaw)
+	if !ok || time.Now().UTC().After(until) {
+		return nil, ErrSessionInvalid
+	}
+
+	_, role := s.resolvePrimaryMembership(ctx, userID)
+	return &Principal{
+		UserID:          userID,
+		Username:        username,
+		DisplayName:     displayName,
+		TenantID:        tenantID,
+		Roles:           buildRoles(role, isOwner),
+		IsPlatformOwner: isOwner,
+		Locale:          locale,
+		SessionID:       sessID,
+		CSRFToken:       csrfToken,
+	}, nil
+}
+
+// RevokeAccessSession 吊销指定会话（单端登出）。
+func (s *Service) RevokeAccessSession(ctx context.Context, rawAccessToken string) error {
+	tok := strings.TrimSpace(rawAccessToken)
+	if tok == "" || s == nil || s.platform == nil || s.platform.Raw() == nil {
+		return nil
+	}
+	now := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
+	_, err := s.platform.Raw().ExecContext(ctx,
+		`UPDATE auth_sessions SET revoked_at = ? WHERE access_hash = ? AND revoked_at IS NULL`,
+		now, sha256Hex(tok),
+	)
+	return err
+}
+
+// RevokeAllUserSessions 吊销该用户全部端会话（全端强制下线）。
+func (s *Service) RevokeAllUserSessions(ctx context.Context, userID string) error {
+	now := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
+	_, err := s.platform.Raw().ExecContext(ctx,
+		`UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`,
+		now, strings.TrimSpace(userID),
+	)
+	return err
+}
+
+func (s *Service) issueSession(ctx context.Context, principal Principal, clientIP, userAgent string) (*SessionTokens, error) {
+	accessTok, err := randomURLToken(32)
+	if err != nil {
+		return nil, err
+	}
+	refreshTok, err := randomURLToken(32)
+	if err != nil {
+		return nil, err
+	}
+	csrfTok, err := randomHexToken(16)
+	if err != nil {
+		return nil, err
+	}
+
+	sessID := database.NewUUIDv7Hex()
+	now := time.Now().UTC()
+	accessUntil := now.Add(AccessTokenTTL)
+	refreshUntil := now.Add(RefreshTokenTTL)
+	if len(userAgent) > 255 {
+		userAgent = userAgent[:255]
+	}
+
+	_, err = s.platform.Raw().ExecContext(ctx, `
+		INSERT INTO auth_sessions
+			(id, user_id, tenant_id, access_hash, refresh_hash, csrf_token, client_ip, user_agent, access_until, refresh_until, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		sessID, principal.UserID, principal.TenantID,
+		sha256Hex(accessTok), sha256Hex(refreshTok), csrfTok,
+		clientIP, userAgent,
+		accessUntil.Format("2006-01-02 15:04:05.000000"),
+		refreshUntil.Format("2006-01-02 15:04:05.000000"),
+		now.Format("2006-01-02 15:04:05.000000"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("写入会话失败: %w", err)
+	}
+
+	principal.SessionID = sessID
+	principal.CSRFToken = csrfTok
+	return &SessionTokens{
+		SessionID:    sessID,
+		AccessToken:  accessTok,
+		RefreshToken: refreshTok,
+		CSRFToken:    csrfTok,
+		AccessUntil:  accessUntil,
+		RefreshUntil: refreshUntil,
+		Principal:    principal,
+	}, nil
+}
+
+func (s *Service) resolvePrimaryMembership(ctx context.Context, userID string) (tenantID, role string) {
+	tenantID = tenant.DefaultTenantID
+	role = tenant.RoleTenantOwner
+	_ = s.platform.Raw().QueryRowContext(ctx,
+		`SELECT tenant_id, role FROM tenant_members WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC LIMIT 1`,
+		userID,
+	).Scan(&tenantID, &role)
+	return tenantID, role
+}
+
+func buildRoles(tenantRole string, isPlatformOwner bool) []string {
+	roles := make([]string, 0, 2)
+	if isPlatformOwner {
+		roles = append(roles, tenant.RolePlatformOwner)
+	}
+	if tenantRole != "" && tenantRole != tenant.RolePlatformOwner {
+		roles = append(roles, tenantRole)
+	}
+	return roles
+}
+
+func randomURLToken(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func randomHexToken(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func sha256Hex(v string) string {
+	sum := sha256.Sum256([]byte(v))
+	return hex.EncodeToString(sum[:])
+}
+
+func parseDBTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	for _, layout := range []string{
+		"2006-01-02 15:04:05.999999",
+		"2006-01-02 15:04:05",
+		time.RFC3339Nano,
+		time.RFC3339,
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
