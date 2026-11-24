@@ -49,14 +49,15 @@ var tenantScopedTables = map[string]struct{}{
 }
 
 var (
-	reSQLVerb  = regexp.MustCompile(`(?i)\b(select|insert|update|delete)\b`)
-	reDDL      = regexp.MustCompile(`(?i)^\s*(create|alter|drop)\s+table\b`)
-	reTableRef = regexp.MustCompile(`(?i)\b(?:from|into|update|join)\s+` + "`?" + `([a-z_][a-z0-9_]*)` + "`?")
+	reSQLVerb          = regexp.MustCompile(`(?i)\b(select|insert|update|delete)\b`)
+	reDDL              = regexp.MustCompile(`(?i)^\s*(create|alter|drop)\s+table\b`)
+	reTableRef         = regexp.MustCompile(`(?i)\b(?:from|into|update|join)\s+` + "`?" + `([a-z_][a-z0-9_]*)` + "`?")
+	rePositionalInsert = regexp.MustCompile(`(?i)\binsert\s+(?:(?:or\s+)?ignore\s+)?into\s+` + "`?" + `([a-z_][a-z0-9_]*)` + "`?" + `\s+values\s*\(`)
 )
 
 var Analyzer = &analysis.Analyzer{
 	Name: "tenantsql",
-	Doc:  "检查访问租户作用域表的 SQL 语句是否显式包含 tenant_id 过滤或写入条件",
+	Doc:  "检查访问租户作用域表的 SQL 语句是否显式包含 tenant_id 过滤或写入条件，并禁止无列名列表的位置 INSERT",
 	Run:  run,
 }
 
@@ -81,12 +82,15 @@ func run(pass *analysis.Pass) (any, error) {
 			if err != nil {
 				return true
 			}
-			table, violation := inspectSQL(val)
-			if !violation {
-				return true
-			}
 			line := pass.Fset.Position(lit.Pos()).Line
 			if ignoredLines[line] || ignoredLines[line-1] {
+				return true
+			}
+			if tbl, badPos := inspectPositionalInsert(val); badPos {
+				pass.Reportf(lit.Pos(), "SQL 对表 %q 使用了无显式列名的位置 INSERT ... VALUES，Expand 扩列时会触发 Error 1136，请显式列出写入列名", tbl)
+			}
+			table, violation := inspectSQL(val)
+			if !violation {
 				return true
 			}
 			pass.Reportf(lit.Pos(), "SQL 访问租户表 %q 但未包含 tenant_id 隔离条件（如确为平台级白名单查询请使用 PlatformDB 并注明 //nolint:tenantsql）", table)
@@ -94,6 +98,18 @@ func run(pass *analysis.Pass) (any, error) {
 		})
 	}
 	return nil, nil
+}
+
+func inspectPositionalInsert(sqlText string) (string, bool) {
+	trimmed := strings.TrimSpace(sqlText)
+	if trimmed == "" || reDDL.MatchString(trimmed) {
+		return "", false
+	}
+	m := rePositionalInsert.FindStringSubmatch(trimmed)
+	if len(m) < 2 {
+		return "", false
+	}
+	return strings.ToLower(m[1]), true
 }
 
 func inspectSQL(sqlText string) (string, bool) {

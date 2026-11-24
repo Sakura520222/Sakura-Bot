@@ -57,3 +57,12 @@ func TestInspectSQL(t *testing.T) {
 		})
 	}
 }
+
+func TestInspectPositionalInsert(t *testing.T) {
+	if tbl, bad := inspectPositionalInsert("INSERT IGNORE INTO wiki_channel_aliases VALUES (?, ?)"); !bad || tbl != "wiki_channel_aliases" {
+		t.Fatalf("位置 INSERT 应被拦截，got (%q, %v)", tbl, bad)
+	}
+	if _, bad := inspectPositionalInsert("INSERT IGNORE INTO wiki_channel_aliases (alias, channel_id) VALUES (?, ?)"); bad {
+		t.Fatalf("显式列名 INSERT 应放行")
+	}
+}

@@ -157,20 +157,23 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 | `0de022a` | `feat(telegram)` | 共享 Bot 四级优先级防噪声邻居限流器与 `X-Telegram-Bot-Api-Secret-Token` Webhook 入站 |
 | `6d28011` | `feat(webapi)` | 彻底封堵任意 Origin CORS 反射、落地 `TRUSTED_PROXIES`、`/api/v1/*` 契约与 Cookie 会话认证、`mainbot` 启动期 `configstore` 同步 |
 | `36b1acb` | `feat(webui)` | 路由守卫升级为 HttpOnly v1 会话校验、双栈密码/Token 登录页与 `/admin/*` 平台运维物理分域 |
+| `26a0f8f` | `docs(handoff)` | 记录 P1 里程碑与 `linux-server` 首轮实测验证 |
+| `6582e2a` | `fix(db)` | 修复 V3 Expand 扩列后 6 处历史位置 SQL（`wiki_channel_aliases` 无列名 `INSERT` 及 `summaries`/`notification_queue`/`request_queue`/`subscriptions`/`channel_profiles` 的 `SELECT *` 位置扫描），恢复 Wiki 频道与信息流 |
 
 ### 本地与生产服务器（`linux-server`）实测验证结果
 
 | 检查项 | 命令 / 目标 | 结果 |
 |---|---|---|
 | Go 格式与静态检查 | `gofmt -l cmd internal` & `go vet ./...` | ✅ 零差异 / 通过 |
-| 3.0 租户 SQL 门禁 | `go run ./cmd/tenant-sql-lint ./internal/platform/... ./internal/infrastructure/...` | ✅ 零告警 |
-| P0 + P1 后端全量单测 | `go test ./internal/infrastructure/... ./internal/platform/... ./internal/telegram/... ./internal/webapi ./internal/mainbot ./internal/i18n ./internal/db ./internal/config` | ✅ 全量通过 |
+| 3.0 租户 SQL 门禁 | `go run ./cmd/tenant-sql-lint ./internal/platform/... ./internal/infrastructure/... ./internal/db ./internal/memory` | ✅ 零告警（已新增无列名位置 `INSERT ... VALUES` 静态拦截，杜绝 Expand 扩列触发 Error 1136） |
+| P0 + P1 后端全量单测 | `go test ./internal/infrastructure/... ./internal/platform/... ./internal/telegram/... ./internal/webapi ./internal/mainbot ./internal/i18n ./internal/db ./internal/memory ./internal/wiki ./internal/config ./cmd/tenant-sql-lint` | ✅ 全量通过 |
 | WebUI 单测与构建 | `npm --prefix web test` & `npm --prefix web run build` | ✅ 48 / 48 通过，`vue-tsc` + `vite build` 通过 |
 | **生产服务器 MySQL 备份** | `linux-server:/root/Sakura-Bot/backups/sakura_bot_pre_v3_20261124_115016.sql.gz` | ✅ 264 MB 完整备份留档 |
 | **生产服务器部署运行** | 镜像 `sakura-bot:saas-3.0-test`（本地交叉编译 Linux amd64，零服务器编译内存压力） | ✅ `sakura-bot` 状态 `Up (healthy)`，主 Bot、UserBot、`sakura-qa`（`pool_size=15`）均正常在线 |
 | **生产 MySQL 8.4 版本迁移** | `sakura_bot.schema_migrations` V1~V4 | ✅ V1(`148ms`)、V2(`73ms`)、V3(`3632ms`)、V4(`130ms`) 全部幂等成功，零锁表/零删表 |
 | **生产配置平面导入** | `sakura_bot.tenant_configs` 默认租户 `00000000000070008000000000000001` | ✅ 已幂等导入 `ai`、`channels`、`forwarding`、`legacy_config`、`poll_regenerations` |
 | **生产安全与 v1 接口探活** | `127.0.0.1:8081` `/api/health/{live,ready}`、`/api/v1/auth/session`、跨站 CORS 预检、`/api/v1/admin/overview` | ✅ 探针均 200 OK；恶意 Origin 预检返回 `403 Forbidden` 且无 ACAO 头；未登录访问 `/api/v1/admin/overview` 返回 `401 UNAUTHORIZED` |
+| **生产 Wiki 实测恢复** | `127.0.0.1:8081` `/api/public/wiki/channels` & `/api/public/wiki/feed` | ✅ 修复 `Error 1136` 后 6 个公开频道（15,240 篇条目）与推荐/最新信息流全部恢复在线 |
 
 > **生产快速回滚指引（若测试发现异常）**：
 > ```bash
