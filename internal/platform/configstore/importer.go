@@ -11,8 +11,10 @@
 package configstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -28,12 +30,29 @@ type LegacyImportReport struct {
 	WatermarksImported int
 	PollsImported      bool
 	ArchivedFiles      []string
+	// SecretsRedacted 表示本次启动清洗掉明文凭据的已导入命名空间数量（含早期版本已写入的旧快照）。
+	SecretsRedacted int
+}
+
+// legacyDomainNamespaces 定义按领域拆分 config.json 的初始命名空间，便于 3.0 业务模块渐进按命名空间读取。
+func legacyDomainNamespaces() map[string][]string {
+	return map[string][]string{
+		NamespaceChannels:    {"channels", "channel_settings", "summary_channels"},
+		NamespaceGuard:       {"guard", "moderation"},
+		NamespaceAI:          {"ai", "ai_profiles", "ai_providers", "prompts", "qa_quota", "qa_assistant"},
+		NamespaceForwarding:  {"forwarding", "forwarding_rules"},
+		NamespaceInteraction: {"interaction", "poll", "welcome"},
+		NamespaceSchedules:   {"schedules", "summary_schedule"},
+	}
 }
 
 // ImportLegacyDataDir 幂等导入 2.6.x 本地配置文件到当前 TenantContext（默认租户）：
 //   - data/config.json -> tenant_configs(namespace='legacy_config') + 按领域拆分的初始命名空间
 //   - data/.last_summary_time.json -> summary_watermarks
 //   - data/.poll_regenerations.json -> tenant_configs(namespace='poll_regenerations')
+//
+// 导入的是只读快照：config.json 中的 api_key 等凭据在写入 MySQL 前一律置空（RFC §5.2.1，
+// 凭据不得明文落库），真实密钥仍只存在于本地文件；早期版本已明文写入的旧快照会在每次启动时被清洗。
 //
 // archiveLegacy 为 true 时，导入成功后为原文件生成只读归档副本（.v2.bak）而不删除原文件，
 // 保障自部署过渡期与回滚安全。
@@ -52,22 +71,15 @@ func ImportLegacyDataDir(ctx context.Context, store *Store, dataDir string, arch
 		if err := json.Unmarshal(raw, &parsed); err != nil {
 			return report, fmt.Errorf("解析 %s 失败: %w", configPath, err)
 		}
-		inserted, err := store.PutIfAbsent(ctx, NamespaceLegacyConfig, parsed, "legacy_importer")
+		redactSecretValues(parsed)
+		inserted, err := store.PutIfAbsent(ctx, NamespaceLegacyConfig, parsed, legacyImporter)
 		if err != nil {
 			return report, fmt.Errorf("导入 legacy_config 失败: %w", err)
 		}
 		report.ConfigImported = inserted
 
 		// 按领域拆解核心配置命名空间，便于 3.0 业务模块渐进按命名空间读取。
-		domainSlices := map[string][]string{
-			NamespaceChannels:    {"channels", "channel_settings", "summary_channels"},
-			NamespaceGuard:       {"guard", "moderation"},
-			NamespaceAI:          {"ai", "ai_profiles", "ai_providers", "prompts", "qa_quota", "qa_assistant"},
-			NamespaceForwarding:  {"forwarding", "forwarding_rules"},
-			NamespaceInteraction: {"interaction", "poll", "welcome"},
-			NamespaceSchedules:   {"schedules", "summary_schedule"},
-		}
-		for ns, keys := range domainSlices {
+		for ns, keys := range legacyDomainNamespaces() {
 			sub := make(map[string]any)
 			for _, k := range keys {
 				if v, exists := parsed[k]; exists {
@@ -75,7 +87,7 @@ func ImportLegacyDataDir(ctx context.Context, store *Store, dataDir string, arch
 				}
 			}
 			if len(sub) > 0 {
-				if _, err := store.PutIfAbsent(ctx, ns, sub, "legacy_importer"); err != nil {
+				if _, err := store.PutIfAbsent(ctx, ns, sub, legacyImporter); err != nil {
 					return report, fmt.Errorf("导入领域配置 %s 失败: %w", ns, err)
 				}
 			}
@@ -126,7 +138,7 @@ func ImportLegacyDataDir(ctx context.Context, store *Store, dataDir string, arch
 		if !json.Valid(raw) {
 			return report, fmt.Errorf("解析 %s 失败: 非法 JSON", pollPath)
 		}
-		inserted, err := store.PutIfAbsent(ctx, NamespacePollState, json.RawMessage(raw), "legacy_importer")
+		inserted, err := store.PutIfAbsent(ctx, NamespacePollState, json.RawMessage(raw), legacyImporter)
 		if err != nil {
 			return report, fmt.Errorf("导入 poll_regenerations 失败: %w", err)
 		}
@@ -138,7 +150,133 @@ func ImportLegacyDataDir(ctx context.Context, store *Store, dataDir string, arch
 		}
 	}
 
+	// 4. 清洗早期版本已明文写入的凭据（只处理仍由导入器持有的快照行，失败不影响继续运行）。
+	scrubbed, err := scrubImportedSecrets(ctx, store)
+	if err != nil {
+		return report, fmt.Errorf("清洗已导入配置中的明文凭据失败: %w", err)
+	}
+	report.SecretsRedacted = scrubbed
+
 	return report, nil
+}
+
+// legacyImporter 是导入器写入配置时使用的 updated_by 标记，同时用于识别「仍只是 2.6.x 只读快照」的命名空间行。
+const legacyImporter = "legacy_importer"
+
+// scrubImportedSecrets 清洗早期版本导入时原样写入 MySQL 的明文凭据（如 ai_profiles[].api_key），
+// 返回被改写的命名空间数量。仅处理 updated_by 仍为 legacy_importer 的行：一旦某个命名空间被 3.0 业务代码
+// 接管写入（携带自己的 updated_by），其内容不再属于导入快照，清洗绝不触碰，避免误清业务层保存的凭据。
+func scrubImportedSecrets(ctx context.Context, store *Store) (int, error) {
+	namespaces := []string{NamespaceLegacyConfig}
+	for ns := range legacyDomainNamespaces() {
+		namespaces = append(namespaces, ns)
+	}
+
+	scrubbed := 0
+	for _, ns := range namespaces {
+		entry, err := store.Get(ctx, ns)
+		if errors.Is(err, ErrConfigNotFound) {
+			continue
+		}
+		if err != nil {
+			return scrubbed, err
+		}
+		if entry.UpdatedBy != legacyImporter {
+			continue
+		}
+		changed, cleaned, err := redactSecretJSON(entry.Payload)
+		if err != nil {
+			return scrubbed, fmt.Errorf("解析 %s 载荷失败: %w", ns, err)
+		}
+		if !changed {
+			continue
+		}
+		if _, err := store.Put(ctx, ns, cleaned, legacyImporter, entry.Version); err != nil {
+			// 并发实例（多副本启动）已完成同一清洗时视为成功。
+			if errors.Is(err, ErrVersionConflict) {
+				continue
+			}
+			return scrubbed, fmt.Errorf("回写 %s 脱敏载荷失败: %w", ns, err)
+		}
+		scrubbed++
+	}
+	return scrubbed, nil
+}
+
+// redactSecretJSON 解析已存储的 JSON 载荷并把凭据字段置空，保持数值字面量不变。
+func redactSecretJSON(raw json.RawMessage) (changed bool, cleaned json.RawMessage, err error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var node any
+	if err := dec.Decode(&node); err != nil {
+		return false, nil, err
+	}
+	if !redactSecretValues(node) {
+		return false, raw, nil
+	}
+	encoded, err := json.Marshal(node)
+	if err != nil {
+		return false, nil, err
+	}
+	return true, encoded, nil
+}
+
+var (
+	// secretConfigExactKeys 精确匹配的凭据字段名（大小写无关）。
+	secretConfigExactKeys = map[string]struct{}{
+		"api_key": {}, "apikey": {}, "token": {}, "secret": {}, "password": {},
+		"bot_token": {}, "private_key": {}, "authorization": {},
+	}
+	// secretConfigKeySuffixes 匹配凭据字段的单数后缀（如 openai_api_key、qa_bot_token）。
+	// 刻意不含复数形式，避免把 max_tokens 之类的数值配置误判为凭据。
+	secretConfigKeySuffixes = []string{
+		"_api_key", "_apikey", "_token", "_secret", "_password", "_private_key", "_secret_key", "_access_key",
+	}
+)
+
+// isSecretConfigKey 判断配置字段名是否属于凭据类字段。
+func isSecretConfigKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if _, ok := secretConfigExactKeys[lower]; ok {
+		return true
+	}
+	for _, suffix := range secretConfigKeySuffixes {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactSecretValues 递归把凭据类字段的非空字符串值置空，返回是否发生改写。
+func redactSecretValues(node any) bool {
+	switch v := node.(type) {
+	case map[string]any:
+		changed := false
+		for key, val := range v {
+			if isSecretConfigKey(key) {
+				if s, ok := val.(string); ok && s != "" {
+					v[key] = ""
+					changed = true
+				}
+				continue
+			}
+			if redactSecretValues(val) {
+				changed = true
+			}
+		}
+		return changed
+	case []any:
+		changed := false
+		for _, item := range v {
+			if redactSecretValues(item) {
+				changed = true
+			}
+		}
+		return changed
+	default:
+		return false
+	}
 }
 
 func readOptionalFile(path string) ([]byte, bool, error) {

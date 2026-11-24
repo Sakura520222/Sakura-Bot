@@ -77,12 +77,19 @@ func runBot(
 	bootstrapCtx := tenant.WithContext(ctx, tenant.DefaultSelfHostedContext("system", cfg.Language()))
 	if importRep, importErr := configstore.ImportLegacyDataDir(bootstrapCtx, cfgStore, cfg.DataDirectory(), false); importErr != nil {
 		logger.Warn("同步历史本地配置至 MySQL configstore 失败（不影响继续运行）", "error", importErr)
-	} else if importRep.ConfigImported || importRep.WatermarksImported > 0 || importRep.PollsImported {
-		logger.Info("历史本地配置已幂等同步至默认租户 MySQL configstore",
-			"config_imported", importRep.ConfigImported,
-			"watermarks_imported", importRep.WatermarksImported,
-			"polls_imported", importRep.PollsImported,
-		)
+	} else {
+		if importRep.ConfigImported || importRep.WatermarksImported > 0 || importRep.PollsImported {
+			logger.Info("历史本地配置已幂等同步至默认租户 MySQL configstore",
+				"config_imported", importRep.ConfigImported,
+				"watermarks_imported", importRep.WatermarksImported,
+				"polls_imported", importRep.PollsImported,
+			)
+		}
+		if importRep.SecretsRedacted > 0 {
+			logger.Warn("已清洗早期版本明文写入 MySQL 的配置凭据快照（密钥仍只保留在本地 config.json）",
+				"namespaces_redacted", importRep.SecretsRedacted,
+			)
+		}
 	}
 
 	botPeers, err := mtproto.NewPeerCache(botOpts.SessionPath)
