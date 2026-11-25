@@ -15,6 +15,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -245,6 +246,12 @@ func (s *Service) SetCreditTier(ctx context.Context, tier string, creditLimitMic
 //     低余额预付账号严格受在途槽位数与最小软预占保护，100% 阻断 `$0.01` 并发 200 请求刷穿攻击，
 //     同时绝不对单次正常长上下文/长输出请求施加人为 max_tokens 硬截断！
 func (s *Service) AdmitAndReserve(ctx context.Context, req AdmitRequest) (*AdmitResult, error) {
+	return s.admit(ctx, req, false)
+}
+
+// admit can claim an idempotency key exclusively before dispatching an upstream request.
+// The durable marker also protects BYOK requests, without consuming a platform slot.
+func (s *Service) admit(ctx context.Context, req AdmitRequest, exclusive bool) (*AdmitResult, error) {
 	tenantID, err := s.scoped.TenantID(ctx)
 	if err != nil {
 		return nil, err
@@ -312,28 +319,33 @@ func (s *Service) AdmitAndReserve(ctx context.Context, req AdmitRequest) (*Admit
 	}
 
 	// BYOK 模式：平台零收费、不扣 Credits、不占用平台敞口槽位。
-	if mode == BillingModeBYOK {
+	if mode == BillingModeBYOK && !exclusive {
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
 		return &AdmitResult{BillingMode: BillingModeBYOK}, nil
 	}
 
-	// 幂等检查：同 idempotency_key 已登记在途敞口时直接复用。
 	var existingID string
 	var existingRes int64
+	var status string
 	expRow, err := tx.QueryRowContext(ctx, `
-		SELECT id, reserved_micros FROM billing_exposures
-		WHERE tenant_id = ? AND idempotency_key = ? AND status = 'open'
+		SELECT id, reserved_micros, status FROM billing_exposures
+		WHERE tenant_id = ? AND idempotency_key = ?
 	`, tenantID, idem)
 	if err != nil {
 		return nil, err
 	}
-	if scanErr := expRow.Scan(&existingID, &existingRes); scanErr == nil {
+	if scanErr := expRow.Scan(&existingID, &existingRes, &status); scanErr == nil {
+		if exclusive || status != "open" {
+			return nil, ErrCallAlreadyClaimed
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
 		return &AdmitResult{ExposureID: existingID, ReservedMicros: existingRes, BillingMode: BillingModePlatform}, nil
+	} else if !errors.Is(scanErr, sql.ErrNoRows) {
+		return nil, scanErr
 	}
 
 	minReserve := req.MinReserveMicros
@@ -341,40 +353,10 @@ func (s *Service) AdmitAndReserve(ctx context.Context, req AdmitRequest) (*Admit
 		minReserve = DefaultMinReserveMicros
 	}
 
-	// 统计当前活跃在途槽位数。
-	var openCount int
-	cntRow, err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM billing_exposures
-		WHERE tenant_id = ? AND status = 'open' AND expires_at > ?
-	`, tenantID, nowStr)
-	if err != nil {
+	if mode == BillingModeBYOK {
+		minReserve = 0
+	} else if err := s.checkPlatformCapacity(ctx, tx, acc, minReserve, nowStr); err != nil {
 		return nil, err
-	}
-	if err := cntRow.Scan(&openCount); err != nil {
-		return nil, err
-	}
-
-	spendable := acc.SpendableMicros()
-	if spendable < minReserve {
-		return nil, ErrInsufficientBalance
-	}
-
-	// 预付费低信用账号（credit_limit_micros == 0）：按总余额与配置上限双维度约束总并发槽位。
-	maxSlots := acc.MaxInflightPlatform
-	if maxSlots < 1 {
-		maxSlots = 1
-	}
-	if acc.CreditLimitMicros == 0 {
-		totalAffordableSlots := int((acc.AvailableBalanceMicros + acc.CreditLimitMicros) / minReserve)
-		if totalAffordableSlots < 1 {
-			return nil, ErrInsufficientBalance
-		}
-		if totalAffordableSlots < maxSlots {
-			maxSlots = totalAffordableSlots
-		}
-	}
-	if openCount >= maxSlots {
-		return nil, ErrInflightLimitExceeded
 	}
 
 	expID := database.NewUUIDv7Hex()
@@ -386,21 +368,55 @@ func (s *Service) AdmitAndReserve(ctx context.Context, req AdmitRequest) (*Admit
 	`, expID, tenantID, idem, strings.TrimSpace(req.Model), minReserve, expUntilStr, nowStr, nowStr); err != nil {
 		return nil, fmt.Errorf("登记在途软预占失败: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE billing_accounts
-		SET reserved_exposure_micros = reserved_exposure_micros + ?, updated_at = ?
-		WHERE tenant_id = ?
-	`, minReserve, nowStr, tenantID); err != nil {
-		return nil, fmt.Errorf("累加账户在途敞口失败: %w", err)
+	if minReserve > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE billing_accounts
+			SET reserved_exposure_micros = reserved_exposure_micros + ?, updated_at = ?
+			WHERE tenant_id = ?
+		`, minReserve, nowStr, tenantID); err != nil {
+			return nil, fmt.Errorf("累加账户在途敞口失败: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return &AdmitResult{
-		ExposureID:     expID,
-		ReservedMicros: minReserve,
-		BillingMode:    BillingModePlatform,
-	}, nil
+	return &AdmitResult{ExposureID: expID, ReservedMicros: minReserve, BillingMode: mode}, nil
+}
+
+func (s *Service) checkPlatformCapacity(ctx context.Context, tx *database.TenantTx, acc Account, minReserve int64, nowStr string) error {
+	if acc.SpendableMicros() < minReserve {
+		return ErrInsufficientBalance
+	}
+	var openCount int
+	cntRow, err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM billing_exposures
+		WHERE tenant_id = ? AND status = 'open' AND reserved_micros > 0 AND expires_at > ?
+	`, acc.TenantID, nowStr)
+	if err != nil {
+		return err
+	}
+	if err := cntRow.Scan(&openCount); err != nil {
+		return err
+	}
+
+	// 预付费低信用账号（credit_limit_micros == 0）：按总余额与配置上限双维度约束总并发槽位。
+	maxSlots := acc.MaxInflightPlatform
+	if maxSlots < 1 {
+		maxSlots = 1
+	}
+	if acc.CreditLimitMicros == 0 {
+		totalAffordableSlots := int((acc.AvailableBalanceMicros + acc.CreditLimitMicros) / minReserve)
+		if totalAffordableSlots < 1 {
+			return ErrInsufficientBalance
+		}
+		if totalAffordableSlots < maxSlots {
+			maxSlots = totalAffordableSlots
+		}
+	}
+	if openCount >= maxSlots {
+		return ErrInflightLimitExceeded
+	}
+	return nil
 }
 
 // SettleUsage 幂等落账真实用量（或断流/取消时的 estimated_fallback 用量），释放对应软预占并写入追加式账本。
@@ -581,34 +597,21 @@ func (s *Service) ReleaseExposure(ctx context.Context, idempotencyKey string) er
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	var expID string
-	var reserved int64
-	row, err := tx.QueryRowContext(ctx, `
-		SELECT id, reserved_micros FROM billing_exposures
-		WHERE tenant_id = ? AND idempotency_key = ? AND status = 'open'
-	`, tenantID, strings.TrimSpace(idempotencyKey))
+	// Use the same account-before-exposure lock order as admission and settlement.
+	// Two releasers must never each subtract the same reservation.
+	row, err := tx.QueryRowContext(ctx, `SELECT tenant_id FROM billing_accounts WHERE tenant_id = ?`+s.forUpdateSuffix(), tenantID)
 	if err != nil {
 		return err
 	}
-	if err := row.Scan(&expID, &reserved); err != nil {
+	var lockedID string
+	if err := row.Scan(&lockedID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		return err
 	}
 	nowStr := s.nowFn().Format("2006-01-02 15:04:05.000000")
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE billing_exposures SET status = 'released', updated_at = ?
-		WHERE tenant_id = ? AND id = ?
-	`, nowStr, tenantID, expID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE billing_accounts
-		SET reserved_exposure_micros = CASE WHEN reserved_exposure_micros > ? THEN reserved_exposure_micros - ? ELSE 0 END,
-		    updated_at = ?
-		WHERE tenant_id = ?
-	`, reserved, reserved, nowStr, tenantID); err != nil {
+	if _, err := s.releaseOpenExposures(ctx, tx, tenantID, strings.TrimSpace(idempotencyKey), nowStr); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -643,6 +646,14 @@ func (s *Service) CreditTopUp(ctx context.Context, amountMicros int64, entryType
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	balance, applied, err := s.creditTopUpTx(ctx, tx, tenantID, amountMicros, entryType, idem, refID, note)
+	if err != nil {
+		return 0, false, err
+	}
+	return balance, applied, tx.Commit()
+}
+
+func (s *Service) creditTopUpTx(ctx context.Context, tx *database.TenantTx, tenantID string, amountMicros int64, entryType, idem, refID, note string) (int64, bool, error) {
 	accRow, err := tx.QueryRowContext(ctx, `
 		SELECT available_balance_micros FROM billing_accounts
 		WHERE tenant_id = ?`+s.forUpdateSuffix(),
@@ -665,12 +676,14 @@ func (s *Service) CreditTopUp(ctx context.Context, amountMicros int64, entryType
 		return 0, false, err
 	}
 	if scanErr := dupRow.Scan(&prevBal); scanErr == nil {
-		if err := tx.Commit(); err != nil {
-			return 0, false, err
-		}
 		return prevBal, true, nil
+	} else if !errors.Is(scanErr, sql.ErrNoRows) {
+		return 0, false, scanErr
 	}
 
+	if current > math.MaxInt64-amountMicros {
+		return 0, false, errors.New("充值后余额超出整数范围")
+	}
 	newBal := current + amountMicros
 	nowStr := s.nowFn().Format("2006-01-02 15:04:05.000000")
 	if _, err := tx.ExecContext(ctx, `
@@ -684,9 +697,6 @@ func (s *Service) CreditTopUp(ctx context.Context, amountMicros int64, entryType
 			(public_id, tenant_id, entry_type, amount_micros, balance_after_micros, idempotency_key, reference_id, note, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, database.NewUUIDv7Hex(), tenantID, entryType, amountMicros, newBal, idem, strings.TrimSpace(refID), strings.TrimSpace(note), nowStr); err != nil {
-		return 0, false, err
-	}
-	if err := tx.Commit(); err != nil {
 		return 0, false, err
 	}
 	return newBal, false, nil

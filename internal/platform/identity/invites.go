@@ -254,37 +254,8 @@ func (s *Service) RegisterWithInvite(
 	now := time.Now().UTC()
 	nowStr := now.Format("2006-01-02 15:04:05.000000")
 
-	// 1. 校验并原子扣减邀请码额度。
-	var maxUses, usedCount int
-	var disabled bool
-	var expNull sql.NullString
-	err = tx.QueryRowContext(ctx,
-		`SELECT max_uses, used_count, disabled, CAST(expires_at AS CHAR) FROM invite_codes WHERE code = ?`,
-		inviteCode,
-	).Scan(&maxUses, &usedCount, &disabled, &expNull)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrInvalidInviteCode
-		}
+	if err := consumeInvite(ctx, tx, inviteCode, nowStr); err != nil {
 		return nil, err
-	}
-	if disabled || usedCount >= maxUses {
-		return nil, ErrInvalidInviteCode
-	}
-	if expNull.Valid && strings.TrimSpace(expNull.String) != "" {
-		if exp, ok := parseDBTime(expNull.String); ok && now.After(exp) {
-			return nil, ErrInvalidInviteCode
-		}
-	}
-	res, err := tx.ExecContext(ctx,
-		`UPDATE invite_codes SET used_count = used_count + 1 WHERE code = ? AND disabled = FALSE AND used_count < max_uses`,
-		inviteCode,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
-		return nil, ErrInvalidInviteCode
 	}
 
 	// 2. 检查用户名唯一性。
@@ -298,25 +269,10 @@ func (s *Service) RegisterWithInvite(
 
 	// 3. 创建独立租户 + 默认社区 + 平台用户 + 本地密码身份 + tenant_owner 绑定。
 	tenantID := database.NewUUIDv7Hex()
-	communityID := database.NewUUIDv7Hex()
 	userID := database.NewUUIDv7Hex()
 	identityID := database.NewUUIDv7Hex()
-	tenantSlug := username + "-" + tenantID[len(tenantID)-6:]
-
-	//nolint:tenantsql // 平台控制面创建新注册租户
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO tenants (id, slug, name, status, default_locale, timezone, created_at, updated_at)
-		 VALUES (?, ?, ?, 'active', ?, 'UTC', ?, ?)`,
-		tenantID, tenantSlug, tenantName, locale, nowStr, nowStr,
-	); err != nil {
-		return nil, fmt.Errorf("创建租户失败: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO communities (id, tenant_id, slug, name, locale, telegram_admin_sync_policy, created_at, updated_at)
-		 VALUES (?, ?, 'default', ?, ?, ?, ?, ?)`,
-		communityID, tenantID, tenantName, locale, string(tenant.AdminSyncModerator), nowStr, nowStr,
-	); err != nil {
-		return nil, fmt.Errorf("创建默认社区失败: %w", err)
+	if err := createPersonalTenant(ctx, tx, tenantID, username, tenantName, locale, nowStr); err != nil {
+		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO platform_users (id, username, display_name, status, locale, timezone, is_platform_owner, created_at, updated_at)
@@ -354,4 +310,40 @@ func (s *Service) RegisterWithInvite(
 		Locale:          locale,
 	}
 	return s.issueSession(ctx, principal, clientIP, userAgent)
+}
+
+func consumeInvite(ctx context.Context, tx *sql.Tx, code, now string) error {
+	result, err := tx.ExecContext(ctx, `UPDATE invite_codes SET used_count = used_count + 1
+		WHERE code = ? AND disabled = FALSE AND used_count < max_uses AND (expires_at IS NULL OR expires_at > ?)`, code, now)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrInvalidInviteCode
+	}
+	return nil
+}
+
+func createPersonalTenant(ctx context.Context, tx *sql.Tx, tenantID, username, tenantName, locale, nowStr string) error {
+	tenantSlug := username + "-" + tenantID[len(tenantID)-6:]
+	//nolint:tenantsql // 平台控制面创建新注册租户
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO tenants (id, slug, name, status, default_locale, timezone, created_at, updated_at)
+		 VALUES (?, ?, ?, 'active', ?, 'UTC', ?, ?)`,
+		tenantID, tenantSlug, tenantName, locale, nowStr, nowStr,
+	); err != nil {
+		return fmt.Errorf("创建租户失败: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO communities (id, tenant_id, slug, name, locale, telegram_admin_sync_policy, created_at, updated_at)
+		 VALUES (?, ?, 'default', ?, ?, ?, ?, ?)`,
+		database.NewUUIDv7Hex(), tenantID, tenantName, locale, string(tenant.AdminSyncModerator), nowStr, nowStr,
+	); err != nil {
+		return fmt.Errorf("创建默认社区失败: %w", err)
+	}
+	return nil
 }

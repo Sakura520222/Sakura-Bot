@@ -17,6 +17,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -54,8 +55,16 @@ var (
 	reWikiPathPrefix = regexp.MustCompile(`^/wiki(?:/|$)`)
 )
 
-// LoginFlow 表示一次性消费通过后的 OIDC PKCE 登录上下文。
+// ConsoleLoginIntent is recorded at the same-origin console start endpoint.
+type ConsoleLoginIntent struct {
+	WikiProposal  string `json:"wiki_proposal,omitempty"`
+	InviteCode    string `json:"invite,omitempty"`
+	LinkSessionID string `json:"link_session,omitempty"`
+}
+
+// LoginFlow is consumed once after verifying the browser cookie, client and origin.
 type LoginFlow struct {
+	Console        *ConsoleLoginIntent
 	Nonce          string
 	Verifier       string
 	RedirectPath   string
@@ -228,10 +237,40 @@ func NewAccountService(store *Store) *AccountService {
 	return &AccountService{store: store}
 }
 
+// MatchExistingTelegramSubject preserves the immutable subject binding of an existing Wiki account.
+func (a *AccountService) MatchExistingTelegramSubject(ctx context.Context, identity TelegramIdentity) error {
+	var sub []byte
+	err := a.store.DB.QueryRowContext(ctx, `SELECT telegram_subject FROM wiki_users WHERE telegram_id=?`, identity.TelegramID).Scan(&sub)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(identity.Subject, sub) {
+		return ErrAccountDenied
+	}
+	return nil
+}
+
 // BeginLogin 创建绑定当前浏览器 Cookie 的 10 分钟 PKCE 登录流，返回 state、nonce、verifier 与实际使用的 browserToken。
 func (a *AccountService) BeginLogin(ctx context.Context, browserToken, returnTo string, cfg LoginConfig, refreshSessionID string) (
 	state, nonce, verifier, effectiveBrowser string, err error,
 ) {
+	return a.beginLogin(ctx, browserToken, SafeWikiPath(returnTo), cfg, refreshSessionID)
+}
+
+// BeginConsoleLogin stores a server-created purpose in the expiring, one-use PKCE record.
+// Wiki return paths always start with /wiki and cannot select this purpose.
+func (a *AccountService) BeginConsoleLogin(ctx context.Context, browserToken string, cfg LoginConfig, intent ConsoleLoginIntent) (state, nonce, verifier, effectiveBrowser string, err error) {
+	encoded, err := json.Marshal(intent)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	return a.beginLogin(ctx, browserToken, "console:"+string(encoded), cfg, "")
+}
+
+func (a *AccountService) beginLogin(ctx context.Context, browserToken, storedPath string, cfg LoginConfig, refreshSessionID string) (state, nonce, verifier, effectiveBrowser string, err error) {
 	effectiveBrowser = browserToken
 	browserHash, ok := TokenHashBytes(effectiveBrowser)
 	if !ok {
@@ -255,14 +294,13 @@ func (a *AccountService) BeginLogin(ctx context.Context, browserToken, returnTo 
 		return "", "", "", "", err
 	}
 	stateHash, _ := TokenHashBytes(state)
-	safePath := SafeWikiPath(returnTo)
 
 	_, _ = a.store.DB.ExecContext(ctx, "DELETE FROM wiki_login_flows WHERE expires_at <= UTC_TIMESTAMP(6) LIMIT 100")
 	_, err = a.store.DB.ExecContext(ctx, `
 		INSERT INTO wiki_login_flows
 		(state_hash, browser_hash, nonce, verifier, redirect_path, refresh_session, client_id, origin, expires_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND))
-	`, stateHash, browserHash, nonce, verifier, safePath, nilIfEmpty(refreshSessionID), cfg.ClientID, cfg.Origin, FlowTTLSeconds)
+	`, stateHash, browserHash, nonce, verifier, storedPath, nilIfEmpty(refreshSessionID), cfg.ClientID, cfg.Origin, FlowTTLSeconds)
 	if err != nil {
 		return "", "", "", "", err
 	}
@@ -301,6 +339,13 @@ func (a *AccountService) ConsumeLoginFlow(ctx context.Context, stateToken, brows
 			Verifier:       verifier,
 			RedirectPath:   redirectPath,
 			RefreshSession: refreshSess.String,
+		}
+		if payload, ok := strings.CutPrefix(redirectPath, "console:"); ok {
+			flow.Console = &ConsoleLoginIntent{}
+			if err := json.Unmarshal([]byte(payload), flow.Console); err != nil {
+				return err
+			}
+			flow.RedirectPath = ""
 		}
 		return nil
 	})

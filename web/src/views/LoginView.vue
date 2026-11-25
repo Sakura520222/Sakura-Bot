@@ -3,8 +3,7 @@
     <main class="login-card">
       <header class="login-heading">
         <div class="login-brand"><span class="login-logo" aria-hidden="true">🌸</span><span>Sakura-Bot</span></div>
-        <h1 class="login-title">登录控制台</h1>
-        <p class="login-subtitle">支持平台账号密码（Argon2id）与管理 Token 双栈安全会话</p>
+        <h1 class="login-title">{{ linkMode ? t("auth.telegram.link") : "登录控制台" }}</h1>
         <n-alert v-if="sessionChecked && !isHTTPS" type="warning" :bordered="false" class="http-banner">
           当前通过非 HTTPS 访问，已启用自部署 HTTP 兼容模式；公网环境请配置 HTTPS 反代。
         </n-alert>
@@ -21,7 +20,28 @@
           {{ errorMessage }}
         </n-alert>
 
-        <n-tabs v-model:value="activeTab" type="segment" animated>
+        <section v-if="linkMode" class="login-form">
+          <p>{{ t("auth.telegram.link_hint") }}</p>
+          <n-form-item :label="t('auth.telegram.password')">
+            <n-input v-model:value="linkPassword" type="password" size="large" show-password-on="click"
+              :input-props="{ autocomplete: 'current-password' }" @keyup.enter="handleTelegram(true)" />
+          </n-form-item>
+          <n-button block type="primary" size="large" :loading="loading" @click="handleTelegram(true)">
+            {{ t("auth.telegram.link") }}
+          </n-button>
+          <n-button block quaternary @click="router.push('/')">{{ t("auth.telegram.back") }}</n-button>
+        </section>
+        <n-tabs v-else v-model:value="activeTab" type="segment" animated>
+          <n-tab-pane v-if="telegramReady" name="telegram" tab="Telegram">
+            <div class="login-form mt-sm">
+              <n-form-item :label="t('auth.telegram.invite')">
+                <n-input v-model:value="inviteCode" :maxlength="64" :placeholder="t('auth.telegram.invite_hint')" size="large" @keyup.enter="handleTelegram(false)" />
+              </n-form-item>
+              <n-button block type="primary" size="large" :loading="loading" @click="handleTelegram(false)">
+                {{ t("auth.telegram.sign_in") }}
+              </n-button>
+            </div>
+          </n-tab-pane>
           <!-- Tab 1: 本地管理员密码 / 首次初始化 -->
           <n-tab-pane v-if="localAuthReady" name="password" :tab="needsLocalSetup ? '首次设置管理员' : '账号密码'">
             <n-form
@@ -62,7 +82,7 @@
               class="login-form mt-sm"
             >
               <n-form-item label="用户名" path="username">
-                <n-input v-model:value="pwdForm.username" placeholder="请输入管理员用户名" size="large" />
+                <n-input v-model:value="pwdForm.username" placeholder="请输入用户名" size="large" />
               </n-form-item>
               <n-form-item label="密码" path="password">
                 <n-input
@@ -75,8 +95,14 @@
                   @keyup.enter="handlePasswordLogin"
                 />
               </n-form-item>
+              <n-form-item v-if="registering" :label="t('auth.telegram.invite')">
+                <n-input v-model:value="inviteCode" :maxlength="64" size="large" @keyup.enter="handlePasswordLogin" />
+              </n-form-item>
               <n-button type="primary" block size="large" :loading="loading" @click="handlePasswordLogin">
-                登录
+                {{ registering ? t("auth.telegram.register") : "登录" }}
+              </n-button>
+              <n-button quaternary block @click="registering = !registering">
+                {{ registering ? t("auth.telegram.existing") : t("auth.telegram.register") }}
               </n-button>
             </n-form>
           </n-tab-pane>
@@ -110,7 +136,7 @@
           </n-tab-pane>
         </n-tabs>
 
-        <template v-if="devModeAvailable">
+        <template v-if="devModeAvailable && !linkMode">
           <n-divider class="login-divider">或者</n-divider>
           <n-button block secondary size="large" :loading="devLoading" @click="handleDevLogin">
             开发模式
@@ -125,18 +151,22 @@
 import { ref, reactive, watch, onMounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMessage, type FormInst, type FormRules, type InputInst } from "naive-ui";
-import { fetchSession, loginV1, refreshSessionV1, setupLocalAdmin } from "@/api/auth";
+import { fetchSession, loginV1, refreshSessionV1, setupLocalAdmin, startTelegramAuth, registerWithInviteV1 } from "@/api/auth";
 
+import { useI18n } from "@/i18n";
+
+const { t } = useI18n();
 const router = useRouter();
 const route = useRoute();
 const message = useMessage();
 
-function afterLogin() {
+async function afterLogin() {
+  const s = await fetchSession();
   const proposal = route.query.wiki_proposal;
   return router.push(
-    typeof proposal === "string" && /^[a-f0-9]{32}$/.test(proposal)
+    s.legacy_admin_access !== false && typeof proposal === "string" && /^[a-f0-9]{32}$/.test(proposal)
       ? { name: "WikiAdmin", query: { proposal } }
-      : "/",
+      : s.legacy_admin_access === false ? "/communities" : "/",
   );
 }
 
@@ -147,7 +177,12 @@ const isHTTPS = ref(true);
 const devModeAvailable = ref(false);
 const localAuthReady = ref(false);
 const needsLocalSetup = ref(false);
-const activeTab = ref<"password" | "token">("token");
+const activeTab = ref<"password" | "token" | "telegram">("token");
+const telegramReady = ref(false);
+const linkMode = ref(false);
+const linkPassword = ref("");
+const inviteCode = ref("");
+const registering = ref(false);
 const errorMessage = ref("");
 
 const formRef = ref<FormInst | null>(null);
@@ -220,7 +255,12 @@ async function handlePasswordLogin() {
   }
   loading.value = true;
   try {
-    await loginV1({ username: pwdForm.username.trim(), password: pwdForm.password });
+    const credentials = { username: pwdForm.username.trim(), password: pwdForm.password };
+    if (registering.value) {
+      await registerWithInviteV1({ ...credentials, invite_code: inviteCode.value.trim() });
+    } else {
+      await loginV1(credentials);
+    }
     await fetchSession(true);
     message.success("登录成功");
     void afterLogin();
@@ -274,11 +314,37 @@ async function handleDevLogin() {
   }
 }
 
+async function handleTelegram(link: boolean) {
+  if (loading.value) return;
+  errorMessage.value = "";
+  loading.value = true;
+  try {
+    const proposal = route.query.wiki_proposal;
+    await startTelegramAuth(link, link ? linkPassword.value : inviteCode.value,
+      typeof proposal === "string" && /^[a-f0-9]{32}$/.test(proposal) ? proposal : undefined);
+  } catch (err) {
+    errorMessage.value = extractApiError(err, t("auth.telegram.failed"));
+    loading.value = false;
+  }
+}
+
 onMounted(async () => {
   try {
     let s = await fetchSession(true);
     sessionChecked.value = true;
     isHTTPS.value = s.https;
+    telegramReady.value = !!s.telegram_oidc_ready;
+    if (route.query.telegram_linked === "1" && s.authenticated) {
+      message.success(t("auth.telegram.linked"));
+    }
+    const reason = route.query.telegram_error;
+    if (typeof reason === "string" && ["invite", "conflict", "expired", "cancelled", "unavailable", "failed"].includes(reason)) {
+      errorMessage.value = t("auth.telegram.error_" + reason);
+    }
+    if (s.authenticated && s.telegram_link_available && route.query.link_telegram === "1") {
+      linkMode.value = true;
+      return;
+    }
     devModeAvailable.value = !!s.dev_mode;
     localAuthReady.value = !!s.local_auth_ready;
     needsLocalSetup.value = !!s.needs_local_setup;
@@ -300,7 +366,9 @@ onMounted(async () => {
         // 续期失败：保留上方已读取的会话状态，展示登录表单。
       }
     }
-    if (s.local_auth_ready && !s.needs_local_setup) {
+    if (telegramReady.value && !s.needs_local_setup) {
+      activeTab.value = "telegram";
+    } else if (s.local_auth_ready && !s.needs_local_setup) {
       activeTab.value = "password";
     } else {
       activeTab.value = s.legacy_token_auth ? "token" : "password";

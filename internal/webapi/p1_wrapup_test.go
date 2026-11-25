@@ -24,6 +24,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/embedder"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
@@ -71,6 +72,12 @@ func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.Chat
 			actor_id TEXT NOT NULL, bot_id INTEGER NOT NULL, picker_id INTEGER NOT NULL,
 			telegram_user_id INTEGER, telegram_chat_id INTEGER, is_channel BOOLEAN NOT NULL DEFAULT FALSE,
 			managed_chat_id TEXT, expires_at TEXT NOT NULL, UNIQUE (bot_id, picker_id)
+		)`,
+		`CREATE TABLE private_archive_indexes (
+			id TEXT PRIMARY KEY,tenant_id TEXT, community_id TEXT,managed_chat_id TEXT,active_marker INTEGER,
+			model_id TEXT,dimension INTEGER,credential_id TEXT,cursor_revision INTEGER DEFAULT 0,cursor_message_id INTEGER DEFAULT 0,
+			available_at INTEGER DEFAULT 0, lease_id TEXT DEFAULT '', failures INTEGER DEFAULT 0,
+			UNIQUE(tenant_id,community_id,managed_chat_id,active_marker)
 		)`,
 		`CREATE TABLE private_knowledge_archives (
 			tenant_id TEXT NOT NULL, community_id TEXT NOT NULL, managed_chat_id TEXT NOT NULL,
@@ -143,13 +150,19 @@ func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.Chat
 		return nil
 	})
 
+	archive := knowledgearchive.NewStore(platformDB.Scoped(), database.DialectSQLite)
+	private, err := OpenArchiveIndex(cfg, platformDB, archive, embedder.NewGenerator(cfg.Env))
+	if err != nil {
+		t.Fatal(err)
+	}
 	return New(Deps{
 		Config:           cfg,
 		BotClient:        mainBot,
 		Identity:         idSvc,
 		TenantRepo:       tenantRepo,
 		Onboarding:       onboarding,
-		KnowledgeArchive: knowledgearchive.NewStore(platformDB.Scoped(), database.DialectSQLite),
+		KnowledgeArchive: archive,
+		PrivateKnowledge: private,
 		ChatBindVerifier: verifier,
 		WebhookHandler:   wh,
 	})

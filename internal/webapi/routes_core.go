@@ -155,7 +155,7 @@ func (s *Server) handleAuthTelegramCallback(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if s.deps.Config == nil || !s.deps.Config.IsAdmin(uid) {
+	if !s.isConsoleTelegramOwner(uid) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success":      false,
 			"access_token": "",

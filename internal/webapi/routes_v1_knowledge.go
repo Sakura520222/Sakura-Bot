@@ -4,6 +4,7 @@
 package webapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"path/filepath"
@@ -12,14 +13,17 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/embedder"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 )
 
 type privateKnowledge struct {
-	store   vectorstore.Store
-	model   vectorstore.Model
-	backend string
+	resolveEmbedding func(context.Context, knowledgearchive.IndexSettings) (embedder.Config, error)
+	indexer          *knowledgearchive.Indexer
+	store            vectorstore.Store
+	model            vectorstore.Model
+	backend          string
 }
 
 func newPrivateKnowledge(cfg *config.Config) (*privateKnowledge, error) {
@@ -55,6 +59,9 @@ func (s *Server) registerV1KnowledgeRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+path+"/archive", s.handleV1KnowledgeArchiveState)
 	mux.HandleFunc("PUT "+path+"/archive", s.handleV1KnowledgeArchiveSettings)
 	mux.HandleFunc("GET "+path+"/sources", s.handleV1KnowledgeSources)
+	mux.HandleFunc("GET "+path+"/archive/index", s.handleArchiveIndexState)
+	mux.HandleFunc("PUT "+path+"/archive/index", s.handleArchiveIndexSettings)
+	mux.HandleFunc("POST "+path+"/archive/search", s.handleArchiveIndexSearch)
 }
 
 func (s *Server) managedKnowledgeChat(w http.ResponseWriter, r *http.Request) (*tenant.ManagedChat, bool) {

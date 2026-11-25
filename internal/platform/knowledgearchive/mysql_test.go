@@ -65,18 +65,23 @@ func TestMySQLArchiveUpgradeAndLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	to, err := database.NewMigrationRunner(migrations...)
+	to, err := database.NewMigrationRunner(migrations[:8]...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	to.LockName = name
 	report, err := to.Apply(t.Context(), db)
-	if err != nil || !slices.Equal(report.Applied, []int{7}) {
-		t.Fatalf("V6 to V7 failed: %+v %v", report, err)
+	if err != nil || !slices.Equal(report.Applied, []int{7, 8}) {
+		t.Fatalf("V6 to V8 failed: %+v %v", report, err)
 	}
 	report, err = to.Apply(t.Context(), db)
 	if err != nil || len(report.Applied) != 0 {
 		t.Fatalf("repeat migration failed: %+v %v", report, err)
 	}
 	exerciseArchive(t, db, database.DialectMySQL, *chat)
+	chat, err = repo.BindManagedChat(ctx, tenant.DefaultCommunityID, -1002000333444, tenant.ChatTypeChannel, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exerciseIndex(t, db, database.DialectMySQL, *chat)
 }

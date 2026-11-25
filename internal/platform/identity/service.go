@@ -31,7 +31,7 @@ const (
 	ProviderLocalPassword = "local_password"
 	ProviderTelegramOIDC  = "telegram_oidc"
 
-	AccessTokenTTL  = 24 * time.Hour      // 管理会话滑动有效期
+	AccessTokenTTL  = 15 * time.Minute    // RFC §2.5 短期访问令牌
 	RefreshTokenTTL = 14 * 24 * time.Hour // 14 天可轮换刷新期
 )
 
@@ -92,7 +92,7 @@ func (s *Service) HasLocalAdmin(ctx context.Context) (bool, error) {
 	}
 	var count int
 	err := s.platform.Raw().QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM user_identities WHERE provider = ?`,
+		`SELECT COUNT(*) FROM user_identities ui JOIN platform_users u ON u.id=ui.user_id WHERE ui.provider = ? AND u.is_platform_owner = TRUE`,
 		ProviderLocalPassword,
 	).Scan(&count)
 	if err != nil {
@@ -130,8 +130,19 @@ func (s *Service) SetupLocalAdmin(ctx context.Context, username, displayName, pa
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	// Serialize concurrent bootstrap requests on the default tenant that V1 seeds.
+	// SQLite acquires its single writer reservation before checking the owner count.
+	if s.dialect == database.DialectMySQL {
+		var id string
+		//nolint:tenantsql // 平台首次初始化只锁定默认租户
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM tenants WHERE id=? FOR UPDATE`, tenant.DefaultTenantID).Scan(&id); err != nil {
+			return nil, err
+		}
+	} else if _, err := tx.ExecContext(ctx, `UPDATE platform_users SET updated_at=updated_at WHERE id=?`, tenant.DefaultTenantID); err != nil {
+		return nil, err
+	}
 	var count int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_identities WHERE provider = ?`, ProviderLocalPassword).Scan(&count); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_identities ui JOIN platform_users u ON u.id=ui.user_id WHERE ui.provider = ? AND u.is_platform_owner = TRUE`, ProviderLocalPassword).Scan(&count); err != nil {
 		return nil, err
 	}
 	if count > 0 {

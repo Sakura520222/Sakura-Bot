@@ -53,7 +53,10 @@
 
         <div class="sider-profile">
           <span class="profile-icon"><UserOutlined aria-hidden="true" /></span>
-          <span class="profile-label">管理员</span>
+          <RouterLink v-if="session?.telegram_link_available" class="profile-label" to="/login?link_telegram=1" :title="t('auth.telegram.link')">
+            {{ t("auth.telegram.link") }}
+          </RouterLink>
+          <span v-else class="profile-label">{{ session?.display_name || session?.username || "管理员" }}</span>
         </div>
       </div>
     </component>
@@ -245,6 +248,7 @@ const menuGroups = computed<MenuGroupDef[]>(() => [
           label: "平台运维 (/admin)",
           items: [
             { key: "/admin/runtime", label: t("platform.nav.admin_runtime"), icon: BuildOutlined },
+            { key: "/admin/pricing", label: t("ai.pricing.title"), icon: BarChartOutlined },
             { key: "/admin/commands", label: "命令中心", icon: TerminalOutlined },
           ],
         },

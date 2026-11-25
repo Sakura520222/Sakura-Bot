@@ -507,6 +507,41 @@ func P0Migrations() []database.Migration {
 				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 			},
 		},
+		{
+			Version: 8, Name: "private_archive_index_jobs",
+			Description: "Per-chat opt-in embedding jobs, version cursors and revocation cleanup",
+			// An index job must survive deletion of its source chat to purge the independent vector store.
+			UpStatements: []string{`CREATE TABLE IF NOT EXISTS private_archive_indexes (
+				id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+				tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				community_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				managed_chat_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				active_marker TINYINT NULL,
+				model_id VARCHAR(128) NOT NULL,
+				dimension INT NOT NULL,
+				credential_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				cursor_revision BIGINT NOT NULL DEFAULT 0,
+				cursor_message_id BIGINT NOT NULL DEFAULT 0,
+				available_at BIGINT NOT NULL DEFAULT 0,
+				lease_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+				failures INT NOT NULL DEFAULT 0,
+				UNIQUE KEY uq_private_archive_active (tenant_id, community_id, managed_chat_id, active_marker),
+				KEY idx_private_archive_due (available_at, id)
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`},
+		},
+		{
+			Version: 9, Name: "payment_event_receipts",
+			Description: "支付渠道事件在全平台的唯一核销回执",
+			UpStatements: []string{`CREATE TABLE IF NOT EXISTS payment_event_receipts (
+				provider VARCHAR(32) NOT NULL,
+				event_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				order_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				PRIMARY KEY (provider, event_id),
+				INDEX idx_payment_receipts_tenant_order (tenant_id, order_id),
+				CONSTRAINT fk_payment_receipt_order FOREIGN KEY (order_id) REFERENCES payment_orders(id) ON DELETE CASCADE
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`},
+		},
 	}
 }
 

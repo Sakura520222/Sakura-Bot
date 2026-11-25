@@ -19,6 +19,7 @@ import (
 
 	"github.com/go-telegram/bot/models"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -60,6 +61,12 @@ func (s *Server) handleV1AuthRefresh(w http.ResponseWriter, r *http.Request) {
 			writeV1Error(w, http.StatusServiceUnavailable, "AUTH_STORE_UNAVAILABLE", "会话存储暂时不可用，请稍后重试", nil)
 			return
 		}
+		s.clearSessionCookies(w, r)
+		writeV1Error(w, http.StatusUnauthorized, "SESSION_INVALID", "会话已失效，请重新登录", nil)
+		return
+	}
+	if !s.consoleOwnerAuthorized(r, &sess.Principal) {
+		_ = s.identitySvc.RevokeAccessSession(r.Context(), sess.AccessToken)
 		s.clearSessionCookies(w, r)
 		writeV1Error(w, http.StatusUnauthorized, "SESSION_INVALID", "会话已失效，请重新登录", nil)
 		return
@@ -348,6 +355,10 @@ func (s *Server) handleV1VerifyAndBindChat(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		var missing *botRightsRequired
 		switch {
+		case errors.Is(err, billing.ErrEntitlementExceeded):
+			writeV1Error(w, http.StatusConflict, "MANAGED_CHAT_LIMIT", "当前套餐的受管频道与群组数量已达上限", nil)
+		case errors.Is(err, billing.ErrSubscriptionReadOnly):
+			writeV1Error(w, http.StatusForbidden, "SUBSCRIPTION_READ_ONLY", "套餐宽限期已结束，现有接入仍保留", nil)
 		case errors.As(err, &missing):
 			_, username := s.bindingBot()
 			writeV1Error(w, http.StatusPreconditionFailed, "BOT_RIGHTS_REQUIRED", "主机器人缺少 Telegram 管理权限", map[string]string{

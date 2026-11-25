@@ -294,6 +294,14 @@ func runBot(
 	var onboarding *chatOnboarding
 	tenantRepo := tenantstore.NewRepository(manager.PlatformDB())
 	archive := knowledgearchive.NewStore(manager.ScopedDB(), database.DialectMySQL)
+	privateIndex, err := webapi.OpenArchiveIndex(cfg, manager.PlatformDB(), archive, embedding)
+	if err != nil {
+		logger.Warn("私有频道索引不可用", "error", err)
+	}
+	if privateIndex != nil {
+		defer privateIndex.Close()
+		group.Go(func() error { privateIndex.RunArchiveWorker(runCtx, logger); return nil })
+	}
 	channelKnowledge := channelKnowledgeEvents{
 		resolve: tenantRepo.ResolveChatOwner, apply: archive.Apply, saas: cfg.IsSaaSMode(), logger: logger,
 	}
@@ -348,11 +356,11 @@ func runBot(
 			Wiki:       wikiRuntime,
 			TenantRepo: tenantRepo, Onboarding: onboardingSvc,
 			KnowledgeArchive: archive,
+			PrivateKnowledge: privateIndex,
 			Logger:           logger, StaticDir: webStaticDir(),
 		})
 		group.Go(func() error {
 			defer server.StopSummaryJobs()
-			defer server.ClosePrivateKnowledge()
 			return serveWeb(runCtx, cfg, logger, server)
 		})
 	}

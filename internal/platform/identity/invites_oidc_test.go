@@ -171,13 +171,14 @@ func TestTelegramOIDCUnification(t *testing.T) {
 	ctx := context.Background()
 	svc := openFullIdentityTestDB(t)
 
-	p1, err := svc.UpsertTelegramOIDCUser(ctx, TelegramOIDCProfile{
+	p1, err := svc.ResolveTelegramLogin(ctx, TelegramOIDCProfile{
 		TelegramID:      6826794184,
+		Subject:         "telegram-subject",
 		Username:        "Let_MoonLet",
 		DisplayName:     "Cherry",
 		IsPlatformOwner: true,
 		Locale:          "zh-CN",
-	})
+	}, "")
 	if err != nil {
 		t.Fatalf("首次 UpsertTelegramOIDCUser 失败: %v", err)
 	}
@@ -186,12 +187,13 @@ func TestTelegramOIDCUnification(t *testing.T) {
 	}
 
 	// 二次登录应幂等复用同一 platform_user ID 并更新显示名。
-	p2, err := svc.UpsertTelegramOIDCUser(ctx, TelegramOIDCProfile{
+	p2, err := svc.ResolveTelegramLogin(ctx, TelegramOIDCProfile{
 		TelegramID:      6826794184,
+		Subject:         "telegram-subject",
 		Username:        "Let_MoonLet",
 		DisplayName:     "Cherry Updated",
 		IsPlatformOwner: true,
-	})
+	}, "")
 	if err != nil {
 		t.Fatalf("二次 UpsertTelegramOIDCUser 失败: %v", err)
 	}
@@ -206,5 +208,111 @@ func TestTelegramOIDCUnification(t *testing.T) {
 	verified, err := svc.VerifyAccessSession(ctx, sess.AccessToken)
 	if err != nil || verified.UserID != p1.UserID {
 		t.Fatalf("OIDC 签发的平台会话校验失败: verified=%+v err=%v", verified, err)
+	}
+}
+
+func TestTelegramInvitesCreatePrivateTenantAndReplay(t *testing.T) {
+	ctx := context.Background()
+	svc := openFullIdentityTestDB(t)
+	profile := TelegramOIDCProfile{TelegramID: 123456, Subject: "sub-123456", DisplayName: "Reader"}
+	if _, err := svc.ResolveTelegramLogin(ctx, profile, ""); !errors.Is(err, ErrInvalidInviteCode) {
+		t.Fatalf("first login without invitation: %v", err)
+	}
+	if _, err := svc.CreateInviteCode(ctx, "", "INVITE-OIDC", 1, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	p, err := svc.ResolveTelegramLogin(ctx, profile, "INVITE-OIDC")
+	if err != nil || p.IsPlatformOwner || p.TenantID == tenant.DefaultTenantID || p.Roles[0] != tenant.RoleTenantOwner {
+		t.Fatalf("wrong initial principal: %+v %v", p, err)
+	}
+	again, err := svc.ResolveTelegramLogin(ctx, profile, "")
+	if err != nil || again.UserID != p.UserID || again.TenantID != p.TenantID {
+		t.Fatalf("returning login: %+v %v", again, err)
+	}
+	var count int
+	if err := svc.platform.Raw().QueryRow(`SELECT COUNT(*) FROM communities WHERE tenant_id=?`, p.TenantID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("community count %d: %v", count, err)
+	}
+	profile.Subject = "changed-sub"
+	if _, err := svc.ResolveTelegramLogin(ctx, profile, ""); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("changed subject: %v", err)
+	}
+	profile.Subject = "sub-654321"
+	profile.TelegramID = 654321
+	if _, err := svc.ResolveTelegramLogin(ctx, profile, "INVITE-OIDC"); !errors.Is(err, ErrInvalidInviteCode) {
+		t.Fatalf("used invite: %v", err)
+	}
+}
+
+func TestLocalTelegramLinkPreservesOwnershipAndOriginalSession(t *testing.T) {
+	ctx := context.Background()
+	svc := openFullIdentityTestDB(t)
+	_, err := svc.CreateInviteCode(ctx, "", "LOCAL-LINK", 2, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := svc.RegisterWithInvite(ctx, "LOCAL-LINK", "first", "First", "StrongPassword123", "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := svc.RegisterWithInvite(ctx, "LOCAL-LINK", "second", "Second", "StrongPassword456", "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tg := TelegramOIDCProfile{TelegramID: 123, Subject: "subject-123", DisplayName: "Telegram profile"}
+	if err := svc.LinkTelegram(ctx, first.SessionID, second.AccessToken, tg); !errors.Is(err, ErrSessionInvalid) {
+		t.Fatalf("different session: %v", err)
+	}
+	if err := svc.LinkTelegram(ctx, first.SessionID, first.AccessToken, tg); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.LinkTelegram(ctx, second.SessionID, second.AccessToken, tg); !errors.Is(err, ErrTelegramAlreadyLinked) {
+		t.Fatalf("other tenant: %v", err)
+	}
+	p, err := svc.ResolveTelegramLogin(ctx, tg, "")
+	if err != nil || p.UserID != first.Principal.UserID || p.TenantID != first.Principal.TenantID || p.DisplayName != "First" || p.IsPlatformOwner {
+		t.Fatalf("linked login: %+v %v", p, err)
+	}
+	tg.TelegramID = 456
+	tg.Subject = "subject-456"
+	if err := svc.LinkTelegram(ctx, first.SessionID, first.AccessToken, tg); !errors.Is(err, ErrTelegramAlreadyLinked) {
+		t.Fatalf("second identity: %v", err)
+	}
+	if err := svc.RevokeAccessSession(ctx, second.AccessToken); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.LinkTelegram(ctx, second.SessionID, second.AccessToken, tg); !errors.Is(err, ErrSessionInvalid) {
+		t.Fatalf("revoked session: %v", err)
+	}
+}
+
+func TestLegacyTelegramReaderNeedsInvitation(t *testing.T) {
+	ctx := context.Background()
+	svc := openFullIdentityTestDB(t)
+	raw := svc.platform.Raw()
+	old := "legacy-reader"
+	_, err := raw.Exec(`INSERT INTO platform_users(id,username,display_name,created_at,updated_at) VALUES(?, 'tg_456', 'Reader', '2026-01-01', '2026-01-01')`, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO user_identities(id,user_id,provider,subject,created_at,updated_at) VALUES('identity',?,?,'456','2026-01-01','2026-01-01')`, old, ProviderTelegramOIDC); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO tenant_members (tenant_id,user_id,role,created_at,updated_at) VALUES(?,?,?,'2026-01-01','2026-01-01')`, tenant.DefaultTenantID, old, tenant.RoleAnalyst); err != nil {
+		t.Fatal(err)
+	}
+	profile := TelegramOIDCProfile{TelegramID: 456, Subject: "reader-subject"}
+	if _, err := svc.ResolveTelegramLogin(ctx, profile, ""); !errors.Is(err, ErrInvalidInviteCode) {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateInviteCode(ctx, "", "LEGACY-OIDC", 1, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	p, err := svc.ResolveTelegramLogin(ctx, profile, "LEGACY-OIDC")
+	if err != nil || p.UserID != old || p.TenantID == tenant.DefaultTenantID {
+		t.Fatalf("legacy migration: %+v %v", p, err)
+	}
+	if _, _, err := svc.resolveMembership(ctx, old, tenant.DefaultTenantID); !errors.Is(err, ErrNoTenantMembership) {
+		t.Fatalf("unexpected default membership: %v", err)
 	}
 }

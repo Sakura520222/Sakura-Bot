@@ -48,6 +48,18 @@ func (m Model) Validate() error {
 type Scope struct {
 	tenantID, communityID, managedChatID string
 	model                                Model
+	archiveIndex                         string
+}
+
+// NewArchiveScope isolates generated vectors from client-written documents and
+// from earlier indexing configurations for this chat.
+func NewArchiveScope(ctx context.Context, chat *tenant.ManagedChat, model Model, indexID string) (Scope, error) {
+	if !validKey(indexID) {
+		return Scope{}, ErrInvalidInput
+	}
+	scope, err := NewScope(ctx, chat, model)
+	scope.archiveIndex = indexID
+	return scope, err
 }
 
 func NewScope(ctx context.Context, chat *tenant.ManagedChat, model Model) (Scope, error) {
@@ -80,6 +92,9 @@ func (s Scope) validate(ctx context.Context) error {
 }
 
 func (s Scope) partitionKey() string {
+	if s.archiveIndex != "" {
+		return hashKey(s.tenantID, s.communityID, s.managedChatID, s.model.ID, strconv.Itoa(s.model.Dimension), "archive", s.archiveIndex)
+	}
 	return hashKey(s.tenantID, s.communityID, s.managedChatID, s.model.ID, strconv.Itoa(s.model.Dimension))
 }
 
@@ -110,6 +125,7 @@ type Store interface {
 	Upsert(context.Context, Scope, []Point) error
 	Search(context.Context, Scope, []float32, int) ([]Result, error)
 	Delete(context.Context, Scope, []string) error
+	ClearArchive(context.Context, Scope) error
 }
 
 func validKey(value string) bool {

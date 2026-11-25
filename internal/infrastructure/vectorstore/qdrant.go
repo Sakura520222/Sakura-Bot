@@ -205,9 +205,13 @@ type qdrantPayload struct {
 }
 
 func scopePayload(scope Scope) qdrantPayload {
+	visibility := "private"
+	if scope.archiveIndex != "" {
+		visibility = "private.archive." + scope.archiveIndex
+	}
 	return qdrantPayload{
 		TenantID: scope.tenantID, CommunityID: scope.communityID,
-		ManagedChatID: scope.managedChatID, Visibility: "private",
+		ManagedChatID: scope.managedChatID, Visibility: visibility,
 	}
 }
 
@@ -301,6 +305,20 @@ func (q *Qdrant) Delete(ctx context.Context, scope Scope, ids []string) error {
 	}
 	filter := scopeFilter(scope)
 	filter.Must = append(filter.Must, qdrantCondition{HasID: matchingIDs})
+	return q.deleteFiltered(ctx, scope, filter)
+}
+
+func (q *Qdrant) ClearArchive(ctx context.Context, scope Scope) error {
+	if err := scope.validate(ctx); err != nil {
+		return err
+	}
+	if scope.archiveIndex == "" {
+		return ErrInvalidInput
+	}
+	return q.deleteFiltered(ctx, scope, scopeFilter(scope))
+}
+
+func (q *Qdrant) deleteFiltered(ctx context.Context, scope Scope, filter qdrantFilter) error {
 	err := q.mutate(ctx, http.MethodPost, collectionPath(scope.model)+"/points/delete?wait=true&ordering=strong", map[string]any{"filter": filter})
 	if statusIs(err, http.StatusNotFound) {
 		return nil

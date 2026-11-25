@@ -33,6 +33,7 @@ var (
 		"/api/v1/auth/session":        true,
 		"/api/v1/auth/setup":          true,
 		"/api/v1/auth/login":          true,
+		"/api/v1/auth/telegram/start": true,
 		"/api/v1/auth/logout":         true,
 		"/api/v1/auth/refresh":        true,
 		"/api/v1/auth/register":       true,
@@ -290,7 +291,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 			w.Header().Add("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-CSRF-Token, X-Tenant-ID, X-Wiki-Request, If-None-Match")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, X-CSRF-Token, X-Tenant-ID, X-Wiki-Request, If-None-Match")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -415,6 +416,10 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// 6. 管理端双栈认证校验（HttpOnly Cookie 会话或 Bearer JWT）并注入 TenantContext
 		user, tc, ok, viaCookie := s.resolveRequestAuth(r, now)
 		if !ok {
+			if user.UserID != "" {
+				writeV1Error(w, http.StatusForbidden, "FORBIDDEN", "此登录身份已无控制台权限", nil)
+				return
+			}
 			if strings.HasPrefix(path, "/api/v1/") {
 				writeV1Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "未登录或会话已过期", nil)
 			} else {

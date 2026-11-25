@@ -64,11 +64,17 @@ type ChatBindVerifier interface {
 }
 
 type OnboardingService struct {
-	repo *Repository
+	repo             *Repository
+	admitManagedChat func(context.Context, *database.TenantTx) error
 }
 
 func NewOnboardingService(repo *Repository) *OnboardingService {
 	return &OnboardingService{repo: repo}
+}
+
+// WithManagedChatAdmission returns a WebUI service with an in-transaction quota check.
+func (o *OnboardingService) WithManagedChatAdmission(check func(context.Context, *database.TenantTx) error) *OnboardingService {
+	return &OnboardingService{repo: o.repo, admitManagedChat: check}
 }
 
 func (o *OnboardingService) CreateBindChallenge(ctx context.Context, communityID string, botID int64, botUsername string) (*BindChallenge, error) {
@@ -277,6 +283,11 @@ func (o *OnboardingService) VerifyAndBindChat(ctx context.Context, communityID, 
 		}
 		if affected == 0 {
 			return ErrInvalidBindChallenge
+		}
+		if o.admitManagedChat != nil {
+			if err := o.admitManagedChat(ctx, tx); err != nil {
+				return err
+			}
 		}
 		return insertManagedChat(ctx, tx, chat)
 	})

@@ -24,11 +24,13 @@ import (
 )
 
 func (s *Server) registerV1BillingRoutes(mux *http.ServeMux) {
+	s.registerV1AIRoutes(mux)
 	mux.HandleFunc("GET /api/v1/plans", s.handleV1ListPlans)
 	mux.HandleFunc("GET /api/v1/billing/overview", s.handleV1BillingOverview)
 	mux.HandleFunc("PUT /api/v1/billing/settings", s.handleV1BillingUpdateSettings)
 	mux.HandleFunc("GET /api/v1/billing/usage", s.handleV1BillingUsage)
 	mux.HandleFunc("GET /api/v1/billing/ledger", s.handleV1BillingLedger)
+	mux.HandleFunc("POST /api/v1/billing/checkout", s.handleV1BillingCheckout)
 	mux.HandleFunc("POST /api/v1/billing/redeem", s.handleV1BillingRedeem)
 	mux.HandleFunc("GET /api/v1/byok/credentials", s.handleV1ListBYOK)
 	mux.HandleFunc("POST /api/v1/byok/credentials", s.handleV1CreateBYOK)
@@ -77,6 +79,7 @@ func (s *Server) handleV1BillingOverview(w http.ResponseWriter, r *http.Request)
 	}
 	writeV1OK(w, http.StatusOK, map[string]any{
 		"account":          acc,
+		"stripe_checkout":  s.paymentRouter.StripeCheckoutEnabled() && rbac.Authorize(s.rbacSubject(r), rbac.PermBillingManage, rbac.Resource{TenantID: tc.TenantID}) == nil,
 		"spendable_micros": acc.SpendableMicros(),
 		"subscription":     sub,
 		"deploy_mode":      s.deployMode(),
@@ -165,6 +168,39 @@ func (s *Server) handleV1BillingLedger(w http.ResponseWriter, r *http.Request) {
 	writeV1OK(w, http.StatusOK, map[string]any{"items": items}, "")
 }
 
+func (s *Server) handleV1BillingCheckout(w http.ResponseWriter, r *http.Request) {
+	tc, err := tenant.RequireContext(r.Context())
+	if err != nil {
+		writeV1Error(w, 401, "TENANT_CONTEXT_MISSING", "缺少有效租户上下文", nil)
+		return
+	}
+	if rbac.Authorize(s.rbacSubject(r), rbac.PermBillingManage, rbac.Resource{TenantID: tc.TenantID}) != nil {
+		writeV1Error(w, 403, "FORBIDDEN", "当前账户无充值权限", nil)
+		return
+	}
+	if s.paymentRouter == nil {
+		writeV1Error(w, 503, "PAYMENT_UNAVAILABLE", "支付服务尚未就绪", nil)
+		return
+	}
+	var body struct {
+		Provider string `json:"provider"`
+		Cents    int64  `json:"amount_cents"`
+	}
+	if err := readJSONBody(r, &body, 4096); err != nil {
+		writeV1Error(w, 400, "INVALID_JSON", "无效的订单", nil)
+		return
+	}
+	order, err := s.paymentRouter.CreateCheckout(r.Context(), body.Provider, r.Header.Get("Idempotency-Key"), body.Cents)
+	switch {
+	case errors.Is(err, billing.ErrInvalidQuote), errors.Is(err, billing.ErrUnknownPaymentProvider), errors.Is(err, billing.ErrPaymentOrderMismatch):
+		writeV1Error(w, 400, "INVALID_CHECKOUT", err.Error(), nil)
+	case err != nil:
+		writeV1Error(w, 503, "CHECKOUT_UNAVAILABLE", "暂时无法创建支付订单，请重试", nil)
+	default:
+		writeV1OK(w, http.StatusCreated, order, "")
+	}
+}
+
 // handleV1BillingRedeem 支持平台所有者/自部署管理员手动人工充值或兑换码幂等入账（RFC §8.5）。
 func (s *Server) handleV1BillingRedeem(w http.ResponseWriter, r *http.Request) {
 	tc, err := tenant.RequireContext(r.Context())
@@ -235,7 +271,7 @@ func (s *Server) handleV1ListBYOK(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		items = []billing.BYOKCredential{}
 	}
-	writeV1OK(w, http.StatusOK, map[string]any{"items": items, "deploy_mode": s.deployMode()}, "")
+	writeV1OK(w, http.StatusOK, map[string]any{"items": items, "deploy_mode": s.deployMode(), "outbound_mode": s.byokStore.OutboundMode(tc.TenantID)}, "")
 }
 
 func (s *Server) handleV1CreateBYOK(w http.ResponseWriter, r *http.Request) {
@@ -310,7 +346,7 @@ func (s *Server) handleV1PaymentWebhook(w http.ResponseWriter, r *http.Request) 
 	}
 	provider := strings.TrimSpace(r.PathValue("provider"))
 	defer r.Body.Close() //nolint:errcheck
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil || len(raw) == 0 {
 		writeV1Error(w, http.StatusBadRequest, "INVALID_PAYLOAD", "无效的支付回调体", nil)
 		return
@@ -319,6 +355,9 @@ func (s *Server) handleV1PaymentWebhook(w http.ResponseWriter, r *http.Request) 
 	if sig == "" {
 		sig = strings.TrimSpace(r.Header.Get("X-Webhook-Signature"))
 	}
+	if provider == billing.PaymentProviderStripe && s.paymentRouter.StripeCheckoutEnabled() {
+		sig = r.Header.Get("Stripe-Signature")
+	}
 	res, err := s.paymentRouter.HandleWebhook(r.Context(), provider, raw, sig)
 	if err != nil {
 		switch {
@@ -326,8 +365,10 @@ func (s *Server) handleV1PaymentWebhook(w http.ResponseWriter, r *http.Request) 
 			writeV1Error(w, http.StatusNotFound, "UNKNOWN_PROVIDER", err.Error(), nil)
 		case errors.Is(err, billing.ErrInvalidPaymentSignature):
 			writeV1Error(w, http.StatusUnauthorized, "INVALID_SIGNATURE", err.Error(), nil)
+		case errors.Is(err, billing.ErrPaymentOrderNotFound), errors.Is(err, billing.ErrPaymentOrderMismatch):
+			writeV1Error(w, http.StatusConflict, "ORDER_MISMATCH", err.Error(), nil)
 		default:
-			writeV1Error(w, http.StatusBadRequest, "WEBHOOK_FAILED", err.Error(), nil)
+			writeV1Error(w, http.StatusServiceUnavailable, "WEBHOOK_FAILED", "暂时无法处理支付事件", nil)
 		}
 		return
 	}

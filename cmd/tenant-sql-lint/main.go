@@ -33,6 +33,7 @@ var tenantScopedTables = map[string]struct{}{
 	"managed_chats":              {},
 	"private_knowledge_archives": {},
 	"private_knowledge_sources":  {},
+	"private_archive_indexes":    {},
 	"external_source_chats":      {},
 	"channel_id_migration_map":   {},
 	"tenant_configs":             {},

@@ -12,6 +12,8 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/mainbot"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
 )
@@ -22,6 +24,7 @@ func main() {
 
 func run() int {
 	showVersion := flag.Bool("version", false, "显示版本")
+	migratePlatform := flag.Bool("migrate-platform", false, "执行平台数据库版本迁移后退出")
 	webOnly := flag.Bool("web-only", false, "仅启动 WebUI，不连接 Telegram 或 MySQL")
 	loginUserBot := flag.Bool("login-userbot", false, "交互登录 UserBot 并保存会话")
 	migrateVectors := flag.Bool("migrate-vectors", false, "停机时从旧 ChromaDB 创建 SQLite 向量库")
@@ -32,7 +35,7 @@ func run() int {
 		return 0
 	}
 	modes := 0
-	for _, enabled := range []bool{*webOnly, *loginUserBot, *migrateVectors, *verifyVectors} {
+	for _, enabled := range []bool{*migratePlatform, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors} {
 		if enabled {
 			modes++
 		}
@@ -44,6 +47,19 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *migratePlatform {
+		manager := db.NewMain(config.Default())
+		if err := manager.OpenMain(ctx); err != nil {
+			slog.Error("迁移数据库连接失败", "error", err)
+			return 1
+		}
+		defer manager.Close()
+		if err := manager.RunVersionedMigrations(ctx); err != nil {
+			slog.Error("平台数据库迁移失败", "error", err)
+			return 1
+		}
+		return 0
+	}
 	if *migrateVectors || *verifyVectors {
 		if err := mainbot.MigrateVectors(ctx, *verifyVectors, os.Stdout); err != nil {
 			slog.Error("向量迁移或校验失败", "error", err)

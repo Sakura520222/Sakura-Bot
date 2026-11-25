@@ -59,7 +59,7 @@ type PaymentProvider interface {
 	VerifyWebhook(payload []byte, signature string) (*PaymentWebhookEvent, error)
 }
 
-// HMACPaymentProvider 提供通用 HMAC-SHA256 签名的支付回调适配器（适用于 Stripe / Paddle / Stars Webhook 网关校验）。
+// HMACPaymentProvider verifies normalized paid events from an operator-managed payment relay.
 type HMACPaymentProvider struct {
 	providerName  string
 	webhookSecret string
@@ -96,8 +96,8 @@ func (p *HMACPaymentProvider) VerifyWebhook(payload []byte, signature string) (*
 		return nil, fmt.Errorf("解析支付回调载荷失败: %w", err)
 	}
 	ev.Provider = p.providerName
-	if strings.TrimSpace(ev.ExternalOrderID) == "" || strings.TrimSpace(ev.TenantID) == "" || ev.CreditsMicros <= 0 {
-		return nil, errors.New("支付回调缺少必要字段（external_order_id / tenant_id / credits_micros）")
+	if strings.TrimSpace(ev.ExternalOrderID) == "" || strings.TrimSpace(ev.ExternalEventID) == "" || ev.AmountMicros <= 0 {
+		return nil, errors.New("支付回调缺少必要字段（external_order_id / external_event_id / amount_micros）")
 	}
 	if strings.TrimSpace(ev.Currency) == "" {
 		ev.Currency = "USD"
@@ -130,6 +130,59 @@ func (r *PaymentRouter) Register(p PaymentProvider) {
 	r.mu.Unlock()
 }
 
+func (r *PaymentRouter) hasProvider(name string) (PaymentProvider, bool) {
+	if r == nil {
+		return nil, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	p, ok := r.providers[name]
+	return p, ok
+}
+
+func (r *PaymentRouter) StripeCheckoutEnabled() bool {
+	p, _ := r.hasProvider(PaymentProviderStripe)
+	_, ok := p.(*StripeCheckout)
+	return ok
+}
+
+type CheckoutOrder struct {
+	ID         string `json:"order_id"`
+	ExternalID string `json:"external_order_id"`
+	URL        string `json:"checkout_url,omitempty"`
+}
+
+var ErrInvalidQuote = errors.New("充值金额须为 1 至 10,000 美元，订单请求标识须为 16 至 64 字节")
+
+func (r *PaymentRouter) CreateCheckout(ctx context.Context, provider, requestKey string, cents int64) (*CheckoutOrder, error) {
+	tc, err := tenant.RequireContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if cents < 100 || cents > 1_000_000 || len(requestKey) < 16 || len(requestKey) > 64 {
+		return nil, ErrInvalidQuote
+	}
+	p, ok := r.hasProvider(provider)
+	if !ok || provider == PaymentProviderRedeemCode {
+		return nil, ErrUnknownPaymentProvider
+	}
+	sum := sha256.Sum256([]byte(tc.TenantID + "\\x00" + provider + "\\x00" + requestKey))
+	key := hex.EncodeToString(sum[:])
+	externalID := key
+	var checkoutURL string
+	if stripe, ok := p.(*StripeCheckout); ok {
+		externalID, checkoutURL, err = stripe.create(ctx, cents, key)
+		if err != nil {
+			return nil, err
+		}
+	}
+	id, err := r.RecordOrder(ctx, provider, externalID, cents*10_000)
+	if err != nil {
+		return nil, err
+	}
+	return &CheckoutOrder{ID: id, ExternalID: externalID, URL: checkoutURL}, nil
+}
+
 // PaymentProcessResult 返回支付回调幂等处理结果。
 type PaymentProcessResult struct {
 	OrderID            string `json:"order_id"`
@@ -149,91 +202,150 @@ func (r *PaymentRouter) HandleWebhook(ctx context.Context, providerName string, 
 	if err != nil {
 		return nil, err
 	}
-	return r.ApplyPaidEvent(ctx, *ev)
+	if ev == nil { // An authenticated provider event unrelated to a completed payment.
+		return nil, nil
+	}
+	return r.settleOrder(ctx, prov.Name(), ev.ExternalOrderID, ev.ExternalEventID, ev.AmountMicros, ev.Currency, "")
 }
 
-// ApplyPaidEvent 幂等落库 payment_orders 并给目标租户账本入账 Credits（可用于 Webhook 回调或自部署兑换码充值）。
+var (
+	ErrPaymentOrderNotFound = errors.New("支付订单不存在")
+	ErrPaymentOrderMismatch = errors.New("支付事件与已登记订单不符")
+)
+
+// RecordOrder persists the server's quote before the checkout URL is released.
+func (r *PaymentRouter) RecordOrder(ctx context.Context, provider, externalID string, amount int64) (string, error) {
+	tc, err := tenant.RequireContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	if provider == "" || externalID == "" || len(externalID) > 128 || amount <= 0 {
+		return "", ErrPaymentOrderMismatch
+	}
+	orderID := database.NewUUIDv7Hex()
+	now := r.billing.nowFn().Format("2006-01-02 15:04:05.000000")
+	_, insertErr := r.billing.scoped.ExecContext(ctx, `INSERT INTO payment_orders
+		(id, tenant_id, provider, external_order_id, external_event_id, amount_micros, currency, credits_micros, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, '', ?, 'USD', ?, 'pending', ?, ?)`, orderID, tc.TenantID, provider, externalID, amount, amount, now, now)
+	if insertErr == nil {
+		return orderID, nil
+	}
+
+	row, err := r.billing.scoped.QueryRowContext(ctx, `SELECT id, amount_micros FROM payment_orders
+		WHERE tenant_id = ? AND provider = ? AND external_order_id = ?`, tc.TenantID, provider, externalID)
+	if err != nil {
+		return "", err
+	}
+	var previousAmount int64
+	if err := row.Scan(&orderID, &previousAmount); err != nil {
+		return "", insertErr
+	}
+	if previousAmount != amount {
+		return "", ErrPaymentOrderMismatch
+	}
+	return orderID, nil
+}
+
+// ApplyPaidEvent handles authenticated operator credits. Public callbacks can only settle existing orders.
 func (r *PaymentRouter) ApplyPaidEvent(ctx context.Context, ev PaymentWebhookEvent) (*PaymentProcessResult, error) {
-	if r == nil || r.billing == nil {
-		return nil, errors.New("计费服务未初始化")
+	if ev.Provider != PaymentProviderRedeemCode || ev.TenantID == "" || ev.CreditsMicros != ev.AmountMicros || ev.Currency != "USD" {
+		return nil, ErrPaymentOrderMismatch
 	}
-	provider := strings.ToLower(strings.TrimSpace(ev.Provider))
-	extOrder := strings.TrimSpace(ev.ExternalOrderID)
-	tenantID := strings.TrimSpace(ev.TenantID)
-	if provider == "" || extOrder == "" || tenantID == "" || ev.CreditsMicros <= 0 {
-		return nil, errors.New("无效的支付入账参数")
-	}
-	currency := strings.ToUpper(strings.TrimSpace(ev.Currency))
-	if currency == "" {
-		currency = "USD"
-	}
-
-	tenantCtx := tenant.WithContext(ctx, tenant.Context{TenantID: tenantID})
-	if _, err := r.billing.EnsureAccount(tenantCtx); err != nil {
+	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: ev.TenantID})
+	if _, err := r.billing.EnsureAccount(ctx); err != nil {
 		return nil, err
 	}
-
-	// 1. 检查或幂等插入 payment_orders（唯一键 provider + external_order_id 防重入）。
-	// 已存在的订单必须属于同一租户：入账幂等键是按租户唯一的，若放行其他租户复用同一订单号，
-	// 同一笔付款会被分别记到两个租户的账本上。
-	var orderID, existingStatus, existingTenant string
-	//nolint:tenantsql // 支付订单幂等去重按 (provider, external_order_id) 全平台唯一键检索
-	err := r.billing.platform.Raw().QueryRowContext(ctx, `
-		SELECT id, status, tenant_id FROM payment_orders
-		WHERE provider = ? AND external_order_id = ?
-	`, provider, extOrder).Scan(&orderID, &existingStatus, &existingTenant)
-	if err == nil {
-		if existingTenant != tenantID {
-			return nil, fmt.Errorf("订单 %s 已归属其他租户，不能重复入账", extOrder)
-		}
-		if existingStatus == "paid" {
-			acc, aErr := r.billing.GetAccount(tenantCtx)
-			bal := int64(0)
-			if aErr == nil && acc != nil {
-				bal = acc.AvailableBalanceMicros
-			}
-			return &PaymentProcessResult{
-				OrderID:            orderID,
-				AlreadyProcessed:   true,
-				BalanceAfterMicros: bal,
-			}, nil
-		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	if _, err := r.RecordOrder(ctx, ev.Provider, ev.ExternalOrderID, ev.AmountMicros); err != nil {
 		return nil, err
-	} else {
-		orderID = database.NewUUIDv7Hex()
-		nowStr := r.billing.nowFn().Format("2006-01-02 15:04:05.000000")
-		_, err = r.billing.scoped.ExecContext(tenantCtx, `
-			INSERT INTO payment_orders
-				(id, tenant_id, provider, external_order_id, external_event_id, amount_micros, currency, credits_micros, status, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-		`, orderID, tenantID, provider, extOrder, strings.TrimSpace(ev.ExternalEventID), ev.AmountMicros, currency, ev.CreditsMicros, nowStr, nowStr)
-		if err != nil {
-			return nil, fmt.Errorf("登记支付订单失败: %w", err)
-		}
 	}
+	return r.settleOrder(ctx, ev.Provider, ev.ExternalOrderID, ev.ExternalOrderID, ev.AmountMicros, ev.Currency, ev.Note)
+}
 
-	// 2. 幂等入账 Credits 账本（以 payment:<provider>:<external_order_id> 为唯一幂等键）。
-	idemKey := fmt.Sprintf("payment:%s:%s", provider, extOrder)
-	note := strings.TrimSpace(ev.Note)
-	if note == "" {
-		note = fmt.Sprintf("%s 订单充值 (%s)", provider, extOrder)
+func (r *PaymentRouter) settleOrder(ctx context.Context, provider, externalID, eventID string, paid int64, currency, note string) (*PaymentProcessResult, error) {
+	if externalID == "" || len(externalID) > 128 || eventID == "" || len(eventID) > 128 || paid <= 0 {
+		return nil, ErrPaymentOrderMismatch
 	}
-	balAfter, alreadyCredited, err := r.billing.CreditTopUp(tenantCtx, ev.CreditsMicros, LedgerTypeTopUp, idemKey, orderID, note)
+	var tid string
+	//nolint:tenantsql // Route the authenticated event through the globally unique provider order.
+	err := r.billing.platform.Raw().QueryRowContext(ctx, `SELECT tenant_id FROM payment_orders WHERE provider = ? AND external_order_id = ?`, provider, externalID).Scan(&tid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrPaymentOrderNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
+	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid})
+	if _, err := r.billing.EnsureAccount(ctx); err != nil {
+		return nil, err
+	}
+	unlock := r.billing.lockIfSQLite()
+	defer unlock()
+	tx, err := r.billing.scoped.BeginTenantTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	row, err := tx.QueryRowContext(ctx, `SELECT id, external_order_id, amount_micros, currency, credits_micros, status FROM payment_orders
+		WHERE tenant_id = ? AND provider = ? AND external_order_id = ?`+r.billing.forUpdateSuffix(), tid, provider, externalID)
+	if err != nil {
+		return nil, err
+	}
+	var id, canonicalID, unit, status string
+	var expected, credits int64
+	if err := row.Scan(&id, &canonicalID, &expected, &unit, &credits, &status); err != nil {
+		return nil, err
+	}
+	if externalID != canonicalID || paid != expected || !strings.EqualFold(currency, unit) || credits <= 0 || (status != "pending" && status != "paid") {
+		return nil, ErrPaymentOrderMismatch
+	}
+	// Replays for one order are valid. A provider event cannot settle a second order.
+	insert := `INSERT INTO payment_event_receipts (tenant_id, provider, event_id, order_id) VALUES (?, ?, ?, ?)`
+	if r.billing.dialect == database.DialectMySQL {
+		insert += " ON DUPLICATE KEY UPDATE order_id = order_id"
+	} else {
+		insert += " ON CONFLICT(provider, event_id) DO NOTHING"
+	}
+	if _, err := tx.ExecContext(ctx, insert, tid, provider, eventID, id); err != nil {
+		return nil, err
+	}
+	row, err = tx.QueryRowContext(ctx, `SELECT order_id FROM payment_event_receipts WHERE tenant_id = ? AND provider = ? AND event_id = ?`, tid, provider, eventID)
+	if err != nil {
+		return nil, err
+	}
+	var creditedOrder string
+	if err := row.Scan(&creditedOrder); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrPaymentOrderMismatch
+	} else if err != nil {
+		return nil, err
+	}
+	if creditedOrder != id {
+		return nil, ErrPaymentOrderMismatch
+	}
 
-	// 3. 将订单状态推进为 paid。
-	nowStr := r.billing.nowFn().Format("2006-01-02 15:04:05.000000")
-	_, _ = r.billing.scoped.ExecContext(tenantCtx, `
-		UPDATE payment_orders SET status = 'paid', updated_at = ?
-		WHERE tenant_id = ? AND id = ?
-	`, nowStr, tenantID, orderID)
-
-	return &PaymentProcessResult{
-		OrderID:            orderID,
-		AlreadyProcessed:   alreadyCredited,
-		BalanceAfterMicros: balAfter,
-	}, nil
+	if note == "" {
+		note = fmt.Sprintf("%s 订单充值 (%s)", provider, externalID)
+	}
+	// Preserve the pre-migration ledger key for callbacks replayed after upgrade.
+	ledgerKey := "payment:" + provider + ":" + externalID
+	if len(ledgerKey) > 128 {
+		digest := sha256.Sum256([]byte(ledgerKey))
+		ledgerKey = "payment:sha256:" + hex.EncodeToString(digest[:])
+	}
+	balance, duplicate, err := r.billing.creditTopUpTx(ctx, tx, tid, credits, LedgerTypeTopUp, ledgerKey, id, note)
+	if err != nil {
+		return nil, err
+	}
+	if status == "pending" {
+		_, err = tx.ExecContext(ctx, `UPDATE payment_orders SET status='paid', external_event_id=?, updated_at=? WHERE tenant_id=? AND id=?`,
+			eventID, r.billing.nowFn().UTC().Format("2006-01-02 15:04:05.000000"), tid, id)
+		if err != nil {
+			return nil, err
+		}
+	} else if !duplicate {
+		return nil, errors.New("已支付订单缺少原账本记录")
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &PaymentProcessResult{OrderID: id, AlreadyProcessed: duplicate, BalanceAfterMicros: balance}, nil
 }

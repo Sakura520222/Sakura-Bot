@@ -186,3 +186,19 @@ func (l *Local) Delete(ctx context.Context, scope Scope, ids []string) error {
 	_, err = entry.store.Delete(ctx, "messages", ids)
 	return err
 }
+
+func (l *Local) ClearArchive(ctx context.Context, scope Scope) error {
+	if err := scope.validate(ctx); err != nil {
+		return err
+	}
+	if scope.archiveIndex == "" {
+		return ErrInvalidInput
+	}
+	entry, err := l.acquire(ctx, scope, false)
+	if err != nil || entry == nil {
+		return err
+	}
+	defer l.release(entry)
+	_, err = entry.store.ClearCollection(ctx, "messages")
+	return err
+}

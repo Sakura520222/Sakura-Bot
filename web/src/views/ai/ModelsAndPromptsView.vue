@@ -8,6 +8,7 @@
         </p>
       </div>
       <n-button
+        v-if="legacyAccess"
         type="primary"
         :loading="profilesPanel?.saving"
         :disabled="!profilesPanel || profilesPanel.busy || !profilesPanel.dirty"
@@ -31,7 +32,7 @@
     </n-card>
 
     <template v-else>
-      <AIProfilesPanel ref="profilesPanel" class="mt-md" />
+      <AIProfilesPanel v-if="legacyAccess" ref="profilesPanel" class="mt-md" />
 
       <!-- BYOK 加密凭据托管（RFC §8.2 / §11.3：AES-256-GCM 信封加密 + 分模式 SSRF 防护，零平台 Token 收费） -->
       <n-card title="BYOK 自有密钥托管" class="mt-md">
@@ -39,7 +40,7 @@
           <n-space align="center" :size="8">
             <n-tag size="small" type="success" round>零平台 Token 收费</n-tag>
             <n-tag size="small" :type="byokDeployMode === 'saas' ? 'warning' : 'info'" round>
-              {{ byokDeployMode === "saas" ? "SaaS 严格公网 HTTPS 校验" : "自部署允许本机/内网端点" }}
+              {{ byokDeployMode === "saas" ? "仅允许公网 HTTPS 端点" : "自部署允许本机/内网端点" }}
             </n-tag>
             <n-button size="small" type="primary" secondary @click="showByokModal = true">添加 BYOK 凭据</n-button>
           </n-space>
@@ -50,7 +51,7 @@
       </n-card>
 
       <!-- 集中化提示词模板库 -->
-      <n-card title="提示词模板库" class="mt-md">
+      <n-card v-if="legacyAccess" title="提示词模板库" class="mt-md">
         <template #header-extra>
           <n-text depth="3" class="font-xs">控制总结、投票与问答的生成风格</n-text>
         </template>
@@ -123,7 +124,8 @@
 </template>
 
 <script setup lang="ts">
-import { h, onMounted, ref } from "vue";
+import { computed, h, onMounted, ref } from "vue";
+import { useAuthSession } from "@/api/auth";
 import { NButton, NPopconfirm, NTag, useMessage, type DataTableColumns } from "naive-ui";
 import { getPrompts, resetPrompt, updatePrompt } from "@/api/modules";
 import type { PromptInfo } from "@/api/modules";
@@ -137,6 +139,8 @@ import AIProfilesPanel from "@/components/AIProfilesPanel.vue";
 import { saveError } from "@/composables/autosave";
 
 const message = useMessage();
+const { session } = useAuthSession();
+const legacyAccess = computed(() => session.value?.legacy_admin_access === true);
 
 const firstLoading = ref(true);
 const loadError = ref("");
@@ -195,14 +199,14 @@ async function loadData(options: { silent?: boolean } = {}) {
   loadError.value = "";
   try {
     const [promptsRes, byokRes] = await Promise.all([
-      getPrompts(),
-      listBYOKCredentials().catch(() => ({ items: [], deploy_mode: "self_hosted" })),
+      legacyAccess.value ? getPrompts() : null,
+      listBYOKCredentials(),
     ]);
-    if (promptsRes.success) {
+    if (promptsRes?.success) {
       prompts.value = promptsRes.data;
     }
     byokItems.value = byokRes.items;
-    byokDeployMode.value = byokRes.deploy_mode;
+    byokDeployMode.value = byokRes.outbound_mode ?? byokRes.deploy_mode;
   } catch (problem) {
     loadError.value = saveError(problem) || "加载模型与提示词配置失败";
     message.error("加载模型与提示词配置失败");

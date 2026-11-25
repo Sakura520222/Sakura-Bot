@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -27,7 +28,6 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
-	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 func openP2BillingServer(t *testing.T, deployMode netpolicy.DeployMode) (*Server, *billing.HMACPaymentProvider) {
@@ -86,6 +86,12 @@ func openP2BillingServer(t *testing.T, deployMode netpolicy.DeployMode) (*Server
 			auto_topup_threshold_micros INTEGER NOT NULL, auto_topup_amount_micros INTEGER NOT NULL,
 			low_balance_alert_micros INTEGER NOT NULL, updated_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE model_prices (
+			id TEXT PRIMARY KEY, provider TEXT, model TEXT, price_version TEXT, input_micros_per_1m INTEGER,
+			output_micros_per_1m INTEGER, cache_read_micros_per_1m INTEGER, cache_write_micros_per_1m INTEGER,
+			reasoning_micros_per_1m INTEGER, min_reserve_micros INTEGER, context_window INTEGER, active BOOLEAN,
+			created_at TEXT NOT NULL, UNIQUE(provider, model, price_version)
+		)`,
 		`CREATE TABLE billing_exposures (
 			id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
 			model TEXT NOT NULL, reserved_micros INTEGER NOT NULL, status TEXT NOT NULL,
@@ -111,6 +117,7 @@ func openP2BillingServer(t *testing.T, deployMode netpolicy.DeployMode) (*Server
 			reference_id TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL,
 			UNIQUE(tenant_id, idempotency_key)
 		)`,
+		`CREATE TABLE payment_event_receipts (tenant_id TEXT NOT NULL, provider TEXT NOT NULL, event_id TEXT NOT NULL, order_id TEXT NOT NULL, PRIMARY KEY(provider,event_id))`,
 		`CREATE TABLE payment_orders (
 			id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, provider TEXT NOT NULL,
 			external_order_id TEXT NOT NULL, external_event_id TEXT NOT NULL,
@@ -183,7 +190,19 @@ func TestP2BillingAPIsBYOKSSRFAndPaymentWebhook(t *testing.T) {
 	cookies := saasOwnerCookies(t, srv, "123456:tok")
 
 	// 3. 支付 Webhook：错误签名 401；正确签名 200 幂等入账 $5.00；重放不二次入账。
-	payPayload := []byte(fmt.Sprintf(`{"external_order_id":"ord_stripe_88","external_event_id":"evt_88","tenant_id":%q,"amount_micros":5000000,"currency":"USD","credits_micros":5000000}`, tenant.DefaultTenantID))
+	checkout := httptest.NewRequest(http.MethodPost, "/api/v1/billing/checkout", strings.NewReader(`{"provider":"stripe","amount_cents":500}`))
+	checkout.Header.Set("Content-Type", "application/json")
+	checkout.Header.Set("Idempotency-Key", "p2-checkout-test-88")
+	for _, c := range cookies {
+		checkout.AddCookie(c)
+	}
+	created := httptest.NewRecorder()
+	srv.ServeHTTP(created, checkout)
+	var quote struct{ Data billing.CheckoutOrder }
+	if created.Code != http.StatusCreated || json.Unmarshal(created.Body.Bytes(), &quote) != nil || quote.Data.ExternalID == "" {
+		t.Fatalf("create checkout: %d %s", created.Code, created.Body)
+	}
+	payPayload := []byte(fmt.Sprintf(`{"external_order_id":%q,"external_event_id":"evt_88","tenant_id":"ignored","amount_micros":5000000,"currency":"USD","credits_micros":999999999}`, quote.Data.ExternalID))
 	badPay := httptest.NewRequest(http.MethodPost, "/api/v1/payments/webhook/stripe", bytes.NewReader(payPayload))
 	badPay.Header.Set("X-Sakura-Signature", "invalid")
 	badPayRec := httptest.NewRecorder()

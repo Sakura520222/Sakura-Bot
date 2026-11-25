@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
 )
 
@@ -42,7 +41,7 @@ func (s *Server) wikiAdmin(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		uid, _ := strconv.ParseInt(u.UserID, 10, 64)
-		if !(u.IsDev || u.UserID == "admin" || (s.deps.Config != nil && s.deps.Config.IsAdmin(uid))) {
+		if !(u.IsPlatformOwner || u.IsDev || u.UserID == "admin" || (s.deps.Config != nil && s.deps.Config.IsAdmin(uid))) {
 			writeHTTPError(w, http.StatusForbidden, "需要管理员权限")
 			return
 		}
@@ -207,6 +206,10 @@ func (s *Server) wikiAccountCallback(w http.ResponseWriter, r *http.Request) {
 			s.logger.Warn("读取 Wiki 登录状态失败")
 			reason = "failed"
 		} else if flow != nil {
+			if flow.Console != nil {
+				s.consoleOIDCCallback(w, r, *cfg, flow)
+				return
+			}
 			if params.Get("error") == "access_denied" {
 				reason = "cancelled"
 			} else if code := params.Get("code"); len(params["code"]) == 1 && len(code) > 0 && len(code) <= 2048 && !params.Has("error") {
@@ -240,18 +243,6 @@ func (s *Server) wikiFinishAccountLogin(r *http.Request, cfg wiki.LoginConfig, f
 	tokens, err := s.deps.WikiAccounts.CompleteLogin(ctx, *tgIdentity, avatar, mime, flow.RefreshSession, wikiCookie(r, wiki.CookieLogout))
 	if err != nil {
 		return nil, err
-	}
-	// P1 统一身份融合（RFC §2.5）：将 Telegram OIDC 登录平滑同步至 platform_users / user_identities。
-	if s.identitySvc != nil && tgIdentity.TelegramID > 0 {
-		isOwner := s.deps.Config != nil && s.deps.Config.IsAdmin(tgIdentity.TelegramID)
-		if _, syncErr := s.identitySvc.UpsertTelegramOIDCUser(ctx, identity.TelegramOIDCProfile{
-			TelegramID:      tgIdentity.TelegramID,
-			Username:        tgIdentity.Username,
-			DisplayName:     tgIdentity.DisplayName,
-			IsPlatformOwner: isOwner,
-		}); syncErr != nil {
-			s.logger.Warn("同步 Telegram OIDC 身份至平台统一用户表失败（不影响 Wiki 登录）", "error", syncErr)
-		}
 	}
 	return tokens, nil
 }

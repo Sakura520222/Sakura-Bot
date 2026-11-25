@@ -75,6 +75,36 @@ function knowledgeArchivePath(community: string, asset: string) {
   return `${communityPath(community)}/managed-chats/${encodeURIComponent(asset)}/knowledge/archive`;
 }
 
+export interface ArchiveIndexSettings {
+  enabled: boolean;
+  credential_id: string;
+  embedding: { model: string; dimension: number };
+}
+
+export interface ArchiveIndexState extends ArchiveIndexSettings {
+  default_embedding: ArchiveIndexSettings["embedding"];
+  allow_default: boolean;
+  indexed_revision: number;
+  retrying: boolean;
+}
+
+export async function getArchiveIndex(community: string, asset: string, signal: AbortSignal) {
+  const { data } = await apiClient.get<V1Result<ArchiveIndexState>>(`${knowledgeArchivePath(community, asset)}/index`, { signal });
+  return data.data;
+}
+
+export async function setArchiveIndex(community: string, asset: string, settings: ArchiveIndexSettings) {
+  const { data } = await apiClient.put<V1Result<ArchiveIndexState>>(`${knowledgeArchivePath(community, asset)}/index`, settings);
+  return data.data;
+}
+
+export interface ArchiveHit { message_id: number; text: string }
+
+export async function searchArchive(community: string, asset: string, query: string, signal: AbortSignal) {
+  const { data } = await apiClient.post<V1Result<{ items: ArchiveHit[] }>>(`${knowledgeArchivePath(community, asset)}/search`, { query }, { signal });
+  return data.data.items;
+}
+
 export async function getKnowledgeArchive(community: string, asset: string, signal: AbortSignal) {
   const { data } = await apiClient.get<V1Result<KnowledgeArchiveState>>(knowledgeArchivePath(community, asset), { signal });
   return data.data;

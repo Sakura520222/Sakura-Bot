@@ -228,9 +228,16 @@ func (g *Generator) callEmbeddings(ctx context.Context, input []string) ([][]flo
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	limit := int64(maxResponseBytes)
+	if len(input) == 1 {
+		limit = 1 << 20
+	}
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(respBody)) > limit {
+		return nil, errors.New("embedding response too large")
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("Embedding API 返回非 200 状态 %d: %s",
@@ -245,6 +252,19 @@ func (g *Generator) callEmbeddings(ctx context.Context, input []string) ([][]flo
 		out = append(out, toFloat32(item.Embedding))
 	}
 	return out, nil
+}
+
+// RequestPrivateVector avoids logging private inputs or a provider's response body.
+func RequestPrivateVector(ctx context.Context, cfg Config, client *http.Client, text string) ([]float32, error) {
+	g := Generator{apiKey: cfg.APIKey, apiBase: cfg.APIBase, model: cfg.Model, client: client}
+	vecs, err := g.callEmbeddings(ctx, []string{text})
+	if err != nil || len(vecs) != 1 || len(vecs[0]) != int(cfg.Dimension) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("embedding provider failed or returned incompatible vectors")
+	}
+	return vecs[0], nil
 }
 
 // Accept either an OpenAI API base or the historical full embeddings endpoint.

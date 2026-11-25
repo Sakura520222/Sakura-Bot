@@ -67,6 +67,7 @@ type Deps struct {
 	TenantRepo               *tenantstore.Repository
 	Onboarding               *tenantstore.OnboardingService
 	KnowledgeArchive         *knowledgearchive.Store
+	PrivateKnowledge         *privateKnowledge
 	ChatBindVerifier         tenantstore.ChatBindVerifier
 	WebhookHandler           *botapi.WebhookHandler
 	Billing                  *billing.Service
@@ -146,6 +147,9 @@ func New(deps Deps) *Server {
 			}
 		}
 	}
+	if deployMode == netpolicy.DeployModeSaaS && onboardingSvc != nil {
+		onboardingSvc = onboardingSvc.WithManagedChatAdmission(billingSvc.AdmitManagedChat)
+	}
 	if paymentRouter == nil && billingSvc != nil {
 		paymentRouter = billing.NewPaymentRouter(billingSvc)
 		if deps.Config != nil && deps.Config.Env != nil {
@@ -158,6 +162,16 @@ func New(deps Deps) *Server {
 					paymentRouter.Register(billing.NewHMACPaymentProvider(provName, sec))
 				}
 			}
+			env := deps.Config.Env
+			if env.Get("STRIPE_SECRET_KEY") != "" || env.Get("STRIPE_WEBHOOK_SECRET") != "" {
+				native, err := billing.NewStripeCheckout(env.Get("STRIPE_SECRET_KEY"), env.Get("STRIPE_WEBHOOK_SECRET"), env.Get("STRIPE_RETURN_URL"))
+				if err != nil {
+					slog.Warn("Stripe Checkout 配置不完整", "error", err)
+				} else {
+					paymentRouter.Register(native)
+				}
+			}
+
 		}
 	}
 	whHandler := deps.WebhookHandler
@@ -194,7 +208,9 @@ func New(deps Deps) *Server {
 	if deps.Context != nil && deps.SummaryService != nil {
 		s.summaryJobs = newSummaryJobs(deps.Context, deps.Logger, deps.SummaryService.GenerateChannelSummary)
 	}
-	if deps.Config != nil && deps.Config.Env != nil && tenantRepo != nil {
+	if deps.PrivateKnowledge != nil {
+		s.privateIndex = deps.PrivateKnowledge
+	} else if deps.Config != nil && deps.Config.Env != nil && tenantRepo != nil {
 		index, err := newPrivateKnowledge(deps.Config)
 		if err != nil {
 			s.logger.Warn("私有向量索引配置不可用", "error", err)

@@ -15,6 +15,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,6 +64,8 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/auth/session", s.handleV1AuthSession)
 	mux.HandleFunc("POST /api/v1/auth/setup", s.handleV1AuthSetup)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleV1AuthLogin)
+	mux.HandleFunc("POST /api/v1/auth/telegram/start", s.startConsoleOIDC)
+	mux.HandleFunc("POST /api/v1/auth/telegram/link", s.startConsoleOIDC)
 	mux.HandleFunc("POST /api/v1/auth/refresh", s.handleV1AuthRefresh)
 	mux.HandleFunc("POST /api/v1/auth/register", s.handleV1AuthRegister)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handleV1AuthLogout)
@@ -129,7 +132,7 @@ func (s *Server) resolveRequestAuth(r *http.Request, now time.Time) (WebUIUser, 
 	// 1 & 2. 检查 HttpOnly 会话 Cookie。
 	if rawCookie := extractSessionCookie(r); rawCookie != "" {
 		if s.identitySvc != nil {
-			if p, err := s.identitySvc.VerifyAccessSession(r.Context(), rawCookie); err == nil {
+			if p, err := s.identitySvc.VerifyAccessSession(r.Context(), rawCookie); err == nil && s.consoleOwnerAuthorized(r, p) {
 				u := WebUIUser{
 					UserID:          p.UserID,
 					Username:        p.Username,
@@ -145,13 +148,17 @@ func (s *Server) resolveRequestAuth(r *http.Request, now time.Time) (WebUIUser, 
 					Roles:       p.Roles,
 					Locale:      p.Locale,
 				}
+				if tc.TenantID != tenant.DefaultTenantID {
+					tc.CommunityID = ""
+					if s.tenantRepo != nil {
+						tc.CommunityID, _ = s.tenantRepo.DefaultCommunityID(tenant.WithContext(r.Context(), tc))
+					}
+				}
 				return u, tc, true, true
 			}
 		}
 		if u, err := VerifyAccessToken(rawCookie, s.sessionSigningKey(), s.devMode(), now); err == nil {
-			u.IsPlatformOwner = s.isLegacyPlatformOwner(u)
-			tc := s.legacyTenantContext(u)
-			return u, tc, true, true
+			return s.legacyRequestAuth(u, true)
 		}
 	}
 
@@ -159,16 +166,12 @@ func (s *Server) resolveRequestAuth(r *http.Request, now time.Time) (WebUIUser, 
 	rawTok := s.extractBearerToken(r)
 	if rawTok != "" {
 		if u, err := VerifyAccessToken(rawTok, s.sessionSigningKey(), s.devMode(), now); err == nil {
-			u.IsPlatformOwner = s.isLegacyPlatformOwner(u)
-			tc := s.legacyTenantContext(u)
-			return u, tc, true, false
+			return s.legacyRequestAuth(u, false)
 		}
 		// 兼容旧签发使用 botToken 而已新增 SESSION_SIGNING_KEY 的平滑窗口。
 		if s.sessionSigningKey() != s.botToken() && s.botToken() != "" {
 			if u, err := VerifyAccessToken(rawTok, s.botToken(), s.devMode(), now); err == nil {
-				u.IsPlatformOwner = s.isLegacyPlatformOwner(u)
-				tc := s.legacyTenantContext(u)
-				return u, tc, true, false
+				return s.legacyRequestAuth(u, false)
 			}
 		}
 	}
@@ -192,31 +195,22 @@ func (s *Server) extractBearerToken(r *http.Request) string {
 }
 
 func (s *Server) isLegacyPlatformOwner(u WebUIUser) bool {
-	if u.IsPlatformOwner || u.IsDev || u.UserID == "admin" {
+	if u.IsDev {
+		return s.devMode()
+	}
+	if u.UserID == "admin" {
 		return true
 	}
-	if s.deps.Config != nil {
-		for _, id := range s.deps.Config.AdminIDs() {
-			if u.UserID == strings.TrimSpace(int64ToStr(id)) {
-				return true
-			}
-		}
-	}
-	return false
+	id, err := strconv.ParseInt(u.UserID, 10, 64)
+	return err == nil && s.isConsoleTelegramOwner(id)
 }
 
-func (s *Server) legacyTenantContext(u WebUIUser) tenant.Context {
-	roles := []string{tenant.RoleTenantOwner}
-	if s.isLegacyPlatformOwner(u) {
-		roles = []string{tenant.RolePlatformOwner, tenant.RoleTenantOwner}
+func (s *Server) legacyRequestAuth(u WebUIUser, viaCookie bool) (WebUIUser, tenant.Context, bool, bool) {
+	if !s.isLegacyPlatformOwner(u) {
+		return u, tenant.Context{}, false, viaCookie
 	}
-	return tenant.Context{
-		TenantID:    tenant.DefaultTenantID,
-		CommunityID: tenant.DefaultCommunityID,
-		ActorID:     u.UserID,
-		Roles:       roles,
-		Locale:      "zh-CN",
-	}
+	u.IsPlatformOwner = true
+	return u, tenant.DefaultSelfHostedContext(u.UserID, "zh-CN"), true, viaCookie
 }
 
 func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
@@ -225,7 +219,7 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 	hasLocalAdmin := false
 	localAuthReady := false
 	selfHosted := s.deployMode() != deployModeSaaS
-	if selfHosted && s.identitySvc != nil {
+	if s.identitySvc != nil {
 		if exists, err := s.identitySvc.HasLocalAdmin(r.Context()); err == nil {
 			localAuthReady = true
 			hasLocalAdmin = exists
@@ -233,13 +227,14 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 	}
 	u, tc, ok, _ := s.resolveRequestAuth(r, now)
 	data := map[string]any{
-		"authenticated":     ok,
-		"https":             s.isRequestHTTPS(r),
-		"deploy_mode":       s.deployMode(),
-		"dev_mode":          s.devMode(),
-		"local_auth_ready":  localAuthReady,
-		"needs_local_setup": localAuthReady && !hasLocalAdmin,
-		"legacy_token_auth": s.botToken() != "",
+		"authenticated":       ok,
+		"https":               s.isRequestHTTPS(r),
+		"deploy_mode":         s.deployMode(),
+		"telegram_oidc_ready": s.consoleOIDCReady(r),
+		"dev_mode":            s.devMode(),
+		"local_auth_ready":    localAuthReady,
+		"needs_local_setup":   selfHosted && localAuthReady && !hasLocalAdmin,
+		"legacy_token_auth":   s.botToken() != "",
 	}
 	if ok {
 		data["user_id"] = u.UserID
@@ -251,6 +246,9 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 		data["is_platform_owner"] = u.IsPlatformOwner
 		data["legacy_admin_access"] = s.canAccessLegacyAdminAPI(u, tc)
 		data["csrf_token"] = u.CSRFToken
+		if s.consoleOIDCReady(r) && u.CSRFToken != "" {
+			data["telegram_link_available"], _ = s.identitySvc.CanLinkTelegram(r.Context(), u.UserID)
+		}
 	}
 	writeV1OK(w, http.StatusOK, data, "")
 }
@@ -437,27 +435,4 @@ func (s *Server) handleV1AdminOverview(w http.ResponseWriter, r *http.Request) {
 		"db_configured":  s.deps.DB != nil && s.deps.DB.DB != nil,
 		"https":          s.isRequestHTTPS(r),
 	}, "")
-}
-
-func int64ToStr(v int64) string {
-	const digits = "0123456789"
-	if v == 0 {
-		return "0"
-	}
-	neg := v < 0
-	if neg {
-		v = -v
-	}
-	var buf [20]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = digits[v%10]
-		v /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }

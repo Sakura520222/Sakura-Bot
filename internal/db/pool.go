@@ -59,6 +59,7 @@ const (
 // MySQLConfig 汇集 DSN 所需连接参数；默认值对齐 mysql.py:72-77。
 // ConnectTimeout 为 0 时回退默认 30s（保持已有构造字面量 100% 兼容）。
 type MySQLConfig struct {
+	UnixSocket     string
 	Host           string
 	Port           string
 	User           string
@@ -72,12 +73,13 @@ type MySQLConfig struct {
 // 缺失时回退 mysql.py:72-77 的默认值。
 func MySQLConfigFromEnv(env *config.Env) MySQLConfig {
 	return MySQLConfig{
-		Host:     env.GetDefault(config.KeyMySQLHost, "localhost"),
-		Port:     strconv.FormatInt(env.GetIntDef(config.KeyMySQLPort, 3306), 10),
-		User:     env.GetDefault(config.KeyMySQLUser, "sakura_bot"),
-		Password: env.Get(config.KeyMySQLPassword),
-		Database: env.GetDefault(config.KeyMySQLDatabase, "sakura_bot_db"),
-		Charset:  env.GetDefault(config.KeyMySQLCharset, "utf8mb4"),
+		UnixSocket: env.Get("MYSQL_UNIX_SOCKET"),
+		Host:       env.GetDefault(config.KeyMySQLHost, "localhost"),
+		Port:       strconv.FormatInt(env.GetIntDef(config.KeyMySQLPort, 3306), 10),
+		User:       env.GetDefault(config.KeyMySQLUser, "sakura_bot"),
+		Password:   env.Get(config.KeyMySQLPassword),
+		Database:   env.GetDefault(config.KeyMySQLDatabase, "sakura_bot_db"),
+		Charset:    env.GetDefault(config.KeyMySQLCharset, "utf8mb4"),
 	}
 }
 
@@ -94,6 +96,9 @@ func BuildDSN(c MySQLConfig) string {
 	mc.Passwd = c.Password
 	mc.Net = "tcp"
 	mc.Addr = net.JoinHostPort(c.Host, c.Port)
+	if c.UnixSocket != "" {
+		mc.Net, mc.Addr = "unix", c.UnixSocket
+	}
 	mc.DBName = c.Database
 	// go-sql-driver v1.10 的 Charset 改为 Functional Option、Config 字段不导出，
 	// FormatDSN 不会输出 charset 键；此处显式追加（驱动解析 case "charset"，

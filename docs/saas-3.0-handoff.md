@@ -375,6 +375,18 @@ SAKURA_BOT_IMAGE=sakura-bot:saas-3.0-bind-prev-6e313d7a5de2 docker compose up -d
 
 ---
 
+## 5.10 控制台身份、租户模型调用、钱包充值及私有索引（2026-11-26）
+
+- **控制台登录**沿用已在 Telegram 登记的 HTTPS Origin 和 Wiki OIDC 回调。登录、关联本地账户、公开 Wiki 阅读各自绑定到一次性授权意图。新租户用邀请进入自己的社区，已有本地用户用有效平台会话、当前密码和 Telegram 授权关联账户。托管模式下运营方使用 `PLATFORM_OWNER_TELEGRAM_IDS` 明确指定可通过 Telegram 获得平台所有者身份的账号。新签发的平台访问会话有效期 15 分钟，刷新期为 14 天。
+- **模型试用与定价**在现有账单页和平台运维页 `/admin/pricing` 提供。运营方配置 `SAKURA_PLATFORM_AI_BASE_URL`、`SAKURA_PLATFORM_AI_API_KEY`、`SAKURA_PLATFORM_AI_MODEL` 并发布价格版本后，租户可开启 AI，按展示的报价进行一次真实调用。`POST /api/v1/ai/completions` 也支持使用本租户保存的 BYOK 凭据。默认租户的旧模型配置继续供原业务使用。当前接入新账本的范围是这一推理入口，旧 Telegram QA、总结、Wiki 的费用归集以及模型调用期间进程崩溃后的结算恢复仍待接入。
+- **托管受管频道配额**在最终确认绑定的同一数据库事务内按租户串行核验。套餐在宽限期内沿用原额度，超期按免费额度限制新增。重复确认已完成的 Challenge 返回已绑定资产。自部署保留原有接入方式。
+- **钱包充值**在租户所有者的账单页使用原生 Stripe Checkout。`STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET`、`STRIPE_RETURN_URL` 配置完整后显示支付按钮。返回地址填写本实例的 HTTPS 账单页。Webhook 路径为 `/api/v1/payments/webhook/stripe`，订阅 `checkout.session.completed` 和 `checkout.session.async_payment_succeeded`。服务器创建 USD 报价，按已付款会话 ID 匹配本地订单。金额、币种一致后，在同一事务中核销渠道事件、追加钱包流水并推进订单状态。签名、重复事件、并发确认和失败回滚使用模拟回调验收。真实商户清算、退款争议、自动扣费与订阅续费仍需单独验收。[Stripe Checkout](https://docs.stripe.com/checkout/fulfillment)
+- **现有自建支付中转**使用已配置的 `PAYMENT_WEBHOOK_SECRET_*` 校验 HMAC。中转方需先由租户经 `POST /api/v1/billing/checkout` 下单，携带 `Idempotency-Key` 和 `{"provider":"paddle","amount_cents":500}`，再使用返回的 `external_order_id` 对接实际付款。签名回调提供 `external_order_id`、`external_event_id`、`amount_micros`、`currency`。应计租户和 Credits 取自订单。运营者现有手动入账入口继续可用。
+- **频道归档语义索引**在原归档弹窗中单独开启，使用 MySQL 游标记录重试进度。SaaS 与非默认租户需选择自己的嵌入凭据。搜索按源消息当前版本校验，撤回和停用即时阻止召回。派生索引异步清理并与手工向量分开。当前检索入口为受管频道归档弹窗，Telegram 助手跨频道查询和历史回填仍待接线。
+- **迁移**新增 V8 私有归档索引任务和 V9 支付事件回执。`sakura-main --migrate-platform` 可以在启动新实例前单独运行版本化迁移，数据库使用 `MYSQL_*` 配置。可选 `MYSQL_UNIX_SOCKET` 指向本地套接字。上线时先备份数据库，复核恢复副本上的迁移和重跑结果，再切换镜像。
+
+---
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash

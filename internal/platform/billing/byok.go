@@ -22,6 +22,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 const byokResourceType = "ai_byok_credential"
@@ -67,6 +68,15 @@ func NewBYOKStore(scoped *database.ScopedDB, keyRing *crypto.KeyRing, deployMode
 	}
 }
 
+// OutboundMode permits intranet models only for the self-hosted deployment's own tenant.
+// Invited tenants always share the public-only SaaS egress policy.
+func (b *BYOKStore) OutboundMode(tenantID string) netpolicy.DeployMode {
+	if tenantID == tenant.DefaultTenantID && b.deployMode == netpolicy.DeployModeSelfHosted {
+		return netpolicy.DeployModeSelfHosted
+	}
+	return netpolicy.DeployModeSaaS
+}
+
 // SaveCredential 校验端点 SSRF 策略、信封加密 API Key 并存入当前租户作用域。
 func (b *BYOKStore) SaveCredential(ctx context.Context, name, provider, baseURL, rawAPIKey string, contextWindow int) (*BYOKCredential, error) {
 	tenantID, err := b.scoped.TenantID(ctx)
@@ -84,7 +94,7 @@ func (b *BYOKStore) SaveCredential(ctx context.Context, name, provider, baseURL,
 	if provider == "" {
 		provider = "openai_compatible"
 	}
-	cleanURL, err := netpolicy.ValidateBYOKEndpoint(baseURL, b.deployMode)
+	cleanURL, err := netpolicy.ValidateBYOKEndpoint(baseURL, b.OutboundMode(tenantID))
 	if err != nil {
 		return nil, fmt.Errorf("BYOK 端点校验失败: %w", err)
 	}
@@ -166,42 +176,47 @@ func (b *BYOKStore) ListCredentials(ctx context.Context) ([]BYOKCredential, erro
 
 // ResolveDecryptedCredential 按租户作用域与 AAD 校验解密凭据（仅供后端推理调用，严禁返回给前端）。
 func (b *BYOKStore) ResolveDecryptedCredential(ctx context.Context, credID string) (baseURL, apiKey string, contextWindow int, err error) {
+	_, baseURL, apiKey, contextWindow, err = b.resolve(ctx, credID)
+	return
+}
+
+func (b *BYOKStore) resolve(ctx context.Context, credID string) (provider, baseURL, apiKey string, contextWindow int, err error) {
 	tenantID, err := b.scoped.TenantID(ctx)
 	if err != nil {
-		return "", "", 0, err
+		return "", "", "", 0, err
 	}
 	if b.keyRing == nil {
-		return "", "", 0, errors.New("信封加密密钥环未配置")
+		return "", "", "", 0, errors.New("信封加密密钥环未配置")
 	}
 	row, err := b.scoped.QueryRowContext(ctx, `
-		SELECT base_url, encrypted_api_key, context_window, enabled
+		SELECT provider, base_url, encrypted_api_key, context_window, enabled
 		FROM ai_byok_credentials
 		WHERE tenant_id = ? AND id = ?
 	`, tenantID, strings.TrimSpace(credID))
 	if err != nil {
-		return "", "", 0, err
+		return "", "", "", 0, err
 	}
 	var encRaw string
 	var enabled bool
-	if err := row.Scan(&baseURL, &encRaw, &contextWindow, &enabled); err != nil {
+	if err := row.Scan(&provider, &baseURL, &encRaw, &contextWindow, &enabled); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", "", 0, ErrBYOKNotFound
+			return "", "", "", 0, ErrBYOKNotFound
 		}
-		return "", "", 0, err
+		return "", "", "", 0, err
 	}
 	if !enabled {
-		return "", "", 0, ErrBYOKNotFound
+		return "", "", "", 0, ErrBYOKNotFound
 	}
 	var env crypto.Envelope
 	if err := json.Unmarshal([]byte(encRaw), &env); err != nil {
-		return "", "", 0, fmt.Errorf("解析 BYOK 密文信封失败: %w", err)
+		return "", "", "", 0, fmt.Errorf("解析 BYOK 密文信封失败: %w", err)
 	}
 	scope := crypto.AADScope{TenantID: tenantID, ResourceType: byokResourceType, ResourceID: strings.TrimSpace(credID)}
 	plain, err := b.keyRing.Decrypt(&env, scope)
 	if err != nil {
-		return "", "", 0, fmt.Errorf("解密 BYOK 凭据失败: %w", err)
+		return "", "", "", 0, fmt.Errorf("解密 BYOK 凭据失败: %w", err)
 	}
-	return baseURL, string(plain), contextWindow, nil
+	return provider, baseURL, string(plain), contextWindow, nil
 }
 
 // DeleteCredential 删除当前租户拥有的指定 BYOK 凭据。

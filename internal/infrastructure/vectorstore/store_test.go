@@ -96,6 +96,19 @@ func runPrivateIndexContract(t *testing.T, first, second Store) {
 		t.Fatalf("concurrent tenant writes: %v, %v", errA, errB)
 	}
 	check(second, a, scopeA, query, "private A")
+	archive, err := NewArchiveScope(a, &tenant.ManagedChat{TenantID: "tenant-a", CommunityID: "community", ID: "chat"}, model, "generation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = first.Upsert(a, archive, point("private archive revision", query)); err != nil {
+		t.Fatal(err)
+	}
+	check(second, a, archive, query, "private archive revision")
+	if err = second.ClearArchive(a, archive); err != nil {
+		t.Fatal(err)
+	}
+	check(first, a, archive, query, "")
+	check(second, a, scopeA, query, "private A")
 	check(first, b, scopeB, query, "private B")
 	check(first, a, otherChat, query, "")
 	check(first, a, otherCommunity, query, "")

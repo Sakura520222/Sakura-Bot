@@ -210,8 +210,13 @@ func (s *Service) GetSubscription(ctx context.Context) (*Subscription, error) {
 	}
 	sub.Plan = *plan
 
+	sub.applyExpiry(now)
+	return &sub, nil
+}
+
+func (sub *Subscription) applyExpiry(now time.Time) {
 	if sub.PlanCode != "free" && sub.CurrentPeriodEnd != nil && now.After(*sub.CurrentPeriodEnd) {
-		graceDays := plan.GracePeriodDays
+		graceDays := sub.Plan.GracePeriodDays
 		if graceDays <= 0 {
 			graceDays = 7
 		}
@@ -227,7 +232,6 @@ func (s *Service) GetSubscription(ctx context.Context) (*Subscription, error) {
 			sub.Status = SubStatusDowngradedReadOnly
 		}
 	}
-	return &sub, nil
 }
 
 // UpsertSubscription 为当前租户设置或续费订阅套餐（自动计算 7 天宽限期终点）。
@@ -349,6 +353,71 @@ func (s *Service) CheckResourceEntitlement(ctx context.Context, metric string, t
 	}
 
 	if targetCount > limit {
+		if sub.Status == SubStatusDowngradedReadOnly {
+			return ErrSubscriptionReadOnly
+		}
+		return ErrEntitlementExceeded
+	}
+	return nil
+}
+
+// AdmitManagedChat runs in the same transaction as the challenge and asset insert.
+// Locking the tenant before the first snapshot read serializes confirmations across replicas.
+func (s *Service) AdmitManagedChat(ctx context.Context, tx *database.TenantTx) error {
+	if s == nil {
+		return errors.New("套餐服务尚未就绪")
+	}
+	tid, err := s.scoped.TenantID(ctx)
+	if err != nil {
+		return err
+	}
+	row, err := tx.QueryRowContext(ctx, `SELECT id AS tenant_id FROM tenants WHERE id = ? AND status = 'active'`+s.forUpdateSuffix(), tid)
+	if err != nil {
+		return err
+	}
+	var lockedID string
+	if err := row.Scan(&lockedID); err != nil {
+		return err
+	}
+	row, err = tx.QueryRowContext(ctx, `SELECT COALESCE(s.plan_code,'free'), COALESCE(s.status,'active'), CAST(s.current_period_end AS CHAR),
+		CAST(s.grace_until AS CHAR), COALESCE(p.grace_period_days,f.grace_period_days), CAST(COALESCE(p.entitlements,f.entitlements) AS CHAR),
+		CAST(f.entitlements AS CHAR), (SELECT COUNT(*) FROM managed_chats m WHERE m.tenant_id=t.id)
+		FROM tenants t LEFT JOIN tenant_subscriptions s ON s.tenant_id=t.id
+		JOIN plans f ON f.code='free'
+		LEFT JOIN plans p ON p.code=s.plan_code AND p.active=TRUE WHERE t.id=?`, tid)
+	if err != nil {
+		return err
+	}
+	var sub Subscription
+	var end, grace sql.NullString
+	var entRaw, freeRaw string
+	var current int
+	if err := row.Scan(&sub.PlanCode, &sub.Status, &end, &grace, &sub.Plan.GracePeriodDays, &entRaw, &freeRaw, &current); err != nil {
+		return err
+	}
+	if end.Valid {
+		date, ok := parseDBTime(end.String)
+		if !ok {
+			return errors.New("订阅到期时间无效")
+		}
+		sub.CurrentPeriodEnd = &date
+	}
+	if grace.Valid {
+		date, ok := parseDBTime(grace.String)
+		if !ok {
+			return errors.New("订阅宽限期无效")
+		}
+		sub.GraceUntil = &date
+	}
+	sub.applyExpiry(s.nowFn())
+	if sub.Status == SubStatusDowngradedReadOnly {
+		entRaw = freeRaw
+	}
+	var ent Entitlements
+	if err := json.Unmarshal([]byte(entRaw), &ent); err != nil {
+		return err
+	}
+	if current >= ent.MaxManagedChats {
 		if sub.Status == SubStatusDowngradedReadOnly {
 			return ErrSubscriptionReadOnly
 		}

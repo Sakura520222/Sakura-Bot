@@ -84,6 +84,7 @@ func openBillingTestDB(t *testing.T) (*database.PlatformDB, *Service) {
 			reference_id TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL,
 			UNIQUE(tenant_id, idempotency_key)
 		)`,
+		`CREATE TABLE payment_event_receipts (tenant_id TEXT NOT NULL, provider TEXT NOT NULL, event_id TEXT NOT NULL, order_id TEXT NOT NULL, PRIMARY KEY(provider,event_id))`,
 		`CREATE TABLE payment_orders (
 			id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, provider TEXT NOT NULL,
 			external_order_id TEXT NOT NULL, external_event_id TEXT NOT NULL,
@@ -265,6 +266,12 @@ func TestPaymentWebhookIdempotencyAndGracePeriodReadOnlyDowngrade(t *testing.T) 
 	if _, err := router.HandleWebhook(context.Background(), PaymentProviderStripe, payload, "bad-sig"); !errors.Is(err, ErrInvalidPaymentSignature) {
 		t.Fatalf("错误签名必须拒绝，got=%v", err)
 	}
+	if _, err := router.HandleWebhook(ctx, PaymentProviderStripe, payload, sig); !errors.Is(err, ErrPaymentOrderNotFound) {
+		t.Fatalf("未登记订单: %v", err)
+	}
+	if _, err := router.RecordOrder(ctx, PaymentProviderStripe, "cs_live_001", 9_900_000); err != nil {
+		t.Fatal(err)
+	}
 	r1, err := router.HandleWebhook(context.Background(), PaymentProviderStripe, payload, sig)
 	if err != nil || r1.AlreadyProcessed || r1.BalanceAfterMicros != 9_900_000 {
 		t.Fatalf("首次支付回调入账异常: r1=%+v err=%v", r1, err)
@@ -340,7 +347,11 @@ func TestBYOKVaultEncryptionIsolationAndModeSSRF(t *testing.T) {
 
 	// 2. 自部署模式允许本地 Ollama 端点。
 	selfVault := NewBYOKStore(pdb.Scoped(), keyRing, netpolicy.DeployModeSelfHosted)
-	if _, err := selfVault.SaveCredential(ctxA, "ollama-home", "ollama", "http://127.0.0.1:11434/v1", "ollama-dummy-key", 65536); err != nil {
+	if _, err := selfVault.SaveCredential(ctxA, "ollama-home", "ollama", "http://127.0.0.1:11434/v1", "ollama-dummy-key", 65536); err == nil {
+		t.Fatal("自部署的受邀租户只能使用公网端点")
+	}
+	home := tenant.WithContext(context.Background(), tenant.Context{TenantID: tenant.DefaultTenantID})
+	if _, err := selfVault.SaveCredential(home, "ollama-home", "ollama", "http://127.0.0.1:11434/v1", "ollama-dummy-key", 65536); err != nil {
 		t.Fatalf("自部署模式应允许本地 Ollama BYOK 端点: %v", err)
 	}
 }

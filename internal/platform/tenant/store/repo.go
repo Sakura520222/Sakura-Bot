@@ -110,6 +110,21 @@ func (r *Repository) CreateTenant(ctx context.Context, slug, name, defaultLocale
 	return t, c, nil
 }
 
+// DefaultCommunityID resolves the community in the authenticated tenant's namespace.
+func (r *Repository) DefaultCommunityID(ctx context.Context) (string, error) {
+	tenantID, err := r.scoped.TenantID(ctx)
+	if err != nil {
+		return "", err
+	}
+	row, err := r.scoped.QueryRowContext(ctx, `SELECT id FROM communities WHERE tenant_id=? AND slug='default'`, tenantID)
+	if err != nil {
+		return "", err
+	}
+	var id string
+	err = row.Scan(&id)
+	return id, err
+}
+
 // ListCommunities 仅列出当前 TenantContext 所属租户下的社区。
 func (r *Repository) ListCommunities(ctx context.Context) ([]tenant.Community, error) {
 	tenantID, err := r.scoped.TenantID(ctx)

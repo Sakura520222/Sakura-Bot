@@ -107,7 +107,7 @@
         </n-gi>
 
         <n-gi span="2 l:1">
-          <n-card title="套餐档位与人工/兑换入账" size="small">
+          <n-card :title="t('billing.checkout.title')" size="small">
             <n-space wrap :size="8">
               <n-tag
                 v-for="plan in plans"
@@ -117,6 +117,18 @@
                 {{ plan.name }} ({{ formatMicrosUSD(plan.monthly_price_micros) }}/月 · 赠 {{ formatMicrosUSD(plan.monthly_grant_micros) }})
               </n-tag>
             </n-space>
+
+            <template v-if="overview.stripe_checkout">
+              <n-divider />
+              <n-form inline label-placement="top" @submit.prevent="handleCheckout">
+                <n-form-item :label="t('billing.checkout.amount')">
+                  <n-input-number v-model:value="checkoutUSD" :min="1" :max="10000" :precision="2" :step="5" />
+                </n-form-item>
+                <n-form-item label=" ">
+                  <n-button type="primary" attr-type="submit" :loading="checkingOut">{{ t("billing.checkout.pay") }}</n-button>
+                </n-form-item>
+              </n-form>
+            </template>
 
             <template v-if="session?.is_platform_owner">
               <n-divider />
@@ -147,6 +159,10 @@
             <n-empty v-if="ledgerEntries.length === 0" description="暂无账本变动流水" />
             <n-data-table v-else :columns="ledgerColumns" :data="ledgerEntries" :bordered="false" size="small" />
           </n-tab-pane>
+          <n-tab-pane v-if="session?.roles?.some(role => ['tenant_owner', 'tenant_admin'].includes(role))"
+            name="completion" :tab="t('ai.completion.title')" display-directive="show:lazy">
+            <TenantCompletionPanel :enabled="overview.account.ai_enabled" @settled="loadAll" />
+          </n-tab-pane>
         </n-tabs>
       </n-card>
     </template>
@@ -157,6 +173,8 @@
 import { h, onMounted, reactive, ref } from "vue";
 import { NTag, useMessage, type DataTableColumns } from "naive-ui";
 import { useAuthSession } from "@/api/auth";
+import { useI18n } from "@/i18n";
+import TenantCompletionPanel from "./TenantCompletionPanel.vue";
 import {
   formatMicrosUSD,
   getBillingLedger,
@@ -164,6 +182,7 @@ import {
   getBillingUsage,
   getPlans,
   redeemCredits,
+  startStripeCheckout,
   updateBillingSettings,
   type BillingOverview,
   type LedgerEntryItem,
@@ -174,11 +193,15 @@ import { saveError } from "@/composables/autosave";
 
 const message = useMessage();
 const { session } = useAuthSession();
+const { t } = useI18n();
 
 const loading = ref(true);
 const loadError = ref("");
 const savingSettings = ref(false);
 const redeeming = ref(false);
+const checkingOut = ref(false);
+const checkoutUSD = ref<number | null>(5);
+let checkoutAttempt: { cents: number; key: string } | undefined;
 
 const overview = ref<BillingOverview | null>(null);
 const plans = ref<PlanInfo[]>([]);
@@ -281,6 +304,25 @@ async function saveAlertSettings() {
     message.error(saveError(problem) || "保存策略失败");
   } finally {
     savingSettings.value = false;
+  }
+}
+
+async function handleCheckout() {
+  const cents = Math.round((checkoutUSD.value ?? 0) * 100);
+  if (checkingOut.value || cents < 100 || cents > 1_000_000) return;
+  checkingOut.value = true;
+  try {
+    if (!checkoutAttempt || checkoutAttempt.cents !== cents) {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      checkoutAttempt = { cents, key: Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("") };
+    }
+    const url = await startStripeCheckout(cents, checkoutAttempt.key);
+    checkoutAttempt = undefined;
+    window.location.assign(url);
+  } catch (problem) {
+    message.error(saveError(problem) || t("billing.checkout.error"));
+  } finally {
+    checkingOut.value = false;
   }
 }
 

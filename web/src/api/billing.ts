@@ -57,6 +57,7 @@ export interface SubscriptionInfo {
 }
 
 export interface BillingOverview {
+  stripe_checkout?: boolean;
   account: BillingAccount;
   spendable_micros: number;
   subscription: SubscriptionInfo;
@@ -100,7 +101,7 @@ export interface BYOKCredentialItem {
 
 export function formatMicrosUSD(micros: number): string {
   const usd = (micros || 0) / 1_000_000;
-  return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(micros % 100 ? 6 : 4)}`;
 }
 
 export async function getPlans(): Promise<PlanInfo[]> {
@@ -144,6 +145,17 @@ export async function getBillingLedger(limit = 50): Promise<LedgerEntryItem[]> {
   return res.data?.data?.items ?? [];
 }
 
+export async function startStripeCheckout(amountCents: number, requestKey: string): Promise<string> {
+  const res = await apiClient.post<V1Envelope<{ checkout_url: string }>>(
+    "/v1/billing/checkout",
+    { provider: "stripe", amount_cents: amountCents },
+    { headers: { "Idempotency-Key": requestKey } },
+  );
+  const url = res.data.data?.checkout_url;
+  if (!url || new URL(url).origin !== "https://checkout.stripe.com") throw new Error("无法打开 Stripe 支付页面");
+  return url;
+}
+
 export async function redeemCredits(payload: {
   code: string;
   credits_micros: number;
@@ -155,8 +167,8 @@ export async function redeemCredits(payload: {
   return res.data;
 }
 
-export async function listBYOKCredentials(): Promise<{ items: BYOKCredentialItem[]; deploy_mode: string }> {
-  const res = await apiClient.get<V1Envelope<{ items: BYOKCredentialItem[]; deploy_mode: string }>>(
+export async function listBYOKCredentials(): Promise<{ items: BYOKCredentialItem[]; deploy_mode: string; outbound_mode?: string }> {
+  const res = await apiClient.get<V1Envelope<{ items: BYOKCredentialItem[]; deploy_mode: string; outbound_mode?: string }>>(
     "/v1/byok/credentials",
   );
   return res.data?.data ?? { items: [], deploy_mode: "self_hosted" };
@@ -175,4 +187,52 @@ export async function createBYOKCredential(payload: {
 
 export async function deleteBYOKCredential(id: string): Promise<void> {
   await apiClient.delete(`/v1/byok/credentials/${encodeURIComponent(id)}`);
+}
+
+export interface PlatformModelPrice {
+  model: string;
+  price_version: string;
+  input_micros_per_1m: number;
+  output_micros_per_1m: number;
+}
+
+export interface PublishedModelPrice extends PlatformModelPrice {
+  cache_read_micros_per_1m: number;
+  cache_write_micros_per_1m: number;
+  reasoning_micros_per_1m: number;
+  min_reserve_micros: number;
+  context_window: number;
+}
+
+export async function getPublishedModelPrices() {
+  const res = await apiClient.get<V1Envelope<{ configured_model: string; items: PublishedModelPrice[] }>>("/v1/admin/model-prices");
+  if (!res.data.data) throw new Error(res.data.message);
+  return res.data.data;
+}
+
+export async function publishModelPrice(price: PublishedModelPrice) {
+  await apiClient.post("/v1/admin/model-prices", price);
+}
+
+export async function getPlatformModelPrice(): Promise<PlatformModelPrice | null> {
+  const res = await apiClient.get<V1Envelope<{ price: PlatformModelPrice | null }>>("/v1/ai/platform-model");
+  return res.data.data?.price ?? null;
+}
+
+export interface TenantCompletion {
+  content: string;
+  model: string;
+  settlement: { total_cost_micros: number; record_id: string };
+}
+
+export async function completeTenantPrompt(
+  payload: { prompt: string; credential_id?: string; model?: string; price_version?: string },
+  requestKey: string,
+  signal: AbortSignal,
+): Promise<TenantCompletion> {
+  const res = await apiClient.post<V1Envelope<TenantCompletion>>("/v1/ai/completions", payload, {
+    headers: { "Idempotency-Key": requestKey }, timeout: 0, signal,
+  });
+  if (!res.data.data) throw new Error(res.data.message);
+  return res.data.data;
 }

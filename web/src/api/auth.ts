@@ -18,6 +18,8 @@ export interface AuthSessionData {
   local_auth_ready: boolean;
   needs_local_setup: boolean;
   legacy_token_auth: boolean;
+  telegram_oidc_ready?: boolean;
+  telegram_link_available?: boolean;
 }
 
 interface V1Envelope<T> {
@@ -96,6 +98,16 @@ export async function registerWithInviteV1(payload: {
   localStorage.removeItem("sakura_bot_token");
   clearCachedSession();
   return res.data;
+}
+
+export async function startTelegramAuth(link: boolean, credential = "", wikiProposal?: string) {
+  const res = await apiClient.post<V1Envelope<{ authorization_url: string }>>(
+    link ? "/v1/auth/telegram/link" : "/v1/auth/telegram/start",
+    link ? { password: credential } : { invite_code: credential.trim(), wiki_proposal: wikiProposal },
+  );
+  const url = res.data.data?.authorization_url;
+  if (!url) throw new Error("Missing Telegram authorization URL");
+  window.location.assign(url);
 }
 
 export async function refreshSessionV1(): Promise<V1Envelope<Record<string, unknown>>> {

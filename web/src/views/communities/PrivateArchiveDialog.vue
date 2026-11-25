@@ -24,6 +24,7 @@
           @update:value="save"
         />
       </div>
+      <archive-index-panel v-if="state" :community="community" :asset="asset" />
       <n-alert v-if="error" type="error" role="status">
         {{ t(error) }}
       </n-alert>
@@ -41,6 +42,7 @@
 import { onMounted, onUnmounted, ref } from "vue";
 import { getKnowledgeArchive, saveKnowledgeArchive, type KnowledgeArchiveState } from "@/api/onboarding";
 import { useI18n } from "@/i18n";
+import ArchiveIndexPanel from "./ArchiveIndexPanel.vue";
 
 const props = defineProps<{ community: string; asset: string; name: string }>();
 const emit = defineEmits<{ close: [] }>();
