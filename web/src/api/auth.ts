@@ -10,6 +10,7 @@ export interface AuthSessionData {
   community_id?: string;
   roles?: string[];
   is_platform_owner?: boolean;
+  legacy_admin_access?: boolean;
   csrf_token?: string;
   https: boolean;
   deploy_mode: string;

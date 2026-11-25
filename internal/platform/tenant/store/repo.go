@@ -18,6 +18,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
@@ -149,43 +153,20 @@ func (r *Repository) BindManagedChat(ctx context.Context, communityID string, ra
 		chatType = tenant.InferChatType(canonicalID)
 	}
 
-	row, err := r.scoped.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM communities WHERE id = ? AND tenant_id = ?`,
-		communityID, tenantID,
-	)
-	if err != nil {
+	mc := newManagedChat(tenantID, communityID, canonicalID, chatType, title, username)
+	if err := insertManagedChat(ctx, r.scoped, mc); err != nil {
 		return nil, err
 	}
-	var owned int
-	if err := row.Scan(&owned); err != nil {
-		return nil, err
-	}
-	if owned == 0 {
-		return nil, ErrNotFound
-	}
+	return mc, nil
+}
 
-	var existingTenant string
-	//nolint:tenantsql // 平台级全局资产唯一归属校验（RFC §2.4）
-	err = r.platform.Raw().QueryRowContext(ctx,
-		`SELECT tenant_id FROM managed_chats WHERE telegram_chat_id = ?`,
-		canonicalID,
-	).Scan(&existingTenant)
-	if err == nil {
-		if existingTenant != tenantID {
-			return nil, ErrChatAlreadyBound
-		}
-		return nil, fmt.Errorf("%w: 当前租户已绑定该 Chat (%d)", ErrChatAlreadyBound, canonicalID)
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-
+func newManagedChat(tenantID, communityID string, chatID int64, chatType tenant.ChatType, title, username string) *tenant.ManagedChat {
 	now := time.Now().UTC()
-	nowStr := now.Format("2006-01-02 15:04:05.000000")
-	mc := &tenant.ManagedChat{
+	return &tenant.ManagedChat{
 		ID:             database.NewUUIDv7Hex(),
 		TenantID:       tenantID,
 		CommunityID:    communityID,
-		TelegramChatID: canonicalID,
+		TelegramChatID: chatID,
 		ChatType:       chatType,
 		Title:          strings.TrimSpace(title),
 		Username:       tenant.ExtractUsernameAlias(username),
@@ -194,21 +175,44 @@ func (r *Repository) BindManagedChat(ctx context.Context, communityID string, ra
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
+}
 
+func insertManagedChat(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, mc *tenant.ManagedChat) error {
+	now := mc.CreatedAt.Format(dbTimeLayout)
 	var unameArg any
 	if mc.Username != "" {
 		unameArg = mc.Username
 	}
-	_, err = r.scoped.ExecContext(ctx,
+	res, err := db.ExecContext(ctx,
 		`INSERT INTO managed_chats (id, tenant_id, community_id, telegram_chat_id, chat_type, title, username, enabled, verified_at, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		mc.ID, mc.TenantID, mc.CommunityID, mc.TelegramChatID, string(mc.ChatType),
-		mc.Title, unameArg, mc.Enabled, nowStr, nowStr, nowStr,
+		 SELECT ?, c.tenant_id, c.id, ?, ?, ?, ?, ?, ?, ?, ?
+		 FROM communities c WHERE c.tenant_id = ? AND c.id = ?`,
+		mc.ID, mc.TelegramChatID, string(mc.ChatType), mc.Title, unameArg, mc.Enabled, now, now, now,
+		mc.TenantID, mc.CommunityID,
 	)
-	if err != nil {
-		return nil, fmt.Errorf("绑定受管 Chat 失败: %w", err)
+	if isDuplicateKey(err) {
+		return ErrChatAlreadyBound
 	}
-	return mc, nil
+	if err != nil {
+		return fmt.Errorf("绑定受管 Chat 失败: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func isDuplicateKey(err error) bool {
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) {
+		return mysqlErr.Number == 1062
+	}
+	var sqliteErr *sqlite.Error
+	return errors.As(err, &sqliteErr) &&
+		(sqliteErr.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE || sqliteErr.Code() == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY)
 }
 
 // GetManagedChat 按 ID 在当前租户作用域内查询受管 Chat；跨租户查询一律返回 ErrNotFound。

@@ -246,7 +246,8 @@ func (s *Server) handleV1ListCommunities(w http.ResponseWriter, r *http.Request)
 	if items == nil {
 		items = []tenant.Community{}
 	}
-	writeV1OK(w, http.StatusOK, map[string]any{"items": items}, "")
+	canBind := s.onboardingSvc != nil && rbac.Authorize(s.rbacSubject(r), rbac.PermChatBind, rbac.Resource{TenantID: tc.TenantID}) == nil
+	writeV1OK(w, http.StatusOK, map[string]any{"items": items, "can_bind_chats": canBind}, "")
 }
 
 func (s *Server) handleV1ListManagedChats(w http.ResponseWriter, r *http.Request) {
@@ -279,13 +280,14 @@ func (s *Server) handleV1ListManagedChats(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleV1CreateBindChallenge(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	tc, err := tenant.RequireContext(r.Context())
 	if err != nil {
 		writeV1Error(w, http.StatusUnauthorized, "TENANT_CONTEXT_MISSING", "缺少有效租户上下文", nil)
 		return
 	}
-	sub := s.rbacSubject(r)
-	if err := rbac.Authorize(sub, rbac.PermChatBind, rbac.Resource{TenantID: tc.TenantID}); err != nil {
+	communityID := r.PathValue("community_id")
+	if err := rbac.Authorize(s.rbacSubject(r), rbac.PermChatBind, rbac.Resource{TenantID: tc.TenantID, CommunityID: communityID}); err != nil {
 		writeV1Error(w, http.StatusForbidden, "FORBIDDEN", err.Error(), nil)
 		return
 	}
@@ -293,23 +295,21 @@ func (s *Server) handleV1CreateBindChallenge(w http.ResponseWriter, r *http.Requ
 		writeV1Error(w, http.StatusServiceUnavailable, "ONBOARDING_UNAVAILABLE", "社区接入服务尚未就绪", nil)
 		return
 	}
-	communityID := strings.TrimSpace(r.PathValue("community_id"))
-	var body struct {
-		ExpectedTelegramUserID int64  `json:"expected_telegram_user_id"`
-		BotUsername            string `json:"bot_username"`
+	if r.ContentLength != 0 {
+		if err := readJSONBody(r, &struct{}{}, 16*1024); err != nil {
+			writeV1Error(w, http.StatusBadRequest, "INVALID_JSON", "无效的请求格式", nil)
+			return
+		}
 	}
-	if err := readJSONBody(r, &body, 16*1024); err != nil {
-		writeV1Error(w, http.StatusBadRequest, "INVALID_JSON", "无效的请求格式", nil)
-		return
-	}
-	botUsername := strings.TrimSpace(body.BotUsername)
-	if botUsername == "" && s.deps.Config != nil && s.deps.Config.Env != nil {
-		botUsername = strings.TrimSpace(s.deps.Config.Env.Get("TELEGRAM_BOT_USERNAME"))
-	}
-	ch, err := s.onboardingSvc.CreateBindChallenge(r.Context(), communityID, sub.UserID, body.ExpectedTelegramUserID, botUsername)
+	botID, botUsername := s.bindingBot()
+	ch, err := s.onboardingSvc.CreateBindChallenge(r.Context(), communityID, botID, botUsername)
 	if err != nil {
 		if errors.Is(err, tenantstore.ErrNotFound) {
 			writeV1Error(w, http.StatusNotFound, "COMMUNITY_NOT_FOUND", "目标社区不存在或无权访问", nil)
+			return
+		}
+		if errors.Is(err, tenantstore.ErrBotNotReady) {
+			writeV1Error(w, http.StatusServiceUnavailable, "ONBOARDING_UNAVAILABLE", "主机器人暂时无法接收绑定请求", nil)
 			return
 		}
 		writeV1Error(w, http.StatusInternalServerError, "CHALLENGE_CREATE_FAILED", "生成绑定令牌失败", nil)
@@ -319,25 +319,15 @@ func (s *Server) handleV1CreateBindChallenge(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleV1VerifyAndBindChat(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	tc, err := tenant.RequireContext(r.Context())
 	if err != nil {
 		writeV1Error(w, http.StatusUnauthorized, "TENANT_CONTEXT_MISSING", "缺少有效租户上下文", nil)
 		return
 	}
-	if err := rbac.Authorize(s.rbacSubject(r), rbac.PermChatBind, rbac.Resource{TenantID: tc.TenantID}); err != nil {
+	communityID := r.PathValue("community_id")
+	if err := rbac.Authorize(s.rbacSubject(r), rbac.PermChatBind, rbac.Resource{TenantID: tc.TenantID, CommunityID: communityID}); err != nil {
 		writeV1Error(w, http.StatusForbidden, "FORBIDDEN", err.Error(), nil)
-		return
-	}
-	// Bot-First 绑定的安全前提是「发起请求的平台账号就是该 Telegram 群的管理员」。
-	// 深链 bind_<token> 的 Bot 侧回执流尚未接线（主 Bot 仍走 MTProto，没有对应的分发处理器），
-	// 下面的 telegram_user_id 完全由客户端自报，getChatMember 只能证明「某个 Telegram 用户是管理员」，
-	// 无法证明其就是当前登录账号——受邀租户因此可以填入他人群组的真实管理员 ID 完成抢注。
-	// 在回执流落地前，仅部署所有者（其本就掌控实例与默认租户数据）允许以自报身份完成绑定；
-	// 该判断放在消费一次性令牌之前，被拒的请求不会烧掉令牌。
-	u, _ := UserFromContext(r.Context())
-	if !s.canAccessLegacyAdminAPI(u, tc) {
-		writeV1Error(w, http.StatusForbidden, "BIND_RECEIPT_REQUIRED",
-			"绑定受管群组需要 Bot 侧回执确认操作者的 Telegram 身份，该流程尚未开放给普通租户", nil)
 		return
 	}
 	if s.onboardingSvc == nil {
@@ -345,33 +335,30 @@ func (s *Server) handleV1VerifyAndBindChat(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var body struct {
-		Token          string          `json:"token"`
-		TelegramChatID int64           `json:"telegram_chat_id"`
-		ChatType       tenant.ChatType `json:"chat_type"`
-		Title          string          `json:"title"`
-		Username       string          `json:"username"`
-		TelegramUserID int64           `json:"telegram_user_id"`
+		Token string `json:"token"`
 	}
 	if err := readJSONBody(r, &body, 32*1024); err != nil {
 		writeV1Error(w, http.StatusBadRequest, "INVALID_JSON", "无效的绑定核验请求", nil)
 		return
 	}
-	verifier := s.effectiveChatBindVerifier()
+	botID, _ := tg.BotIDFromToken(s.botToken())
 	mc, err := s.onboardingSvc.VerifyAndBindChat(
-		r.Context(),
-		body.Token, body.TelegramChatID, body.ChatType, body.Title, body.Username, body.TelegramUserID,
-		verifier,
+		r.Context(), communityID, body.Token, botID, s.effectiveChatBindVerifier(botID),
 	)
 	if err != nil {
 		switch {
 		case errors.Is(err, tenantstore.ErrInvalidBindChallenge):
 			writeV1Error(w, http.StatusBadRequest, "INVALID_BIND_CHALLENGE", err.Error(), nil)
-		case errors.Is(err, tenantstore.ErrNotChatAdmin), errors.Is(err, rbac.ErrAnonymousAdminBlocked):
+		case errors.Is(err, tenantstore.ErrBindReceiptRequired):
+			writeV1Error(w, http.StatusConflict, "BIND_RECEIPT_REQUIRED", err.Error(), nil)
+		case errors.Is(err, tenantstore.ErrNotChatAdmin):
 			writeV1Error(w, http.StatusForbidden, "CHAT_ADMIN_REQUIRED", err.Error(), nil)
 		case errors.Is(err, tenantstore.ErrBotNotReady):
 			writeV1Error(w, http.StatusPreconditionFailed, "BOT_NOT_READY", err.Error(), nil)
 		case errors.Is(err, tenantstore.ErrChatAlreadyBound):
 			writeV1Error(w, http.StatusConflict, "CHAT_ALREADY_BOUND", err.Error(), nil)
+		case errors.Is(err, tenantstore.ErrInvalidBindChat):
+			writeV1Error(w, http.StatusBadRequest, "INVALID_BIND_CHAT", err.Error(), nil)
 		default:
 			writeV1Error(w, http.StatusInternalServerError, "CHAT_BIND_FAILED", "绑定受管群组/频道失败", nil)
 		}
@@ -380,12 +367,21 @@ func (s *Server) handleV1VerifyAndBindChat(w http.ResponseWriter, r *http.Reques
 	writeV1OK(w, http.StatusCreated, mc, "受管频道/群组绑定成功")
 }
 
-func (s *Server) effectiveChatBindVerifier() tenantstore.ChatBindVerifier {
+func (s *Server) bindingBot() (int64, string) {
+	id, ok := tg.BotIDFromToken(s.botToken())
+	bot := s.deps.BotClient
+	if !ok || bot == nil || !bot.IsConnected() || bot.SelfID() != id {
+		return 0, ""
+	}
+	return id, bot.SelfUsername()
+}
+
+func (s *Server) effectiveChatBindVerifier(botID int64) tenantstore.ChatBindVerifier {
 	if s.deps.ChatBindVerifier != nil {
 		return s.deps.ChatBindVerifier
 	}
-	if s.deps.DirectBotAPI != nil && s.botToken() != "" {
-		return directBotBindVerifier{api: s.deps.DirectBotAPI, token: s.botToken()}
+	if s.deps.DirectBotAPI != nil && botID > 0 {
+		return directBotBindVerifier{api: s.deps.DirectBotAPI, token: s.botToken(), botID: botID}
 	}
 	return nil
 }
@@ -393,25 +389,36 @@ func (s *Server) effectiveChatBindVerifier() tenantstore.ChatBindVerifier {
 type directBotBindVerifier struct {
 	api   *tg.DirectBotAPI
 	token string
+	botID int64
 }
 
-func (v directBotBindVerifier) VerifyUserAndBot(ctx context.Context, canonicalChatID, telegramUserID int64) (rbac.TelegramMemberStatus, bool, error) {
-	member, err := v.api.GetChatMember(ctx, v.token, canonicalChatID, telegramUserID)
+func (v directBotBindVerifier) VerifyChat(ctx context.Context, chatID, telegramUserID int64) (tenantstore.VerifiedChat, error) {
+	botMember, err := v.api.GetChatMember(ctx, v.token, chatID, v.botID)
 	if err != nil {
-		return rbac.TelegramMemberStatus{}, false, err
+		var apiErr *tg.BotAPIError
+		if errors.As(err, &apiErr) && (apiErr.ErrorCode == http.StatusBadRequest || apiErr.ErrorCode == http.StatusForbidden) {
+			return tenantstore.VerifiedChat{}, tenantstore.ErrBotNotReady
+		}
+		return tenantstore.VerifiedChat{}, err
 	}
-	userStatus := mapTelegramMemberStatus(member)
-
-	me, err := v.api.GetMe(ctx, v.token)
-	if err != nil || me == nil || me.ID <= 0 {
-		return userStatus, false, err
+	if !mapTelegramMemberStatus(botMember).IsAdmin() {
+		return tenantstore.VerifiedChat{}, tenantstore.ErrBotNotReady
 	}
-	botMember, err := v.api.GetChatMember(ctx, v.token, canonicalChatID, me.ID)
+	member, err := v.api.GetChatMember(ctx, v.token, chatID, telegramUserID)
 	if err != nil {
-		return userStatus, false, nil
+		return tenantstore.VerifiedChat{}, err
 	}
-	botStatus := mapTelegramMemberStatus(botMember)
-	return userStatus, botStatus.IsAdmin(), nil
+	if !mapTelegramMemberStatus(member).CanBindChat() {
+		return tenantstore.VerifiedChat{}, tenantstore.ErrNotChatAdmin
+	}
+	chat, err := v.api.GetChat(ctx, v.token, chatID)
+	if err != nil {
+		return tenantstore.VerifiedChat{}, err
+	}
+	if chat.ID != chatID {
+		return tenantstore.VerifiedChat{}, tenantstore.ErrInvalidBindChat
+	}
+	return tenantstore.VerifiedChat{Type: tenant.ChatType(chat.Type), Title: chat.Title, Username: chat.Username}, nil
 }
 
 func mapTelegramMemberStatus(m *models.ChatMember) rbac.TelegramMemberStatus {

@@ -15,13 +15,12 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	_ "modernc.org/sqlite"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
-	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
-	"github.com/Sakura520222/Sakura-Bot/internal/platform/sessions"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
@@ -52,6 +51,14 @@ func openTestDB(t *testing.T) *database.PlatformDB {
 			title TEXT NOT NULL, username TEXT NULL, enabled INTEGER NOT NULL,
 			verified_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE chat_bind_challenges (
+			challenge_hash BLOB PRIMARY KEY, tenant_id TEXT NOT NULL, community_id TEXT NOT NULL,
+			actor_id TEXT NOT NULL, bot_id INTEGER NOT NULL, picker_id INTEGER NOT NULL,
+			telegram_user_id INTEGER, telegram_chat_id INTEGER, is_channel BOOLEAN NOT NULL DEFAULT FALSE,
+			managed_chat_id TEXT, expires_at TEXT NOT NULL, UNIQUE (bot_id, picker_id)
+		)`,
+		`CREATE TABLE platform_users (id TEXT PRIMARY KEY, username TEXT, display_name TEXT)`,
+		`CREATE TABLE user_identities (id TEXT PRIMARY KEY, user_id TEXT, provider TEXT, subject TEXT)`,
 	} {
 		if _, err := raw.Exec(ddl); err != nil {
 			t.Fatalf("初始化测试表失败: %v", err)
@@ -60,83 +67,158 @@ func openTestDB(t *testing.T) *database.PlatformDB {
 	return database.NewPlatformDB(raw)
 }
 
-type stubBindVerifier struct {
-	userStatus rbac.TelegramMemberStatus
-	botReady   bool
-}
+type bindVerifierFunc func(context.Context, int64, int64) (VerifiedChat, error)
 
-func (s stubBindVerifier) VerifyUserAndBot(_ context.Context, _ int64, _ int64) (rbac.TelegramMemberStatus, bool, error) {
-	return s.userStatus, s.botReady, nil
+func (fn bindVerifierFunc) VerifyChat(ctx context.Context, chatID, userID int64) (VerifiedChat, error) {
+	return fn(ctx, chatID, userID)
 }
 
 func TestBotFirstOnboardingAntiHijack(t *testing.T) {
-	platformDB := openTestDB(t)
+	testBotFirstOnboarding(t, openTestDB(t))
+}
+
+func testBotFirstOnboarding(t *testing.T, platformDB *database.PlatformDB) {
+	t.Helper()
+	const botID int64 = 123456
+	const ownerA int64 = 5001
+	const ownerB int64 = 6001
+	const channelID int64 = -1001125107539
 	repo := NewRepository(platformDB)
-	// 使用内存回退会话存储验证完整绑定状态机。
-	sessStore := sessions.NewStore(nil, database.DialectSQLite)
-	onboarding := NewOnboardingService(repo, sessStore)
+	web := NewOnboardingService(repo)
+	bot := NewOnboardingService(NewRepository(platformDB))
+	ctx := t.Context()
+	newTenant := func(slug, actorID string) (context.Context, string) {
+		t.Helper()
+		tnt, community, err := repo.CreateTenant(ctx, slug, slug, "zh-CN", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tenant.WithContext(ctx, tenant.Context{TenantID: tnt.ID, ActorID: actorID}), community.ID
+	}
+	ctxA, communityA := newTenant("alpha", database.NewUUIDv7Hex())
+	ctxB, communityB := newTenant("beta", database.NewUUIDv7Hex())
+	tcA, _ := tenant.FromContext(ctxA)
+	if _, err := platformDB.Raw().ExecContext(ctx, `
+		INSERT INTO platform_users (id, username, display_name) VALUES (?, 'owner-a', 'Owner A')
+	`, tcA.ActorID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := platformDB.Raw().ExecContext(ctx, `
+		INSERT INTO user_identities (id, user_id, provider, subject)
+		VALUES (?, ?, 'telegram_oidc', '5001')
+	`, database.NewUUIDv7Hex(), tcA.ActorID); err != nil {
+		t.Fatal(err)
+	}
+	create := func(ctx context.Context, communityID string) string {
+		t.Helper()
+		challenge, err := web.CreateBindChallenge(ctx, communityID, botID, "SakuraMainBot")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(challenge.DeepLink, "https://t.me/SakuraMainBot?start=bind_") {
+			t.Fatal("expected a private bot link")
+		}
+		return challenge.Token
+	}
+	valid := bindVerifierFunc(func(_ context.Context, chatID, actor int64) (VerifiedChat, error) {
+		if chatID != channelID || (actor != ownerA && actor != ownerB) {
+			t.Errorf("unexpected proof: chat=%d actor=%d", chatID, actor)
+		}
+		return VerifiedChat{Type: tenant.ChatTypeChannel, Title: "Tech Channel", Username: "@tech"}, nil
+	})
+	tokenA := create(ctxA, communityA)
+	if _, err := web.VerifyAndBindChat(ctxA, communityA, tokenA, botID, valid); !errors.Is(err, ErrBindReceiptRequired) {
+		t.Fatalf("missing receipt: %v", err)
+	}
+	wrongActor := tenant.WithContext(ctx, tenant.Context{TenantID: tcA.TenantID, ActorID: "another-admin"})
+	for _, attempt := range []struct {
+		ctx         context.Context
+		communityID string
+		botID       int64
+	}{{ctxB, communityB, botID}, {wrongActor, communityA, botID}, {ctxA, communityB, botID}, {ctxA, communityA, botID + 1}} {
+		if _, err := web.VerifyAndBindChat(attempt.ctx, attempt.communityID, tokenA, attempt.botID, valid); !errors.Is(err, ErrInvalidBindChallenge) {
+			t.Fatalf("token accepted outside its scope: %v", err)
+		}
+	}
+	if _, err := bot.OpenPicker(ctx, botID, ownerB, tokenA); !errors.Is(err, ErrInvalidBindChallenge) {
+		t.Fatalf("linked Telegram identity was not enforced: %v", err)
+	}
+	confirm := func(token string, telegramUser int64) {
+		t.Helper()
+		picker, err := bot.OpenPicker(ctx, botID, telegramUser, BindTokenPrefix+token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, attempt := range []struct{ bot, sender int64 }{{botID + 1, telegramUser}, {botID, telegramUser + 1}} {
+			if recorded, err := bot.RecordChatSelection(ctx, attempt.bot, attempt.sender, -picker.RequestID, channelID); err != nil || recorded {
+				t.Fatalf("invalid bot/sender accepted: recorded=%v err=%v", recorded, err)
+			}
+		}
+		if recorded, err := bot.RecordChatSelection(ctx, botID, telegramUser, -picker.RequestID, channelID); err != nil || !recorded {
+			t.Fatalf("could not save Telegram selection: recorded=%v err=%v", recorded, err)
+		}
+		if recorded, err := bot.RecordChatSelection(ctx, botID, telegramUser, -picker.RequestID, channelID-1); err != nil || recorded {
+			t.Fatalf("original receipt was overwritten: recorded=%v err=%v", recorded, err)
+		}
+	}
+	confirm(tokenA, ownerA)
+	for _, want := range []error{ErrNotChatAdmin, ErrBotNotReady} {
+		rejected := bindVerifierFunc(func(context.Context, int64, int64) (VerifiedChat, error) {
+			return VerifiedChat{}, want
+		})
+		if _, err := web.VerifyAndBindChat(ctxA, communityA, tokenA, botID, rejected); !errors.Is(err, want) {
+			t.Fatalf("current Telegram permissions were not enforced: %v", err)
+		}
+	}
 
-	ctx := context.Background()
-	tenantA, commA, err := repo.CreateTenant(ctx, "alpha", "Alpha", "zh-CN", "UTC")
-	if err != nil {
-		t.Fatalf("CreateTenant A 失败: %v", err)
+	tokenB := create(ctxB, communityB)
+	confirm(tokenB, ownerB)
+	results := make(chan error, 2)
+	var start sync.WaitGroup
+	start.Add(1)
+	for _, attempt := range []struct {
+		ctx         context.Context
+		communityID string
+		token       string
+	}{{ctxA, communityA, tokenA}, {ctxB, communityB, tokenB}} {
+		go func() {
+			start.Wait()
+			_, err := web.VerifyAndBindChat(attempt.ctx, attempt.communityID, attempt.token, botID, valid)
+			results <- err
+		}()
 	}
-	tenantB, commB, err := repo.CreateTenant(ctx, "beta", "Beta", "en-US", "UTC")
-	if err != nil {
-		t.Fatalf("CreateTenant B 失败: %v", err)
+	start.Done()
+	first, second := <-results, <-results
+	if first == nil {
+		first, second = second, first
 	}
-
-	ctxA := tenant.WithContext(ctx, tenant.Context{TenantID: tenantA.ID, CommunityID: commA.ID, ActorID: "owner-a"})
-	ctxB := tenant.WithContext(ctx, tenant.Context{TenantID: tenantB.ID, CommunityID: commB.ID, ActorID: "owner-b"})
-
-	// 1. 非群管尝试绑定必须被拦截。
-	ch1, err := onboarding.CreateBindChallenge(ctxA, commA.ID, "owner-a", 0, "SakuraMainBot")
-	if err != nil {
-		t.Fatalf("CreateBindChallenge 失败: %v", err)
+	if !errors.Is(first, ErrChatAlreadyBound) || second != nil {
+		t.Fatalf("concurrent claims: %v and %v", first, second)
 	}
-	if !strings.Contains(ch1.GroupDeepLink, "startgroup=bind_") || !strings.Contains(ch1.ChannelDeepLink, "startchannel=bind_") {
-		t.Fatalf("Deep Link 格式不正确: %+v", ch1)
+	for _, attempt := range []struct {
+		ctx         context.Context
+		communityID string
+		token       string
+	}{{ctxA, communityA, tokenA}, {ctxB, communityB, tokenB}} {
+		chats, err := repo.ListManagedChats(attempt.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(chats) == 1 {
+			chat, err := web.VerifyAndBindChat(attempt.ctx, attempt.communityID, attempt.token, botID, nil)
+			if err != nil || chat.ID != chats[0].ID || chat.TelegramChatID != channelID {
+				t.Fatalf("repeat confirmation did not return the original result: %v", err)
+			}
+		} else if _, err := web.VerifyAndBindChat(attempt.ctx, attempt.communityID, attempt.token, botID, valid); !errors.Is(err, ErrChatAlreadyBound) {
+			t.Fatalf("failed claim was marked complete: %v", err)
+		}
 	}
-	if _, err := onboarding.VerifyAndBindChat(
-		ctxA, ch1.Token, 1125107539, tenant.ChatTypeChannel, "Tech Channel", "@tech", 5001,
-		stubBindVerifier{userStatus: rbac.TelegramMemberStatus{Status: "member"}, botReady: true},
-	); !errors.Is(err, ErrNotChatAdmin) {
-		t.Fatalf("普通群员不得绑定频道，got=%v", err)
+	expired := create(ctxA, communityA)
+	digest, _ := bindDigest(expired)
+	if _, err := platformDB.Raw().ExecContext(ctx, `UPDATE chat_bind_challenges SET expires_at = '2026-01-01 00:00:00' WHERE tenant_id = ? AND challenge_hash = ?`, tcA.TenantID, digest[:]); err != nil {
+		t.Fatal(err)
 	}
-
-	// 2. 一次性令牌消费后不可重放。
-	if _, err := onboarding.VerifyAndBindChat(
-		ctxA, ch1.Token, 1125107539, tenant.ChatTypeChannel, "Tech Channel", "@tech", 5001,
-		stubBindVerifier{userStatus: rbac.TelegramMemberStatus{Status: "creator"}, botReady: true},
-	); !errors.Is(err, ErrInvalidBindChallenge) {
-		t.Fatalf("已消费的 Challenge 重放必须失败，got=%v", err)
-	}
-
-	// 3. 合法群主 + Bot 已就绪：绑定成功，且自动规范化 -100 前缀。
-	ch2, err := onboarding.CreateBindChallenge(ctxA, commA.ID, "owner-a", 5001, "SakuraMainBot")
-	if err != nil {
-		t.Fatalf("CreateBindChallenge 2 失败: %v", err)
-	}
-	mc, err := onboarding.VerifyAndBindChat(
-		ctxA, "bind_"+ch2.Token, 1125107539, tenant.ChatTypeChannel, "Tech Channel", "@tech", 5001,
-		stubBindVerifier{userStatus: rbac.TelegramMemberStatus{Status: "creator"}, botReady: true},
-	)
-	if err != nil {
-		t.Fatalf("合法群主绑定失败: %v", err)
-	}
-	if mc.TelegramChatID != -1001125107539 {
-		t.Fatalf("应规范化为 -1001125107539，got=%d", mc.TelegramChatID)
-	}
-
-	// 4. 租户 B 试图抢注同一个频道（即使在 Telegram 侧也是管理员）必须触发 ErrChatAlreadyBound！
-	chB, err := onboarding.CreateBindChallenge(ctxB, commB.ID, "owner-b", 0, "SakuraMainBot")
-	if err != nil {
-		t.Fatalf("CreateBindChallenge B 失败: %v", err)
-	}
-	if _, err := onboarding.VerifyAndBindChat(
-		ctxB, chB.Token, -1001125107539, tenant.ChatTypeChannel, "Hijack", "@tech", 6001,
-		stubBindVerifier{userStatus: rbac.TelegramMemberStatus{Status: "administrator", CanManageChat: true}, botReady: true},
-	); !errors.Is(err, ErrChatAlreadyBound) {
-		t.Fatalf("跨租户抢注必须触发 ErrChatAlreadyBound，got=%v", err)
+	if _, err := bot.OpenPicker(ctx, botID, ownerA, expired); !errors.Is(err, ErrInvalidBindChallenge) {
+		t.Fatalf("expired challenge accepted: %v", err)
 	}
 }

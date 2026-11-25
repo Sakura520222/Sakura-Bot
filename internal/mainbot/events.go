@@ -66,8 +66,13 @@ func (q *eventQueue) submit(eventCtx context.Context, peerID int64, job func(con
 func bindMessages(
 	queue *eventQueue, bot, user *mtproto.Dispatcher, userClient func() mtproto.Messenger,
 	router *botcmd.Router, ragHandler *rag.Handler, forward *forwarding.Service,
-	polls *poll.Service, welcomes *welcome.Handler, wikiRuntime *wiki.Runtime,
+	polls *poll.Service, welcomes *welcome.Handler, wikiRuntime *wiki.Runtime, onboarding *chatOnboarding,
 ) {
+	if onboarding != nil {
+		bot.OnChatShared(func(ctx context.Context, ev mtproto.ChatSharedEvent) {
+			queue.submit(ctx, ev.TelegramUserID, func(ctx context.Context) { onboarding.recordSelection(ctx, ev) })
+		})
+	}
 	bot.OnNewMessage(func(ctx context.Context, msg *mtproto.IncomingMessage) {
 		if msg == nil {
 			return
@@ -75,6 +80,9 @@ func bindMessages(
 		// Poll senders may be waiting for this exact discussion update.
 		polls.NotifyDiscussionMessage(msg)
 		queue.submit(ctx, msg.ChatID, func(ctx context.Context) {
+			if onboarding != nil && onboarding.handleStart(ctx, msg) {
+				return
+			}
 			router.HandleMessage(ctx, msg)
 			welcomes.HandleDiscussionMessage(ctx, msg)
 			if userClient() == nil {

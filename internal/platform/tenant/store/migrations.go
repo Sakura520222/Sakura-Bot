@@ -451,6 +451,30 @@ func P0Migrations() []database.Migration {
 				"-- 回滚参考：商业化表为增量新增，停用计费功能后保留为只读历史审计快照",
 			},
 		},
+		{
+			Version:     6,
+			Name:        "chat_bind_receipts",
+			Description: "保存 Bot-First 绑定令牌摘要和 Telegram 选群回执",
+			UpStatements: []string{
+				`CREATE TABLE IF NOT EXISTS chat_bind_challenges (
+					challenge_hash BINARY(32) PRIMARY KEY,
+					tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					community_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					actor_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					bot_id BIGINT NOT NULL,
+					picker_id INT NOT NULL,
+					telegram_user_id BIGINT NULL,
+					telegram_chat_id BIGINT NULL,
+					is_channel BOOLEAN NOT NULL DEFAULT FALSE,
+					managed_chat_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL,
+					expires_at DATETIME(6) NOT NULL,
+					UNIQUE KEY uq_chat_bind_picker (bot_id, picker_id),
+					INDEX idx_chat_bind_tenant_expiry (tenant_id, expires_at),
+					CONSTRAINT fk_chat_bind_tenant FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
+					CONSTRAINT fk_chat_bind_community FOREIGN KEY (community_id) REFERENCES communities(id) ON DELETE CASCADE
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+			},
+		},
 	}
 }
 

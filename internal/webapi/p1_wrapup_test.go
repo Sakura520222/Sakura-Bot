@@ -25,21 +25,17 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
-	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
-	"github.com/Sakura520222/Sakura-Bot/internal/platform/sessions"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
 )
 
-type stubWebBindVerifier struct {
-	status   rbac.TelegramMemberStatus
-	botReady bool
-}
+type webBindVerifierFunc func(context.Context, int64, int64) (tenantstore.VerifiedChat, error)
 
-func (s stubWebBindVerifier) VerifyUserAndBot(_ context.Context, _ int64, _ int64) (rbac.TelegramMemberStatus, bool, error) {
-	return s.status, s.botReady, nil
+func (fn webBindVerifierFunc) VerifyChat(ctx context.Context, chatID, userID int64) (tenantstore.VerifiedChat, error) {
+	return fn(ctx, chatID, userID)
 }
 
 func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.ChatBindVerifier, onWebhook func(string, int64)) *Server {
@@ -69,11 +65,11 @@ func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.Chat
 			title TEXT NOT NULL, username TEXT NULL, enabled INTEGER NOT NULL,
 			verified_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 		)`,
-		`CREATE TABLE interactive_sessions (
-			id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor_id INTEGER NOT NULL,
-			session_kind TEXT NOT NULL, state_key TEXT NOT NULL, payload TEXT NOT NULL,
-			expires_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-			UNIQUE(tenant_id, session_kind, actor_id, state_key)
+		`CREATE TABLE chat_bind_challenges (
+			challenge_hash BLOB PRIMARY KEY, tenant_id TEXT NOT NULL, community_id TEXT NOT NULL,
+			actor_id TEXT NOT NULL, bot_id INTEGER NOT NULL, picker_id INTEGER NOT NULL,
+			telegram_user_id INTEGER, telegram_chat_id INTEGER, is_channel BOOLEAN NOT NULL DEFAULT FALSE,
+			managed_chat_id TEXT, expires_at TEXT NOT NULL, UNIQUE (bot_id, picker_id)
 		)`,
 		`CREATE TABLE platform_users (
 			id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
@@ -116,8 +112,10 @@ func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.Chat
 	platformDB := database.NewPlatformDB(raw)
 	idSvc := identity.NewService(platformDB, database.DialectSQLite)
 	tenantRepo := tenantstore.NewRepository(platformDB)
-	sessStore := sessions.NewStore(platformDB.Scoped(), database.DialectSQLite)
-	onboarding := tenantstore.NewOnboardingService(tenantRepo, sessStore)
+	onboarding := tenantstore.NewOnboardingService(tenantRepo)
+	mainBot := mtproto.NewClient()
+	mainBot.SetSelf(123456, "SakuraMainBot")
+	mainBot.SetConnected(true)
 
 	envText := "TELEGRAM_BOT_TOKEN=123456:test-token\nSESSION_SIGNING_KEY=test-signing-key\nTELEGRAM_WEBHOOK_SECRET=wh-secret-xyz\n" + extraEnv
 	cfg := newTestConfigWithEnv(t, envText)
@@ -135,6 +133,7 @@ func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.Chat
 
 	return New(Deps{
 		Config:           cfg,
+		BotClient:        mainBot,
 		Identity:         idSvc,
 		TenantRepo:       tenantRepo,
 		Onboarding:       onboarding,
@@ -162,10 +161,14 @@ func newTestConfigWithEnv(t *testing.T, envContent string) *config.Config {
 }
 
 func TestP1InviteFlowMultiTenantAntiHijackAndRefresh(t *testing.T) {
-	verifier := stubWebBindVerifier{
-		status:   rbac.TelegramMemberStatus{Status: "creator"},
-		botReady: true,
-	}
+	const channelID = -1001125107539
+	const botID = 123456
+	verifier := webBindVerifierFunc(func(_ context.Context, chatID, userID int64) (tenantstore.VerifiedChat, error) {
+		if chatID != channelID || (userID != 777001 && userID != 888002) {
+			t.Fatalf("verifier received a browser-supplied ID: chat=%d user=%d", chatID, userID)
+		}
+		return tenantstore.VerifiedChat{Type: tenant.ChatTypeChannel, Title: "Verified Channel"}, nil
+	})
 	srv := openP1WrapupServer(t, "", verifier, nil)
 
 	// 1. 平台所有者初始化本地管理员并获得 Access + Refresh Cookie。
@@ -245,164 +248,96 @@ func TestP1InviteFlowMultiTenantAntiHijackAndRefresh(t *testing.T) {
 	}
 	commAID := commAResp.Data.Items[0].ID
 
-	chReq := httptest.NewRequest(http.MethodPost, "/api/v1/communities/"+commAID+"/bind-challenges", bytes.NewBufferString(`{"bot_username":"SakuraMainBot"}`))
-	chReq.Header.Set("Content-Type", "application/json")
-	for _, c := range cookiesA {
-		chReq.AddCookie(c)
-	}
-	chRec := httptest.NewRecorder()
-	srv.ServeHTTP(chRec, chReq)
-	if chRec.Code != http.StatusCreated {
-		t.Fatalf("生成绑定 Challenge 期望 201，got=%d body=%s", chRec.Code, chRec.Body.String())
-	}
-	var chResp struct {
-		Data tenantstore.BindChallenge `json:"data"`
-	}
-	_ = json.Unmarshal(chRec.Body.Bytes(), &chResp)
-
-	bindBody, _ := json.Marshal(map[string]any{
-		"token":            chResp.Data.Token,
-		"telegram_chat_id": 1125107539,
-		"chat_type":        "channel",
-		"title":            "Alpha Tech",
-		"username":         "@alphatech",
-		"telegram_user_id": 777001,
-	})
-
-	// 受邀租户以自报的 telegram_user_id 完成绑定必须被拒绝：在 Bot 侧回执流接线前，服务端无法证明
-	// 该 Telegram 用户就是当前登录账号，放行等于允许填入他人群组的真实管理员 ID 完成抢注。
-	// 身份门禁位于消费一次性令牌之前，因此用同一令牌重试仍因缺少回执被拒，而不是令牌已失效。
-	for attempt := 1; attempt <= 2; attempt++ {
-		bindReq := httptest.NewRequest(http.MethodPost, "/api/v1/communities/"+commAID+"/managed-chats/verify", bytes.NewReader(bindBody))
-		bindReq.Header.Set("Content-Type", "application/json")
-		for _, c := range cookiesA {
-			bindReq.AddCookie(c)
+	request := func(method, path, body string, cookies []*http.Cookie) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
 		}
-		bindRec := httptest.NewRecorder()
-		srv.ServeHTTP(bindRec, bindReq)
-		if bindRec.Code != http.StatusForbidden || !strings.Contains(bindRec.Body.String(), `"BIND_RECEIPT_REQUIRED"`) {
-			t.Fatalf("受邀租户自报 Telegram 身份绑定必须返回 403 BIND_RECEIPT_REQUIRED（第 %d 次），got=%d body=%s", attempt, bindRec.Code, bindRec.Body.String())
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	communityPath := func(id string) string { return "/api/v1/communities/" + id }
+	create := func(id string, cookies []*http.Cookie) string {
+		t.Helper()
+		rec := request(http.MethodPost, communityPath(id)+"/bind-challenges", `{"bot_username":"spoofed_bot"}`, cookies)
+		var result struct {
+			Data tenantstore.BindChallenge `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != http.StatusCreated {
+			t.Fatalf("create challenge: status=%d err=%v", rec.Code, err)
+		}
+		if result.Data.DeepLink != "https://t.me/"+srv.deps.BotClient.SelfUsername()+"?start=bind_"+result.Data.Token {
+			t.Fatal("challenge URL must use the authenticated Bot account")
+		}
+		return result.Data.Token
+	}
+	verify := func(id, token string, cookies []*http.Cookie) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{
+			"token": token, "telegram_chat_id": -33, "telegram_user_id": 999, "title": "Forged",
+		})
+		return request(http.MethodPost, communityPath(id)+"/managed-chats/verify", string(body), cookies)
+	}
+	receive := func(token string, actor int64) {
+		t.Helper()
+		picker, err := srv.onboardingSvc.OpenPicker(t.Context(), botID, actor, token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recorded, err := srv.onboardingSvc.RecordChatSelection(t.Context(), botID, actor, -picker.RequestID, channelID); err != nil || !recorded {
+			t.Fatalf("receipt: recorded=%v err=%v", recorded, err)
 		}
 	}
 
-	// 受邀租户的会话同样不得进入 2.x 遗留管理接口：它们直接读写默认租户（平台所有者）的数据。
+	tokenA := create(commAID, cookiesA)
+	if rec := verify(commAID, tokenA, cookiesA); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"BIND_RECEIPT_REQUIRED"`) {
+		t.Fatalf("browser-supplied Telegram identity accepted: %d %s", rec.Code, rec.Body.String())
+	}
+	receive(tokenA, 777001)
+	if rec := verify(commAID, tokenA, cookiesA); rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"Verified Channel"`) {
+		t.Fatalf("invited tenant with Telegram receipt: %d %s", rec.Code, rec.Body.String())
+	}
 	for _, ep := range []string{"/api/channels", "/api/system/status"} {
-		legacyReq := httptest.NewRequest(http.MethodGet, ep, nil)
-		for _, c := range cookiesA {
-			legacyReq.AddCookie(c)
-		}
-		legacyRec := httptest.NewRecorder()
-		srv.ServeHTTP(legacyRec, legacyReq)
-		if legacyRec.Code != http.StatusForbidden {
-			t.Fatalf("受邀租户访问遗留接口 %s 必须返回 403，got=%d body=%s", ep, legacyRec.Code, legacyRec.Body.String())
+		if rec := request(http.MethodGet, ep, "", cookiesA); rec.Code != http.StatusForbidden {
+			t.Fatalf("legacy route %s must remain isolated: status=%d", ep, rec.Code)
 		}
 	}
-
-	// 6. 租户 B 使用同一邀请码注册，试图抢注租户 A 的同一频道，必须返回 409 Conflict！
-	regBReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewBufferString(`{"invite_code":"P1-BETA-01","username":"tenantb","password":"TenantBStrong!2026","tenant_name":"Beta Team"}`))
-	regBReq.Header.Set("Content-Type", "application/json")
-	regBRec := httptest.NewRecorder()
-	srv.ServeHTTP(regBRec, regBReq)
-	if regBRec.Code != http.StatusCreated {
-		t.Fatalf("租户 B 注册期望 201，got=%d body=%s", regBRec.Code, regBRec.Body.String())
+	if rec := request(http.MethodGet, "/api/v1/auth/session", "", cookiesA); !strings.Contains(rec.Body.String(), `"legacy_admin_access":false`) {
+		t.Fatalf("invited tenant was offered legacy access: %s", rec.Body.String())
 	}
-	cookiesB := regBRec.Result().Cookies()
 
-	commBReq := httptest.NewRequest(http.MethodGet, "/api/v1/communities", nil)
-	for _, c := range cookiesB {
-		commBReq.AddCookie(c)
+	regB := request(http.MethodPost, "/api/v1/auth/register",
+		`{"invite_code":"P1-BETA-01","username":"tenantb","password":"TenantBStrong!2026","tenant_name":"Beta Team"}`, nil)
+	if regB.Code != http.StatusCreated {
+		t.Fatalf("register Tenant B: %d %s", regB.Code, regB.Body.String())
 	}
-	commBRec := httptest.NewRecorder()
-	srv.ServeHTTP(commBRec, commBReq)
+	cookiesB := regB.Result().Cookies()
+	list := request(http.MethodGet, "/api/v1/communities", "", cookiesB)
 	var commBResp struct {
 		Data struct {
 			Items []tenant.Community `json:"items"`
 		} `json:"data"`
 	}
-	_ = json.Unmarshal(commBRec.Body.Bytes(), &commBResp)
+	if err := json.Unmarshal(list.Body.Bytes(), &commBResp); err != nil || len(commBResp.Data.Items) != 1 {
+		t.Fatalf("Tenant B community: %d %s", list.Code, list.Body.String())
+	}
 	commBID := commBResp.Data.Items[0].ID
-
-	chBReq := httptest.NewRequest(http.MethodPost, "/api/v1/communities/"+commBID+"/bind-challenges", bytes.NewBufferString(`{}`))
-	chBReq.Header.Set("Content-Type", "application/json")
-	for _, c := range cookiesB {
-		chBReq.AddCookie(c)
+	if rec := verify(commBID, tokenA, cookiesB); rec.Code != http.StatusBadRequest {
+		t.Fatalf("cross-tenant token accepted: %d %s", rec.Code, rec.Body.String())
 	}
-	chBRec := httptest.NewRecorder()
-	srv.ServeHTTP(chBRec, chBReq)
-	var chBResp struct {
-		Data tenantstore.BindChallenge `json:"data"`
+	tokenB := create(commBID, cookiesB)
+	receive(tokenB, 888002)
+	if rec := verify(commBID, tokenB, cookiesB); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"CHAT_ALREADY_BOUND"`) {
+		t.Fatalf("same channel claimed by two tenants: %d %s", rec.Code, rec.Body.String())
 	}
-	_ = json.Unmarshal(chBRec.Body.Bytes(), &chBResp)
-
-	hijackBody, _ := json.Marshal(map[string]any{
-		"token":            chBResp.Data.Token,
-		"telegram_chat_id": -1001125107539,
-		"chat_type":        "channel",
-		"title":            "Hijack Attempt",
-		"telegram_user_id": 888002,
-	})
-	hijackReq := httptest.NewRequest(http.MethodPost, "/api/v1/communities/"+commBID+"/managed-chats/verify", bytes.NewReader(hijackBody))
-	hijackReq.Header.Set("Content-Type", "application/json")
-	for _, c := range cookiesB {
-		hijackReq.AddCookie(c)
+	if rec := request(http.MethodGet, communityPath(commBID)+"/managed-chats", "", cookiesB); !strings.Contains(rec.Body.String(), `"items":[]`) {
+		t.Fatalf("Tenant B can see another tenant's assets: %s", rec.Body.String())
 	}
-	hijackRec := httptest.NewRecorder()
-	srv.ServeHTTP(hijackRec, hijackReq)
-	if hijackRec.Code != http.StatusForbidden || !strings.Contains(hijackRec.Body.String(), `"BIND_RECEIPT_REQUIRED"`) {
-		t.Fatalf("租户 B 冒用他人管理员身份抢注频道必须在身份核验处被拒，got=%d body=%s", hijackRec.Code, hijackRec.Body.String())
-	}
-
-	// 7. 部署所有者可为默认社区手动核验绑定；同一 telegram_chat_id 的二次绑定必须返回 409（全局唯一归属）。
-	commOwnerReq := httptest.NewRequest(http.MethodGet, "/api/v1/communities", nil)
-	for _, c := range ownerCookies {
-		commOwnerReq.AddCookie(c)
-	}
-	commOwnerRec := httptest.NewRecorder()
-	srv.ServeHTTP(commOwnerRec, commOwnerReq)
-	var commOwnerResp struct {
-		Data struct {
-			Items []tenant.Community `json:"items"`
-		} `json:"data"`
-	}
-	_ = json.Unmarshal(commOwnerRec.Body.Bytes(), &commOwnerResp)
-	if len(commOwnerResp.Data.Items) != 1 {
-		t.Fatalf("平台所有者应仅看到默认租户的 1 个社区，got=%d body=%s", len(commOwnerResp.Data.Items), commOwnerRec.Body.String())
-	}
-	commOwnerID := commOwnerResp.Data.Items[0].ID
-
-	ownerBind := func() *httptest.ResponseRecorder {
-		chReq := httptest.NewRequest(http.MethodPost, "/api/v1/communities/"+commOwnerID+"/bind-challenges", bytes.NewBufferString(`{}`))
-		chReq.Header.Set("Content-Type", "application/json")
-		for _, c := range ownerCookies {
-			chReq.AddCookie(c)
-		}
-		chRec := httptest.NewRecorder()
-		srv.ServeHTTP(chRec, chReq)
-		var chResp struct {
-			Data tenantstore.BindChallenge `json:"data"`
-		}
-		_ = json.Unmarshal(chRec.Body.Bytes(), &chResp)
-		body, _ := json.Marshal(map[string]any{
-			"token":            chResp.Data.Token,
-			"telegram_chat_id": -1001125107539,
-			"chat_type":        "channel",
-			"title":            "Owner Channel",
-			"telegram_user_id": 777001,
-		})
-		bindReq := httptest.NewRequest(http.MethodPost, "/api/v1/communities/"+commOwnerID+"/managed-chats/verify", bytes.NewReader(body))
-		bindReq.Header.Set("Content-Type", "application/json")
-		for _, c := range ownerCookies {
-			bindReq.AddCookie(c)
-		}
-		bindRec := httptest.NewRecorder()
-		srv.ServeHTTP(bindRec, bindReq)
-		return bindRec
-	}
-	if rec := ownerBind(); rec.Code != http.StatusCreated {
-		t.Fatalf("部署所有者手动绑定频道期望 201，got=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if rec := ownerBind(); rec.Code != http.StatusConflict {
-		t.Fatalf("同一频道二次绑定必须返回 409 Conflict，got=%d body=%s", rec.Code, rec.Body.String())
+	ownerToken := create(tenant.DefaultCommunityID, ownerCookies)
+	if rec := verify(tenant.DefaultCommunityID, ownerToken, ownerCookies); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"BIND_RECEIPT_REQUIRED"`) {
+		t.Fatalf("deployment owner bypassed Telegram receipt: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 8. 平台所有者会话可以进入遗留管理接口（状态探针不因门禁被拒）。

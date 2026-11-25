@@ -36,6 +36,7 @@ var tenantScopedTables = map[string]struct{}{
 	"tenant_configs":           {},
 	"summary_watermarks":       {},
 	"interactive_sessions":     {},
+	"chat_bind_challenges":     {},
 	"forwarding_rules":         {},
 	"forward_message_mappings": {},
 	"knowledge_spaces":         {},

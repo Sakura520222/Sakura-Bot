@@ -25,6 +25,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/configstore"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
 	"github.com/Sakura520222/Sakura-Bot/internal/process"
 	"github.com/Sakura520222/Sakura-Bot/internal/rag"
@@ -288,7 +289,20 @@ func runBot(
 
 	group, runCtx := errgroup.WithContext(ctx)
 	events := newEventQueue(runCtx, group, logger)
-	bindMessages(events, botOpts.Dispatcher, userOpts.Dispatcher, userClient, router, ragHandler, forward, polls, welcomeHandler, wikiRuntime)
+	var onboarding *chatOnboarding
+	var tenantRepo *tenantstore.Repository
+	var onboardingSvc *tenantstore.OnboardingService
+	if cfg.WebUIEnabled() {
+		if botID, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
+			tenantRepo = tenantstore.NewRepository(manager.PlatformDB())
+			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo)
+			onboarding = &chatOnboarding{
+				store: onboardingSvc, botID: botID, token: botOpts.BotToken,
+				api: directBot, locale: cfg.Language, logger: logger,
+			}
+		}
+	}
+	bindMessages(events, botOpts.Dispatcher, userOpts.Dispatcher, userClient, router, ragHandler, forward, polls, welcomeHandler, wikiRuntime, onboarding)
 	bindCallbacks(events, botOpts.Dispatcher, bot, router, welcomeHandler, polls, requests, reviews, wikiRuntime)
 	group.Go(func() error {
 		wikiRuntime.Run(runCtx)
@@ -326,7 +340,8 @@ func runBot(
 			Scheduler: tasks, SummaryService: summaries, TimeManager: timeManager, PollRegenerations: polls.RegenStore(),
 			Vector: retrieval, Embedding: embedding, Images: images, HistoryClient: historyClient,
 			Guard: guardService, QAManager: assistant, TriggerRestart: restart, StartedAt: startedAt, DirectBotAPI: directBot,
-			Wiki:   wikiRuntime,
+			Wiki:       wikiRuntime,
+			TenantRepo: tenantRepo, Onboarding: onboardingSvc,
 			Logger: logger, StaticDir: webStaticDir(),
 		})
 		group.Go(func() error {

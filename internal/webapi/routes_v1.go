@@ -246,6 +246,7 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 		data["community_id"] = tc.CommunityID
 		data["roles"] = tc.Roles
 		data["is_platform_owner"] = u.IsPlatformOwner
+		data["legacy_admin_access"] = s.canAccessLegacyAdminAPI(u, tc)
 		data["csrf_token"] = u.CSRFToken
 	}
 	writeV1OK(w, http.StatusOK, data, "")

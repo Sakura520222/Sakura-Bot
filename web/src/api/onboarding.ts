@@ -1,0 +1,64 @@
+import { isAxiosError } from "axios";
+import apiClient from "./client";
+
+export interface Community {
+  id: string;
+  name: string;
+}
+
+export interface ManagedChat {
+  id: string;
+  telegram_chat_id: number;
+  chat_type: "group" | "supergroup" | "channel";
+  title: string;
+  username?: string;
+}
+
+export interface BindChallenge {
+  token: string;
+  deep_link: string;
+  expires_at: string;
+}
+
+interface V1Result<T> {
+  code: string;
+  data: T;
+}
+
+function communityPath(id: string) {
+  return `/v1/communities/${encodeURIComponent(id)}`;
+}
+
+export async function listCommunities() {
+  const { data } = await apiClient.get<V1Result<{ items: Community[]; can_bind_chats: boolean }>>("/v1/communities");
+  return data.data;
+}
+
+export async function listManagedChats(id: string, signal: AbortSignal) {
+  const { data } = await apiClient.get<V1Result<{ items: ManagedChat[] }>>(`${communityPath(id)}/managed-chats`, { signal });
+  return data.data.items;
+}
+
+export async function createBindChallenge(id: string) {
+  const { data } = await apiClient.post<V1Result<BindChallenge>>(`${communityPath(id)}/bind-challenges`, {});
+  return data.data;
+}
+
+export async function verifyBindChallenge(id: string, token: string) {
+  const { data } = await apiClient.post<V1Result<ManagedChat>>(`${communityPath(id)}/managed-chats/verify`, { token });
+  return data.data;
+}
+
+export function bindingErrorKey(error: unknown) {
+  const code = isAxiosError(error) ? error.response?.data?.code : undefined;
+  switch (code) {
+    case "BIND_RECEIPT_REQUIRED": return "onboarding.error.pending";
+    case "CHAT_ADMIN_REQUIRED": return "onboarding.error.admin";
+    case "BOT_NOT_READY": return "onboarding.error.bot";
+    case "CHAT_ALREADY_BOUND": return "onboarding.error.bound";
+    case "INVALID_BIND_CHALLENGE": return "onboarding.error.expired";
+    case "INVALID_BIND_CHAT": return "onboarding.error.chat";
+    case "ONBOARDING_UNAVAILABLE": return "onboarding.error.unavailable";
+    default: return "onboarding.error.generic";
+  }
+}

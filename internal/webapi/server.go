@@ -25,7 +25,6 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
-	"github.com/Sakura520222/Sakura-Bot/internal/platform/sessions"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
 	"github.com/Sakura520222/Sakura-Bot/internal/scheduler"
@@ -134,10 +133,6 @@ func New(deps Deps) *Server {
 		}
 		if tenantRepo == nil {
 			tenantRepo = tenantstore.NewRepository(deps.DB.PlatformDB())
-		}
-		if onboardingSvc == nil && tenantRepo != nil {
-			sessStore := sessions.NewStore(deps.DB.ScopedDB(), database.DialectMySQL)
-			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo, sessStore)
 		}
 		if billingSvc == nil {
 			billingSvc = billing.NewService(deps.DB.PlatformDB(), database.DialectMySQL)

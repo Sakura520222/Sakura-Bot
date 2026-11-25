@@ -47,6 +47,7 @@ type Dispatcher struct {
 	joinReqHandlers   []handlerEntry[func(ctx context.Context, ev JoinRequestEvent)]
 	userNameHandlers  []handlerEntry[func(ctx context.Context, ev UserNameEvent)]
 	partHandlers      []handlerEntry[func(ctx context.Context, ev ParticipantEvent)]
+	chatShareHandlers []handlerEntry[func(ctx context.Context, ev ChatSharedEvent)]
 }
 
 // NewDispatcher 构造实时事件分发器并完成底层 tg.UpdateDispatcher 钩子绑定。
@@ -256,6 +257,12 @@ func (d *Dispatcher) dispatchNewMessageClass(ctx context.Context, e tg.Entities,
 		if m == nil {
 			return
 		}
+		if ev, ok := chatSharedEvent(m, d.selfIDPtr.Load()); ok {
+			for _, fn := range snapshotHandlers(&d.mu, &d.chatShareHandlers) {
+				d.safeCall("OnChatShared", func() { fn(ctx, ev) })
+			}
+			return
+		}
 		for _, ev := range convertServiceMessageToParticipantEvents(m, e, d.peers) {
 			d.emitParticipant(ctx, ev)
 		}
@@ -265,6 +272,11 @@ func (d *Dispatcher) dispatchNewMessageClass(ctx context.Context, e tg.Entities,
 // OnNewMessage 注册新消息回调，返回取消订阅函数。
 func (d *Dispatcher) OnNewMessage(fn func(ctx context.Context, msg *IncomingMessage)) func() {
 	return registerHandler(&d.mu, &d.nextID, &d.newMsgHandlers, fn)
+}
+
+// OnChatShared subscribes to chats selected from an incoming private reply keyboard.
+func (d *Dispatcher) OnChatShared(fn func(context.Context, ChatSharedEvent)) func() {
+	return registerHandler(&d.mu, &d.nextID, &d.chatShareHandlers, fn)
 }
 
 // OnMessageEdited 注册消息编辑回调，返回取消订阅函数。
