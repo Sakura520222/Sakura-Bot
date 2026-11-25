@@ -17,6 +17,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"strings"
 	"sync"
 	"time"
@@ -211,7 +213,12 @@ type JobRecord struct {
 
 // Store 封装全部 34 张 wiki_* 表的持久化、一致性只读快照与租约围栏任务队列。
 type Store struct {
-	DB *sql.DB
+	objects      *mediaassets.Store
+	mediaMode    string
+	mediaJobs    chan mediaJob
+	mediaMu      sync.Mutex
+	mediaPending map[mediaJob]time.Time
+	DB           *sql.DB
 }
 
 // NewStore 创建基于 *sql.DB 的 Wiki 仓储实例。
@@ -690,8 +697,9 @@ func (s *Store) SetCover(ctx context.Context, channelID, digestHex string, image
 			}
 		} else {
 			var prevDigest string
-			err := tx.QueryRowContext(ctx, "SELECT digest FROM wiki_channel_covers WHERE channel_id=?", channelID).Scan(&prevDigest)
-			if err == nil && prevDigest == digestHex {
+			var storedBytes int
+			err := tx.QueryRowContext(ctx, "SELECT digest,OCTET_LENGTH(image) FROM wiki_channel_covers WHERE channel_id=?", channelID).Scan(&prevDigest, &storedBytes)
+			if err == nil && prevDigest == digestHex && storedBytes > 0 {
 				return nil
 			}
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -715,6 +723,9 @@ func (s *Store) SetCover(ctx context.Context, channelID, digestHex string, image
 		}
 		return s.Audit(ctx, tx, channelID, action, channelID, actor, nil)
 	})
+	if err == nil && found {
+		s.notifyMedia(mediaassets.WikiCover, channelID)
+	}
 	return found, err
 }
 
@@ -730,16 +741,26 @@ func (s *Store) GetPublicCover(ctx context.Context, channelKey, version string) 
 	}
 	var digestHex string
 	var image []byte
-	q := fmt.Sprintf(`
-		SELECT cover.digest, cover.image
-		FROM wiki_channels c
-		JOIN wiki_channel_covers cover ON cover.channel_id = c.id
-		WHERE c.id = ? AND (? IS NULL OR cover.digest = ?) AND %s
-	`, ChannelVisibleSQL("c"))
-	err = s.exec(ctx).QueryRowContext(ctx, q, ch.ID, verArg, verArg).Scan(&digestHex, &image)
+	projection, join := "", ""
+	var ref mediaassets.WikiObjectRef
+	args := []any{}
+	fields := []any{&digestHex, &image}
+	if s.objects != nil {
+		projection = wikiMediaColumns
+		join = wikiMediaJoin("cover.channel_id", "cover.digest")
+		args = append(args, tenant.DefaultTenantID, mediaassets.WikiCover)
+		fields = append(fields, &ref.Key, &ref.Backend, &ref.Digest, &ref.Size)
+	}
+	q := "SELECT cover.digest,cover.image" + projection + " FROM wiki_channels c JOIN wiki_channel_covers cover ON cover.channel_id=c.id " + join +
+		" WHERE c.id=? AND (? IS NULL OR cover.digest=?) AND " + ChannelVisibleSQL("c")
+	err = s.exec(ctx).QueryRowContext(ctx, q, append(args, ch.ID, verArg, verArg)...).Scan(fields...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil, nil
 	}
+	if err != nil {
+		return "", nil, err
+	}
+	image, err = s.readWikiImage(ctx, mediaassets.WikiCover, ch.ID, image, ref)
 	return digestHex, image, err
 }
 

@@ -20,6 +20,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -462,6 +464,7 @@ func (a *AccountService) CompleteLogin(
 	logHash, _ := TokenHashBytes(logoutTok)
 	oldLogHash, hasOldLog := TokenHashBytes(oldLogoutToken)
 
+	var imageUser string
 	err = a.store.WithTx(ctx, func(tx *sql.Tx) error {
 		candidateID := NewID()
 		_, err := tx.ExecContext(ctx, `
@@ -485,6 +488,7 @@ func (a *AccountService) CompleteLogin(
 		`, identity.TelegramID).Scan(&userID, &storedS, &blocked); err != nil {
 			return ErrAccountDenied
 		}
+		imageUser = userID
 		if userID == "" || !bytes.Equal(storedS, identity.Subject) || blocked {
 			return ErrAccountDenied
 		}
@@ -535,6 +539,7 @@ func (a *AccountService) CompleteLogin(
 	if err != nil {
 		return nil, err
 	}
+	a.store.notifyMedia(mediaassets.WikiAvatar, imageUser)
 	return &SessionTokens{
 		Access:           accessTok,
 		Refresh:          refreshTok,
@@ -786,16 +791,33 @@ func (a *AccountService) GetUserAvatar(ctx context.Context, userID string, requi
 	if !reHex32.MatchString(userID) {
 		return nil, "", nil
 	}
-	q := "SELECT avatar, avatar_type FROM wiki_users WHERE id=? AND blocked=FALSE"
-	if requirePublicOptIn {
-		q += " AND show_avatar=TRUE AND anonymous_contributions=FALSE"
-	}
 	var data []byte
 	var mimeType sql.NullString
-	err := a.store.exec(ctx).QueryRowContext(ctx, q, userID).Scan(&data, &mimeType)
-	if errors.Is(err, sql.ErrNoRows) || len(data) == 0 || mimeType.String == "" {
+	var ref mediaassets.WikiObjectRef
+	projection, join := "", ""
+	args := []any{}
+	fields := []any{&data, &mimeType}
+	if a.store.objects != nil {
+		projection = wikiMediaColumns
+		join = wikiMediaJoin("u.id", "CAST(u.profile_at AS CHAR)")
+		args = append(args, tenant.DefaultTenantID, mediaassets.WikiAvatar)
+		fields = append(fields, &ref.Key, &ref.Backend, &ref.Digest, &ref.Size)
+	}
+	q := "SELECT u.avatar,u.avatar_type" + projection + " FROM wiki_users u " + join + " WHERE u.id=? AND u.blocked=FALSE AND u.avatar IS NOT NULL"
+	if requirePublicOptIn {
+		q += " AND u.show_avatar=TRUE AND u.anonymous_contributions=FALSE"
+	}
+	err := a.store.exec(ctx).QueryRowContext(ctx, q, append(args, userID)...).Scan(fields...)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", nil
 	}
+	if err != nil {
+		return nil, "", err
+	}
+	if mimeType.String == "" {
+		return nil, "", nil
+	}
+	data, err = a.store.readWikiImage(ctx, mediaassets.WikiAvatar, userID, data, ref)
 	return data, mimeType.String, err
 }
 

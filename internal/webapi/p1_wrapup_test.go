@@ -40,7 +40,7 @@ func (fn webBindVerifierFunc) VerifyChat(ctx context.Context, chatID, userID int
 	return fn(ctx, chatID, userID)
 }
 
-func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.ChatBindVerifier, onWebhook func(string, int64)) *Server {
+func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.ChatBindVerifier, onWebhook func(string, int64), setup ...func(*sql.DB)) *Server {
 	t.Helper()
 	raw, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
@@ -132,6 +132,9 @@ func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.Chat
 	}
 
 	prepareTeamSchema(t, raw)
+	for _, configure := range setup {
+		configure(raw)
+	}
 	platformDB := database.NewPlatformDB(raw)
 	idSvc := identity.NewService(platformDB, database.DialectSQLite)
 	tenantRepo := tenantstore.NewRepository(platformDB)

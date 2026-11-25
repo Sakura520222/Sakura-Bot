@@ -51,6 +51,7 @@ func (s *Service) Complete(ctx context.Context, vault *BYOKStore, platform llm.A
 const (
 	ChannelSummary  = "channel_summary"
 	ChannelQuestion = "channel_question"
+	SharedQuestion  = "shared_question"
 )
 
 // CompleteChannel admits the tenant and claims the idempotency key before any
@@ -64,6 +65,15 @@ func (s *Service) CompleteChannel(ctx context.Context, vault *BYOKStore, platfor
 		return nil, ErrInferenceInput
 	}
 	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: feature, CommunityID: chat.CommunityID, ManagedChatID: chat.ID}, prepare)
+}
+
+// CompleteShared always bills the authenticated requesting tenant. Origin tenants
+// contribute evidence under explicit grants and never supply the completion credential.
+func (s *Service) CompleteShared(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, idem string, prepare func(context.Context) ([]llm.Message, error)) (*Completion, error) {
+	if prepare == nil {
+		return nil, ErrInferenceInput
+	}
+	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: SharedQuestion}, prepare)
 }
 
 func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, idem string, settle SettleRequest, prepare func(context.Context) ([]llm.Message, error)) (*Completion, error) {

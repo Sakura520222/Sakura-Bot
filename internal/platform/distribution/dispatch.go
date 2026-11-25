@@ -1,0 +1,149 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package distribution
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	"time"
+)
+
+type Outcome struct {
+	Status, Code string
+	IDs          []int64
+	Applied      []Content
+	Delay        time.Duration
+	CountFailure bool
+}
+type Deliver func(context.Context, Batch) Outcome
+
+func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batch, want string) (bool, error) {
+	r, err := s.locked(ctx, tx, b.Rule.Community, b.Rule.ID)
+	if errors.Is(err, ErrMissing) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	stale := !r.Enabled || r.Revision != b.Rule.Revision
+	for _, before := range b.Items {
+		row, err := tx.QueryRowContext(ctx, "SELECT "+mapFields+" FROM forward_message_mappings WHERE tenant_id=? AND rule_id=? AND source_message_id=?"+s.lockSuffix(), r.Tenant, r.ID, before.SourceID)
+		if err != nil {
+			return false, err
+		}
+		m, err := scanMap(row)
+		if err != nil {
+			return false, err
+		}
+		if m.Status != want || m.Lease != b.Lease {
+			return false, nil
+		}
+		if m.Update != before.Update || m.Changed != before.Changed || m.Deleted != before.Deleted {
+			stale = true
+		}
+	}
+	if stale {
+		next := "pending"
+		if !r.Enabled {
+			next = "paused"
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status=?,reason_code='',due_at=0,lease_id='' WHERE tenant_id=? AND rule_id=? AND lease_id=? AND sync_status=?`, next, r.Tenant, r.ID, b.Lease, want)
+		return false, err
+	}
+	return true, nil
+}
+
+// Dispatch writes a durable non-idempotent send fence before crossing the Bot
+// API boundary. The final transaction locks the bindings, rule and mapping, so
+// an unbind or newer edit cannot redirect an admitted operation.
+func (s *Store) Dispatch(ctx context.Context, b Batch, pre Outcome, deliver Deliver) error {
+	if len(b.Items) == 0 {
+		return ErrRule
+	}
+	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: b.Rule.Tenant, CommunityID: b.Rule.Community})
+	want := "working"
+	if pre.Status == "" && b.Publish {
+		var fenced bool
+		err := s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+			valid, err := s.validateBatch(ctx, tx, b, want)
+			if err != nil || !valid {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='sending',due_at=? WHERE tenant_id=? AND rule_id=? AND lease_id=? AND sync_status='working'`, s.now().Add(time.Minute).UnixMilli(), b.Rule.Tenant, b.Rule.ID, b.Lease)
+			fenced = err == nil
+			return err
+		})
+		if err != nil || !fenced {
+			return err
+		}
+		want = "sending"
+	}
+	return s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		valid, err := s.validateBatch(ctx, tx, b, want)
+		if err != nil || !valid {
+			return err
+		}
+		o := pre
+		if o.Status == "" {
+			o = deliver(ctx, b)
+		}
+		if o.Status == "sent" && b.Publish {
+			seen := map[int64]bool{}
+			ok := len(o.IDs) == len(b.Items)
+			for _, id := range o.IDs {
+				if id <= 0 || seen[id] {
+					ok = false
+				}
+				seen[id] = true
+			}
+			if !ok {
+				o = Outcome{Status: "unknown", Code: "partial_or_missing_receipt"}
+			}
+		}
+		for j, m := range b.Items {
+			state, reason := o.Status, o.Code
+			attempts := m.Attempts
+			if o.CountFailure {
+				attempts++
+			}
+			if state == "pending" && attempts >= 8 {
+				state = "failed"
+				reason = "retry_exhausted"
+			}
+			target := m.TargetID
+			if b.Publish && state == "sent" {
+				target = o.IDs[j]
+			}
+			applied := m.Applied
+			if state == "sent" {
+				applied = m.Desired
+			}
+			if len(o.Applied) == len(b.Items) {
+				applied = o.Applied[j]
+			}
+			raw := ""
+			hash := ""
+			if applied.Kind != "" && state != "removed" {
+				buf, err := json.Marshal(applied)
+				if err != nil {
+					return err
+				}
+				raw = string(buf)
+				hash = applied.hash()
+			}
+			clearDesired := state == "sent" || state == "marked" || state == "removed" || state == "retained" || state == "unknown" || reason == "protected_content"
+			if m.Deleted && (state == "marked" || state == "removed" || state == "retained") {
+				raw = ""
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET target_message_id=?,sync_status=?,reason_code=?,attempts=?,due_at=?,updated_at=?,lease_id='',applied_json=?,applied_hash=?,desired_json=CASE WHEN ? THEN '' ELSE desired_json END WHERE tenant_id=? AND rule_id=? AND id=? AND lease_id=?`,
+				target, state, reason, attempts, s.now().Add(o.Delay).UnixMilli(), s.now().UnixMilli(), raw, hash, clearDesired, b.Rule.Tenant, b.Rule.ID, m.ID, b.Lease)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

@@ -45,7 +45,7 @@ function communityPath(id: string) {
 }
 
 export async function listCommunities() {
-  const { data } = await apiClient.get<V1Result<{ items: Community[]; can_bind_chats: boolean; community_roles?: Record<string,string>; custom_bots?: {id: string; username: string}[] | null; managed_guard_available?: boolean }>>("/v1/communities");
+  const { data } = await apiClient.get<V1Result<{ items: Community[]; can_bind_chats: boolean; community_roles?: Record<string,string>; custom_bots?: {id: string; username: string}[] | null; media_available?: boolean; managed_guard_available?: boolean }>>("/v1/communities");
   return data.data;
 }
 

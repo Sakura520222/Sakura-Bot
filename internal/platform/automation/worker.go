@@ -1,0 +1,334 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package automation
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+)
+
+type head struct {
+	tenant, community, asset string
+	seq                      int64
+	run                      string
+	step                     int
+}
+
+func (s *Store) Run(ctx context.Context, log *slog.Logger) {
+	var scheduleCheck time.Time
+	for ctx.Err() == nil {
+		if !s.now().Before(scheduleCheck) {
+			_, err := s.TickSchedule(ctx)
+			if err != nil && ctx.Err() == nil {
+				log.Warn("定时工作流调度失败", "error", err)
+			}
+			scheduleCheck = s.now().Add(time.Second)
+		}
+		worked, err := s.ProcessOne(ctx)
+		if err != nil && ctx.Err() == nil {
+			log.Warn("自动化工作流稍后重试", "error", err)
+		}
+		if worked && err == nil {
+			continue
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *Store) ProcessOne(ctx context.Context) (bool, error) {
+	tx, err := s.db.Raw().BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var h head
+	q := `SELECT tenant_id,community_id,asset_id,head_seq FROM event_partition_locks WHERE head_seq<=tail_seq AND due_at>0 AND due_at<=? ORDER BY due_at,asset_id LIMIT 1`
+	if s.dialect == database.DialectMySQL {
+		q += " FOR UPDATE SKIP LOCKED"
+	}
+	err = tx.QueryRowContext(ctx, q, s.now().UnixMilli()).Scan(&h.tenant, &h.community, &h.asset, &h.seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	err = s.advance(ctx, tx, &h)
+	if err != nil {
+		_ = tx.Rollback()
+		if h.run != "" && ctx.Err() == nil {
+			err = errors.Join(err, s.recordFailure(ctx, h))
+		}
+		return true, err
+	}
+	return true, tx.Commit()
+}
+
+func rawRows(tx *sql.Tx) rowFn {
+	return func(ctx context.Context, q string, args ...any) (*sql.Row, error) {
+		return tx.QueryRowContext(ctx, q, args...), nil
+	}
+}
+
+func (s *Store) advance(ctx context.Context, tx *sql.Tx, h *head) error {
+	var enabled bool
+	var policy, raw []byte
+	var actor, branch, approval, kind, title, state string
+	var msg, revision int64
+	err := tx.QueryRowContext(ctx, `SELECT r.id,r.state,r.step,r.branch,r.approved_by,v.author_id,v.definition,latest.definition,w.enabled,e.kind,e.message_id,e.revision,m.title
+		FROM event_outbox e JOIN workflow_runs r ON r.id=e.public_id AND r.tenant_id=e.tenant_id
+		JOIN workflows w ON w.id=e.workflow_id AND w.tenant_id=e.tenant_id
+		JOIN workflow_versions v ON v.workflow_id=w.id AND v.tenant_id=w.tenant_id AND v.version=e.version
+		JOIN workflow_versions latest ON latest.workflow_id=w.id AND latest.tenant_id=w.tenant_id AND latest.version=w.version
+		JOIN managed_chats m ON m.id=e.asset_id AND m.tenant_id=e.tenant_id AND m.community_id=e.community_id
+		WHERE e.tenant_id=? AND e.community_id=? AND e.asset_id=? AND e.seq=?`, h.tenant, h.community, h.asset, h.seq).
+		Scan(&h.run, &state, &h.step, &branch, &approval, &actor, &raw, &policy, &enabled, &kind, &msg, &revision, &title)
+	if err != nil {
+		return err
+	}
+	if !enabled || state == "cancelled" {
+		return s.finish(ctx, tx, *h, "cancelled")
+	}
+	var def, latest Definition
+	if err = json.Unmarshal(raw, &def); err != nil {
+		return err
+	}
+	if err = json.Unmarshal(policy, &latest); err != nil {
+		return err
+	}
+	if err = def.Validate(); err != nil {
+		return err
+	}
+	ok, err := memberAllowed(ctx, rawRows(tx), h.tenant, h.community, actor, false)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return s.finish(ctx, tx, *h, "cancelled")
+	}
+	sample := title
+	if kind == Archived || kind == Removed {
+		var deleted, on bool
+		err = tx.QueryRowContext(ctx, `SELECT src.content,src.deleted,a.enabled FROM private_knowledge_sources src JOIN private_knowledge_archives a
+			ON a.tenant_id=src.tenant_id AND a.community_id=src.community_id AND a.managed_chat_id=src.managed_chat_id
+			WHERE src.tenant_id=? AND src.community_id=? AND src.managed_chat_id=? AND src.telegram_message_id=? AND src.revision=?`, h.tenant, h.community, h.asset, msg, revision).Scan(&sample, &deleted, &on)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && (kind == Archived && (!on || deleted) || kind == Removed && !deleted) {
+			return s.finish(ctx, tx, *h, "cancelled")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if branch == "" {
+		branch, _ = def.DryRun(sample)
+	}
+	actions := def.Then
+	if branch == "otherwise" {
+		actions = def.Otherwise
+	}
+	if h.step >= len(actions) {
+		return s.finish(ctx, tx, *h, "done")
+	}
+	a := actions[h.step]
+	now := s.now().UnixMilli()
+	due := now
+	switch a.Kind {
+	case "tag":
+		ok, err := memberAllowed(ctx, rawRows(tx), h.tenant, h.community, actor, true)
+		if err != nil {
+			return err
+		}
+		if !ok || !latest.AllowTags {
+			return s.finish(ctx, tx, *h, "cancelled")
+		}
+		insert := `INSERT INTO workflow_asset_tags (tenant_id,asset_id,label) VALUES(?,?,?)`
+		if s.dialect == database.DialectMySQL {
+			insert += " ON DUPLICATE KEY UPDATE label=label"
+		} else {
+			insert += " ON CONFLICT DO NOTHING"
+		}
+		if _, err = tx.ExecContext(ctx, insert, h.tenant, h.asset, a.Text); err != nil {
+			return err
+		}
+	case "notice": // The action log is the community's notification inbox.
+	case "wait":
+		due = now + int64(a.Seconds)*1000
+	case "approval":
+		ok := false
+		if approval != "" {
+			ok, err = memberAllowed(ctx, rawRows(tx), h.tenant, h.community, approval, true)
+			if err != nil {
+				return err
+			}
+		}
+		if !ok {
+			if _, err := tx.ExecContext(ctx, `UPDATE workflow_runs SET state='approval',approved_by='',branch=?,updated_at=? WHERE tenant_id=? AND id=?`, branch, now, h.tenant, h.run); err != nil {
+				return err
+			}
+			return setDue(ctx, tx, *h, 0)
+		}
+	default:
+		return ErrInvalid
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO workflow_actions (run_id,step,tenant_id,kind,detail,created_at) VALUES(?,?,?,?,?,?)`, h.run, h.step, h.tenant, a.Kind, a.Text, now); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE workflow_runs SET state='running',step=step+1,attempts=0,branch=?,approved_by='',updated_at=? WHERE tenant_id=? AND id=?`, branch, now, h.tenant, h.run); err != nil {
+		return err
+	}
+	if h.step+1 == len(actions) && a.Kind != "wait" {
+		return s.finish(ctx, tx, *h, "done")
+	}
+	return setDue(ctx, tx, *h, due)
+}
+
+func setDue(ctx context.Context, tx *sql.Tx, h head, when int64) error {
+	_, err := tx.ExecContext(ctx, `UPDATE event_partition_locks SET due_at=? WHERE tenant_id=? AND community_id=? AND asset_id=? AND head_seq=?`, when, h.tenant, h.community, h.asset, h.seq)
+	return err
+}
+
+func (s *Store) finish(ctx context.Context, tx *sql.Tx, h head, state string) error {
+	now := s.now().UnixMilli()
+	if _, err := tx.ExecContext(ctx, `UPDATE workflow_runs SET state=?,updated_at=? WHERE tenant_id=? AND id=?`, state, now, h.tenant, h.run); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE event_partition_locks SET due_at=CASE WHEN head_seq<tail_seq THEN ? ELSE 0 END,head_seq=head_seq+1
+		WHERE tenant_id=? AND community_id=? AND asset_id=? AND head_seq=?`, now, h.tenant, h.community, h.asset, h.seq)
+	return err
+}
+
+// Lock the partition first in worker, retry and approval paths. A second worker
+// may have finished the original action between a rollback and failure logging.
+func (s *Store) lockHead(ctx context.Context, tx *sql.Tx, h head) (bool, error) {
+	var current int64
+	err := tx.QueryRowContext(ctx, `SELECT head_seq FROM event_partition_locks WHERE tenant_id=? AND community_id=? AND asset_id=?`+s.lock(), h.tenant, h.community, h.asset).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return current == h.seq, err
+}
+
+func (s *Store) recordFailure(ctx context.Context, h head) error {
+	tx, err := s.db.Raw().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	same, err := s.lockHead(ctx, tx, h)
+	if err != nil || !same {
+		return err
+	}
+	var attempts, step int
+	var state string
+	err = tx.QueryRowContext(ctx, `SELECT attempts,step,state FROM workflow_runs WHERE tenant_id=? AND id=?`+s.lock(), h.tenant, h.run).Scan(&attempts, &step, &state)
+	if err != nil {
+		return err
+	}
+	if step != h.step || state != "running" && state != "queued" {
+		return nil
+	}
+	attempts++
+	now := s.now().UnixMilli()
+	due := now + (int64(1)<<min(attempts, 8))*1000
+	if attempts >= 5 {
+		state = "failed"
+		due = 0
+		if _, err := tx.ExecContext(ctx, `INSERT INTO event_dead_letters (run_id,tenant_id,reason,created_at) VALUES(?,?,'execution_failed',?)`, h.run, h.tenant, now); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE workflow_runs SET attempts=?,state=?,updated_at=? WHERE tenant_id=? AND id=?`, attempts, state, now, h.tenant, h.run); err != nil {
+		return err
+	}
+	if err := setDue(ctx, tx, h, due); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Decide(ctx context.Context, cid, id, decision string) error {
+	tc, err := tenant.RequireContext(ctx)
+	if err != nil {
+		return err
+	}
+	var h head
+	h.tenant, h.community, h.run = tc.TenantID, cid, id
+	err = s.db.Raw().QueryRowContext(ctx, `SELECT asset_id,seq FROM event_outbox WHERE tenant_id=? AND community_id=? AND public_id=?`, h.tenant, cid, id).Scan(&h.asset, &h.seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrMissing
+	}
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Raw().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	same, err := s.lockHead(ctx, tx, h)
+	if err != nil {
+		return err
+	}
+	if !same && decision != "cancel" {
+		return ErrConflict
+	}
+	ok, err := memberAllowed(ctx, rawRows(tx), h.tenant, cid, tc.ActorID, true)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrDenied
+	}
+	var state string
+	if err := tx.QueryRowContext(ctx, `SELECT state FROM workflow_runs WHERE tenant_id=? AND id=?`+s.lock(), h.tenant, id).Scan(&state); err != nil {
+		return err
+	}
+	if decision == "cancel" {
+		if state == "done" || state == "cancelled" {
+			return ErrConflict
+		}
+		if !same {
+			if _, err := tx.ExecContext(ctx, `UPDATE workflow_runs SET state='cancelled',updated_at=? WHERE tenant_id=? AND id=?`, s.now().UnixMilli(), h.tenant, id); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		if err := s.finish(ctx, tx, h, "cancelled"); err != nil {
+			return err
+		}
+	} else {
+		if (decision != "approve" || state != "approval") && (decision != "retry" || state != "failed") {
+			return ErrConflict
+		}
+		if state == "failed" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM event_dead_letters WHERE tenant_id=? AND run_id=?`, h.tenant, id); err != nil {
+				return err
+			}
+		}
+		now := s.now().UnixMilli()
+		approver := ""
+		if decision == "approve" {
+			approver = tc.ActorID
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE workflow_runs SET state='running',approved_by=?,attempts=0,updated_at=? WHERE tenant_id=? AND id=?`, approver, now, h.tenant, id); err != nil {
+			return err
+		}
+		if err := setDue(ctx, tx, h, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}

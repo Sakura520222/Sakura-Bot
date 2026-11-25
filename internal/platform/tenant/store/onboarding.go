@@ -84,7 +84,16 @@ func (o *OnboardingService) WithManagedChatAdmission(check func(context.Context,
 
 func (o *OnboardingService) WithChatBinding(after func(context.Context, *database.TenantTx, *tenant.ManagedChat) error) *OnboardingService {
 	copy := *o
-	copy.afterBind = after
+	if o.afterBind == nil {
+		copy.afterBind = after
+	} else if after != nil {
+		copy.afterBind = func(ctx context.Context, tx *database.TenantTx, chat *tenant.ManagedChat) error {
+			if err := o.afterBind(ctx, tx, chat); err != nil {
+				return err
+			}
+			return after(ctx, tx, chat)
+		}
+	}
 	return &copy
 }
 

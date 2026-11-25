@@ -16,10 +16,11 @@ import (
 )
 
 type channelKnowledgeEvents struct {
-	resolve func(context.Context, int64) (*tenant.ManagedChat, error)
-	apply   func(context.Context, tenant.ManagedChat, int64, []knowledgearchive.Mutation) error
-	saas    bool
-	logger  *slog.Logger
+	distributeDeleted func(context.Context, tenant.ManagedChat, []int64) error
+	resolve           func(context.Context, int64) (*tenant.ManagedChat, error)
+	apply             func(context.Context, tenant.ManagedChat, int64, []knowledgearchive.Mutation) error
+	saas              bool
+	logger            *slog.Logger
 }
 
 // message returns whether the event can continue to the default tenant's
@@ -76,6 +77,17 @@ func (k channelKnowledgeEvents) route(ctx context.Context, telegramChatID int64,
 		scopedCtx := tenant.WithContext(ctx, tenant.Context{
 			TenantID: chat.TenantID, CommunityID: chat.CommunityID, ActorID: "main-bot",
 		})
+		if k.distributeDeleted != nil && changes[0].Deleted {
+			ids := make([]int64, 0, len(changes))
+			for _, change := range changes {
+				if change.Deleted {
+					ids = append(ids, change.MessageID)
+				}
+			}
+			if err := k.distributeDeleted(scopedCtx, *chat, ids); err != nil && ctx.Err() == nil {
+				k.logger.Warn("记录频道分发撤回失败", "asset_id", chat.ID, "error", err)
+			}
+		}
 		if err := k.apply(scopedCtx, *chat, int64(pts), changes); err != nil &&
 			!errors.Is(err, knowledgearchive.ErrArchiveChatUnavailable) && ctx.Err() == nil {
 			k.logger.Warn("写入私有频道归档失败", "asset_id", chat.ID, "pts", pts, "error", err)

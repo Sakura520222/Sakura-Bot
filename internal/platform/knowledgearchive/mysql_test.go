@@ -14,6 +14,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 )
@@ -84,4 +85,30 @@ func TestMySQLArchiveUpgradeAndLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	exerciseIndex(t, db, database.DialectMySQL, *chat)
+	t.Run("shared_knowledge", func(t *testing.T) {
+		latest, err := database.NewMigrationRunner(migrations...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest.LockName = name
+		if _, err = latest.Apply(t.Context(), db); err != nil {
+			t.Fatal(err)
+		}
+		var chats []tenant.ManagedChat
+		for i, suffix := range []string{"a", "b"} {
+			owner, comm, err := repo.CreateTenant(t.Context(), "shared-"+suffix, "Shared fixture", "en-US", "UTC")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := tenant.WithContext(t.Context(), tenant.Context{TenantID: owner.ID})
+			c, err := repo.BindManagedChat(ctx, comm.ID, -1007778888000-int64(i), tenant.ChatTypeChannel, "Fixture", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			chats = append(chats, *c)
+		}
+		local := vectorstore.NewLocal(t.TempDir())
+		defer local.Close()
+		exerciseShared(t, db, database.DialectMySQL, local, chats)
+	})
 }

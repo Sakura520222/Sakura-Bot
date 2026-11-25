@@ -220,6 +220,7 @@ const allGroups = computed<MenuGroupDef[]>(() => [
     label: t("platform.nav.content"),
     items: [
       { key: "/schedules", label: t("platform.nav.schedules"), icon: ScheduleOutlined },
+      ...(session.value?.csrf_token ? [{ key: "/workflows", label: t("flows.title"), icon: SwapOutlined }] : []),
       { key: "/forwarding", label: t("platform.nav.forwarding"), icon: SwapOutlined },
       { key: "/interaction", label: t("platform.nav.interaction"), icon: LikeOutlined },
     ],
@@ -229,6 +230,7 @@ const allGroups = computed<MenuGroupDef[]>(() => [
     label: t("platform.nav.ai_knowledge"),
     items: [
       { key: "/ai/models", label: t("platform.nav.ai_models"), icon: AutoAwesomeOutlined },
+      ...(session.value?.roles?.some(r=>r==="tenant_owner"||r==="tenant_admin") ? [{key:"/ai/shared",label:t("shared.ask"),icon:AutoAwesomeOutlined}] : []),
       { key: "/ai/assistant", label: t("platform.nav.ai_assistant"), icon: AutoAwesomeOutlined },
       { key: "/vector-store", label: t("platform.nav.vector_store"), icon: DatabaseOutlined },
       { key: "/wiki/admin", label: t("platform.nav.wiki_admin"), icon: AutoAwesomeOutlined },
@@ -255,6 +257,7 @@ const allGroups = computed<MenuGroupDef[]>(() => [
             { key: "/admin/tenants", label: t("platform.terms.title"), icon: UserOutlined },
             { key: "/admin/invites", label: t("platform.invites.title"), icon: UserOutlined },
             { key: "/admin/pricing", label: t("ai.pricing.title"), icon: BarChartOutlined },
+            {key:"/admin/shared-knowledge",label:t("shared.review"),icon:DatabaseOutlined},
             { key: "/admin/commands", label: "命令中心", icon: TerminalOutlined },
           ],
         },

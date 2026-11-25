@@ -289,7 +289,7 @@ func (s *Server) handleV1ListCommunities(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	writeV1OK(w, http.StatusOK, map[string]any{"items": items, "can_bind_chats": canBind, "custom_bots": customBots, "community_roles": tc.CommunityRoles, "managed_guard_available": s.deps.ManagedGuard != nil}, "")
+	writeV1OK(w, http.StatusOK, map[string]any{"items": items, "can_bind_chats": canBind, "custom_bots": customBots, "community_roles": tc.CommunityRoles, "managed_guard_available": s.deps.ManagedGuard != nil, "media_available": s.deps.MediaAssets != nil}, "")
 }
 
 func (s *Server) handleV1ListManagedChats(w http.ResponseWriter, r *http.Request) {

@@ -52,6 +52,7 @@ func newPrivateKnowledge(cfg *config.Config) (*privateKnowledge, error) {
 
 func (s *Server) registerV1KnowledgeRoutes(mux *http.ServeMux) {
 	const path = "/api/v1/communities/{community_id}/managed-chats/{asset_id}/knowledge"
+	s.registerSharedKnowledge(mux, path+"/archive")
 	mux.HandleFunc("GET "+path, s.handleV1KnowledgeModel)
 	mux.HandleFunc("PUT "+path+"/vectors", s.handleV1KnowledgeUpsert)
 	mux.HandleFunc("POST "+path+"/search", s.handleV1KnowledgeSearch)

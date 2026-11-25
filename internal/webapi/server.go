@@ -23,10 +23,13 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/automation"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
 	"github.com/Sakura520222/Sakura-Bot/internal/scheduler"
@@ -40,6 +43,9 @@ import (
 
 // Deps contains the services owned by the main Bot process.
 type Deps struct {
+	WikiMediaStatus          func(context.Context) (wiki.MediaProgress, error)
+	Workflows                *automation.Store
+	MediaAssets              *mediaassets.Store
 	CustomBots               *botingress.CustomAccounts
 	BindingBotIdentity       func(context.Context) (int64, string)
 	ControlPlane             bool
@@ -72,7 +78,10 @@ type Deps struct {
 	TenantRepo               *tenantstore.Repository
 	Onboarding               *tenantstore.OnboardingService
 	KnowledgeArchive         *knowledgearchive.Store
+	SharedKnowledge          *knowledgearchive.Sharing
 	ManagedGuard             *managedguard.Store
+	Distribution             *distribution.Store
+	CheckDistribution        func(context.Context, int64, int64) error
 	PrivateKnowledge         *privateKnowledge
 	ChatBindVerifier         tenantstore.ChatBindVerifier
 	WebhookHandler           *botapi.WebhookHandler
@@ -86,6 +95,7 @@ type Deps struct {
 }
 
 type Server struct {
+	mediaIO        chan struct{}
 	deps           Deps
 	logger         *slog.Logger
 	wikiLoginRL    *IPRateLimiter
@@ -139,6 +149,9 @@ func New(deps Deps) *Server {
 		deployMode = netpolicy.DeployModeSaaS
 	}
 	if deps.DB != nil && deps.DB.DB != nil {
+		if deps.ControlPlane && deps.Distribution == nil {
+			deps.Distribution = distribution.New(deps.DB.PlatformDB(), database.DialectMySQL, billing.NewService(deps.DB.PlatformDB(), database.DialectMySQL).AdmitForwardingRule)
+		}
 		if deps.ControlPlane && deps.ManagedGuard == nil {
 			deps.ManagedGuard = managedguard.New(deps.DB.ScopedDB(), database.DialectMySQL)
 		}
@@ -198,7 +211,7 @@ func New(deps Deps) *Server {
 			return sec, true, nil
 		}, nil)
 	}
-	s := &Server{
+	s := &Server{mediaIO: make(chan struct{}, 4),
 		deps:           deps,
 		logger:         deps.Logger,
 		startedAt:      deps.StartedAt,

@@ -209,6 +209,9 @@ func scopePayload(scope Scope) qdrantPayload {
 	if scope.archiveIndex != "" {
 		visibility = "private.archive." + scope.archiveIndex
 	}
+	if scope.shared {
+		visibility = "platform.shared." + scope.archiveIndex
+	}
 	return qdrantPayload{
 		TenantID: scope.tenantID, CommunityID: scope.communityID,
 		ManagedChatID: scope.managedChatID, Visibility: visibility,

@@ -25,13 +25,21 @@ var ErrArchiveChatUnavailable = errors.New("archive channel is no longer bound")
 var ErrInvalidMutation = errors.New("invalid channel archive mutation")
 
 type Store struct {
-	db      *database.ScopedDB
-	dialect database.Dialect
-	now     func() time.Time
+	onChange func(context.Context, *database.TenantTx, tenant.ManagedChat, int64, int64, bool) error
+	db       *database.ScopedDB
+	dialect  database.Dialect
+	now      func() time.Time
 }
 
 func NewStore(db *database.ScopedDB, dialect database.Dialect) *Store {
 	return &Store{db: db, dialect: dialect, now: time.Now}
+}
+
+// WithChangeHook publishes accepted changes in the same transaction as their source revision.
+func (s *Store) WithChangeHook(h func(context.Context, *database.TenantTx, tenant.ManagedChat, int64, int64, bool) error) *Store {
+	clone := *s
+	clone.onChange = h
+	return &clone
 }
 
 type State struct {
@@ -214,6 +222,11 @@ func (s *Store) apply(ctx context.Context, chat tenant.ManagedChat, pts, updateI
 			changed, err := applyMutation(ctx, tx, chat, state, next, pts, updateID, change)
 			if err != nil {
 				return err
+			}
+			if changed && s.onChange != nil {
+				if err := s.onChange(ctx, tx, chat, change.MessageID, next, change.Deleted || change.Text == ""); err != nil {
+					return err
+				}
 			}
 			applied = applied || changed
 		}

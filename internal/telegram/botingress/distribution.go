@@ -1,0 +1,246 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package botingress
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
+	"github.com/Sakura520222/Sakura-Bot/internal/tg"
+	"github.com/go-telegram/bot/models"
+	"strings"
+	"time"
+)
+
+func (r *Runtime) Distribution() *distribution.Store { return r.distribution }
+
+func channelAdmin(m *models.ChatMember, bot int64, post bool) bool {
+	if m == nil {
+		return false
+	}
+	if m.Type == models.ChatMemberTypeOwner {
+		return m.Owner != nil && m.Owner.User != nil && m.Owner.User.ID == bot
+	}
+	return m.Type == models.ChatMemberTypeAdministrator && m.Administrator != nil && m.Administrator.User.ID == bot && (!post || m.Administrator.CanPostMessages)
+}
+
+var ErrProtectedChannel = errors.New("protected source channel")
+var ErrDistributionRights = errors.New("insufficient Bot channel rights")
+
+func (r *Runtime) CheckDistribution(ctx context.Context, source, target int64) error {
+	return r.checkDistribution(ctx, source, target, false)
+}
+func (r *Runtime) checkDistribution(ctx context.Context, source, target int64, removing bool) error {
+	chat, err := r.api.GetChat(ctx, r.token, source)
+	if err != nil {
+		return err
+	}
+	if chat == nil || chat.ID != source || chat.Type != models.ChatTypeChannel {
+		return ErrDistributionRights
+	}
+	if chat.HasProtectedContent && !removing {
+		return ErrProtectedChannel
+	}
+	for _, id := range []int64{source, target} {
+		m, err := r.api.GetChatMember(ctx, r.token, id, r.botID)
+		if err != nil {
+			return err
+		}
+		if !channelAdmin(m, r.botID, id == target) {
+			return ErrDistributionRights
+		}
+	}
+	return nil
+}
+func (r *Runtime) RunDistribution(ctx context.Context) error {
+	if r.distribution == nil {
+		return nil
+	}
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-timer.C:
+		}
+		worked, err := r.ProcessDistribution(ctx)
+		delay := time.Second
+		if err != nil && ctx.Err() == nil {
+			r.logger.Warn("频道分发稍后重试")
+		} else if worked {
+			delay = 100 * time.Millisecond
+		}
+		timer.Reset(delay)
+	}
+}
+
+func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
+	b, err := r.distribution.Claim(ctx, r.botID)
+	if err != nil || b == nil {
+		return false, err
+	}
+	work, cancel := context.WithTimeout(ctx, 22*time.Second)
+	defer cancel()
+	pre := distribution.Outcome{}
+	m := b.Items[0]
+	if !m.Deleted && m.Desired.Kind == "" {
+		pre = distribution.Outcome{Status: "blocked", Code: "protected_content"}
+	}
+	if pre.Status == "" {
+		wait, err := r.reserveSend(work, b.Rule.Tenant, b.Rule.TargetChat)
+		switch {
+		case err != nil:
+			pre = distribution.Outcome{Status: "pending", Delay: time.Second, CountFailure: true, Code: "limiter_unavailable"}
+		case wait > 0:
+			pre = distribution.Outcome{Status: "pending", Delay: wait, Code: "rate_limit"}
+		default:
+			if err = r.checkDistribution(work, b.Rule.SourceChat, b.Rule.TargetChat, m.Deleted && b.Rule.Delete == "delete"); err != nil {
+				pre = distError(err, false, m.Attempts)
+				if errors.Is(err, ErrProtectedChannel) {
+					pre = distribution.Outcome{Status: "blocked", Code: "protected_content"}
+				}
+				if errors.Is(err, ErrDistributionRights) {
+					pre = distribution.Outcome{Status: "blocked", Code: "bot_rights"}
+				}
+			}
+		}
+	}
+	if pre.Code == "telegram_429" {
+		if err := r.floodWait(ctx, pre.Delay); err != nil {
+			return true, err
+		}
+	}
+	// Dispatch owns its own short operation deadline. An unavailable rate
+	// limiter or expired preflight may still be recorded on the parent context.
+	var flood time.Duration
+	err = r.distribution.Dispatch(ctx, *b, pre, func(c context.Context, current distribution.Batch) distribution.Outcome {
+		call, stop := context.WithTimeout(c, 8*time.Second)
+		defer stop()
+		out := r.deliver(call, current)
+		if out.Code == "telegram_429" {
+			flood = out.Delay
+		}
+		return out
+	})
+	if err == nil && flood > 0 {
+		err = r.floodWait(ctx, flood)
+	}
+	return true, err
+}
+func distError(err error, unsafeSend bool, attempts int) distribution.Outcome {
+	var flood *tg.RetryAfterError
+	if errors.As(err, &flood) {
+		return distribution.Outcome{Status: "pending", Code: "telegram_429", Delay: max(time.Second, time.Duration(min(86400, flood.RetryAfter)*float64(time.Second))), CountFailure: true}
+	}
+	var api *tg.BotAPIError
+	var netErr *tg.NetworkAPIError
+	if !errors.As(err, &netErr) && errors.As(err, &api) && api.ErrorCode >= 400 && api.ErrorCode < 500 {
+		return distribution.Outcome{Status: "blocked", Code: "telegram_rejected"}
+	}
+	if unsafeSend {
+		return distribution.Outcome{Status: "unknown", Code: "unconfirmed_send"}
+	}
+	return distribution.Outcome{Status: "pending", Code: "telegram_unavailable", Delay: time.Second << min(attempts, 7), CountFailure: true}
+}
+func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distribution.Outcome {
+	m := b.Items[0]
+	rule := b.Rule
+	if b.Publish {
+		method := "copyMessage"
+		if rule.Mode == "native" {
+			method = "forwardMessage"
+		}
+		args := map[string]any{"from_chat_id": rule.SourceChat, "chat_id": rule.TargetChat}
+		var ids []int64
+		if m.Album != "" {
+			method += "s"
+			src := make([]int64, len(b.Items))
+			for j, x := range b.Items {
+				src[j] = x.SourceID
+			}
+			args["message_ids"] = src
+			var result []struct {
+				ID int64 `json:"message_id"`
+			}
+			if err := r.api.CallMethod(ctx, r.token, method, args, &result); err != nil {
+				return distError(err, true, m.Attempts)
+			}
+			for _, x := range result {
+				ids = append(ids, x.ID)
+			}
+		} else {
+			args["message_id"] = m.SourceID
+			if rule.Mode == "copy" && b.ReplyTarget > 0 {
+				args["reply_parameters"] = map[string]any{"message_id": b.ReplyTarget, "allow_sending_without_reply": true}
+			}
+			var res struct {
+				ID int64 `json:"message_id"`
+			}
+			if err := r.api.CallMethod(ctx, r.token, method, args, &res); err != nil {
+				return distError(err, true, m.Attempts)
+			}
+			ids = []int64{res.ID}
+		}
+		return distribution.Outcome{Status: "sent", IDs: ids}
+	}
+	if m.TargetID == 0 {
+		return distribution.Outcome{Status: "removed"}
+	}
+	args := map[string]any{"chat_id": rule.TargetChat, "message_id": m.TargetID}
+	c := m.Desired
+	method := ""
+	status := "sent"
+	if m.Deleted {
+		switch rule.Delete {
+		case "keep":
+			return distribution.Outcome{Status: "retained"}
+		case "delete":
+			method = "deleteMessage"
+			status = "removed"
+		default:
+			var fits bool
+			c, fits = distribution.MarkDeleted(m.Applied, rule.Locale)
+			if !fits {
+				return distribution.Outcome{Status: "blocked", Code: "marker_too_long"}
+			}
+			status = "marked"
+		}
+	}
+	if method == "" {
+		switch {
+		case c.Kind == "text" && m.Applied.Kind == "text":
+			method = "editMessageText"
+			args["text"] = c.Text
+			args["entities"] = c.Entities
+		case c.Kind != "text" && c.Kind == m.Applied.Kind && c.Media.Unique == m.Applied.Media.Unique && c.Media.File != "" && c.Kind != "sticker" && c.Kind != "video_note":
+			method = "editMessageCaption"
+			args["caption"] = c.Text
+			args["caption_entities"] = c.Entities
+		case !m.Deleted && m.Applied.Kind != "text" && c.Media.File != "" && (c.Kind == "photo" || c.Kind == "video" || c.Kind == "document" || c.Kind == "audio" || c.Kind == "animation"):
+			method = "editMessageMedia"
+			args["media"] = map[string]any{"type": c.Kind, "media": c.Media.File, "caption": c.Text, "caption_entities": c.Entities}
+		default:
+			return distribution.Outcome{Status: "blocked", Code: "unsupported_edit"}
+		}
+	}
+	var response json.RawMessage
+	if err := r.api.CallMethod(ctx, r.token, method, args, &response); err != nil {
+		var api *tg.BadRequestError
+		if errors.As(err, &api) {
+			desc := strings.ToLower(api.Description)
+			if method == "deleteMessage" && strings.Contains(desc, "message to delete not found") {
+				return distribution.Outcome{Status: "removed"}
+			}
+			if method != "deleteMessage" && strings.Contains(desc, "message is not modified") {
+				return distribution.Outcome{Status: status, Applied: []distribution.Content{c}}
+			}
+		}
+		return distError(err, false, m.Attempts)
+	}
+	if len(response) == 0 || string(response) == "false" || string(response) == "null" {
+		return distribution.Outcome{Status: "pending", Code: "invalid_receipt", CountFailure: true, Delay: time.Second}
+	}
+	return distribution.Outcome{Status: status, Applied: []distribution.Content{c}}
+}

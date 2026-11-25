@@ -588,6 +588,10 @@ func P0Migrations() []database.Migration {
 		channelAIMigration(),
 		customBotMigration(),
 		prepaidPlanMigration(),
+		managedDistributionMigration(),
+		sharedKnowledgeMigration(),
+		mediaStorageMigration(),
+		automationMigration(),
 	}
 }
 

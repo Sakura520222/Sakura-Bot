@@ -1,0 +1,360 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package distribution
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	"time"
+)
+
+type Mapping struct {
+	ID          string  `json:"id"`
+	RuleID      string  `json:"rule_id"`
+	SourceID    int64   `json:"source_message_id"`
+	TargetID    int64   `json:"target_message_id"`
+	Status      string  `json:"status"`
+	Reason      string  `json:"reason"`
+	Attempts    int     `json:"attempts"`
+	Album       string  `json:"album,omitempty"`
+	Changed     int64   `json:"source_time"`
+	Update      int64   `json:"source_update"`
+	Deleted     bool    `json:"deleted"`
+	Bot         int64   `json:"-"`
+	Due         int64   `json:"-"`
+	Lease       string  `json:"-"`
+	Desired     Content `json:"-"`
+	Applied     Content `json:"-"`
+	AppliedHash string  `json:"-"`
+}
+
+const mapFields = "id,rule_id,source_message_id,target_message_id,sync_status,reason_code,attempts,source_grouped_id,source_time,source_update,source_deleted,bot_id,due_at,lease_id,desired_json,applied_json,applied_hash"
+
+func scanMap(row scanner) (Mapping, error) {
+	var m Mapping
+	var d, a string
+	err := row.Scan(&m.ID, &m.RuleID, &m.SourceID, &m.TargetID, &m.Status, &m.Reason, &m.Attempts, &m.Album, &m.Changed, &m.Update, &m.Deleted, &m.Bot, &m.Due, &m.Lease, &d, &a, &m.AppliedHash)
+	if err == nil && d != "" {
+		err = json.Unmarshal([]byte(d), &m.Desired)
+	}
+	if err == nil && a != "" {
+		err = json.Unmarshal([]byte(a), &m.Applied)
+	}
+	return m, err
+}
+func getMapping(ctx context.Context, tx *database.TenantTx, r Rule, msg int64) (Mapping, error) {
+	row, err := tx.QueryRowContext(ctx, "SELECT "+mapFields+" FROM forward_message_mappings WHERE tenant_id=? AND rule_id=? AND source_message_id=?", r.Tenant, r.ID, msg)
+	if err != nil {
+		return Mapping{}, err
+	}
+	return scanMap(row)
+}
+func (s *Store) Mappings(ctx context.Context, c, rule string) ([]Mapping, error) {
+	tid, err := tenant.RequireTenantID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.scoped.QueryContext(ctx, "SELECT "+mapFields+" FROM forward_message_mappings WHERE tenant_id=? AND community_id=? AND rule_id=? ORDER BY updated_at DESC,id DESC LIMIT 50", tid, c, rule)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Mapping{}
+	for rows.Next() {
+		m, err := scanMap(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+func (s *Store) Retry(ctx context.Context, c, rule, id string) error {
+	tid, err := tenant.RequireTenantID(ctx)
+	if err != nil {
+		return err
+	}
+	return s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		r, err := s.locked(ctx, tx, c, rule)
+		if err != nil {
+			return err
+		}
+		if !r.Enabled {
+			return ErrConflict
+		}
+		row, err := tx.QueryRowContext(ctx, `SELECT source_grouped_id,target_message_id FROM forward_message_mappings WHERE tenant_id=? AND community_id=? AND rule_id=? AND id=? AND sync_status IN ('failed','blocked') AND reason_code NOT IN ('protected_content','album_already_dispatched')`, tid, c, rule, id)
+		if err != nil {
+			return err
+		}
+		var album string
+		var target int64
+		if err = row.Scan(&album, &target); errors.Is(err, sql.ErrNoRows) {
+			return ErrConflict
+		} else if err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',attempts=0,due_at=0,lease_id='' WHERE tenant_id=? AND community_id=? AND rule_id=? AND (id=? OR (?<>'' AND ?=0 AND source_grouped_id=? AND target_message_id=0)) AND sync_status IN ('failed','blocked') AND reason_code NOT IN ('protected_content','album_already_dispatched')`, tid, c, rule, id, album, target, album)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err == nil && n == 0 {
+			return ErrConflict
+		}
+		return err
+	})
+}
+func (s *Store) Observe(ctx context.Context, chat tenant.ManagedChat, bot, update int64, c Content, deleted bool) error {
+	tid, err := tenant.RequireTenantID(ctx)
+	if err != nil {
+		return err
+	}
+	if tid != chat.TenantID {
+		return tenant.ErrCrossTenantAccess
+	}
+	if !chat.Enabled || chat.ChatType != tenant.ChatTypeChannel || bot <= 0 || c.ID <= 0 {
+		return nil
+	}
+	if !deleted && c.Edited && !c.Protected {
+		// Stop future automatic changes to a target edited by its administrators.
+		// condition is re-evaluated after a concurrent sender releases the row.
+		_, err = s.scoped.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='conflict',reason_code='target_changed',lease_id=''
+        WHERE tenant_id=? AND community_id=? AND target_chat_id=? AND target_message_id=? AND bot_id=? AND applied_hash<>'' AND applied_hash<>?
+          AND sync_status IN ('sent','pending','working','failed','blocked')`, tid, chat.CommunityID, chat.TelegramChatID, c.ID, bot, c.hash())
+		if err != nil {
+			return err
+		}
+	}
+	rows, err := s.scoped.QueryContext(ctx, `SELECT id FROM forwarding_rules WHERE tenant_id=? AND community_id=? AND source_asset=? AND enabled=TRUE ORDER BY id`, tid, chat.CommunityID, chat.ID)
+	if err != nil {
+		return err
+	}
+	var rules []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			break
+		}
+		rules = append(rules, id)
+	}
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range rules {
+		err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+			r, err := s.locked(ctx, tx, chat.CommunityID, id)
+			if errors.Is(err, ErrMissing) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !r.Enabled || r.Source != chat.ID || r.SourceChat != chat.TelegramChatID {
+				return nil
+			}
+			m, err := getMapping(ctx, tx, r, c.ID)
+			exists := err == nil
+			if !exists && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if exists && (m.Deleted || m.Bot != bot || !deleted && (c.Changed < m.Changed || c.Changed == m.Changed && update <= m.Update)) {
+				return nil
+			}
+			if !exists && !deleted && c.Published < r.Since {
+				return nil
+			}
+			if exists && m.TargetID > 0 && !deleted && !c.Protected && !r.Edits {
+				return nil
+			}
+			state, reason := "pending", ""
+			payload := ""
+			album := c.Album
+			clock, seq := c.Changed, update
+			if deleted {
+				clock, seq = m.Changed, m.Update
+				album = m.Album
+				if m.TargetID == 0 {
+					state = "removed"
+				} else if r.Delete == "keep" {
+					state = "retained"
+				}
+			} else if c.Protected {
+				state, reason = "blocked", "protected_content"
+			} else {
+				raw, err := json.Marshal(c)
+				if err != nil {
+					return err
+				}
+				payload = string(raw)
+			}
+			if exists && (m.Status == "sending" || m.Status == "working" || m.Status == "unknown" || m.Status == "conflict") {
+				state, reason = m.Status, m.Reason
+			}
+			now := s.now().UnixMilli()
+			due := now
+			if album != "" && !deleted && m.TargetID == 0 {
+				due += 2000
+			}
+			if state == "sending" || state == "working" {
+				due = m.Due
+			}
+			if exists {
+				_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET source_time=?,source_update=?,source_deleted=?,desired_json=?,source_grouped_id=?,sync_status=?,reason_code=?,due_at=?,attempts=0,updated_at=? WHERE tenant_id=? AND rule_id=? AND id=?`,
+					clock, seq, deleted, payload, album, state, reason, due, now, tid, r.ID, m.ID)
+			} else {
+				_, err = tx.ExecContext(ctx, `INSERT INTO forward_message_mappings(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,source_grouped_id,target_chat_id,bot_id,source_time,source_update,source_deleted,desired_json,applied_json,sync_status,reason_code,due_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?)`, database.NewUUIDv7Hex(), tid, chat.CommunityID, r.ID, r.SourceChat, c.ID, album, r.TargetChat, bot, clock, seq, deleted, payload, state, reason, due, now)
+			}
+			if err == nil && !exists && album != "" && state == "pending" {
+				_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',due_at=? WHERE tenant_id=? AND rule_id=? AND source_grouped_id=? AND target_message_id=0 AND sync_status='blocked' AND reason_code='album_incomplete' AND desired_json<>''`, due, tid, r.ID, album)
+			}
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EnqueueDeleted consumes authenticated MTProto channel tombstones. They are
+// terminal even if an older Bot API update arrives after the deletion.
+func (s *Store) EnqueueDeleted(ctx context.Context, chat tenant.ManagedChat, bot int64, ids []int64) error {
+	for _, id := range ids {
+		if err := s.Observe(ctx, chat, bot, 0, Content{ID: id}, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type Batch struct {
+	ReplyTarget int64
+	Rule        Rule
+	Items       []Mapping
+	Lease       string
+	Publish     bool
+}
+
+func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
+	now := s.now().UnixMilli()
+	var tid, community, id string
+	var msg int64
+	// Platform routing only selects IDs. Content and both assets are then locked at tenant scope.
+	err := s.db.Raw().QueryRowContext(ctx, `SELECT m.tenant_id,m.community_id,m.rule_id,m.source_message_id FROM forward_message_mappings m JOIN forwarding_rules r ON r.id=m.rule_id AND r.tenant_id=m.tenant_id
+      JOIN tenants tn ON tn.id=r.tenant_id AND tn.status='active'
+      JOIN managed_chats src ON src.id=r.source_asset AND src.tenant_id=r.tenant_id AND src.community_id=r.community_id AND src.enabled=TRUE AND src.chat_type='channel'
+      JOIN managed_chats dst ON dst.id=r.target_asset AND dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.enabled=TRUE AND dst.chat_type='channel'
+      WHERE m.bot_id=? AND (r.enabled=TRUE OR m.sync_status='sending') AND m.sync_status IN ('pending','working','sending') AND m.due_at<=?
+      AND NOT EXISTS (SELECT 1 FROM forward_message_mappings prev WHERE prev.tenant_id=m.tenant_id AND prev.rule_id=m.rule_id AND prev.bot_id=m.bot_id
+       AND prev.source_message_id<m.source_message_id AND prev.sync_status IN ('pending','working','sending')
+       AND (m.source_grouped_id='' OR prev.source_grouped_id<>m.source_grouped_id))
+      ORDER BY m.due_at,m.id LIMIT 1`, bot, now).Scan(&tid, &community, &id, &msg)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid, CommunityID: community})
+	var batch *Batch
+	err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		r, err := s.locked(ctx, tx, community, id)
+		if errors.Is(err, ErrMissing) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		m, err := getMapping(ctx, tx, r, msg)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if m.Due > now {
+			return nil
+		}
+		if m.Status == "sending" {
+			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='unknown',reason_code='unconfirmed_send',lease_id='' WHERE tenant_id=? AND rule_id=? AND lease_id=? AND sync_status='sending'`, tid, id, m.Lease)
+			return err
+		}
+		if !r.Enabled || (m.Status != "pending" && m.Status != "working") {
+			return nil
+		}
+		b := Batch{Rule: r, Lease: database.NewUUIDv7Hex(), Items: []Mapping{m}, Publish: m.TargetID == 0 && !m.Deleted}
+		if b.Publish && m.Album != "" {
+			rows, err := tx.QueryContext(ctx, "SELECT "+mapFields+" FROM forward_message_mappings WHERE tenant_id=? AND rule_id=? AND source_grouped_id=? AND bot_id=? ORDER BY source_message_id LIMIT 11", tid, id, m.Album, bot)
+			if err != nil {
+				return err
+			}
+			b.Items = nil
+			var latest int64
+			var problem string
+			for rows.Next() {
+				item, err := scanMap(rows)
+				if err != nil {
+					rows.Close()
+					return err
+				}
+				if item.Deleted {
+					continue
+				}
+				if item.TargetID != 0 || item.Status == "unknown" || item.Status == "sending" {
+					problem = "album_already_dispatched"
+				} else if item.Desired.Kind == "" {
+					problem = "album_unavailable"
+				}
+				if item.Status != "pending" && item.Status != "working" {
+					problem = "album_incomplete"
+				}
+				if item.Due > latest {
+					latest = item.Due
+				}
+				b.Items = append(b.Items, item)
+			}
+			rows.Close()
+			if err = rows.Err(); err != nil {
+				return err
+			}
+			if latest > now && problem == "" {
+				_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET due_at=? WHERE tenant_id=? AND id=?`, latest, tid, m.ID)
+				return err
+			}
+			if len(b.Items) < 2 || len(b.Items) > 10 {
+				problem = "album_incomplete"
+			}
+			if problem != "" {
+				_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='blocked',reason_code=?,lease_id='' WHERE tenant_id=? AND rule_id=? AND source_grouped_id=? AND sync_status IN ('pending','working')`, problem, tid, id, m.Album)
+				return err
+			}
+		}
+		for _, item := range b.Items {
+			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='working',lease_id=?,due_at=? WHERE tenant_id=? AND rule_id=? AND id=?`, b.Lease, now+time.Minute.Milliseconds(), tid, id, item.ID)
+			if err != nil {
+				return err
+			}
+		}
+		if b.Publish && m.Album == "" && r.Mode == "copy" && m.Desired.ReplyTo > 0 {
+			reply, err := getMapping(ctx, tx, r, m.Desired.ReplyTo)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil && reply.Status != "removed" {
+				b.ReplyTarget = reply.TargetID
+			}
+		}
+		batch = &b
+		return nil
+	})
+	return batch, err
+}

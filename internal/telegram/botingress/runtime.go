@@ -20,6 +20,8 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -29,6 +31,7 @@ import (
 )
 
 type Runtime struct {
+	distribution                      *distribution.Store
 	guard                             *managedguard.Store
 	customOwner                       string
 	customGeneration                  int64
@@ -70,6 +73,9 @@ func (r *Runtime) Identity(ctx context.Context) (int64, string) {
 
 var secretPattern = regexp.MustCompile("^[A-Za-z0-9_-]{1,256}$")
 
+// UseArchive selects the store which participates in the control plane's transactional event publication.
+func (r *Runtime) UseArchive(archive *knowledgearchive.Store) { r.archive = archive }
+
 func NewMain(cfg *config.Config, db *database.PlatformDB, dialect database.Dialect, api *tg.DirectBotAPI, logger *slog.Logger) (*Runtime, error) {
 	secret := cfg.TelegramWebhookSecret()
 	endpoint := strings.TrimSpace(cfg.Env.Get("TELEGRAM_WEBHOOK_PUBLIC_URL"))
@@ -98,8 +104,9 @@ func NewMain(cfg *config.Config, db *database.PlatformDB, dialect database.Diale
 	}
 	repo := tenantstore.NewRepository(db)
 	r := &Runtime{account: "main", token: token, botID: botID, secret: secret, publicURL: endpoint, db: db, dialect: dialect,
-		guard:   managedguard.New(db.Scoped(), dialect),
-		archive: knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
+		distribution: distribution.New(db, dialect, billing.NewService(db, dialect).AdmitForwardingRule),
+		guard:        managedguard.New(db.Scoped(), dialect),
+		archive:      knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
 		api: api, logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
 	r.Handler = botapi.NewWebhookHandler(func(_ context.Context, id string) (string, bool, error) { return secret, id == r.account, nil }, r.enqueue)
 	return r, nil
@@ -134,6 +141,7 @@ type message struct {
 }
 
 type update struct {
+	raw           json.RawMessage
 	ID            int64    `json:"update_id"`
 	EditedMessage *message `json:"edited_message"`
 	Message       *message `json:"message"`
@@ -202,6 +210,24 @@ func (r *Runtime) route(ctx context.Context, u update) (string, string, task, er
 	if m == nil || m.Chat.Type != "channel" || m.Chat.ID >= 0 || m.ID <= 0 || m.Date <= 0 || m.BusinessID != "" {
 		return "", "", task{}, nil
 	}
+	chat, err := r.repo.ResolveChatOwner(ctx, m.Chat.ID)
+	if errors.Is(err, tenantstore.ErrNotFound) {
+		return "", "", task{}, nil
+	}
+	if err != nil {
+		return "", "", task{}, err
+	}
+	if !chat.Enabled || chat.ChatType != tenant.ChatTypeChannel {
+		return "", "", task{}, nil
+	}
+	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: chat.TenantID, CommunityID: chat.CommunityID})
+	if r.distribution != nil {
+		if canonical, ok := distribution.DecodeUpdate(u.raw); ok {
+			if err := r.distribution.Observe(ctx, *chat, r.botID, u.ID, canonical, false); err != nil {
+				return "", "", task{}, err
+			}
+		}
+	}
 	text := m.Text
 	if text == "" {
 		text = m.Caption
@@ -222,18 +248,7 @@ func (r *Runtime) route(ctx context.Context, u update) (string, string, task, er
 		}
 		changed = m.EditDate
 	}
-	chat, err := r.repo.ResolveChatOwner(ctx, m.Chat.ID)
-	if errors.Is(err, tenantstore.ErrNotFound) {
-		return "", "", task{}, nil
-	}
-	if err != nil {
-		return "", "", task{}, err
-	}
-	if !chat.Enabled || chat.ChatType != tenant.ChatTypeChannel {
-		return "", "", task{}, nil
-	}
 	src := knowledgearchive.Mutation{MessageID: m.ID, PublishedAt: m.Date, ChangedAt: changed, Text: text}
-	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: chat.TenantID, CommunityID: chat.CommunityID})
 	accept, err := r.archive.AcceptWebhookSource(ctx, *chat, src)
 	if !accept || err != nil {
 		return "", "", task{}, err
@@ -249,6 +264,7 @@ func (r *Runtime) enqueue(ctx context.Context, account string, updateID int64, r
 	if err := json.Unmarshal(raw, &u); err != nil {
 		return botapi.ErrInvalidUpdate
 	}
+	u.raw = raw
 	var present int
 	err := r.db.Raw().QueryRowContext(ctx, `SELECT 1 FROM telegram_webhook_inbox WHERE account_id=? AND bot_id=? AND update_id=?`, account, r.botID, updateID).Scan(&present)
 	if err == nil {

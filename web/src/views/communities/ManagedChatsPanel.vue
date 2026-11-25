@@ -164,6 +164,7 @@
         </ul>
       </section>
     </n-card>
+    <CommunityMediaPanel v-if="communityID && mediaAvailable" :key="communityID" :community="communityID" :editable="canChangeMedia" />
   </n-spin>
 
   <n-modal v-model:show="showPermissions" preset="card" class="modal-responsive" :title="t('onboarding.permissions.action')">
@@ -217,6 +218,7 @@ import {
   type BindChallenge, type Community, type ManagedChat, type ManagedChatPermissions,
 } from "../../api/onboarding";
 import { useI18n } from "../../i18n";
+import CommunityMediaPanel from "./CommunityMediaPanel.vue";
 import PrivateArchiveDialog from "./PrivateArchiveDialog.vue";
 import ManagedGuardDialog from "./ManagedGuardDialog.vue";
 
@@ -245,6 +247,9 @@ const botOptions = computed(() => [
   {value:"", label:t("custom.platform_bot")},
   ...customBots.value.map(bot => ({value:bot.id, label:"@" + bot.username})),
 ]);
+const mediaAvailable = ref(false);
+const canChangeMedia = computed(() => session.value?.roles?.some(r => r === "tenant_owner" || r === "tenant_admin" || r === "operator" || r === "community_admin") === true
+  || ["community_admin", "operator"].includes(communityRoles.value[communityID.value] ?? ""));
 const communityRoles = ref<Record<string,string>>({});
 const canEditArchive = computed(() => canUseIndex.value || communityRoles.value[communityID.value] === "community_admin");
 const canUseIndex = computed(() => session.value?.roles?.some((role) => role === "tenant_owner" || role === "tenant_admin") === true);
@@ -381,6 +386,7 @@ async function loadCommunities() {
     customBots.value = result.custom_bots ?? [];
     communityRoles.value = result.community_roles ?? {};
     guardAvailable.value = result.managed_guard_available === true;
+    mediaAvailable.value = result.media_available === true;
   } catch {
     communityError.value = true;
   } finally {

@@ -375,6 +375,14 @@ func (s *Service) AdmitManagedChat(ctx context.Context, tx *database.TenantTx) e
 	return s.admitResource(ctx, tx.QueryRowContext, "managed_chats")
 }
 
+func (s *Service) AdmitForwardingRule(ctx context.Context, tx *database.TenantTx) error {
+	return s.admitResource(ctx, tx.QueryRowContext, "forwarding_rules")
+}
+
+func (s *Service) AdmitWorkflow(ctx context.Context, tx *database.TenantTx) error {
+	return s.admitResource(ctx, tx.QueryRowContext, "workflows")
+}
+
 // AdmitTeamResource runs on the transaction which creates a community or activates a member.
 func (s *Service) AdmitTeamResource(ctx context.Context, tx *sql.Tx, metric string) error {
 	return s.admitResource(ctx, func(ctx context.Context, q string, args ...any) (*sql.Row, error) {
@@ -382,7 +390,16 @@ func (s *Service) AdmitTeamResource(ctx context.Context, tx *sql.Tx, metric stri
 	}, metric)
 }
 
-func (s *Service) admitResource(ctx context.Context, queryRow func(context.Context, string, ...any) (*sql.Row, error), metric string) error {
+func (s *Service) AdmitStorage(ctx context.Context, tx *sql.Tx, size int64) error {
+	if size <= 0 {
+		return ErrEntitlementExceeded
+	}
+	return s.admitResource(ctx, func(ctx context.Context, q string, args ...any) (*sql.Row, error) {
+		return tx.QueryRowContext(ctx, q, args...), nil
+	}, "storage", size)
+}
+
+func (s *Service) admitResource(ctx context.Context, queryRow func(context.Context, string, ...any) (*sql.Row, error), metric string, requested ...int64) error {
 	if s == nil {
 		return errors.New("套餐服务尚未就绪")
 	}
@@ -442,11 +459,35 @@ func (s *Service) admitResource(ctx context.Context, queryRow func(context.Conte
 		}
 		return ErrEntitlementExceeded
 	}
+	if metric == "storage" {
+		if len(requested) != 1 {
+			return ErrEntitlementExceeded
+		}
+		row, err = queryRow(ctx, `SELECT COALESCE(SUM(size_bytes),0) FROM media_objects WHERE tenant_id=? AND module='community-media'`, tid)
+		if err != nil {
+			return err
+		}
+		var used int64
+		if err := row.Scan(&used); err != nil {
+			return err
+		}
+		if requested[0] > int64(ent.StorageMB)*(1<<20)-used {
+			if sub.Status == SubStatusDowngradedReadOnly {
+				return ErrSubscriptionReadOnly
+			}
+			return ErrEntitlementExceeded
+		}
+		return nil
+	}
 	var countSQL string
 	var limit int
 	switch metric {
+	case "workflows":
+		countSQL, limit = `SELECT COUNT(*) FROM workflows WHERE tenant_id=? AND archived=FALSE`, ent.MaxWorkflows
 	case "managed_chats":
 		countSQL, limit = `SELECT COUNT(*) FROM managed_chats WHERE tenant_id=?`, ent.MaxManagedChats
+	case "forwarding_rules":
+		countSQL, limit = `SELECT COUNT(*) FROM forwarding_rules WHERE tenant_id=?`, ent.MaxForwardingRules
 	case "communities":
 		countSQL, limit = `SELECT COUNT(*) FROM communities WHERE tenant_id=?`, ent.MaxCommunities
 	case "members":

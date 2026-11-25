@@ -15,15 +15,16 @@ package storage
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -74,7 +75,7 @@ func BuildTenantObjectKey(ctx context.Context, module, objectID string) (string,
 
 func validateSegment(seg string) error {
 	s := strings.TrimSpace(seg)
-	if s == "" || s == "." || s == ".." || strings.ContainsAny(s, `/\`) || !validSegmentRE.MatchString(s) {
+	if s != seg || strings.HasSuffix(s, ".") || !filepath.IsLocal(s) || s == "" || s == "." || s == ".." || strings.ContainsAny(s, `/\`) || !validSegmentRE.MatchString(s) {
 		return ErrInvalidObjectPath
 	}
 	return nil
@@ -87,6 +88,9 @@ type LocalFSStorage struct {
 
 // NewLocalFSStorage 以指定根目录构造本地对象存储驱动。
 func NewLocalFSStorage(rootDir string) (*LocalFSStorage, error) {
+	if strings.TrimSpace(rootDir) == "" {
+		return nil, ErrInvalidObjectPath
+	}
 	abs, err := filepath.Abs(strings.TrimSpace(rootDir))
 	if err != nil {
 		return nil, err
@@ -97,104 +101,152 @@ func NewLocalFSStorage(rootDir string) (*LocalFSStorage, error) {
 	return &LocalFSStorage{rootDir: abs}, nil
 }
 
-func (l *LocalFSStorage) resolvePath(ctx context.Context, module, objectID string) (string, string, error) {
-	key, err := BuildTenantObjectKey(ctx, module, objectID)
+// Each operation opens its tenant/module directory as a capability. A symlink
+// planted inside a tenant prefix cannot redirect reads or temporary writes outside it.
+func (l *LocalFSStorage) directory(ctx context.Context, module, id string, create bool) (*os.Root, string, error) {
+	key, err := BuildTenantObjectKey(ctx, module, id)
 	if err != nil {
-		return "", "", err
+		return nil, "", err
 	}
-	full := filepath.Join(l.rootDir, filepath.FromSlash(key))
-	rel, err := filepath.Rel(l.rootDir, full)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		return "", "", ErrInvalidObjectPath
+	root, err := os.OpenRoot(l.rootDir)
+	if err != nil {
+		return nil, "", err
 	}
-	return key, full, nil
+	parts := strings.Split(key, "/")
+	for _, part := range parts[:len(parts)-1] {
+		if create {
+			if err := root.Mkdir(part, 0750); err != nil && !errors.Is(err, os.ErrExist) {
+				root.Close()
+				return nil, "", err
+			}
+		}
+		info, err := root.Lstat(part)
+		if err != nil {
+			root.Close()
+			return nil, "", err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			root.Close()
+			return nil, "", ErrInvalidObjectPath
+		}
+		next, err := root.OpenRoot(part)
+		root.Close()
+		if err != nil {
+			return nil, "", err
+		}
+		root = next
+	}
+	return root, key, nil
 }
 
-// Put 原子写入租户隔离对象并返回校验和元数据。
-func (l *LocalFSStorage) Put(ctx context.Context, module, objectID string, data []byte, contentType string) (*ObjectMeta, error) {
-	key, full, err := l.resolvePath(ctx, module, objectID)
+func (l *LocalFSStorage) Put(ctx context.Context, module, id string, data []byte, contentType string) (*ObjectMeta, error) {
+	if len(data) > MaxObjectBytes {
+		return nil, ErrObjectTooLarge
+	}
+	dir, key, err := l.directory(ctx, module, id, true)
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Dir(full)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	defer dir.Close()
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, err
 	}
-
-	tmp, err := os.CreateTemp(dir, ".obj-*")
+	tmp := ".upload-" + hex.EncodeToString(nonce[:])
+	f, err := dir.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return nil, err
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
+	defer dir.Remove(tmp)
+	if _, err = f.Write(data); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err = f.Close(); err != nil {
+		return nil, err
+	}
+	if runtime.GOOS == "windows" {
+		// Some Windows filesystems reject handle-relative rename. Keep the validated
+		// directory open and verify its identity before the same-directory replacement.
+		opened, e := dir.Stat(".")
+		if e != nil {
+			return nil, e
 		}
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
+		actual, e := os.Stat(dir.Name())
+		if e != nil {
+			return nil, e
+		}
+		if !os.SameFile(opened, actual) {
+			return nil, ErrInvalidObjectPath
+		}
+		err = os.Rename(filepath.Join(dir.Name(), tmp), filepath.Join(dir.Name(), id))
+	} else {
+		err = dir.Rename(tmp, id)
+	}
+	if err != nil {
 		return nil, err
 	}
-	if err := tmp.Close(); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmpPath, full); err != nil {
-		return nil, err
-	}
-	cleanup = false
-
 	sum := sha256.Sum256(data)
-	return &ObjectMeta{
-		Key:         key,
-		SizeBytes:   int64(len(data)),
-		ContentType: contentType,
-		SHA256:      hex.EncodeToString(sum[:]),
-	}, nil
+	return &ObjectMeta{Key: key, SizeBytes: int64(len(data)), ContentType: contentType, SHA256: hex.EncodeToString(sum[:])}, nil
 }
-
-// Get 读取当前租户作用域下的对象内容。
-func (l *LocalFSStorage) Get(ctx context.Context, module, objectID string) ([]byte, error) {
-	_, full, err := l.resolvePath(ctx, module, objectID)
+func (l *LocalFSStorage) Get(ctx context.Context, module, id string) ([]byte, error) {
+	dir, _, err := l.directory(ctx, module, id, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrObjectNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(full)
+	defer dir.Close()
+	info, err := dir.Lstat(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrObjectNotFound
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, ErrObjectNotFound
-		}
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, ErrInvalidObjectPath
+	}
+	f, err := dir.Open(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrObjectNotFound
+	}
+	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return io.ReadAll(f)
+	return boundedRead(f)
 }
-
-// Delete 删除当前租户作用域下的对象（幂等）。
-func (l *LocalFSStorage) Delete(ctx context.Context, module, objectID string) error {
-	_, full, err := l.resolvePath(ctx, module, objectID)
+func (l *LocalFSStorage) Delete(ctx context.Context, module, id string) error {
+	dir, _, err := l.directory(ctx, module, id, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	err = os.Remove(full)
-	if err != nil && !os.IsNotExist(err) {
-		return err
+	defer dir.Close()
+	err = dir.Remove(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	return nil
+	return err
 }
-
-// Exists 检查对象是否存在于当前租户前缀下。
-func (l *LocalFSStorage) Exists(ctx context.Context, module, objectID string) (bool, error) {
-	_, full, err := l.resolvePath(ctx, module, objectID)
+func (l *LocalFSStorage) Exists(ctx context.Context, module, id string) (bool, error) {
+	dir, _, err := l.directory(ctx, module, id, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	info, err := os.Stat(full)
+	defer dir.Close()
+	info, err := dir.Lstat(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			return false, nil
-		}
 		return false, err
 	}
 	return info.Mode().IsRegular(), nil

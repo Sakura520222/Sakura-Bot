@@ -29,18 +29,25 @@
         <n-divider />
         <n-text depth="3">{{ t("ai.completion.cost", { model: result.model, cost: formatMicrosUSD(result.settlement.total_cost_micros) }) }}</n-text>
         <p class="answer">{{ result.content }}</p>
+        <n-space v-if="refs.length" wrap :size="8">
+          <n-button v-for="(item,i) in refs" :key="item.source_id+':'+item.message_id" size="small" secondary @click="openCitation(item)">
+            [S{{ i+1 }}] {{ item.source_name }} · #{{ item.message_id }}
+          </n-button>
+        </n-space>
+        <n-text v-if="excerpt" class="answer" tag="p">{{ excerpt }}</n-text>
       </div>
     </n-space>
   </n-spin>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import {askShared,citation,type SharedRef} from "@/api/shared-knowledge";
 import { useI18n } from "@/i18n";
 import { completeTenantPrompt, formatMicrosUSD, getPlatformModelPrice, listBYOKCredentials, type BYOKCredentialItem, type PlatformModelPrice, type TenantCompletion } from "@/api/billing";
 import { saveError } from "@/composables/autosave";
 
-const props = defineProps<{ enabled: boolean }>();
+const props = defineProps<{ enabled: boolean; sharedSources?:string[] }>();
 const emit = defineEmits<{ settled: [] }>();
 const { t } = useI18n();
 const credentials = ref<BYOKCredentialItem[]>([]);
@@ -53,12 +60,25 @@ const loadFailed = ref(false);
 const busy = ref(false);
 const error = ref("");
 const result = ref<TenantCompletion | null>(null);
+const refs=ref<SharedRef[]>([]),excerpt=ref("");
+let citationController:AbortController | undefined;
+watch(()=>props.sharedSources,()=>{controller?.abort();citationController?.abort();result.value=null;refs.value=[];excerpt.value=""});
+async function openCitation(item:SharedRef){
+  citationController?.abort();const request=new AbortController();citationController=request;excerpt.value="";
+  try{const data=await citation(item,request.signal);if(!request.signal.aborted)excerpt.value=data.text || ""}catch(e){
+    if(!request.signal.aborted){
+      error.value=errorMessage(e);
+      const status=(e as {response?:{status?:number}})?.response?.status;
+      if(status===403 || status===404 || status===409){result.value=null;refs.value=[]}
+    }
+  }
+}
 let controller: AbortController | undefined;
 const options = computed(() => [
   ...(price.value ? [{ label: t("ai.completion.platform", { model: price.value.model }), value: "platform" }] : []),
   ...credentials.value.filter(c => c.enabled).map(c => ({ label: c.name, value: c.id })),
 ]);
-const canSend = computed(() => props.enabled && !busy.value && source.value && prompt.value.trim() &&
+const canSend = computed(() => props.enabled && (!props.sharedSources || props.sharedSources.length>0) && !busy.value && source.value && prompt.value.trim() &&
   (source.value === "platform" || model.value.trim()));
 
 async function load() {
@@ -89,11 +109,15 @@ async function send() {
   busy.value = true;
   error.value = "";
   result.value = null;
+  citationController?.abort();excerpt.value="";refs.value=[];
   controller = new AbortController();
   try {
     const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
     const route = source.value === "platform" ? { model: price.value?.model, price_version: price.value?.price_version } : { credential_id: source.value, model: model.value.trim() };
-    result.value = await completeTenantPrompt({ prompt: prompt.value, ...route }, key, controller.signal);
+    if(props.sharedSources) {
+      const answer=await askShared({prompt:prompt.value,...route,sources:props.sharedSources},key,controller.signal);
+      if(!controller.signal.aborted){result.value=answer.completion;refs.value=answer.sources}
+    } else result.value = await completeTenantPrompt({ prompt: prompt.value, ...route }, key, controller.signal);
   } catch (problem) {
     if (!controller.signal.aborted) error.value = errorMessage(problem);
   } finally {
@@ -102,7 +126,7 @@ async function send() {
   }
 }
 onMounted(load);
-onBeforeUnmount(() => controller?.abort());
+onBeforeUnmount(() => {controller?.abort();citationController?.abort()});
 </script>
 
 <style scoped>

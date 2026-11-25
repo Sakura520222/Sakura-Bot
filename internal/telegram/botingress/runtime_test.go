@@ -27,7 +27,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const sqliteSchema = `
+const sqliteSchema = distributionSchema + `
 CREATE TABLE tenants(id TEXT PRIMARY KEY,slug TEXT,name TEXT,status TEXT,default_locale TEXT,timezone TEXT,created_at TEXT,updated_at TEXT);
 CREATE TABLE communities(id TEXT PRIMARY KEY,tenant_id TEXT,slug TEXT,name TEXT,locale TEXT,telegram_admin_sync_policy TEXT,created_at TEXT,updated_at TEXT);
 CREATE TABLE managed_chats(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,telegram_chat_id INTEGER UNIQUE,chat_type TEXT,title TEXT,username TEXT,enabled INTEGER,verified_at TEXT,created_at TEXT,updated_at TEXT);

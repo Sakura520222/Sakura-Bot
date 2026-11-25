@@ -24,9 +24,12 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/automation"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/configstore"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
@@ -148,7 +151,14 @@ func runBot(
 		return llm.NewClient(llm.AIConfigFunc(func() llm.AIConfig { return aiConfig(cfg, purpose) }), llm.WithLogger(logger))
 	}
 
+	mediaStore, err := mediaassets.Open(cfg, manager.PlatformDB(), database.DialectMySQL)
+	if err != nil {
+		return err
+	}
 	store := wiki.NewStore(manager.DB)
+	if err := store.UseMedia(mediaStore, cfg.Env.Get("WIKI_MEDIA_MODE")); err != nil {
+		return err
+	}
 	if err := store.Initialize(ctx); err != nil {
 		return fmt.Errorf("初始化 Wiki: %w", err)
 	}
@@ -291,13 +301,23 @@ func runBot(
 	})
 
 	group, runCtx := errgroup.WithContext(ctx)
+	if mediaStore != nil {
+		group.Go(func() error { return mediaStore.Run(runCtx) })
+		group.Go(func() error { return store.RunWikiMedia(runCtx, logger) })
+	}
 	billingSvc := billing.NewService(manager.PlatformDB(), database.DialectMySQL)
 	group.Go(func() error { billingSvc.RunInferenceRecovery(runCtx, logger); return nil })
 	group.Go(func() error { billingSvc.RunPlanGrants(runCtx, logger); return nil })
 	events := newEventQueue(runCtx, group, logger)
 	var onboarding *chatOnboarding
 	tenantRepo := tenantstore.NewRepository(manager.PlatformDB())
-	archive := knowledgearchive.NewStore(manager.ScopedDB(), database.DialectMySQL)
+	var workflowQuota func(context.Context, *database.TenantTx) error
+	if cfg.IsSaaSMode() {
+		workflowQuota = billingSvc.AdmitWorkflow
+	}
+	workflows := automation.New(manager.PlatformDB(), database.DialectMySQL, workflowQuota)
+	group.Go(func() error { workflows.Run(runCtx, logger); return nil })
+	archive := knowledgearchive.NewStore(manager.ScopedDB(), database.DialectMySQL).WithChangeHook(workflows.ArchiveChanged)
 	privateIndex, err := webapi.OpenArchiveIndex(cfg, manager.PlatformDB(), archive, embedding)
 	if err != nil {
 		logger.Warn("私有频道索引不可用", "error", err)
@@ -306,13 +326,21 @@ func runBot(
 		defer privateIndex.Close()
 		group.Go(func() error { privateIndex.RunArchiveWorker(runCtx, logger); return nil })
 	}
+	sharedKnowledge := webapi.OpenSharedKnowledge(cfg, manager.PlatformDB(), archive, privateIndex)
+	group.Go(func() error { sharedKnowledge.Run(runCtx, logger); return nil })
 	channelKnowledge := channelKnowledgeEvents{
 		resolve: tenantRepo.ResolveChatOwner, apply: archive.Apply, saas: cfg.IsSaaSMode(), logger: logger,
+	}
+	if botID, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
+		dist := distribution.New(manager.PlatformDB(), database.DialectMySQL, nil)
+		channelKnowledge.distributeDeleted = func(ctx context.Context, chat tenant.ManagedChat, ids []int64) error {
+			return dist.EnqueueDeleted(ctx, chat, botID, ids)
+		}
 	}
 	var onboardingSvc *tenantstore.OnboardingService
 	if cfg.WebUIEnabled() {
 		if botID, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
-			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo)
+			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo).WithChatBinding(workflows.ChatBound)
 			if cfg.Env.Get("TELEGRAM_BINDING_TRANSPORT") != "webhook" {
 				onboarding = &chatOnboarding{
 					store: onboardingSvc, botID: botID, token: botOpts.BotToken,
@@ -354,14 +382,16 @@ func runBot(
 	}
 	if cfg.WebUIEnabled() {
 		server := webapi.New(webapi.Deps{
-			Context: runCtx,
-			Config:  cfg, DB: manager, BotClient: bot, UserBot: user, CommandRouter: router,
+			Workflows: workflows,
+			Context:   runCtx,
+			Config:    cfg, DB: manager, BotClient: bot, UserBot: user, CommandRouter: router,
 			Scheduler: tasks, SummaryService: summaries, TimeManager: timeManager, PollRegenerations: polls.RegenStore(),
 			Vector: retrieval, Embedding: embedding, Images: images, HistoryClient: historyClient,
 			Guard: guardService, QAManager: assistant, TriggerRestart: restart, StartedAt: startedAt, DirectBotAPI: directBot,
 			Wiki:       wikiRuntime,
 			TenantRepo: tenantRepo, Onboarding: onboardingSvc,
-			KnowledgeArchive: archive,
+			KnowledgeArchive: archive, MediaAssets: mediaStore, WikiMediaStatus: store.MediaProgress,
+			SharedKnowledge:  sharedKnowledge,
 			Billing:          billingSvc,
 			PrivateKnowledge: privateIndex,
 			Logger:           logger, StaticDir: webStaticDir(),

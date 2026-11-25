@@ -12,6 +12,7 @@ package wiki
 
 import (
 	"fmt"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -97,7 +98,14 @@ func schemaColumns(t *testing.T) map[string]map[string]bool {
 		}
 		out[table][column] = true
 	}
-	for _, stmt := range SchemaStatements {
+	statements := append([]string(nil), SchemaStatements...)
+	// Externalized Wiki image references are owned by the versioned platform schema.
+	for _, migration := range tenantstore.P0Migrations() {
+		if migration.Name == "tenant_media_objects" {
+			statements = append(statements, migration.UpStatements...)
+		}
+	}
+	for _, stmt := range statements {
 		m := reCreateTable.FindStringSubmatch(stmt)
 		if m == nil {
 			continue

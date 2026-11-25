@@ -30,6 +30,9 @@
           <ChannelAIPanel :community="community" :asset="asset" />
         </n-collapse-item>
       </n-collapse>
+      <n-collapse v-if="state && canUseIndex">
+        <n-collapse-item name="share" :title="t('shared.consent')"><ChannelSharingPanel :community="community" :asset="asset" :archived="state.enabled" /></n-collapse-item>
+      </n-collapse>
       <n-alert v-if="error" type="error" role="status">
         {{ t(error) }}
       </n-alert>
@@ -49,6 +52,7 @@ import { getKnowledgeArchive, saveKnowledgeArchive, type KnowledgeArchiveState }
 import { useI18n } from "@/i18n";
 import ArchiveIndexPanel from "./ArchiveIndexPanel.vue";
 import ChannelAIPanel from "./ChannelAIPanel.vue";
+import ChannelSharingPanel from "./ChannelSharingPanel.vue";
 
 const props = defineProps<{ community: string; asset: string; name: string; canUseIndex: boolean }>();
 const emit = defineEmits<{ close: [] }>();

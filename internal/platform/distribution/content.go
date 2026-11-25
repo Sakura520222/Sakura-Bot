@@ -1,0 +1,148 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package distribution
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
+	"github.com/go-telegram/bot/models"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
+type Media struct {
+	File   string `json:"file_id"`
+	Unique string `json:"file_unique_id"`
+}
+type Content struct {
+	ID        int64                  `json:"message_id"`
+	Published int64                  `json:"date"`
+	Changed   int64                  `json:"changed"`
+	Text      string                 `json:"text"`
+	Entities  []models.MessageEntity `json:"entities,omitempty"`
+	Kind      string                 `json:"kind"`
+	Media     Media                  `json:"media,omitempty"`
+	Album     string                 `json:"album,omitempty"`
+	ReplyTo   int64                  `json:"reply_to,omitempty"`
+	Protected bool                   `json:"protected,omitempty"`
+	Edited    bool                   `json:"edited,omitempty"`
+}
+type post struct {
+	ID              int64                  `json:"message_id"`
+	Date            int64                  `json:"date"`
+	EditDate        int64                  `json:"edit_date"`
+	Text            string                 `json:"text"`
+	Caption         string                 `json:"caption"`
+	Entities        []models.MessageEntity `json:"entities"`
+	CaptionEntities []models.MessageEntity `json:"caption_entities"`
+	Protected       bool                   `json:"has_protected_content"`
+	Paid            bool                   `json:"is_paid_post"`
+	Album           string                 `json:"media_group_id"`
+	Reply           *struct {
+		ID int64 `json:"message_id"`
+	} `json:"reply_to_message"`
+	Photos    []Media   `json:"photo"`
+	Video     *Media    `json:"video"`
+	Audio     *Media    `json:"audio"`
+	Document  *Media    `json:"document"`
+	Animation *Media    `json:"animation"`
+	Voice     *Media    `json:"voice"`
+	Sticker   *Media    `json:"sticker"`
+	VideoNote *Media    `json:"video_note"`
+	Poll      *struct{} `json:"poll"`
+}
+
+func DecodeUpdate(raw json.RawMessage) (Content, bool) {
+	var u struct {
+		Post *post `json:"channel_post"`
+		Edit *post `json:"edited_channel_post"`
+	}
+	if json.Unmarshal(raw, &u) != nil {
+		return Content{}, false
+	}
+	m := u.Post
+	if u.Edit != nil {
+		m = u.Edit
+	}
+	if m == nil || m.ID <= 0 || m.Date <= 0 || len(m.Album) > 96 {
+		return Content{}, false
+	}
+	c := Content{ID: m.ID, Published: m.Date, Changed: m.Date, Edited: u.Edit != nil, Album: m.Album, Protected: m.Protected || m.Paid}
+	if c.Edited {
+		if m.EditDate < m.Date {
+			return Content{}, false
+		}
+		c.Changed = m.EditDate
+	}
+	if c.Protected {
+		return c, true
+	}
+	if m.Reply != nil {
+		c.ReplyTo = m.Reply.ID
+	}
+	c.Text, c.Entities = m.Caption, m.CaptionEntities
+	switch {
+	case len(m.Photos) > 0:
+		c.Kind, c.Media = "photo", m.Photos[len(m.Photos)-1]
+	case m.Animation != nil:
+		c.Kind, c.Media = "animation", *m.Animation
+	case m.Video != nil:
+		c.Kind, c.Media = "video", *m.Video
+	case m.Document != nil:
+		c.Kind, c.Media = "document", *m.Document
+	case m.Audio != nil:
+		c.Kind, c.Media = "audio", *m.Audio
+	case m.Voice != nil:
+		c.Kind, c.Media = "voice", *m.Voice
+	case m.Sticker != nil:
+		c.Kind, c.Media = "sticker", *m.Sticker
+	case m.VideoNote != nil:
+		c.Kind, c.Media = "video_note", *m.VideoNote
+	case m.Poll != nil:
+		c.Kind = "poll"
+	case m.Text != "":
+		c.Kind, c.Text, c.Entities = "text", m.Text, m.Entities
+	default:
+		return Content{}, false
+	}
+	if len(c.Text) > 16384 || len(c.Entities) > 128 || len(c.Media.File) > 2048 {
+		return Content{}, false
+	}
+	// Telegram offsets count UTF-16 code units. Never split a surrogate pair.
+	bounds := map[int]bool{0: true}
+	n := 0
+	for _, ch := range c.Text {
+		n += utf16.RuneLen(ch)
+		bounds[n] = true
+	}
+	for _, e := range c.Entities {
+		if e.Offset < 0 || e.Offset > n || e.Length <= 0 || e.Length > n-e.Offset || !bounds[e.Offset] || !bounds[e.Offset+e.Length] {
+			return Content{}, false
+		}
+	}
+	return c, true
+}
+
+func (c Content) hash() string {
+	raw, _ := json.Marshal([]any{c.Kind, c.Text, c.Entities, c.Media.Unique})
+	h := sha256.Sum256(raw)
+	return hex.EncodeToString(h[:])
+}
+func MarkDeleted(c Content, locale string) (Content, bool) {
+	notice := i18n.TLang(locale, "dist.source_deleted", nil)
+	marker := "\n\n" + notice
+	if c.Kind != "text" && c.Text == "" {
+		marker = notice
+	}
+	maxLen := 4096
+	if c.Kind != "text" {
+		maxLen = 1024
+	}
+	if utf8.RuneCountInString(c.Text+marker) > maxLen {
+		return c, false
+	}
+	c.Text += marker
+	return c, true
+}

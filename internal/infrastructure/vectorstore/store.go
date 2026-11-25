@@ -49,6 +49,7 @@ type Scope struct {
 	tenantID, communityID, managedChatID string
 	model                                Model
 	archiveIndex                         string
+	shared                               bool
 }
 
 // NewArchiveScope isolates generated vectors from client-written documents and
@@ -60,6 +61,14 @@ func NewArchiveScope(ctx context.Context, chat *tenant.ManagedChat, model Model,
 	scope, err := NewScope(ctx, chat, model)
 	scope.archiveIndex = indexID
 	return scope, err
+}
+
+// NewSharedScope is used only for a server-authorized, approved sharing generation.
+// A revoked and later reapproved channel always gets a different generation.
+func NewSharedScope(ctx context.Context, chat *tenant.ManagedChat, model Model, grantID string) (Scope, error) {
+	s, err := NewArchiveScope(ctx, chat, model, grantID)
+	s.shared = true
+	return s, err
 }
 
 func NewScope(ctx context.Context, chat *tenant.ManagedChat, model Model) (Scope, error) {
@@ -92,6 +101,9 @@ func (s Scope) validate(ctx context.Context) error {
 }
 
 func (s Scope) partitionKey() string {
+	if s.shared {
+		return hashKey(s.tenantID, s.communityID, s.managedChatID, s.model.ID, strconv.Itoa(s.model.Dimension), "platform-shared", s.archiveIndex)
+	}
 	if s.archiveIndex != "" {
 		return hashKey(s.tenantID, s.communityID, s.managedChatID, s.model.ID, strconv.Itoa(s.model.Dimension), "archive", s.archiveIndex)
 	}

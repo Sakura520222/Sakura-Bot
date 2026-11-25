@@ -1,0 +1,5 @@
+CREATE TABLE shared_knowledge_grants(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,managed_chat_id TEXT,public_name TEXT,state TEXT,active_marker INTEGER,requested_by TEXT,reviewed_by TEXT DEFAULT '',updated_at INTEGER,
+	UNIQUE(tenant_id,community_id,managed_chat_id,active_marker),FOREIGN KEY(managed_chat_id) REFERENCES managed_chats(id) ON DELETE CASCADE);
+CREATE TABLE shared_knowledge_indexes(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,managed_chat_id TEXT,model_id TEXT,dimension INTEGER,space_epoch INTEGER,cursor_revision INTEGER DEFAULT 0,cursor_message_id INTEGER DEFAULT 0,lease_id TEXT DEFAULT '',available_at INTEGER,skipped INTEGER DEFAULT 0);
+CREATE TABLE shared_knowledge_refs(tenant_id TEXT,grant_id TEXT,message_id INTEGER,revision INTEGER,storage_bytes INTEGER,PRIMARY KEY(tenant_id,grant_id,message_id),FOREIGN KEY(grant_id) REFERENCES shared_knowledge_indexes(id) ON DELETE CASCADE);
+CREATE TABLE shared_knowledge_daily(tenant_id TEXT,bucket_id TEXT,usage_day TEXT,units INTEGER,input_bytes INTEGER,PRIMARY KEY(tenant_id,bucket_id,usage_day));

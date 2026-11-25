@@ -1,0 +1,230 @@
+<template>
+  <div class="page">
+    <header class="page-header"><h2 class="page-title">{{ t("platform.nav.forwarding") }}</h2></header>
+    <n-alert v-if="error" class="mt-md" type="error">{{ t(error) }}</n-alert>
+    <n-card class="mt-md">
+      <n-space align="center" justify="space-between">
+        <n-select v-model:value="community" :options="communities.map(c => ({ label: c.name, value: c.id }))" :disabled="busy" :placeholder="t('dist.community')" class="community" />
+        <n-space><n-button secondary :loading="loading" @click="reload">{{ t("mguard.reload") }}</n-button>
+        <n-button type="primary" :disabled="busy || loading || channels.length < 2" @click="open()">{{ t("dist.new") }}</n-button></n-space>
+      </n-space>
+      <n-empty v-if="!loading && !rules.length" class="mt-md" :description="t(channels.length < 2 ? 'dist.need_channels' : 'dist.empty')" />
+      <n-list v-else class="mt-md">
+        <n-list-item v-for="r in rules" :key="r.id">
+          <strong>{{ channelName(r.source_asset) }} → {{ channelName(r.target_asset) }}</strong>
+          <n-space align="center" class="mt-xs">
+            <n-tag size="small">{{ t('dist.'+r.mode) }}</n-tag><n-tag size="small" :type="r.enabled?'success':'default'">{{ t(r.enabled?'dist.active':'dist.paused') }}</n-tag>
+            <n-button size="small" quaternary @click="open(r)">{{ t("dist.edit") }}</n-button>
+            <n-button size="small" quaternary @click="history(r)">{{ t("dist.deliveries") }}</n-button>
+            <n-popconfirm v-if="mayDelete" @positive-click="remove(r)"><template #trigger><n-button size="small" quaternary type="error" :disabled="busy">{{ t("dist.remove") }}</n-button></template>{{ t("dist.remove_hint") }}</n-popconfirm>
+          </n-space>
+        </n-list-item>
+      </n-list>
+    </n-card>
+    <n-modal v-model:show="editing" preset="card" class="modal-responsive" :title="t('dist.rule')" :closable="!busy" :mask-closable="!busy" :close-on-esc="!busy">
+      <n-form label-placement="top" :disabled="busy">
+        <n-form-item :label="t('dist.source')"><n-select v-model:value="draft.source_asset" :options="channelOptions" :disabled="!!draft.id"/></n-form-item>
+        <n-form-item :label="t('dist.target')"><n-select v-model:value="draft.target_asset" :options="channelOptions.filter(o=>o.value!==draft.source_asset)" :disabled="!!draft.id"/></n-form-item>
+        <n-form-item :label="t('dist.mode')"><n-select v-model:value="draft.mode" :options="choices(['copy','native'])" :disabled="!!draft.id"/></n-form-item>
+        <n-form-item :label="t('dist.on_delete')"><n-select v-model:value="draft.delete_policy" :options="choices(['mark','delete','keep'])"/></n-form-item>
+        <n-space><n-checkbox v-model:checked="draft.sync_edits">{{ t("dist.sync_edits") }}</n-checkbox><n-checkbox v-model:checked="draft.enabled">{{ t("dist.enable") }}</n-checkbox></n-space>
+      </n-form>
+      <n-alert v-if="error" class="mt-md" type="error">{{ t(error) }}</n-alert>
+      <template #footer><n-space justify="end"><n-button :disabled="busy" @click="editing=false">{{ t("onboarding.close") }}</n-button><n-button type="primary" :loading="busy" :disabled="!valid" @click="save">{{ t("mguard.save") }}</n-button></n-space></template>
+    </n-modal>
+    <n-modal v-model:show="viewing" preset="card" class="modal-responsive" :title="t('dist.deliveries')">
+      <n-space justify="end"><n-button secondary size="small" :loading="loading" @click="selected && history(selected)">{{ t("mguard.reload") }}</n-button></n-space>
+      <n-alert v-if="error" type="error">{{ t(error) }}</n-alert>
+      <n-empty v-if="!items.length && !loading" :description="t('mguard.empty')" />
+      <n-list v-else><n-list-item v-for="m in items" :key="m.id">
+        <n-space align="center"><strong>#{{ m.source_message_id }} → {{ m.target_message_id ? '#'+m.target_message_id : '—' }}</strong><n-tag size="small">{{ t('dist.state.'+m.status) }}</n-tag></n-space>
+        <n-text v-if="m.reason" depth="3">{{ t('dist.reason.'+m.reason) }}</n-text>
+        <n-button v-if="['blocked','failed'].includes(m.status) && !['protected_content','album_already_dispatched'].includes(m.reason) && selected?.enabled" size="tiny" secondary :disabled="busy" @click="retry(m)">{{ t("webhook.retry") }}</n-button>
+      </n-list-item></n-list>
+    </n-modal>
+  </div>
+</template>
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from "vue";
+import { isAxiosError } from "axios";
+import api from "@/api/client";
+import { useAuthSession } from "@/api/auth";
+import { listCommunities, listManagedChats, type Community, type ManagedChat } from "@/api/onboarding";
+import { useI18n } from "@/i18n";
+interface Rule {
+  id: string;
+  revision: number;
+  source_asset: string;
+  target_asset: string;
+  mode: string;
+  delete_policy: string;
+  sync_edits: boolean;
+  enabled: boolean;
+}
+
+interface Mapping {
+  id: string;
+  source_message_id: number;
+  target_message_id: number;
+  status: string;
+  reason: string;
+}
+
+const { t } = useI18n();
+const { session } = useAuthSession();
+const communities = ref<Community[]>([]);
+const community = ref("");
+const roles = ref<Record<string, string>>({});
+const channels = ref<ManagedChat[]>([]);
+const rules = ref<Rule[]>([]);
+const editing = ref(false);
+const viewing = ref(false);
+const busy = ref(false);
+const loading = ref(false);
+const error = ref("");
+const selected = ref<Rule | null>(null);
+const items = ref<Mapping[]>([]);
+let sequence = 0;
+
+function defaults(): Rule {
+  return {
+    id: "", revision: 0, source_asset: "", target_asset: "",
+    mode: "copy", delete_policy: "mark", sync_edits: true, enabled: false,
+  };
+}
+
+const draft = ref<Rule>(defaults());
+const base = computed(() => "/v1/communities/" + encodeURIComponent(community.value) + "/forwarding/rules");
+const mayDelete = computed(() =>
+  session.value?.roles?.some(role => role === "tenant_owner" || role === "tenant_admin")
+  || roles.value[community.value] === "community_admin");
+const channelOptions = computed(() => channels.value.map(c => ({
+  label: c.title || String(c.telegram_chat_id), value: c.id,
+})));
+const channelName = (id: string) => channelOptions.value.find(c => c.value === id)?.label ?? id;
+const valid = computed(() => !!draft.value.source_asset && !!draft.value.target_asset
+  && draft.value.source_asset !== draft.value.target_asset);
+const choices = (keys: string[]) => keys.map(value => ({ label: t("dist." + value), value }));
+
+function problem(e: unknown) {
+  const code = isAxiosError(e) ? e.response?.data?.code : "";
+  const messages: Record<string, string> = {
+    DISTRIBUTION_CYCLE: "dist.cycle",
+    DISTRIBUTION_CONFLICT: "mguard.conflict",
+    DISTRIBUTION_PROTECTED: "dist.reason.protected_content",
+    DISTRIBUTION_RIGHTS: "dist.reason.bot_rights",
+    DISTRIBUTION_QUOTA: "dist.quota",
+    MAIN_WEBHOOK_REQUIRED: "mguard.offline",
+    FORBIDDEN: "dist.permission",
+  };
+  error.value = messages[code] || "mguard.error";
+}
+
+async function reload() {
+  if (!community.value) return;
+  const key = ++sequence;
+  loading.value = true;
+  error.value = "";
+  try {
+    const [assets, res] = await Promise.all([
+      listManagedChats(community.value, new AbortController().signal),
+      api.get(base.value),
+    ]);
+    if (key !== sequence) return;
+    channels.value = assets.filter(c => c.chat_type === "channel");
+    rules.value = res.data.data.items;
+  } catch (e) {
+    if (key === sequence) problem(e);
+  } finally {
+    if (key === sequence) loading.value = false;
+  }
+}
+
+onMounted(async () => {
+  try {
+    const data = await listCommunities();
+    communities.value = data.items;
+    roles.value = data.community_roles ?? {};
+    community.value = data.items[0]?.id ?? "";
+  } catch (e) {
+    problem(e);
+  }
+});
+
+watch(community, () => {
+  editing.value = false;
+  viewing.value = false;
+  channels.value = [];
+  rules.value = [];
+  void reload();
+});
+
+function open(rule?: Rule) {
+  draft.value = rule ? { ...rule } : defaults();
+  error.value = "";
+  editing.value = true;
+}
+
+async function save() {
+  if (!valid.value || busy.value) return;
+  busy.value = true;
+  error.value = "";
+  const { id, revision, source_asset, target_asset, mode, delete_policy, sync_edits, enabled } = draft.value;
+  const body = { revision, source_asset, target_asset, mode, delete_policy, sync_edits, enabled };
+  try {
+    if (id) await api.put(base.value + "/" + id, body);
+    else await api.post(base.value, body);
+    editing.value = false;
+    await reload();
+  } catch (e) {
+    problem(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function remove(rule: Rule) {
+  busy.value = true;
+  error.value = "";
+  try {
+    await api.delete(base.value + "/" + rule.id, { params: { revision: rule.revision } });
+    await reload();
+  } catch (e) {
+    problem(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function history(rule: Rule) {
+  const key = ++sequence;
+  selected.value = rule;
+  viewing.value = true;
+  items.value = [];
+  loading.value = true;
+  error.value = "";
+  try {
+    const res = await api.get(base.value + "/" + rule.id + "/deliveries");
+    if (key === sequence) items.value = res.data.data.items;
+  } catch (e) {
+    if (key === sequence) problem(e);
+  } finally {
+    if (key === sequence) loading.value = false;
+  }
+}
+
+async function retry(mapping: Mapping) {
+  if (!selected.value || busy.value) return;
+  busy.value = true;
+  error.value = "";
+  try {
+    await api.post(base.value + "/" + selected.value.id + "/deliveries/" + mapping.id + "/retry");
+    await history(selected.value);
+  } catch (e) {
+    problem(e);
+  } finally {
+    busy.value = false;
+  }
+}
+</script>
+<style scoped>.community{min-width:12rem;max-width:100%}.n-list{max-height:55vh;overflow:auto}strong{overflow-wrap:anywhere}</style>
