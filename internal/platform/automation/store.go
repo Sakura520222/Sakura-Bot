@@ -308,6 +308,14 @@ func (s *Store) ArchiveChanged(ctx context.Context, tx *database.TenantTx, chat 
 var manualKey = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,48}$`)
 
 func (s *Store) Start(ctx context.Context, cid, id, asset, key string) (string, error) {
+	return s.start(ctx, cid, id, asset, key, Manual)
+}
+
+func (s *Store) StartExternal(ctx context.Context, cid, id, asset, key string) (string, error) {
+	return s.start(ctx, cid, id, asset, key, External)
+}
+
+func (s *Store) start(ctx context.Context, cid, id, asset, key, kind string) (string, error) {
 	tc, err := tenant.RequireContext(ctx)
 	if err != nil {
 		return "", err
@@ -334,7 +342,7 @@ func (s *Store) Start(ctx context.Context, cid, id, asset, key string) (string, 
 		} else if err != nil {
 			return err
 		}
-		run, err = s.publish(ctx, tx, tenant.ManagedChat{ID: confirmed, TenantID: tc.TenantID, CommunityID: cid}, source{kind: Manual, key: tc.ActorID + "." + key}, id)
+		run, err = s.publish(ctx, tx, tenant.ManagedChat{ID: confirmed, TenantID: tc.TenantID, CommunityID: cid}, source{kind: kind, key: tc.ActorID + "." + key}, id)
 		if err == nil && run == "" {
 			return ErrMissing
 		}

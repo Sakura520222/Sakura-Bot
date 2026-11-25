@@ -68,6 +68,11 @@ export const appRoutes: RouteRecordRaw[] = [
         component: () => import("../views/SchedulesView.vue"),
       },
       {
+        path: "integrations",
+        name: "Integrations",
+        component: () => import("../views/IntegrationsView.vue"),
+      },
+      {
         path: "workflows",
         name: "Workflows",
         component: () => import("../views/automation/WorkflowsView.vue"),
@@ -84,6 +89,7 @@ export const appRoutes: RouteRecordRaw[] = [
       },
 
       // 五、AI 与知识库（AI & Knowledge：P2 彻底拆解为 Models & Prompts + AI Assistant）
+      {path:"automation/agents",name:"AgentRuntime",component:()=>import("../views/automation/AgentsView.vue")},
       {path:"ai/shared",name:"SharedKnowledge",component:()=>import("../views/ai/SharedKnowledgeView.vue")},
       {path:"admin/shared-knowledge",name:"SharedReview",component:()=>import("../views/ai/SharedKnowledgeView.vue"),props:{admin:true},meta:{requiresPlatformOwner:true,adminArea:true}},
       {

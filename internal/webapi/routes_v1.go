@@ -82,12 +82,16 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	s.registerV1KnowledgeRoutes(mux)
 	s.registerManagedGuard(mux)
 	s.registerDistribution(mux)
+	s.registerLifecycle(mux)
 	mux.HandleFunc("GET /api/v1/admin/telegram/webhooks/{account_id}", s.handleWebhookQueue)
 	mux.HandleFunc("POST /api/v1/admin/telegram/webhooks/{account_id}/{update_id}/retry", s.handleWebhookRetry)
 	s.registerTeamRoutes(mux)
 	s.registerWorkflowRoutes(mux)
+	s.registerAgentRoutes(mux)
+	s.registerIntegrationRoutes(mux)
 	s.registerMedia(mux)
 	s.registerCustomBotRoutes(mux)
+	s.registerHostedUserBots(mux)
 	mux.HandleFunc("GET /api/v1/admin/overview", s.handleV1AdminOverview)
 	mux.HandleFunc("GET /api/v1/admin/invites", s.handleV1AdminListInvites)
 	mux.HandleFunc("POST /api/v1/admin/invites", s.handleV1AdminCreateInvite)
@@ -278,6 +282,11 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 		data["is_platform_owner"] = u.IsPlatformOwner
 		data["legacy_admin_access"] = s.canAccessLegacyAdminAPI(u, tc)
 		data["csrf_token"] = u.CSRFToken
+		if s.deps.TenantLifecycle != nil {
+			data["tenant_lifecycle_available"] = true
+			frozen, _ := s.deps.TenantLifecycle.Frozen(r.Context(), tc.TenantID)
+			data["tenant_closing"] = frozen
+		}
 		if s.consoleOIDCReady(r) && u.CSRFToken != "" {
 			data["telegram_link_available"], _ = s.identitySvc.CanLinkTelegram(r.Context(), u.UserID)
 		}

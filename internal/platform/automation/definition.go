@@ -19,6 +19,7 @@ var (
 
 const (
 	Manual   = "manual"
+	External = "external"
 	Bound    = "chat.bound"
 	Archived = "archive.message"
 	Removed  = "archive.removed"
@@ -43,7 +44,7 @@ type Definition struct {
 
 func (d Definition) Validate() error {
 	switch d.Trigger {
-	case Manual, Bound, Archived, Removed:
+	case Manual, External, Bound, Archived, Removed:
 	case "schedule":
 		if len(d.Cron) > 128 || len(d.Asset) != 32 {
 			return ErrInvalid

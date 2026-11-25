@@ -149,6 +149,9 @@ func (s *Server) handleV1KnowledgeUpsert(w http.ResponseWriter, r *http.Request)
 	if !s.knowledgeBody(w, r, &body, &body.Model, 4<<20) {
 		return
 	}
+	if !s.trackTenantVectors(w, r) {
+		return
+	}
 	if err := s.privateIndex.store.Upsert(r.Context(), scope, body.Points); err != nil {
 		s.knowledgeError(w, err)
 		return

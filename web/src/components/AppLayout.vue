@@ -121,6 +121,9 @@
       </header>
 
       <main id="admin-content" ref="content" class="app-content" tabindex="-1" :aria-label="pageTitle">
+        <n-alert v-if="session?.tenant_closing" type="warning" class="mb-md">
+          {{ t("life.frozen") }} <RouterLink to="/team">{{ t("team.title") }}</RouterLink>
+        </n-alert>
         <RouterView />
       </main>
 
@@ -230,6 +233,7 @@ const allGroups = computed<MenuGroupDef[]>(() => [
     label: t("platform.nav.ai_knowledge"),
     items: [
       { key: "/ai/models", label: t("platform.nav.ai_models"), icon: AutoAwesomeOutlined },
+      ...(session.value?.csrf_token ? [{key:"/automation/agents",label:t("agent.title"),icon:AutoAwesomeOutlined}] : []),
       ...(session.value?.roles?.some(r=>r==="tenant_owner"||r==="tenant_admin") ? [{key:"/ai/shared",label:t("shared.ask"),icon:AutoAwesomeOutlined}] : []),
       { key: "/ai/assistant", label: t("platform.nav.ai_assistant"), icon: AutoAwesomeOutlined },
       { key: "/vector-store", label: t("platform.nav.vector_store"), icon: DatabaseOutlined },
@@ -243,6 +247,7 @@ const allGroups = computed<MenuGroupDef[]>(() => [
       ...(session.value?.legacy_admin_access || (session.value?.deploy_mode === "saas" && session.value?.roles?.some(r => r === "tenant_admin" || r === "tenant_owner"))
         ? [{ key: "/userbot", label: t("platform.nav.telegram_accounts"), icon: UserOutlined }] : []),
       ...(session.value?.csrf_token ? [{ key: "/team", label: t("team.title"), icon: UserOutlined }] : []),
+      ...(session.value?.csrf_token ? [{ key: "/integrations", label: t("integrations.title"), icon: BuildOutlined }] : []),
       { key: "/billing", label: t("platform.nav.billing"), icon: BarChartOutlined },
     ],
   },

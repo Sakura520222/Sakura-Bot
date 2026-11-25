@@ -1,0 +1,356 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package lifecycle
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/storage"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/go-sql-driver/mysql"
+	_ "modernc.org/sqlite"
+)
+
+const fixture = `
+CREATE TABLE tenants(id TEXT PRIMARY KEY,slug TEXT,name TEXT,status TEXT,default_locale TEXT,timezone TEXT,created_at TEXT,updated_at TEXT);
+CREATE TABLE communities(id TEXT PRIMARY KEY,tenant_id TEXT,slug TEXT,name TEXT,locale TEXT,telegram_admin_sync_policy TEXT,created_at TEXT,updated_at TEXT);
+CREATE TABLE platform_users(id TEXT PRIMARY KEY,username TEXT,display_name TEXT,status TEXT,locale TEXT,timezone TEXT,is_platform_owner INTEGER,created_at TEXT,updated_at TEXT);
+CREATE TABLE tenant_members(tenant_id TEXT,user_id TEXT,role TEXT,status TEXT,created_at TEXT,updated_at TEXT);
+CREATE TABLE auth_sessions(id TEXT,tenant_id TEXT,revoked_at TEXT);
+CREATE TABLE tenant_configs(tenant_id TEXT,namespace TEXT,version INTEGER,payload TEXT,updated_at TEXT);
+CREATE TABLE usage_ledger(tenant_id TEXT,public_id TEXT,entry_type TEXT,amount_micros INTEGER,balance_after_micros INTEGER,created_at TEXT,idempotency_key TEXT,reference_id TEXT,note TEXT);
+CREATE TABLE billing_accounts(tenant_id TEXT,available_balance_micros INTEGER,reserved_exposure_micros INTEGER DEFAULT 0);
+CREATE TABLE media_objects(tenant_id TEXT,community_id TEXT,module TEXT,id TEXT,object_id TEXT,backend TEXT,name TEXT,content_type TEXT,size_bytes INTEGER,digest TEXT,status TEXT,created_ms INTEGER,due_ms INTEGER);
+CREATE TABLE tenant_erasure_jobs(tenant_id TEXT PRIMARY KEY,receipt TEXT,phase TEXT,requested_at INTEGER,deadline INTEGER,due_at INTEGER,lease_id TEXT DEFAULT '',reason_code TEXT DEFAULT '',object_backend TEXT,vector_backend TEXT);
+CREATE TABLE tenant_exports(id TEXT PRIMARY KEY,tenant_id TEXT,requested_by TEXT,state TEXT,created_at INTEGER,expires_at INTEGER,due_at INTEGER,generation TEXT DEFAULT '',parts INTEGER DEFAULT 0,byte_count INTEGER DEFAULT 0,backend TEXT,ticket_hash TEXT DEFAULT '',ticket_until INTEGER DEFAULT 0,reason_code TEXT DEFAULT '');
+CREATE TABLE erased_financial_records(receipt TEXT,category TEXT,record_ref TEXT,event_time TEXT,event_type TEXT,amount_micros INTEGER,balance_micros INTEGER,currency TEXT,provider TEXT,purge_after INTEGER DEFAULT 0,PRIMARY KEY(receipt,category,record_ref));
+CREATE TABLE tenant_storage_locations(tenant_id TEXT REFERENCES tenants(id) ON DELETE CASCADE,kind TEXT,backend TEXT,swept INTEGER DEFAULT 0,PRIMARY KEY(tenant_id,kind,backend));
+`
+
+func TestTenantExportAndErasure(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec("PRAGMA foreign_keys=ON;" + fixture); err != nil {
+		t.Fatal(err)
+	}
+	exerciseLifecycle(t, db, database.DialectSQLite)
+}
+func TestMySQLTenantLifecycle(t *testing.T) {
+	dsn := os.Getenv("MYSQL_TEST_DSN")
+	if dsn == "" {
+		t.Skip("MYSQL_TEST_DSN not configured")
+	}
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DBName = ""
+	admin, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	name := "sakura_lifecycle_test_" + database.NewUUIDv7Hex()
+	if _, err = admin.Exec("CREATE DATABASE " + name + " CHARACTER SET utf8mb4"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := admin.Exec("DROP DATABASE " + name); err != nil {
+			t.Error(err)
+		}
+	}()
+	cfg.DBName = name
+	db, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	runner, err := database.NewMigrationRunner(tenantstore.P0Migrations()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.LockName = name
+	if _, err = runner.Apply(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	exerciseLifecycle(t, db, database.DialectMySQL)
+}
+func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
+	t.Helper()
+	base := database.NewPlatformDB(db)
+	repo := tenantstore.NewRepository(base)
+	mk := func(name string) (context.Context, string, string) {
+		ten, community, err := repo.CreateTenant(t.Context(), name, name, "en-US", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		actor := database.NewUUIDv7Hex()
+		at := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
+		if _, err = db.Exec(`INSERT INTO platform_users(id,username,display_name,status,locale,timezone,is_platform_owner,created_at,updated_at) VALUES(?,?,?,'active','en-US','UTC',FALSE,?,?)`, actor, name, name, at, at); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Exec(`INSERT INTO tenant_members(tenant_id,user_id,role,status,created_at,updated_at) VALUES(?,?,'tenant_owner','active',?,?)`, ten.ID, actor, at, at); err != nil {
+			t.Fatal(err)
+		}
+		return tenant.WithContext(t.Context(), tenant.Context{TenantID: ten.ID, ActorID: actor}), ten.ID, community.ID
+	}
+	a, tid, cid := mk("export-a")
+	b, bid, bcommunity := mk("export-b")
+	var obj storage.ObjectStorage
+	local, err := storage.NewLocalFSStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj = local
+	if endpoint := os.Getenv("S3_TEST_ENDPOINT"); endpoint != "" {
+		s, err := storage.NewS3(storage.S3Options{Endpoint: endpoint, Bucket: os.Getenv("S3_TEST_BUCKET"), Region: "us-east-1", AccessKey: os.Getenv("S3_TEST_ACCESS_KEY_ID"), SecretKey: os.Getenv("S3_TEST_SECRET_ACCESS_KEY")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj = s
+	}
+	var vec interface {
+		vectorstore.Store
+		vectorstore.TenantEraser
+	}
+	l := vectorstore.NewLocal(t.TempDir())
+	defer l.Close()
+	vec = l
+	if ep := os.Getenv("QDRANT_TEST_URL"); ep != "" {
+		q, err := vectorstore.NewQdrant(ep, os.Getenv("QDRANT_TEST_API_KEY"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		vec = q
+	}
+	// All scopes are randomly created here. Never use existing tenant identities.
+	model := vectorstore.Model{ID: "lifecycle-fixture", Dimension: 2}
+	putVec := func(ctx context.Context, id, c string) vectorstore.Scope {
+		sc, err := vectorstore.NewScope(ctx, &tenant.ManagedChat{TenantID: id, CommunityID: c, ID: "asset"}, model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := vec.Upsert(ctx, sc, []vectorstore.Point{{ID: "doc", Text: "private fixture", Vector: []float32{1, 0}}}); err != nil {
+			t.Fatal(err)
+		}
+		return sc
+	}
+	av, bv := putVec(a, tid, cid), putVec(b, bid, bcommunity)
+	t.Cleanup(func() {
+		cleanup := tenant.WithContext(context.Background(), tenant.Context{TenantID: bid})
+		_ = vec.PurgeTenant(cleanup)
+		for range 8 {
+			done, _ := obj.(storage.TenantEraser).PurgeTenant(cleanup)
+			if done {
+				break
+			}
+		}
+	})
+	svc := New(base, dialect, obj, "fixture-object", vec, "fixture-vector")
+	svc.FinancialRetentionDays = 365
+	clock := time.Now().UTC()
+	svc.now = func() time.Time { return clock }
+	foo := database.NewUUIDv7Hex()
+	blob := make([]byte, partSize+8192)
+	if _, err = rand.Read(blob); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = obj.Put(a, "community-media", foo, blob, "application/octet-stream"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = obj.Put(b, "community-media", foo, []byte("keep other tenant"), "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = obj.Put(a, "orphan", "old-object", []byte("old version"), "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = obj.Put(a, "orphan", "old-object", []byte("new version"), "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(blob)
+	_, err = db.Exec(`INSERT INTO media_objects(tenant_id,community_id,module,id,object_id,backend,name,content_type,size_bytes,digest,status,created_ms,due_ms) VALUES(?,?,'community-media',?,?,'fixture-object','private.bin','application/octet-stream',?,?,'ready',0,0)`, tid, cid, foo, foo, len(blob), hex.EncodeToString(sum[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO tenant_configs(tenant_id,namespace,version,payload,updated_at) VALUES(?,'settings',1,?,?)`, tid, `{"enabled":true,"api_key":"sentinel-SECRET","password":"sentinel-SECRET"}`, clock.Format("2006-01-02 15:04:05"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO billing_accounts(tenant_id,available_balance_micros,reserved_exposure_micros) VALUES(?,237,0)`, tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO usage_ledger(tenant_id,public_id,entry_type,amount_micros,balance_after_micros,idempotency_key,reference_id,note,created_at) VALUES(?,?,'credit',237,237,'test-idem','','sentinel-SECRET',?)`, tid, database.NewUUIDv7Hex(), clock.Format("2006-01-02 15:04:05"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("CREATE TABLE future_scoped_fixture (tenant_id VARCHAR(64),data_value VARCHAR(64))"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("INSERT INTO future_scoped_fixture(tenant_id,data_value) VALUES(?,'private'),(?,'other')", tid, bid); err != nil {
+		t.Fatal(err)
+	}
+	forged := tenant.WithContext(t.Context(), tenant.Context{TenantID: tid, ActorID: "unauthenticated", Roles: []string{tenant.RoleTenantOwner}})
+	if _, err = svc.RequestExport(forged); !errors.Is(err, ErrDenied) {
+		t.Fatal("forged owner", err)
+	}
+	if err = svc.Schedule(a, bid); !errors.Is(err, ErrDenied) {
+		t.Fatal("confirmation did not match bound tenant")
+	}
+	id, err := svc.RequestExport(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := svc.RequestExport(a)
+	if err != nil || again != id {
+		t.Fatal("duplicate export")
+	}
+	step := func() {
+		t.Helper()
+		ok, err := svc.Step(t.Context())
+		if err != nil || !ok {
+			t.Fatalf("step: %v %v", ok, err)
+		}
+	}
+	step()
+	ticket, err := svc.Ticket(a, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.Download(b, id, ticket); !errors.Is(err, ErrMissing) {
+		t.Fatal("cross tenant download", err)
+	}
+	d, err := svc.Download(a, id, ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err = d.Stream(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if int64(buf.Len()) != d.Size || d.Size < partSize {
+		t.Fatal("multipart export truncated")
+	}
+	z, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	media := false
+	for _, f := range z.File {
+		r, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(r)
+		r.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.Name == "media/"+foo {
+			media = bytes.Equal(body, blob)
+		} else if strings.Contains(string(body), "sentinel-SECRET") || strings.Contains(string(body), bid) {
+			t.Fatal("export disclosed privileged or foreign data")
+		}
+	}
+	if !media {
+		t.Fatal("missing private media")
+	}
+	clock = clock.Add(11 * time.Minute)
+	if _, err = svc.Download(a, id, ticket); !errors.Is(err, ErrMissing) {
+		t.Fatal("expired ticket accepted")
+	}
+	if err = svc.Schedule(a, tid); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := svc.Frozen(a, tid); !ok {
+		t.Fatal("not frozen")
+	}
+	if err = svc.Cancel(a); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := svc.Frozen(a, tid); ok {
+		t.Fatal("not restored")
+	}
+	if err = svc.Schedule(a, tid); err != nil {
+		t.Fatal(err)
+	}
+	st, err := svc.State(a)
+	if err != nil || st.Receipt == "" {
+		t.Fatal("missing financial reference", err)
+	}
+	clock = clock.Add(Cooling + time.Minute)
+	if err = svc.Cancel(a); !errors.Is(err, ErrState) {
+		t.Fatal("late cancellation")
+	}
+	// An unsettled exposure must not be discarded. Recover after reconciliation.
+	if _, err = db.Exec("UPDATE billing_accounts SET reserved_exposure_micros=1 WHERE tenant_id=?", tid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.Step(t.Context()); !errors.Is(err, errFinance) {
+		t.Fatal("open finances erased", err)
+	}
+	if _, err = db.Exec("UPDATE billing_accounts SET reserved_exposure_micros=0 WHERE tenant_id=?", tid); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(2 * time.Minute)
+	for n := 0; n < 30; n++ {
+		var left int
+		if err = db.QueryRow("SELECT COUNT(*) FROM tenants WHERE id=?", tid).Scan(&left); err != nil {
+			t.Fatal(err)
+		}
+		if left == 0 {
+			break
+		}
+		step()
+	}
+	for _, tab := range []string{"tenants", "future_scoped_fixture", "tenant_exports", "tenant_erasure_jobs", "tenant_configs", "tenant_storage_locations", "tenant_members", "media_objects"} {
+		var n int
+		k := "tenant_id"
+		if tab == "tenants" {
+			k = "id"
+		}
+		if err = db.QueryRow("SELECT COUNT(*) FROM "+tab+" WHERE "+k+"=?", tid).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("leftover %s: %d %v", tab, n, err)
+		}
+	}
+	var closing int64
+	if err = db.QueryRow("SELECT balance_micros FROM erased_financial_records WHERE receipt=? AND category='wallet'", st.Receipt).Scan(&closing); err != nil || closing != 237 {
+		t.Fatalf("missing redacted wallet reference: %d %v", closing, err)
+	}
+	if found, err := obj.Exists(a, "orphan", "old-object"); err != nil || found {
+		t.Fatal("orphan object survived", err)
+	}
+	if content, err := obj.Get(b, "community-media", foo); err != nil || string(content) != "keep other tenant" {
+		t.Fatal("foreign object lost", err)
+	}
+	if hits, err := vec.Search(a, av, []float32{1, 0}, 2); err != nil || len(hits) > 0 {
+		t.Fatal("private vector survived", err)
+	}
+	if hits, err := vec.Search(b, bv, []float32{1, 0}, 2); err != nil || len(hits) != 1 {
+		t.Fatal("foreign vector lost", err)
+	}
+	var keep int
+	if err = db.QueryRow("SELECT COUNT(*) FROM future_scoped_fixture WHERE tenant_id=?", bid).Scan(&keep); err != nil || keep != 1 {
+		t.Fatal("foreign data lost")
+	}
+}

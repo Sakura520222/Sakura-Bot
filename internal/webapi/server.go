@@ -23,14 +23,18 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/agentruntime"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/automation"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/integrations"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/lifecycle"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
 	"github.com/Sakura520222/Sakura-Bot/internal/scheduler"
 	"github.com/Sakura520222/Sakura-Bot/internal/summary"
@@ -43,8 +47,12 @@ import (
 
 // Deps contains the services owned by the main Bot process.
 type Deps struct {
+	HostedUserBots           *userbotpool.Store
+	TenantLifecycle          *lifecycle.Service
+	Integrations             *integrations.Service
 	WikiMediaStatus          func(context.Context) (wiki.MediaProgress, error)
 	Workflows                *automation.Store
+	Agents                   *agentruntime.Store
 	MediaAssets              *mediaassets.Store
 	CustomBots               *botingress.CustomAccounts
 	BindingBotIdentity       func(context.Context) (int64, string)

@@ -69,3 +69,18 @@ docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d --no-deps
 私有媒体使用专用 S3 兼容桶。设置 `OBJECT_STORAGE_DRIVER=s3` 以及 `S3_ENDPOINT`、`S3_BUCKET`、`S3_REGION`、`S3_ACCESS_KEY_ID`、`S3_SECRET_ACCESS_KEY`，临时凭据还可提供 `S3_SESSION_TOKEN`。桶保持私有，应用凭据仅可操作本桶的对象。版本化桶需要读取版本状态、列举版本和删除对象版本的权限。
 
 社区工作流位于 `/workflows`。选择社区和触发事件后，为匹配及未匹配分支配置步骤。预演使用样本文本，只展示分支与步骤。保存并启用后，手动运行需选择受管资产，Cron 使用租户时区。通知、审批和失败重试位于同一页面。标签动作需配置者授予写权限。工作流的运行顺序按资产隔离，同一资产等待审批期间，其他资产可继续运行。
+
+
+## 社区 API 与签名 Webhook
+
+在「外部集成」中选择社区，再创建 API 密钥。密钥固定归属该社区，每次请求重新检查签发人的成员身份。控制台只在创建或轮换时展示完整密钥。默认每分钟每把密钥最多 120 次、每租户共 600 次，超限返回 `429`。每个租户最多保留 32 把密钥和 16 个 Webhook。
+
+| Scope | 接口 |
+| --- | --- |
+| `assets.read` | `GET /api/v1/external/communities/{community_id}/managed-chats` |
+| `workflows.read` | `GET /api/v1/external/communities/{community_id}/workflows` |
+| `workflows.run` | `POST /api/v1/external/communities/{community_id}/workflows/{workflow_id}/runs`，提交 `{"managed_chat_id":"…"}`，使用 `Idempotency-Key`，工作流触发类型选择「外部 API 触发」 |
+
+请求使用 `Authorization: Bearer <社区密钥>`。工作流审批和账务管理通过平台会话进行。
+
+出站 Webhook 按订阅的社区和事件类型推送 JSON 元数据，包括受管资产 ID、事件时间以及适用的消息 ID、归档修订号。接收端应以 `X-Sakura-Event-ID` 去重，验证 `X-Sakura-Timestamp` 的新鲜度，使用界面签发的 UTF-8 密钥对 `timestamp + "." + 原始请求字节` 计算 HMAC-SHA256，并以常数时间比较 `X-Sakura-Signature` 中 `sha256=` 后的小写十六进制摘要。验签后返回 2xx。网络中断、408、429 和 5xx 在 24 小时内最多尝试八次。每个租户同时最多有一笔进行中的投递，消费者优先调度最近最少获服务的租户。配置地址须为公网 HTTPS，服务在实际建连时复核 DNS 结果。投递状态和人工重试入口均位于原社区的集成页。

@@ -277,7 +277,7 @@ func (s *Service) ListPurchasedTerms(ctx context.Context) ([]PurchasedTerm, erro
 }
 
 func (s *Service) applyDuePlans(ctx context.Context) error {
-	rows, err := s.platform.Raw().QueryContext(ctx, `SELECT tenant_id,order_id FROM billing_plan_purchases WHERE next_grant_at>0 AND next_grant_at<=? ORDER BY next_grant_at,order_id LIMIT 100`, s.nowFn().Unix())
+	rows, err := s.platform.Raw().QueryContext(ctx, `SELECT tenant_id,order_id FROM billing_plan_purchases p WHERE next_grant_at>0 AND next_grant_at<=? AND EXISTS (SELECT 1 FROM tenants t WHERE t.id=p.tenant_id AND t.status='active') ORDER BY next_grant_at,order_id LIMIT 100`, s.nowFn().Unix())
 	if err != nil {
 		return err
 	}

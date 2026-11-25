@@ -316,8 +316,12 @@ func runBot(
 		workflowQuota = billingSvc.AdmitWorkflow
 	}
 	workflows := automation.New(manager.PlatformDB(), database.DialectMySQL, workflowQuota)
+	agents := webapi.OpenAgentRuntime(cfg, manager.PlatformDB(), billingSvc)
+	group.Go(func() error { agents.RunWorker(runCtx, logger); return nil })
 	group.Go(func() error { workflows.Run(runCtx, logger); return nil })
-	archive := knowledgearchive.NewStore(manager.ScopedDB(), database.DialectMySQL).WithChangeHook(workflows.ArchiveChanged)
+	external := webapi.OpenIntegrations(cfg, manager.PlatformDB())
+	group.Go(func() error { external.Run(runCtx, logger); return nil })
+	archive := knowledgearchive.NewStore(manager.ScopedDB(), database.DialectMySQL).WithChangeHook(workflows.ArchiveChanged).WithChangeHook(external.ArchiveChanged)
 	privateIndex, err := webapi.OpenArchiveIndex(cfg, manager.PlatformDB(), archive, embedding)
 	if err != nil {
 		logger.Warn("私有频道索引不可用", "error", err)
@@ -340,7 +344,7 @@ func runBot(
 	var onboardingSvc *tenantstore.OnboardingService
 	if cfg.WebUIEnabled() {
 		if botID, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
-			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo).WithChatBinding(workflows.ChatBound)
+			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo).WithChatBinding(workflows.ChatBound).WithChatBinding(external.ChatBound)
 			if cfg.Env.Get("TELEGRAM_BINDING_TRANSPORT") != "webhook" {
 				onboarding = &chatOnboarding{
 					store: onboardingSvc, botID: botID, token: botOpts.BotToken,
@@ -382,9 +386,10 @@ func runBot(
 	}
 	if cfg.WebUIEnabled() {
 		server := webapi.New(webapi.Deps{
-			Workflows: workflows,
-			Context:   runCtx,
-			Config:    cfg, DB: manager, BotClient: bot, UserBot: user, CommandRouter: router,
+			Integrations: external, Workflows: workflows,
+			Agents:  agents,
+			Context: runCtx,
+			Config:  cfg, DB: manager, BotClient: bot, UserBot: user, CommandRouter: router,
 			Scheduler: tasks, SummaryService: summaries, TimeManager: timeManager, PollRegenerations: polls.RegenStore(),
 			Vector: retrieval, Embedding: embedding, Images: images, HistoryClient: historyClient,
 			Guard: guardService, QAManager: assistant, TriggerRestart: restart, StartedAt: startedAt, DirectBotAPI: directBot,

@@ -70,7 +70,7 @@ func (s *Store) configureSchedule(ctx context.Context, tx *database.TenantTx, ti
 // cron cursor share a transaction, so two replicas cannot fire the same tick.
 func (s *Store) TickSchedule(ctx context.Context) (bool, error) {
 	var tid, id string
-	err := s.db.Raw().QueryRowContext(ctx, `SELECT tenant_id,workflow_id FROM workflow_schedules WHERE next_at<=? ORDER BY next_at,workflow_id LIMIT 1`, s.now().UnixMilli()).Scan(&tid, &id)
+	err := s.db.Raw().QueryRowContext(ctx, `SELECT tenant_id,workflow_id FROM workflow_schedules w WHERE next_at<=? AND EXISTS (SELECT 1 FROM tenants t WHERE t.id=w.tenant_id AND t.status='active') ORDER BY next_at,workflow_id LIMIT 1`, s.now().UnixMilli()).Scan(&tid, &id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

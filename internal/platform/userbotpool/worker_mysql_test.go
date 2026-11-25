@@ -1,0 +1,330 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package userbotpool
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/go-sql-driver/mysql"
+	_ "modernc.org/sqlite"
+)
+
+type mockTransport struct {
+	login  func(context.Context, int64, Dialog) error
+	read   func(context.Context, Access, tenant.ManagedChat, Peer, Job) (Page, []byte, error)
+	logout func(context.Context, Access) error
+}
+
+func (m mockTransport) Login(c context.Context, id int64, d Dialog) error { return m.login(c, id, d) }
+func (m mockTransport) Read(c context.Context, a Access, ch tenant.ManagedChat, p Peer, j Job) (Page, []byte, error) {
+	return m.read(c, a, ch, p, j)
+}
+func (m mockTransport) Logout(c context.Context, a Access) error { return m.logout(c, a) }
+
+func TestMySQLHostedUserBotLifecycle(t *testing.T) {
+	dsn := os.Getenv("MYSQL_TEST_DSN")
+	if dsn == "" {
+		t.Skip("MYSQL_TEST_DSN is not configured")
+	}
+	dc, e := mysql.ParseDSN(dsn)
+	if e != nil {
+		t.Fatal(e)
+	}
+	dc.DBName = ""
+	admin, e := sql.Open("mysql", dc.FormatDSN())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer admin.Close()
+	name := "sakura_userbot_test_" + database.NewUUIDv7Hex()
+	if _, e = admin.Exec("CREATE DATABASE " + name + " CHARACTER SET utf8mb4"); e != nil {
+		t.Fatal(e)
+	}
+	defer func() {
+		if _, e := admin.Exec("DROP DATABASE " + name); e != nil {
+			t.Error(e)
+		}
+	}()
+	dc.DBName = name
+	db, e := sql.Open("mysql", dc.FormatDSN())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	migration, e := database.NewMigrationRunner(tenantstore.P0Migrations()...)
+	if e != nil {
+		t.Fatal(e)
+	}
+	migration.LockName = name
+	if _, e = migration.Apply(ctx, db); e != nil {
+		t.Fatal(e)
+	}
+	if again, e := migration.Apply(ctx, db); e != nil || len(again.Applied) > 0 {
+		t.Fatalf("repeat %+v %v", again, e)
+	}
+	dir := t.TempDir()
+	env := filepath.Join(dir, ".env")
+	if e = os.WriteFile(env, []byte("SAKURA_DEPLOY_MODE=saas\nSAKURA_HOSTED_USERBOTS=true\nSAKURA_MASTER_KEK=v1:synthetic-userbot-test-key-value\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	cfg := config.New(env, filepath.Join(dir, "config.json"))
+	pdb := database.NewPlatformDB(db)
+	s, e := Open(cfg, pdb, database.DialectMySQL)
+	if e != nil || s == nil {
+		t.Fatalf("open worker: %v", e)
+	}
+	worker2, e := Open(cfg, pdb, database.DialectMySQL)
+	if e != nil {
+		t.Fatal(e)
+	}
+	ident := identity.NewService(pdb, database.DialectMySQL)
+	repo := tenantstore.NewRepository(pdb)
+	register := func(name string, tg int64) (context.Context, string) {
+		code := "TEST-" + name
+		if _, e := ident.CreateInviteCode(ctx, "", code, 1, time.Hour); e != nil {
+			t.Fatal(e)
+		}
+		u, e := ident.RegisterWithInvite(ctx, code, name, name, "SyntheticStrongPass123", name, "en-US", "", "")
+		if e != nil {
+			t.Fatal(e)
+		}
+		c := tenant.WithContext(ctx, tenant.Context{TenantID: u.Principal.TenantID, ActorID: u.Principal.UserID, Roles: u.Principal.Roles})
+		if _, e := s.Enroll(c, true); !errors.Is(e, ErrIdentity) {
+			t.Fatalf("unlinked Telegram identity: %v", e)
+		}
+		if e := ident.LinkTelegram(ctx, u.SessionID, u.AccessToken, identity.TelegramOIDCProfile{TelegramID: tg, Subject: "sub-" + name}); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := s.Enroll(c, true); !errors.Is(e, billing.ErrEntitlementExceeded) {
+			t.Fatalf("free plan: %v", e)
+		}
+		if _, e := s.bill.UpsertSubscription(c, "pro", time.Now(), nil); e != nil {
+			t.Fatal(e)
+		}
+		com, e := repo.DefaultCommunityID(c)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return c, com
+	}
+	a, com := register("alice", 1001)
+	b, _ := register("bob", 1002)
+	if _, e := s.Enroll(a, false); !errors.Is(e, ErrInput) {
+		t.Fatalf("consent not checked %v", e)
+	}
+	id, e := s.Enroll(a, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	stale, ok, e := s.take(ctx)
+	if e != nil || !ok {
+		t.Fatalf("first lease %v", e)
+	}
+	if _, ok, e := worker2.take(ctx); e != nil || ok {
+		t.Fatalf("concurrent lease %v", e)
+	}
+	if e := s.publish(ctx, stale, Prompt{Kind: "qr", QR: []byte("old-qr"), Until: time.Now().Add(time.Minute).UnixMilli()}); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := db.Exec(`UPDATE tenant_userbots SET lease_until=0 WHERE id=?`, id); e != nil {
+		t.Fatal(e)
+	}
+	const rawSession = "synthetic-session-NEVER-PLAINTEXT"
+	shown := make(chan struct{})
+	proceed := make(chan struct{})
+	done := make(chan error, 1)
+	mock := mockTransport{login: func(c context.Context, expected int64, d Dialog) error {
+		if expected != 1001 {
+			return ErrMismatch
+		}
+		if e := d.Guard(c); e != nil {
+			return e
+		}
+		if e := d.ShowQR(c, []byte("synthetic-qr-payload"), time.Now().Add(time.Minute)); e != nil {
+			return e
+		}
+		close(shown)
+		select {
+		case <-c.Done():
+			return c.Err()
+		case <-proceed:
+		}
+		proof, e := d.SRP(c, SRPParameters{Salt1: []byte("synthetic"), Salt2: []byte("salt"), G: 3, P: bytes.Repeat([]byte{1}, 256), B: []byte{2}})
+		if e != nil {
+			return e
+		}
+		if len(proof.A) != 256 || len(proof.M1) != 32 {
+			return ErrInput
+		}
+		return d.Accept(c, []byte(rawSession))
+	}}
+	go func() { _, e := worker2.Step(ctx, mock); done <- e }()
+	select {
+	case <-shown:
+	case e := <-done:
+		t.Fatalf("login failed early %v", e)
+	case <-time.After(10 * time.Second):
+		t.Fatal("QR never shown")
+	}
+	if e := s.publish(ctx, stale, Prompt{Kind: "qr"}); !errors.Is(e, ErrLease) {
+		t.Fatalf("retired worker overwrote QR: %v", e)
+	}
+	p, e := s.Prompt(a, id)
+	if e != nil || string(p.QR) != "synthetic-qr-payload" {
+		t.Fatalf("current prompt: %v", e)
+	}
+	p, e = s.Prompt(b, id)
+	if e != nil || len(p.QR) > 0 {
+		t.Fatalf("foreign QR: %v", e)
+	}
+	close(proceed)
+	end := time.Now().Add(10 * time.Second)
+	for time.Now().Before(end) {
+		p, e = s.Prompt(a, id)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if p.Kind == "srp" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if p.Kind != "srp" {
+		t.Fatal("SRP challenge missing")
+	}
+	proof := Proof{Nonce: p.Nonce, A: bytes.Repeat([]byte{0x91}, 256), M1: bytes.Repeat([]byte{0x34}, 32)}
+	if e := s.SubmitProof(b, id, proof); !errors.Is(e, ErrConflict) {
+		t.Fatalf("foreign proof accepted %v", e)
+	}
+	if e := s.SubmitProof(a, id, proof); e != nil {
+		t.Fatal(e)
+	}
+	if e := <-done; e != nil {
+		t.Fatal(e)
+	}
+	var stored string
+	if e := db.QueryRow(`SELECT session_box FROM tenant_userbots WHERE id=? AND state='ready' AND proof_box IS NULL AND prompt_box IS NULL`, id).Scan(&stored); e != nil || strings.Contains(stored, rawSession) {
+		t.Fatalf("session not protected %v", e)
+	}
+	chat, e := repo.BindManagedChat(a, com, -1001234567890, tenant.ChatTypeChannel, "fixture", "Fixture")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.StartHistory(a, id, com, chat.ID, 4, 10, true, ""); !errors.Is(e, ErrNotFound) {
+		t.Fatalf("disabled archive %v", e)
+	}
+	if _, e := s.archive.SetEnabled(a, *chat, true); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.StartHistory(b, id, com, chat.ID, 4, 10, true, ""); !errors.Is(e, ErrNotFound) {
+		t.Fatalf("foreign backfill %v", e)
+	}
+	job, e := s.StartHistory(a, id, com, chat.ID, 4, 10, true, "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	const hash int64 = 789123456789
+	marker := time.Now().Add(-48 * time.Hour).Unix()
+	mock.read = func(c context.Context, acc Access, target tenant.ManagedChat, peer Peer, j Job) (Page, []byte, error) {
+		if e := acc.Guard(c); e != nil {
+			return Page{}, nil, e
+		}
+		if string(acc.Session) != rawSession || acc.Expected != 1001 || target.ID != chat.ID || peer.ID != 0 {
+			return Page{}, nil, ErrMismatch
+		}
+		return Page{Seen: 1, Offset: 150, Peer: Peer{1234567890, hash}, Items: []knowledgearchive.Mutation{{MessageID: 150, PublishedAt: marker, ChangedAt: marker, Text: "historical fixture"}}}, acc.Session, nil
+	}
+	if ok, e := s.Step(ctx, mock); e != nil || !ok {
+		t.Fatalf("first page %v", e)
+	}
+	if e := db.QueryRow(`SELECT peer_box FROM userbot_peer_cache WHERE account_id=? AND managed_chat_id=?`, id, chat.ID).Scan(&stored); e != nil || strings.Contains(stored, "789123456789") {
+		t.Fatalf("peer not sealed %v", e)
+	}
+	if _, e := db.Exec(`UPDATE tenant_userbots SET next_ms=0 WHERE id=?`, id); e != nil {
+		t.Fatal(e)
+	}
+	mock.read = func(c context.Context, acc Access, target tenant.ManagedChat, peer Peer, j Job) (Page, []byte, error) {
+		if e := acc.Guard(c); e != nil {
+			return Page{}, nil, e
+		}
+		if peer.Hash != hash || j.Offset != 150 || j.ID != job {
+			return Page{}, nil, ErrProtected
+		}
+		return Page{Done: true, Seen: 1, Offset: 149, Peer: peer, Items: []knowledgearchive.Mutation{{MessageID: 150, PublishedAt: marker, ChangedAt: marker, Text: "must not overwrite"}}}, acc.Session, nil
+	}
+	if ok, e := worker2.Step(ctx, mock); e != nil || !ok {
+		t.Fatalf("failover page %v", e)
+	}
+	jobs, e := s.Jobs(a, id)
+	if e != nil || len(jobs) != 1 || jobs[0].State != "completed" || jobs[0].Saved != 1 {
+		t.Fatalf("jobs %+v %v", jobs, e)
+	}
+	var content string
+	if e := db.QueryRow(`SELECT content FROM private_knowledge_sources WHERE managed_chat_id=? AND telegram_message_id=150`, chat.ID).Scan(&content); e != nil || content != "historical fixture" {
+		t.Fatal("archive history changed")
+	}
+	// Pausing then immediately reopening an archive still withdraws the earlier import grant.
+	pending, e := s.StartHistory(a, id, com, chat.ID, 4, 10, true, "https://t.me/+synthetic-invite")
+	if e != nil {
+		t.Fatal(e)
+	}
+	var hint string
+	if e := db.QueryRow(`SELECT invite_box FROM userbot_history_jobs WHERE id=?`, pending).Scan(&hint); e != nil || strings.Contains(hint, "synthetic-invite") {
+		t.Fatal("private invite was not sealed")
+	}
+	if _, e := s.archive.SetEnabled(a, *chat, false); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.archive.SetEnabled(a, *chat, true); e != nil {
+		t.Fatal(e)
+	}
+	var cancelled bool
+	if e := db.QueryRow(`SELECT state='cancelled' AND invite_box IS NULL FROM userbot_history_jobs WHERE id=?`, pending).Scan(&cancelled); e != nil || !cancelled {
+		t.Fatal("archive pause did not withdraw prior grant")
+	}
+	if e := s.Disable(b, id); !errors.Is(e, ErrNotFound) {
+		t.Fatalf("cross-tenant disable %v", e)
+	}
+	if e := s.Disable(a, id); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.StartHistory(a, id, com, chat.ID, 4, 10, true, ""); !errors.Is(e, ErrNotFound) {
+		t.Fatalf("disabled account admitted work %v", e)
+	}
+	mock.logout = func(c context.Context, acc Access) error {
+		if string(acc.Session) != rawSession {
+			return ErrMismatch
+		}
+		return acc.Guard(c)
+	}
+	if ok, e := worker2.Step(ctx, mock); e != nil || !ok {
+		t.Fatalf("remote logout %v", e)
+	}
+	var purged bool
+	if e := db.QueryRow(`SELECT session_box IS NULL FROM tenant_userbots WHERE id=? AND state='disabled'`, id).Scan(&purged); e != nil || !purged {
+		t.Fatalf("session retained %v", e)
+	}
+	if e := s.cleanup(ctx); e != nil {
+		t.Fatalf("worker maintenance %v", e)
+	}
+	var count int
+	if e := db.QueryRow(`SELECT COUNT(*) FROM userbot_peer_cache WHERE account_id=?`, id).Scan(&count); e != nil || count != 0 {
+		t.Fatal("peer cache retained")
+	}
+}

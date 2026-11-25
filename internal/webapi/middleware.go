@@ -319,7 +319,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		now := time.Now().UTC()
 
 		// 1. 内部 Wiki 搜索/网页抓取桥接、Telegram Webhook 与支付网关 Webhook 入口：跳过 WebUI 会话，由各自恒定时间密钥/签名鉴权
-		if (r.Method == http.MethodPost && path == "/api/internal/wiki-research") ||
+		if strings.HasPrefix(path, "/api/v1/external/") || (r.Method == http.MethodPost && path == "/api/internal/wiki-research") ||
 			(r.Method == http.MethodPost && strings.HasPrefix(path, "/webhooks/telegram/bot/")) ||
 			(r.Method == http.MethodPost && strings.HasPrefix(path, "/api/v1/payments/webhook/")) {
 			w.Header().Set("Cache-Control", "no-store")
@@ -460,6 +460,18 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 		ctx := ContextWithUser(r.Context(), user)
 		ctx = tenant.WithContext(ctx, tc)
+		if svc := s.deps.TenantLifecycle; svc != nil && isStateChangingMethod(r.Method) && !strings.HasPrefix(path, "/api/v1/tenant/lifecycle/") &&
+			path != "/api/v1/team/switch" && path != "/api/v1/auth/logout" && path != "/api/v1/auth/refresh" && !strings.HasPrefix(path, "/api/v1/admin/") {
+			frozen, err := svc.Frozen(ctx, tc.TenantID)
+			if err != nil {
+				writeV1Error(w, 503, "TENANT_STATE_UNAVAILABLE", "暂时无法核验租户状态", nil)
+				return
+			}
+			if frozen {
+				writeV1Error(w, 423, "TENANT_CLOSING", "租户已进入注销流程，业务写入已冻结", nil)
+				return
+			}
+		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

@@ -30,6 +30,9 @@ func TestArchiveIndexLifecycle(t *testing.T) {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
+	if _, err = db.Exec("CREATE TABLE tenants(id TEXT PRIMARY KEY,status TEXT);INSERT INTO tenants (id,status) VALUES ('test','active')"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = db.Exec("PRAGMA foreign_keys=ON;" + fixtureDDL + indexFixture); err != nil {
 		t.Fatal(err)
 	}

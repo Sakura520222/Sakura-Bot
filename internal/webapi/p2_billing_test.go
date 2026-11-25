@@ -30,7 +30,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 )
 
-func openP2BillingServer(t *testing.T, deployMode netpolicy.DeployMode) (*Server, *billing.HMACPaymentProvider) {
+func openP2BillingServer(t *testing.T, deployMode netpolicy.DeployMode, setup ...func(*sql.DB)) (*Server, *billing.HMACPaymentProvider) {
 	t.Helper()
 	raw, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
@@ -155,6 +155,9 @@ func openP2BillingServer(t *testing.T, deployMode netpolicy.DeployMode) (*Server
 	}
 
 	pdb := database.NewPlatformDB(raw)
+	for _, add := range setup {
+		add(raw)
+	}
 	idSvc := identity.NewService(pdb, database.DialectSQLite)
 	billSvc := billing.NewService(pdb, database.DialectSQLite)
 	payRouter := billing.NewPaymentRouter(billSvc)

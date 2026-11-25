@@ -25,6 +25,7 @@ var ErrArchiveChatUnavailable = errors.New("archive channel is no longer bound")
 var ErrInvalidMutation = errors.New("invalid channel archive mutation")
 
 type Store struct {
+	onPause  func(context.Context, *database.TenantTx, tenant.ManagedChat) error
 	onChange func(context.Context, *database.TenantTx, tenant.ManagedChat, int64, int64, bool) error
 	db       *database.ScopedDB
 	dialect  database.Dialect
@@ -38,7 +39,23 @@ func NewStore(db *database.ScopedDB, dialect database.Dialect) *Store {
 // WithChangeHook publishes accepted changes in the same transaction as their source revision.
 func (s *Store) WithChangeHook(h func(context.Context, *database.TenantTx, tenant.ManagedChat, int64, int64, bool) error) *Store {
 	clone := *s
-	clone.onChange = h
+	if s.onChange == nil {
+		clone.onChange = h
+	} else if h != nil {
+		clone.onChange = func(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat, msg, revision int64, deleted bool) error {
+			if err := s.onChange(ctx, tx, chat, msg, revision, deleted); err != nil {
+				return err
+			}
+			return h(ctx, tx, chat, msg, revision, deleted)
+		}
+	}
+	return &clone
+}
+
+// WithPauseHook withdraws dependent history grants in the same transaction as closing the archive.
+func (s *Store) WithPauseHook(h func(context.Context, *database.TenantTx, tenant.ManagedChat) error) *Store {
+	clone := *s
+	clone.onPause = h
 	return &clone
 }
 
@@ -168,6 +185,9 @@ func (s *Store) SetEnabled(ctx context.Context, chat tenant.ManagedChat, enabled
 				INSERT INTO private_knowledge_archives (tenant_id, community_id, managed_chat_id, enabled, enabled_since, revision)
 				VALUES (?, ?, ?, ?, ?, 0)
 			`, chat.TenantID, chat.CommunityID, chat.ID, enabled, state.EnabledSince)
+		}
+		if err == nil && !enabled && s.onPause != nil {
+			return s.onPause(ctx, tx, chat)
 		}
 		return err
 	})

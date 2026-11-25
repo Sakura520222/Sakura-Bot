@@ -17,6 +17,8 @@ export interface AuthSessionData {
   dev_mode: boolean;
   local_auth_ready: boolean;
   needs_local_setup: boolean;
+  tenant_closing?: boolean;
+  tenant_lifecycle_available?: boolean;
   legacy_token_auth: boolean;
   telegram_oidc_ready?: boolean;
   telegram_link_available?: boolean;

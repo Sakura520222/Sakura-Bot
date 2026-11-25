@@ -281,6 +281,7 @@ const triggerLabel = (v: string) => t("flows.trigger_" + v.replace(".", "_"));
 const triggers = computed(() =>
   [
     "manual",
+    "external",
     "chat.bound",
     "archive.message",
     "archive.removed",

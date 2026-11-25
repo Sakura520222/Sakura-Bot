@@ -81,7 +81,7 @@ type CommunityEdit struct {
 func teamNow() string { return time.Now().UTC().Format("2006-01-02 15:04:05.000000") }
 
 func (s *Service) Memberships(ctx context.Context, actor string) ([]TeamMembership, error) {
-	rows, err := s.platform.Raw().QueryContext(ctx, `SELECT m.tenant_id,t.name,m.role FROM tenant_members m JOIN tenants t ON t.id=m.tenant_id WHERE m.user_id=? AND m.status='active' AND t.status='active' ORDER BY m.created_at,m.tenant_id`, actor)
+	rows, err := s.platform.Raw().QueryContext(ctx, `SELECT m.tenant_id,t.name,m.role FROM tenant_members m JOIN tenants t ON t.id=m.tenant_id WHERE m.user_id=? AND m.status='active' AND t.status IN ('active','cooling') ORDER BY m.created_at,m.tenant_id`, actor)
 	if err != nil {
 		return nil, err
 	}
@@ -157,6 +157,9 @@ func (s *Service) CommunityGrants(ctx context.Context) (map[string]string, error
 }
 
 func (s *Service) switchableTx(ctx context.Context, tid string, fn func(*sql.Tx) error) error {
+	return s.tenantStatusTx(ctx, tid, false, fn)
+}
+func (s *Service) tenantStatusTx(ctx context.Context, tid string, allowCooling bool, fn func(*sql.Tx) error) error {
 	tx, err := s.platform.Raw().BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -164,7 +167,11 @@ func (s *Service) switchableTx(ctx context.Context, tid string, fn func(*sql.Tx)
 	defer tx.Rollback()
 	var id string
 	//nolint:tenantsql // tenant control-plane writes lock their explicit tenant before quota/role checks.
-	err = tx.QueryRowContext(ctx, s.locked(`SELECT id FROM tenants WHERE id=? AND status='active'`), tid).Scan(&id)
+	q := "SELECT id FROM tenants WHERE id=? AND status='active'"
+	if allowCooling {
+		q = "SELECT id FROM tenants WHERE id=? AND status IN ('active','cooling')"
+	}
+	err = tx.QueryRowContext(ctx, s.locked(q), tid).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrTeamNotFound
 	}
@@ -573,7 +580,7 @@ func (s *Service) SwitchTenant(ctx context.Context, access, target, ip, agent st
 		return nil, ErrTeamInput
 	}
 	var tokens *SessionTokens
-	err := s.switchableTx(ctx, target, func(tx *sql.Tx) error {
+	err := s.tenantStatusTx(ctx, target, true, func(tx *sql.Tx) error {
 		var sid, role string
 		var p Principal
 		err := tx.QueryRowContext(ctx, s.locked(`SELECT s.id,u.id,u.username,u.display_name,u.locale,u.is_platform_owner,m.role FROM auth_sessions s

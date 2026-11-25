@@ -83,6 +83,9 @@ func (l *Local) partition(scope Scope, create bool) (*localPartition, error) {
 	} else if err := os.MkdirAll(path, 0700); err != nil {
 		return nil, err
 	}
+	if err := markPartition(path, scope.tenantID); err != nil {
+		return nil, err
+	}
 
 	if l.lru.Len() == localPartitions {
 		// The current request already owns a slot, so at least one

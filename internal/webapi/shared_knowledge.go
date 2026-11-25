@@ -120,6 +120,9 @@ func (s *Server) handleShareConsent(w http.ResponseWriter, r *http.Request) {
 		s.sharedError(w, knowledgearchive.ErrInvalidMutation)
 		return
 	}
+	if *b.Enabled && !s.trackTenantVectors(w, r) {
+		return
+	}
 	if err := svc.Consent(r.Context(), *c, *b.Enabled, b.Name, b.Expected); err != nil {
 		s.sharedError(w, err)
 		return

@@ -336,7 +336,7 @@ func (r *Repository) ResolveChatOwner(ctx context.Context, rawChatID int64) (*te
 	var ct string
 	//nolint:tenantsql // 平台级入站事件路由解析（RFC §4.2 PlatformDB 白名单）
 	err = r.platform.Raw().QueryRowContext(ctx,
-		`SELECT id, tenant_id, community_id, telegram_chat_id, chat_type, title, COALESCE(username, ''), enabled
+		`SELECT id, tenant_id, community_id, telegram_chat_id, chat_type, title, COALESCE(username, ''), (enabled AND EXISTS (SELECT 1 FROM tenants t WHERE t.id=managed_chats.tenant_id AND t.status='active'))
 		 FROM managed_chats WHERE telegram_chat_id = ?`,
 		canonicalID,
 	).Scan(&mc.ID, &mc.TenantID, &mc.CommunityID, &mc.TelegramChatID, &ct, &mc.Title, &mc.Username, &mc.Enabled)

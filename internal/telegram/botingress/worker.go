@@ -125,6 +125,19 @@ func (r *Runtime) ProcessOne(ctx context.Context) (bool, error) {
 	}
 	work, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
+	if e.tenant != "" {
+		var status string
+		err := r.db.Raw().QueryRowContext(work, "SELECT status FROM tenants WHERE id=?", e.tenant).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) {
+			return true, r.finish(ctx, e, "expired")
+		}
+		if err != nil {
+			return true, r.retry(ctx, e)
+		}
+		if status != "active" {
+			return true, r.deferEntry(ctx, e, time.Minute, false)
+		}
+	}
 	if r.customOwner != "" {
 		if e.tenant != r.customOwner || (e.kind != "picker" && e.kind != "selection") {
 			return true, r.finish(ctx, e, "invalid")
@@ -134,11 +147,17 @@ func (r *Runtime) ProcessOne(ctx context.Context) (bool, error) {
 	if e.kind == "picker" {
 		return true, r.sendPicker(work, e)
 	}
+	if e.kind == "agent_preview" || e.kind == "agent_decision" {
+		return true, r.handleAgentApproval(work, e)
+	}
 	if e.kind == "guard" {
 		return true, r.moderate(work, ctx, e)
 	}
 	switch e.kind {
 	case "selection":
+		if e.tenant != "" {
+			work = tenant.WithContext(work, tenant.Context{TenantID: e.tenant})
+		}
 		_, err = r.onboarding.RecordChatSelection(work, r.botID, e.body.User, e.body.RequestID, e.body.ChatID)
 	case "archive":
 		err = r.storeSource(work, e)
@@ -174,6 +193,10 @@ func (r *Runtime) sendPicker(ctx context.Context, e entry) error {
 	if e.body.Picker == nil || e.body.Picker.TenantID != e.tenant || e.body.User <= 0 {
 		return r.finish(ctx, e, "invalid")
 	}
+	text, keyboard := botapi.PickerReply(*e.body.Picker)
+	return r.sendPrivateReply(ctx, e, tg.DirectSendMessageParams{ChatID: e.body.User, Text: text, ReplyMarkup: keyboard, DisableWebPagePreview: true})
+}
+func (r *Runtime) sendPrivateReply(ctx context.Context, e entry, params tg.DirectSendMessageParams) error {
 	wait, err := r.reserveSend(ctx, e.tenant, e.body.User)
 	if err != nil {
 		return r.retry(ctx, e)
@@ -195,8 +218,7 @@ func (r *Runtime) sendPicker(ctx context.Context, e entry) error {
 	if err != nil || n == 0 {
 		return err
 	}
-	text, keyboard := botapi.PickerReply(*e.body.Picker)
-	messageID, err := r.api.SendMessage(ctx, r.token, tg.DirectSendMessageParams{ChatID: e.body.User, Text: text, ReplyMarkup: keyboard, DisableWebPagePreview: true})
+	messageID, err := r.api.SendMessage(ctx, r.token, params)
 	if err == nil {
 		if messageID <= 0 {
 			return r.finish(ctx, e, "unknown")

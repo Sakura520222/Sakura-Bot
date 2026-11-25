@@ -22,6 +22,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/Sakura520222/Sakura-Bot/internal/webapi"
@@ -51,14 +52,24 @@ func RunControlPlane(ctx context.Context, cfg *config.Config) error {
 	repo := tenantstore.NewRepository(manager.PlatformDB())
 	billingSvc := billing.NewService(manager.PlatformDB(), database.DialectMySQL)
 	workflows := automation.New(manager.PlatformDB(), database.DialectMySQL, billingSvc.AdmitWorkflow)
-	archive := knowledgearchive.NewStore(manager.ScopedDB(), database.DialectMySQL).WithChangeHook(workflows.ArchiveChanged)
+	external := webapi.OpenIntegrations(cfg, manager.PlatformDB())
+	archive := knowledgearchive.NewStore(manager.ScopedDB(), database.DialectMySQL).WithChangeHook(workflows.ArchiveChanged).WithChangeHook(external.ArchiveChanged)
 	mediaStore, err := mediaassets.Open(cfg, manager.PlatformDB(), database.DialectMySQL)
 	if err != nil {
 		return err
 	}
-	deps := webapi.Deps{Workflows: workflows, ControlPlane: true, MediaAssets: mediaStore, Context: ctx, Config: cfg, DB: manager, TenantRepo: repo,
-		Onboarding: tenantstore.NewOnboardingService(repo).WithChatBinding(workflows.ChatBound), DirectBotAPI: tg.NewDirectBotAPI(),
+	deps := webapi.Deps{Integrations: external, Workflows: workflows, ControlPlane: true, MediaAssets: mediaStore, Context: ctx, Config: cfg, DB: manager, TenantRepo: repo,
+		Onboarding: tenantstore.NewOnboardingService(repo).WithChatBinding(workflows.ChatBound).WithChatBinding(external.ChatBound), DirectBotAPI: tg.NewDirectBotAPI(),
 		KnowledgeArchive: archive, StartedAt: time.Now(), Logger: slog.Default(), StaticDir: webStaticDir()}
+	hostedUsers, err := userbotpool.Open(cfg, manager.PlatformDB(), database.DialectMySQL)
+	if err != nil {
+		return err
+	}
+	deps.HostedUserBots = hostedUsers
+	if hostedUsers != nil {
+		archive = archive.WithPauseHook(userbotpool.CancelOnPause)
+		deps.KnowledgeArchive = archive
+	}
 	var wikiStore *wiki.Store
 	if wiki.LoginConfigFrom(cfg) != nil {
 		store := wiki.NewStore(manager.DB)
@@ -77,7 +88,14 @@ func RunControlPlane(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 	group, runCtx := errgroup.WithContext(ctx)
+	life, err := webapi.OpenTenantLifecycle(cfg, manager.PlatformDB(), index)
+	if err != nil {
+		return err
+	}
+	deps.TenantLifecycle = life
+	group.Go(func() error { return life.Run(runCtx, slog.Default()) })
 	deps.Context = runCtx
+	deps.Agents = webapi.OpenAgentRuntime(cfg, manager.PlatformDB(), billingSvc)
 	ingress, err := botingress.NewMain(cfg, manager.PlatformDB(), database.DialectMySQL, deps.DirectBotAPI, slog.Default())
 	if err != nil {
 		if index != nil {
@@ -101,6 +119,7 @@ func RunControlPlane(ctx context.Context, cfg *config.Config) error {
 	}
 	if ingress != nil {
 		ingress.UseArchive(archive)
+		ingress.UseAgentApprovals(deps.Agents)
 		deps.WebhookHandler = ingress.Handler
 		deps.WebhookQueue = ingress
 		deps.ManagedGuard = ingress.ManagedGuard()
@@ -114,6 +133,7 @@ func RunControlPlane(ctx context.Context, cfg *config.Config) error {
 		deps.CustomBots = custom
 		group.Go(func() error { return custom.Run(runCtx) })
 	}
+	group.Go(func() error { external.Run(runCtx, slog.Default()); return nil })
 	group.Go(func() error { workflows.Run(runCtx, slog.Default()); return nil })
 	group.Go(func() error { billingSvc.RunInferenceRecovery(runCtx, slog.Default()); return nil })
 	group.Go(func() error { billingSvc.RunPlanGrants(runCtx, slog.Default()); return nil })
@@ -123,6 +143,7 @@ func RunControlPlane(ctx context.Context, cfg *config.Config) error {
 		group.Go(func() error { index.RunArchiveWorker(runCtx, slog.Default()); return nil })
 	}
 	deps.SharedKnowledge = webapi.OpenSharedKnowledge(cfg, manager.PlatformDB(), archive, index)
+	group.Go(func() error { deps.Agents.RunWorker(runCtx, slog.Default()); return nil })
 	group.Go(func() error { deps.SharedKnowledge.Run(runCtx, slog.Default()); return nil })
 	server := webapi.New(deps)
 	group.Go(func() error { return serveWeb(runCtx, cfg, slog.Default(), server) })

@@ -1,0 +1,57 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/db"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
+	"github.com/Sakura520222/Sakura-Bot/internal/version"
+)
+
+func main() {
+	show := flag.Bool("version", false, "show version")
+	flag.Parse()
+	if *show {
+		fmt.Println(version.Version)
+		return
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if e := run(ctx); e != nil {
+		slog.Error("UserBot worker 启动失败", "error", e)
+		os.Exit(1)
+	}
+}
+func run(ctx context.Context) error {
+	cfg := config.Default()
+	id, e := cfg.TelegramAPIID()
+	if e != nil || id <= 0 || cfg.TelegramAPIHash() == "" {
+		return fmt.Errorf("configure TELEGRAM_API_ID and TELEGRAM_API_HASH")
+	}
+	manager := db.NewMain(cfg)
+	if e := manager.OpenMain(ctx); e != nil {
+		return e
+	}
+	defer manager.Close()
+	if e := manager.RunVersionedMigrations(ctx); e != nil {
+		return e
+	}
+	pool, e := userbotpool.Open(cfg, manager.PlatformDB(), database.DialectMySQL)
+	if e != nil {
+		return e
+	}
+	if pool == nil {
+		return fmt.Errorf("worker requires SAKURA_DEPLOY_MODE=saas and SAKURA_HOSTED_USERBOTS=true")
+	}
+	return pool.Run(ctx, userbotpool.Telegram{AppID: id, AppHash: cfg.TelegramAPIHash()}, slog.Default())
+}

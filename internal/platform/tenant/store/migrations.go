@@ -592,6 +592,10 @@ func P0Migrations() []database.Migration {
 		sharedKnowledgeMigration(),
 		mediaStorageMigration(),
 		automationMigration(),
+		hostedUserBotMigration(),
+		agentRuntimeMigration(),
+		tenantLifecycleMigration(),
+		externalAPIMigration(),
 	}
 }
 

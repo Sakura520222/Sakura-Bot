@@ -31,6 +31,7 @@ import (
 )
 
 type Runtime struct {
+	agents                            agentApprovalService
 	distribution                      *distribution.Store
 	guard                             *managedguard.Store
 	customOwner                       string
@@ -141,6 +142,7 @@ type message struct {
 }
 
 type update struct {
+	Callback      *agentCallback `json:"callback_query"`
 	raw           json.RawMessage
 	ID            int64    `json:"update_id"`
 	EditedMessage *message `json:"edited_message"`
@@ -152,18 +154,27 @@ type update struct {
 // Only the fields used by the consumer enter storage. In particular, neither a
 // raw start token nor a full Telegram profile is retained.
 type task struct {
-	GuardCase string                     `json:"guard_case,omitempty"`
-	MessageID int64                      `json:"message_id,omitempty"`
-	User      int64                      `json:"user,omitempty"`
-	ChatID    int64                      `json:"chat_id,omitempty"`
-	RequestID int32                      `json:"request_id,omitempty"`
-	Picker    *tenantstore.BindPicker    `json:"picker,omitempty"`
-	Community string                     `json:"community,omitempty"`
-	Asset     string                     `json:"asset,omitempty"`
-	Source    *knowledgearchive.Mutation `json:"source,omitempty"`
+	AgentRef    string                     `json:"agent_ref,omitempty"`
+	AgentActor  string                     `json:"agent_actor,omitempty"`
+	AgentChoice string                     `json:"agent_choice,omitempty"`
+	CallbackID  string                     `json:"callback_id,omitempty"`
+	GuardCase   string                     `json:"guard_case,omitempty"`
+	MessageID   int64                      `json:"message_id,omitempty"`
+	User        int64                      `json:"user,omitempty"`
+	ChatID      int64                      `json:"chat_id,omitempty"`
+	RequestID   int32                      `json:"request_id,omitempty"`
+	Picker      *tenantstore.BindPicker    `json:"picker,omitempty"`
+	Community   string                     `json:"community,omitempty"`
+	Asset       string                     `json:"asset,omitempty"`
+	Source      *knowledgearchive.Mutation `json:"source,omitempty"`
 }
 
 func (r *Runtime) route(ctx context.Context, u update) (string, string, task, error) {
+	if r.agents != nil && r.customOwner == "" {
+		if matched, kind, tid, job, err := r.routeAgent(ctx, u); matched {
+			return kind, tid, job, err
+		}
+	}
 	if r.customOwner == "" && r.guard != nil {
 		m := u.Message
 		if u.EditedMessage != nil {
@@ -187,7 +198,11 @@ func (r *Runtime) route(ctx context.Context, u update) (string, string, task, er
 			if m.Shared.RequestID == 0 || m.Shared.RequestID == -1<<31 || m.Shared.ChatID >= 0 {
 				return "", "", task{}, nil
 			}
-			return "selection", r.customOwner, task{User: m.From.ID, RequestID: m.Shared.RequestID, ChatID: m.Shared.ChatID}, nil
+			tid, err := r.onboarding.SelectionTenant(ctx, r.botID, m.From.ID, m.Shared.RequestID)
+			if err != nil || tid == "" {
+				return "", "", task{}, err
+			}
+			return "selection", tid, task{User: m.From.ID, RequestID: m.Shared.RequestID, ChatID: m.Shared.ChatID}, nil
 		}
 		args := strings.Fields(m.Text)
 		if len(args) != 2 || args[0] != "/start" || !strings.HasPrefix(args[1], tenantstore.BindTokenPrefix) {
@@ -322,6 +337,9 @@ func (r *Runtime) register(ctx context.Context) error {
 	}
 	var ok bool
 	allowed := []string{"message", "edited_message", "channel_post", "edited_channel_post"}
+	if r.agents != nil {
+		allowed = append(allowed, "callback_query")
+	}
 	if r.customOwner != "" {
 		allowed = []string{"message"}
 	}

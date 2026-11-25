@@ -45,6 +45,10 @@ GitHub Actions publishes a complete image with the main bot, assistant bot and W
 
 For local development, run `bash start.sh` on Linux or macOS or `start.bat` on Windows. The script builds both Go binaries and WebUI, then starts the main bot. If UserBot is enabled and has no authorized session, follow the initial login steps in the deployment guide.
 
+### Hosted multi-tenant deployment
+
+The hosted control plane uses MySQL and Qdrant, with a private S3-compatible bucket for media. An operator bootstraps the first local owner on the server and issues registration invites in the web console. The Compose definition and setup guide include the required environment variables and upgrade instructions. [Hosted deployment](deploy/saas.md) · [Compose configuration](deploy/compose.saas.yml)
+
 ## Project Structure
 
 ```text

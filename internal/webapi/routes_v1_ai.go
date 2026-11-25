@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
@@ -24,10 +25,13 @@ func (s *Server) registerV1AIRoutes(mux *http.ServeMux) {
 }
 
 func (s *Server) platformModel() llm.AIConfig {
-	if s.deps.Config == nil || s.deps.Config.Env == nil {
+	return operatorModel(s.deps.Config)
+}
+func operatorModel(cfg *config.Config) llm.AIConfig {
+	if cfg == nil || cfg.Env == nil {
 		return llm.AIConfig{}
 	}
-	env := s.deps.Config.Env
+	env := cfg.Env
 	return llm.AIConfig{
 		APIKey:  strings.TrimSpace(env.Get("SAKURA_PLATFORM_AI_API_KEY")),
 		BaseURL: strings.TrimSpace(env.Get("SAKURA_PLATFORM_AI_BASE_URL")),

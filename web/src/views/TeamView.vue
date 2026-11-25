@@ -4,6 +4,7 @@
     <n-alert v-if="error" type="error" closable @close="error = ''">{{ error }}</n-alert>
     <n-alert v-if="!session?.csrf_token" type="info">{{ t("team.sign_in") }}</n-alert>
     <template v-else>
+      <TenantLifecyclePanel v-if="session.tenant_lifecycle_available" :key="session.tenant_id" :tenant-id="session.tenant_id ?? ''"/>
       <n-card :title="t('team.account')" size="small">
         <n-space vertical>
           <n-text depth="3">{{ t("team.username") }} · {{ session.username }}</n-text>
@@ -87,6 +88,7 @@
 import { computed, onMounted, ref } from "vue";
 import { isAxiosError } from "axios";
 import { useAuthSession } from "@/api/auth";
+import TenantLifecyclePanel from "@/views/team/TenantLifecyclePanel.vue";
 import { listCommunities, type Community } from "@/api/onboarding";
 import { cancelInvite, changeMember, inviteMember, myTeams, removeMember, respondInvite, saveCommunity, switchTeam, teamOverview, transferTeam, type CommunityEdit, type Invitation, type Member, type Membership, type TeamOverview, type TeamRole } from "@/api/team";
 import { useI18n } from "@/i18n";

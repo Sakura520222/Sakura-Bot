@@ -127,8 +127,8 @@ type indexJob struct {
 func (i *Indexer) ProcessOne(ctx context.Context) (bool, error) {
 	var j indexJob
 	now := i.archive.now().UnixMilli()
-	err := i.platform.Raw().QueryRowContext(ctx, `SELECT id,tenant_id FROM private_archive_indexes
-        WHERE available_at <= ? ORDER BY available_at,id LIMIT 1`, now).Scan(&j.id, &j.chat.TenantID)
+	err := i.platform.Raw().QueryRowContext(ctx, `SELECT j.id,j.tenant_id FROM private_archive_indexes j JOIN tenants t ON t.id=j.tenant_id AND t.status='active'
+        WHERE j.available_at <= ? ORDER BY j.available_at,j.id LIMIT 1`, now).Scan(&j.id, &j.chat.TenantID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

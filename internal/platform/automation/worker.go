@@ -55,7 +55,7 @@ func (s *Store) ProcessOne(ctx context.Context) (bool, error) {
 	}
 	defer tx.Rollback()
 	var h head
-	q := `SELECT tenant_id,community_id,asset_id,head_seq FROM event_partition_locks WHERE head_seq<=tail_seq AND due_at>0 AND due_at<=? ORDER BY due_at,asset_id LIMIT 1`
+	q := `SELECT tenant_id,community_id,asset_id,head_seq FROM event_partition_locks p WHERE head_seq<=tail_seq AND due_at>0 AND due_at<=? AND EXISTS (SELECT 1 FROM tenants t WHERE t.id=p.tenant_id AND t.status='active') ORDER BY due_at,asset_id LIMIT 1`
 	if s.dialect == database.DialectMySQL {
 		q += " FOR UPDATE SKIP LOCKED"
 	}

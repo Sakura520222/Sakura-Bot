@@ -148,6 +148,9 @@ func (s *Server) handleArchiveIndexSettings(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if *body.Enabled {
+		if !s.trackTenantVectors(w, r) {
+			return
+		}
 		if body.Model == (vectorstore.Model{}) {
 			body.Model = s.privateIndex.model
 		}

@@ -484,6 +484,8 @@ func (s *Service) admitResource(ctx context.Context, queryRow func(context.Conte
 	switch metric {
 	case "workflows":
 		countSQL, limit = `SELECT COUNT(*) FROM workflows WHERE tenant_id=? AND archived=FALSE`, ent.MaxWorkflows
+	case "userbots":
+		countSQL, limit = `SELECT COUNT(*) FROM tenant_userbots WHERE tenant_id=? AND state IN ('authorizing','ready','revoking')`, ent.MaxUserBots
 	case "managed_chats":
 		countSQL, limit = `SELECT COUNT(*) FROM managed_chats WHERE tenant_id=?`, ent.MaxManagedChats
 	case "forwarding_rules":

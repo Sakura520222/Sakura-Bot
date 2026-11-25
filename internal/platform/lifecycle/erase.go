@@ -1,0 +1,513 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package lifecycle
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/storage"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	"time"
+)
+
+type eraseJob struct{ tid, receipt, phase, lease, objects, vectors string }
+
+func (s *Service) Step(ctx context.Context) (bool, error) {
+	done, err := s.stepErase(ctx)
+	if done || err != nil {
+		return done, err
+	}
+	return s.stepExport(ctx)
+}
+func (s *Service) stepErase(ctx context.Context) (bool, error) {
+	var j eraseJob
+	now := s.now().Unix()
+	err := s.db.QueryRowContext(ctx, `SELECT tenant_id,receipt,phase,object_backend,vector_backend FROM tenant_erasure_jobs WHERE due_at<=? ORDER BY due_at LIMIT 1`, now).Scan(&j.tid, &j.receipt, &j.phase, &j.objects, &j.vectors)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if j.tid == tenant.DefaultTenantID {
+		return true, ErrDenied
+	}
+	j.lease = database.NewUUIDv7Hex()
+	res, err := s.db.ExecContext(ctx, `UPDATE tenant_erasure_jobs SET lease_id=?,due_at=? WHERE tenant_id=? AND receipt=? AND phase=? AND due_at<=?`, j.lease, now+360, j.tid, j.receipt, j.phase, now)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if n != 1 || err != nil {
+		return false, err
+	}
+	work, cancel := context.WithTimeout(tenant.WithContext(ctx, tenant.Context{TenantID: j.tid}), 5*time.Minute)
+	defer cancel()
+	err = s.erasePhase(work, j)
+	if err != nil {
+		_, saveErr := s.db.ExecContext(ctx, `UPDATE tenant_erasure_jobs SET reason_code=?,lease_id='',due_at=? WHERE tenant_id=? AND receipt=? AND lease_id=?`, errorCode(err), s.now().Add(time.Minute).Unix(), j.tid, j.receipt, j.lease)
+		return true, errors.Join(err, saveErr)
+	}
+	return true, nil
+}
+func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
+	cat, err := s.catalog(ctx)
+	if err != nil {
+		return err
+	}
+	var rels []relation
+	var order []string
+	if j.phase == "sql" {
+		rels, err = s.relations(ctx, cat)
+		if err != nil {
+			return err
+		}
+		order, err = deletionOrder(cat, rels)
+		if err != nil {
+			return err
+		}
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var status string
+	if err = tx.QueryRowContext(ctx, "SELECT status FROM tenants WHERE id=?"+s.lock(), j.tid).Scan(&status); err != nil {
+		return err
+	}
+	var phase string
+	err = tx.QueryRowContext(ctx, `SELECT phase FROM tenant_erasure_jobs WHERE tenant_id=? AND receipt=? AND lease_id=? AND deadline<=?`+s.lock(), j.tid, j.receipt, j.lease, s.now().Unix()).Scan(&phase)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if phase != j.phase || (phase == "cooling" && status != "cooling") || (phase != "cooling" && status != "deleting") {
+		return ErrState
+	}
+	next := ""
+	switch phase {
+	case "cooling":
+		// A running export holds a generation lease; let its bounded upload finish before sweeping objects.
+		var active int
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tenant_exports WHERE tenant_id=? AND state='building' AND due_at>?`, j.tid, s.now().Unix()).Scan(&active); err != nil {
+			return err
+		}
+		if active > 0 {
+			return ErrState
+		}
+		if err = s.checkBackends(ctx, tx, cat, j); err != nil {
+			return err
+		}
+		if err = s.recordFinances(ctx, tx, cat, j); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE tenants SET status='deleting' WHERE id=? AND status='cooling'", j.tid); err != nil {
+			return err
+		}
+		if err = s.clearRouting(ctx, tx, cat, j.tid); err != nil {
+			return err
+		}
+		if cat["auth_sessions"]["revoked_at"] {
+			if _, err = tx.ExecContext(ctx, `UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,?) WHERE tenant_id=?`, s.now().UTC().Format("2006-01-02 15:04:05.000000"), j.tid); err != nil {
+				return err
+			}
+		}
+		if cat["shared_knowledge_grants"]["tenant_id"] {
+			if _, err = tx.ExecContext(ctx, `UPDATE shared_knowledge_grants SET active_marker=NULL,state='revoked' WHERE tenant_id=?`, j.tid); err != nil {
+				return err
+			}
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE tenant_exports SET ticket_hash='',ticket_until=0,state='erasing' WHERE tenant_id=?`, j.tid); err != nil {
+			return err
+		}
+		next = "sql"
+	case "sql":
+		if err = checkBoundaries(ctx, tx, rels, j.tid); err != nil {
+			return err
+		}
+		if err = s.recordFinances(ctx, tx, cat, j); err != nil {
+			return err
+		}
+		next = "vectors"
+		for _, table := range order {
+			q := "DELETE FROM " + ident(table) + " WHERE tenant_id=?"
+			if s.dialect == database.DialectMySQL {
+				q += " LIMIT 256"
+			}
+			res, err := tx.ExecContext(ctx, q, j.tid)
+			if err != nil {
+				return err
+			}
+			count, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if s.dialect == database.DialectMySQL && count >= 256 {
+				next = "sql"
+				break
+			}
+		}
+	case "vectors", "objects":
+		done, err := s.sweepBackend(ctx, tx, j.tid, phase)
+		if err != nil {
+			return err
+		}
+		next = phase
+		if done {
+			if phase == "vectors" {
+				next = "objects"
+			} else {
+				next = "finish"
+			}
+		}
+	case "finish":
+		var outstanding int
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tenant_storage_locations WHERE tenant_id=? AND swept=FALSE`, j.tid).Scan(&outstanding); err != nil {
+			return err
+		}
+		if outstanding > 0 {
+			next = "vectors"
+			break
+		}
+		// Recheck every discoverable tenant-owned table before removing the tenant.
+		// If a settlement or worker raced cleanup, sweep again and reverify external stores.
+		for table, cols := range cat {
+			if !cols["tenant_id"] || table == "tenant_erasure_jobs" || table == "tenant_exports" || table == "tenant_storage_locations" {
+				continue
+			}
+			if !identifier.MatchString(table) {
+				return errOwnership
+			}
+			var one int
+			err := tx.QueryRowContext(ctx, "SELECT 1 FROM "+ident(table)+" WHERE tenant_id=? LIMIT 1", j.tid).Scan(&one)
+			if err == nil {
+				next = "sql"
+				if _, err = tx.ExecContext(ctx, `UPDATE tenant_storage_locations SET swept=FALSE WHERE tenant_id=?`, j.tid); err != nil {
+					return err
+				}
+				break
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		if next == "" {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO erased_financial_records(receipt,category,record_ref,event_time,event_type,amount_micros,balance_micros,currency,provider) VALUES(?,'lifecycle',?,?,'erasure_completed',0,0,'','')`, j.receipt, tokenDigest(j.receipt+"/finished"), s.now().UTC().Format(time.RFC3339)); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `DELETE FROM tenant_exports WHERE tenant_id=?`, j.tid); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `DELETE FROM tenant_storage_locations WHERE tenant_id=?`, j.tid); err != nil {
+				return err
+			}
+			if s.FinancialRetentionDays > 0 {
+				if _, err = tx.ExecContext(ctx, `UPDATE erased_financial_records SET purge_after=? WHERE receipt=?`, s.now().AddDate(0, 0, s.FinancialRetentionDays).Unix(), j.receipt); err != nil {
+					return err
+				}
+			}
+			if _, err = tx.ExecContext(ctx, "DELETE FROM tenants WHERE id=? AND status='deleting'", j.tid); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `DELETE FROM tenant_erasure_jobs WHERE tenant_id=? AND lease_id=?`, j.tid, j.lease); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+	default:
+		return ErrState
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE tenant_erasure_jobs SET phase=?,lease_id='',reason_code='',due_at=? WHERE tenant_id=? AND receipt=? AND lease_id=?`, next, s.now().Unix(), j.tid, j.receipt, j.lease)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Service) trackQuery() string {
+	q := `INSERT INTO tenant_storage_locations(tenant_id,kind,backend,swept) VALUES(?,?,?,FALSE)`
+	if s.dialect == database.DialectMySQL {
+		return q + " ON DUPLICATE KEY UPDATE swept=FALSE"
+	}
+	return q + " ON CONFLICT(tenant_id,kind,backend) DO UPDATE SET swept=FALSE"
+}
+func (s *Service) TrackVector(ctx context.Context) error {
+	tid, err := tenant.RequireTenantID(ctx)
+	if err != nil {
+		return err
+	}
+	if s.vectorID == "" {
+		return ErrUnavailable
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var status string
+	if err = tx.QueryRowContext(ctx, "SELECT status FROM tenants WHERE id=?"+s.lock(), tid).Scan(&status); err != nil {
+		return err
+	}
+	if status != "active" {
+		return ErrState
+	}
+	if _, err = tx.ExecContext(ctx, s.trackQuery(), tid, "vectors", s.vectorID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+func (s *Service) checkBackends(ctx context.Context, tx *sql.Tx, c catalogue, j eraseJob) error {
+	targets := map[string]map[string]bool{"objects": {}, "vectors": {}}
+	for _, id := range []string{j.objects, s.objectID} {
+		if id != "" {
+			targets["objects"][id] = true
+		}
+	}
+	for _, id := range []string{j.vectors, s.vectorID} {
+		if id != "" {
+			targets["vectors"][id] = true
+		}
+	}
+	for _, table := range []string{"media_objects", "tenant_exports"} {
+		if !c[table]["backend"] {
+			continue
+		}
+		rows, err := tx.QueryContext(ctx, "SELECT DISTINCT backend FROM "+ident(table)+" WHERE tenant_id=?", j.tid)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id string
+			if err = rows.Scan(&id); err != nil {
+				break
+			}
+			if id != "" {
+				targets["objects"][id] = true
+			}
+		}
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if err = rows.Err(); err != nil {
+			return err
+		}
+	}
+	if len(targets["vectors"]) == 0 {
+		var known int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tenant_storage_locations WHERE tenant_id=? AND kind='vectors'`, j.tid).Scan(&known); err != nil {
+			return err
+		}
+		if known == 0 {
+			for _, table := range []string{"private_archive_indexes", "shared_knowledge_indexes"} {
+				if !c[table]["tenant_id"] {
+					continue
+				}
+				var n int
+				if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+ident(table)+" WHERE tenant_id=?", j.tid).Scan(&n); err != nil {
+					return err
+				}
+				if n > 0 {
+					return ErrUnavailable
+				}
+			}
+		}
+	}
+	for kind, ids := range targets {
+		for id := range ids {
+			if _, err := tx.ExecContext(ctx, s.trackQuery(), j.tid, kind, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+func (s *Service) sweepBackend(ctx context.Context, tx *sql.Tx, tid, kind string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT backend FROM tenant_storage_locations WHERE tenant_id=? AND kind=? AND swept=FALSE`, tid, kind)
+	if err != nil {
+		return false, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			break
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err != nil {
+		return false, err
+	}
+	if err = rows.Err(); err != nil {
+		return false, err
+	}
+	if len(ids) == 0 {
+		return true, nil
+	}
+	for _, id := range ids {
+		if kind == "vectors" && id == s.vectorID && s.vectors != nil {
+			if err := s.vectors.PurgeTenant(ctx); err != nil {
+				return false, errors.Join(ErrUnavailable, err)
+			}
+		} else if kind == "objects" && id == s.objectID && s.objects != nil {
+			eraser, ok := s.objects.(storage.TenantEraser)
+			if !ok {
+				return false, ErrUnavailable
+			}
+			done, err := eraser.PurgeTenant(ctx)
+			if err != nil {
+				return false, errors.Join(ErrUnavailable, err)
+			}
+			if !done {
+				return false, nil
+			}
+		} else {
+			continue
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE tenant_storage_locations SET swept=TRUE WHERE tenant_id=? AND kind=? AND backend=?`, tid, kind, id)
+		return len(ids) == 1, err
+	}
+	return false, ErrUnavailable
+}
+
+func (s *Service) clearRouting(ctx context.Context, tx *sql.Tx, c catalogue, tid string) error {
+	if c["telegram_webhook_send_limits"]["bucket_key"] {
+		_, err := tx.ExecContext(ctx, "DELETE FROM telegram_webhook_send_limits WHERE bucket_key=?", "tenant:"+tid)
+		if err != nil {
+			return err
+		}
+	}
+	if c["tenant_custom_bots"]["tenant_id"] {
+		rows, err := tx.QueryContext(ctx, `SELECT id,bot_id FROM tenant_custom_bots WHERE tenant_id=?`, tid)
+		if err != nil {
+			return err
+		}
+		type account struct {
+			id  string
+			bot int64
+		}
+		var accounts []account
+		for rows.Next() {
+			var a account
+			if err = rows.Scan(&a.id, &a.bot); err != nil {
+				break
+			}
+			accounts = append(accounts, a)
+		}
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if err = rows.Err(); err != nil {
+			return err
+		}
+		for _, a := range accounts {
+			for _, table := range []string{"telegram_webhook_partitions", "telegram_webhook_send_limits"} {
+				if !c[table]["account_id"] {
+					continue
+				}
+				if _, err = tx.ExecContext(ctx, "DELETE FROM "+ident(table)+" WHERE account_id=? AND bot_id=?", "custom-"+a.id, a.bot); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+func (s *Service) recordFinances(ctx context.Context, tx *sql.Tx, c catalogue, j eraseJob) error {
+	if c["billing_inference_calls"]["state"] {
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM billing_inference_calls WHERE tenant_id=? AND state NOT IN ('settled','voided')`, j.tid).Scan(&n); err != nil {
+			return err
+		}
+		if n != 0 {
+			return errFinance
+		}
+	}
+	type line struct {
+		ref, at, kind, provider, currency string
+		amount, balance                   int64
+	}
+	write := func(category string, l line) error {
+		q := `INSERT INTO erased_financial_records(receipt,category,record_ref,event_time,event_type,amount_micros,balance_micros,currency,provider) VALUES(?,?,?,?,?,?,?,?,?)`
+		if s.dialect == database.DialectMySQL {
+			q += " ON DUPLICATE KEY UPDATE event_type=VALUES(event_type),amount_micros=VALUES(amount_micros),balance_micros=VALUES(balance_micros)"
+		} else {
+			q += " ON CONFLICT(receipt,category,record_ref) DO UPDATE SET event_type=excluded.event_type,amount_micros=excluded.amount_micros,balance_micros=excluded.balance_micros"
+		}
+		_, err := tx.ExecContext(ctx, q, j.receipt, category, tokenDigest(j.receipt+"\x00"+category+"\x00"+l.ref), l.at, l.kind, l.amount, l.balance, l.currency, l.provider)
+		return err
+	}
+	if c["billing_accounts"]["available_balance_micros"] {
+		var reserved int64
+		l := line{ref: "closing", kind: "closing_balance", currency: "USD", at: s.now().UTC().Format(time.RFC3339)}
+		err := tx.QueryRowContext(ctx, `SELECT available_balance_micros,reserved_exposure_micros FROM billing_accounts WHERE tenant_id=?`+s.lock(), j.tid).Scan(&l.balance, &reserved)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if reserved != 0 {
+			return errFinance
+		}
+		if err == nil {
+			if err = write("wallet", l); err != nil {
+				return err
+			}
+		}
+	}
+	// Preserve amounts and dated reconciliation references, never prompts, idempotency keys, free-text notes, identities or original tenant IDs.
+	for _, spec := range []struct{ table, category, query string }{
+		{"payment_orders", "payment", `SELECT external_order_id,CAST(created_at AS CHAR),status,provider,currency,amount_micros,credits_micros FROM payment_orders WHERE tenant_id=?`},
+		{"usage_ledger", "ledger", `SELECT public_id,CAST(created_at AS CHAR),entry_type,'','USD',amount_micros,balance_after_micros FROM usage_ledger WHERE tenant_id=?`},
+	} {
+		if !c[spec.table]["tenant_id"] {
+			continue
+		}
+		// Keyset by primary public reference so retention is bounded in process memory.
+		key := "public_id"
+		if spec.table == "payment_orders" {
+			key = "id"
+		}
+		last := ""
+		for {
+			base := "SELECT " + key + "," + spec.query[len("SELECT "):] + " AND " + key + ">? ORDER BY " + key + " LIMIT 256"
+			rows, err := tx.QueryContext(ctx, base, j.tid, last)
+			if err != nil {
+				return err
+			}
+			batch := make([]line, 0, 256)
+			for rows.Next() {
+				var l line
+				if err = rows.Scan(&last, &l.ref, &l.at, &l.kind, &l.provider, &l.currency, &l.amount, &l.balance); err != nil {
+					break
+				}
+				if l.ref == "" {
+					l.ref = last
+				}
+				l.ref = l.provider + ":" + l.ref
+				batch = append(batch, l)
+			}
+			rows.Close()
+			if err != nil {
+				return err
+			}
+			if err = rows.Err(); err != nil {
+				return err
+			}
+			for _, l := range batch {
+				if err = write(spec.category, l); err != nil {
+					return err
+				}
+			}
+			if len(batch) < 256 {
+				break
+			}
+		}
+	}
+	return write("lifecycle", line{ref: "erasure", at: s.now().UTC().Format(time.RFC3339), kind: "erasure_started", currency: ""})
+}
