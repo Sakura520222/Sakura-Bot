@@ -2,7 +2,7 @@
   <div class="channels-page">
     <header class="page-head">
       <div>
-        <h2 class="page-title">频道管理</h2>
+        <h2 v-if="!embedded" class="page-title">频道管理</h2>
         <p class="page-subtitle">管理机器人监控的频道，可随时生成总结或移除不再需要的频道。</p>
       </div>
       <n-button type="primary" round @click="openAddModal">
@@ -125,31 +125,71 @@
       class="modal-responsive"
       title="添加频道"
       :mask-closable="false"
+      :closable="!saving"
+      :close-on-esc="!saving"
     >
-      <n-form
-        ref="formRef"
-        class="modal-form"
-        :model="addForm"
-        :rules="addRules"
-        label-placement="top"
-        @keyup.enter="handleAdd"
-      >
-        <n-form-item label="频道 URL" path="url">
+      <n-tabs v-model:value="addMode" type="line">
+        <n-tab-pane name="joined" :tab="t('onboarding.monitor.joined')" :disabled="saving">
           <div class="channel-input">
-            <n-input
-              v-model:value="addForm.url"
-              :placeholder="channelUrlPlaceholder"
-              :input-props="{ 'aria-describedby': 'channel-url-hint' }"
-              :disabled="saving"
-            />
-            <p id="channel-url-hint">支持 https://t.me/ 链接、@用户名或频道 ID，添加后立即纳入监控。</p>
+            <div class="picker-row">
+              <n-select
+                v-model:value="selectedChatID"
+                :options="joinedOptions"
+                :loading="directoryLoading || discovering"
+                :disabled="saving"
+                :placeholder="t('onboarding.monitor.choose')"
+                :aria-label="t('onboarding.monitor.choose')"
+                clearable
+                filterable
+              />
+              <n-button
+                quaternary circle
+                :loading="directoryLoading || discovering"
+                :disabled="saving"
+                :title="t('onboarding.monitor.refresh')"
+                :aria-label="t('onboarding.monitor.refresh')"
+                @click="directoryRefresh++"
+              >
+                <template #icon><RefreshOutlined /></template>
+              </n-button>
+            </div>
+            <p v-if="directoryError" role="status">{{ t("onboarding.monitor.directory_error") }}</p>
+            <p v-else-if="discovering" role="status">{{ t("onboarding.monitor.discovering") }}</p>
+            <p v-else-if="!directoryLoading && !joinedOptions.length">{{ t("onboarding.monitor.no_joined") }}</p>
           </div>
-        </n-form-item>
-      </n-form>
+        </n-tab-pane>
+        <n-tab-pane name="manual" :tab="t('onboarding.monitor.manual')" :disabled="saving">
+          <n-form
+            ref="formRef"
+            class="modal-form"
+            :model="addForm"
+            :rules="addRules"
+            label-placement="top"
+            @submit.prevent="handleAdd"
+          >
+            <n-form-item label="频道 URL" path="url">
+              <div class="channel-input">
+                <n-input
+                  v-model:value="addForm.url"
+                  :placeholder="channelUrlPlaceholder"
+                  :input-props="{ 'aria-describedby': 'channel-url-hint' }"
+                  :disabled="saving"
+                />
+                <p id="channel-url-hint">支持 https://t.me/ 链接、@用户名或频道 ID，添加后立即纳入监控。</p>
+              </div>
+            </n-form-item>
+          </n-form>
+        </n-tab-pane>
+      </n-tabs>
       <template #footer>
         <div class="modal-footer">
           <n-button quaternary :disabled="saving" @click="showAddModal = false">取消</n-button>
-          <n-button type="primary" round :loading="saving" @click="handleAdd">添加</n-button>
+          <n-button
+            type="primary" round
+            :disabled="addMode === 'joined' && !selectedBotChannel"
+            :loading="saving"
+            @click="handleAdd"
+          >添加</n-button>
         </div>
       </template>
     </n-modal>
@@ -157,14 +197,21 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useMessage } from "naive-ui";
 import type { FormInst, FormRules } from "naive-ui";
-import { addChannel, deleteChannel, generateSummary, getChannels, type ChannelInfo } from "@/api/modules";
+import { addChannel, deleteChannel, getChannels, type ChannelInfo } from "@/api/modules";
+import { getGuardBotChats, type BotChat } from "@/api/guard";
 import { AddOutlined, ChannelOutlined, RefreshOutlined, SearchOutlined } from "@/components/icons";
+import { useChannelSummary } from "@/composables/useChannelSummary";
+import { useI18n } from "@/i18n";
 import { getChannelName } from "@/utils/formatters";
+import { channelMonitorReference, findMonitoredChannel } from "@/utils/monitoring-channels";
 
 const message = useMessage();
+defineProps<{ embedded?: boolean }>();
+const { t } = useI18n();
+const { generating, handleGenerate } = useChannelSummary();
 
 // URL 不直接写在模板静态属性里：属性值中的 "//" 会截断 vue-tsc 3 虚拟代码的作用域，导致后续类型检查失效
 const channelUrlPlaceholder = "https://t.me/channel_name";
@@ -211,7 +258,6 @@ const statText = computed(() => {
 });
 
 const deletingUrl = ref("");
-const generating = ref<Set<string>>(new Set());
 
 // ── 数据加载 ───────────────────────────────────────────
 async function loadChannels() {
@@ -237,27 +283,97 @@ async function loadChannels() {
 // ── 添加频道 ───────────────────────────────────────────
 const showAddModal = ref(false);
 const saving = ref(false);
+const addMode = ref<"joined" | "manual">("joined");
+const selectedChatID = ref<number | null>(null);
+const botChannels = ref<BotChat[]>([]);
+const directoryLoading = ref(false);
+const discovering = ref(false);
+const directoryError = ref(false);
+const directoryRefresh = ref(0);
 const formRef = ref<FormInst | null>(null);
 const addForm = ref({ url: "" });
 const addRules: FormRules = {
   url: { required: true, message: "请输入频道 URL", trigger: ["blur", "change"], type: "string" },
 };
 
+function alreadyMonitored(chat: BotChat) {
+  return !!findMonitoredChannel(channels.value, { chatID: chat.chat_id, username: chat.username });
+}
+
+const joinedOptions = computed(() => botChannels.value.map((chat) => {
+  const disabled = alreadyMonitored(chat);
+  const handle = chat.username ? "@" + chat.username : String(chat.chat_id);
+  const name = chat.title ? chat.title + " · " + handle : handle;
+  return {
+    label: disabled ? name + " · " + t("onboarding.monitor.active") : name,
+    value: chat.chat_id,
+    disabled,
+  };
+}));
+const selectedBotChannel = computed(() =>
+  botChannels.value.find((chat) => chat.chat_id === selectedChatID.value && !alreadyMonitored(chat)),
+);
+
+watch([showAddModal, directoryRefresh], ([open], [wasOpen], onCleanup) => {
+  if (!open) return;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => {
+    controller.abort();
+    clearTimeout(timer);
+  });
+  directoryError.value = false;
+  directoryLoading.value = true;
+
+  async function scan(force = false) {
+    try {
+      const result = await getGuardBotChats(force, controller.signal);
+      if (controller.signal.aborted) return;
+      botChannels.value = result.chats.filter((chat) =>
+        chat.chat_type === "channel" && chat.joined === true && chat.identity_verified && chat.is_standalone,
+      );
+      discovering.value = result.discovering;
+      if (result.discovering) timer = setTimeout(() => void scan(), 2000);
+    } catch {
+      if (controller.signal.aborted) return;
+      directoryError.value = true;
+      discovering.value = false;
+    } finally {
+      if (!controller.signal.aborted) directoryLoading.value = false;
+    }
+  }
+
+  void scan(wasOpen);
+});
+
 function openAddModal() {
   addForm.value = { url: "" };
+  addMode.value = "joined";
+  selectedChatID.value = null;
+  botChannels.value = [];
   formRef.value?.restoreValidation();
   showAddModal.value = true;
 }
 
 async function handleAdd() {
-  try {
-    await formRef.value?.validate();
-  } catch {
-    return; // 校验不过留在弹窗内，行内错误已提示
+  if (saving.value) return;
+  let channel: string;
+  if (addMode.value === "joined") {
+    const selected = selectedBotChannel.value;
+    if (!selected) return;
+    channel = channelMonitorReference({ chatID: selected.chat_id, username: selected.username });
+  } else {
+    try {
+      await formRef.value?.validate();
+    } catch {
+      return;
+    }
+    channel = addForm.value.url.trim();
   }
+  if (saving.value) return;
   saving.value = true;
   try {
-    const res = await addChannel(addForm.value.url.trim());
+    const res = await addChannel(channel);
     if (res.success) {
       message.success(res.message || "频道已添加");
       showAddModal.value = false;
@@ -270,25 +386,6 @@ async function handleAdd() {
     message.error("添加频道失败");
   } finally {
     saving.value = false;
-  }
-}
-
-// ── 生成总结（行级 loading，互不阻塞） ─────────────────
-async function handleGenerate(channelUrl: string) {
-  if (generating.value.has(channelUrl)) return;
-  generating.value.add(channelUrl);
-  try {
-    const res = await generateSummary(channelUrl);
-    if (res.success) {
-      message.success(res.message || "总结生成成功");
-    } else {
-      message.error(res.message || "总结生成失败");
-    }
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : "生成总结请求失败";
-    message.error(msg);
-  } finally {
-    generating.value.delete(channelUrl);
   }
 }
 
@@ -478,6 +575,13 @@ onMounted(loadChannels);
 .channel-input p {
   color: var(--sb-text-2);
   font-size: 12px;
+}
+
+.picker-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
 }
 
 .modal-footer {

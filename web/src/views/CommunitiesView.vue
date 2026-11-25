@@ -8,10 +8,10 @@
 
     <n-tabs v-if="legacyAccess" :value="activeTab" type="line" animated @update:value="handleTabChange">
       <n-tab-pane name="managed" :tab="t('onboarding.assets')">
-        <ManagedChatsPanel />
+        <ManagedChatsPanel :legacy-access="legacyAccess" />
       </n-tab-pane>
       <n-tab-pane name="channels" tab="监控频道">
-        <ChannelsView />
+        <ChannelsView embedded />
       </n-tab-pane>
       <n-tab-pane name="bot-chats" tab="机器人所在群组与频道">
         <BotChatsView />
@@ -60,10 +60,9 @@ function handleTabChange(tab: string) {
 }
 
 .page-title {
-  font-size: 20px;
+  font-size: clamp(24px, 2.5vw, 30px);
   font-weight: 650;
   color: var(--sb-text);
   line-height: 1.3;
 }
-
 </style>

@@ -238,12 +238,12 @@ export interface BotChatPreview {
 export interface BotHistoryCleanup extends Omit<BotChatCleanup, "results"> {
   results: (BotChat & { status: "cleaned" | "skipped" | "failed"; message: string })[];
 }
-export async function getGuardBotChats(refresh = false) {
+export async function getGuardBotChats(refresh = false, signal?: AbortSignal) {
   return (await api.get<{
     chats: BotChat[]; metadata: Record<string, BotChat>; discovering: boolean;
     checked: number; total: number; related_chat_count: number; complete_history_available: boolean; cleanup: BotChatCleanup | null;
     history_cleanable_count: number; history_cleanup: BotHistoryCleanup | null;
-  }>("/guard/chats", { params: { refresh } })).data;
+  }>("/guard/chats", { params: { refresh }, signal })).data;
 }
 export async function previewLeaveBotChats() {
   return (await api.post<BotChatPreview>("/guard/chats/leave-preview")).data;

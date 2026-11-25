@@ -348,6 +348,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted } from "vue";
+import { useRoute } from "vue-router";
 import { useMessage } from "naive-ui";
 import type { FormInst, FormRules } from "naive-ui";
 import {
@@ -367,6 +368,7 @@ import { AddOutlined, RefreshOutlined, ScheduleOutlined, SearchOutlined, Storage
 import { getChannelName } from "@/utils/formatters";
 
 const message = useMessage();
+const route = useRoute();
 
 // ── 定时任务数据与三态 ─────────────────────────────────
 const schedulesLoading = ref(false);
@@ -733,6 +735,7 @@ async function loadSummaryTimes() {
   }
 }
 
+let openedRequestedSchedule = false;
 async function loadSchedules() {
   schedulesLoading.value = true;
   schedulesError.value = false;
@@ -747,6 +750,13 @@ async function loadSchedules() {
     }
     if (chRes.success) {
       allChannels.value = (chRes.data.channels || []).map((c: Record<string, unknown>) => c.url as string);
+      const requestedChannel = route.query.channel;
+      if (schedRes.success && !openedRequestedSchedule && typeof requestedChannel === "string" && allChannels.value.includes(requestedChannel)) {
+        openedRequestedSchedule = true;
+        const schedule = scheduleList.value.find((item) => item.channel.toLowerCase() === requestedChannel.toLowerCase());
+        if (schedule) openEditSchedule(schedule);
+        else setupScheduleFor(requestedChannel);
+      }
     }
   } catch {
     schedulesError.value = true;

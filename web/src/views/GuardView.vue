@@ -637,7 +637,7 @@
 
 <script setup lang="ts">
 import { computed, h, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
-import { onBeforeRouteLeave } from "vue-router";
+import { onBeforeRouteLeave, useRoute } from "vue-router";
 import {
   NAlert, NButton, NCard, NDataTable, NDescriptions, NDescriptionsItem, NDropdown,
   NDynamicTags, NEmpty, NForm, NFormItem, NIcon, NInput, NInputNumber, NModal,
@@ -696,6 +696,7 @@ const sectionSubtitle = computed(() => {
 
 const message = useMessage();
 const dialog = useDialog();
+const route = useRoute();
 
 // ── 本地图标（与已完成页面同款内联 SVG 方式，页面私有图标不进共享文件） ──
 function svgIcon(viewBox: string, pathD: string) {
@@ -1349,6 +1350,7 @@ async function retryAiJob(job: AILearningJob) {
 }
 
 // ── 配置加载 / 刷新（保留冲刷未保存输入的保护逻辑） ──
+let openedRequestedChat = false;
 async function reload() {
   if (loading.value || adding.value) return;
   loading.value = true;
@@ -1378,7 +1380,15 @@ async function reload() {
     });
     void getAILearningRuntime().then(result => { if (!disposed) aiRuntime.value = result.runtime; }).catch(() => { /* 运行态加载失败不影响配置 */ });
     resetAiRecords();
-    if (!selectedId.value || !groups.value[selectedId.value]) selectedId.value = Object.keys(groups.value)[0] || null;
+    const requestedChat = route.query.chat;
+    if (!openedRequestedChat && props.section === "policies" && typeof requestedChat === "string" &&
+        /^-[1-9]\d*$/.test(requestedChat) && Number.isSafeInteger(Number(requestedChat))) {
+      openedRequestedChat = true;
+      selectedId.value = groups.value[requestedChat] ? requestedChat : null;
+      if (!selectedId.value) newChatId.value = requestedChat;
+    } else if (!selectedId.value || !groups.value[selectedId.value]) {
+      selectedId.value = Object.keys(groups.value)[0] || null;
+    }
     configLoaded.value = true;
     configError.value = false;
     await loadJoinedGroups();

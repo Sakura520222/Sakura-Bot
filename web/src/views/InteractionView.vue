@@ -377,6 +377,7 @@
 
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref } from "vue";
+import { useRoute } from "vue-router";
 import { useMessage } from "naive-ui";
 // 表格列渲染函数需要组件引用，故显式引入（模板中的 n-* 组件由全局注册提供）
 import { NButton, NPopconfirm, NSwitch, NTag, NText } from "naive-ui";
@@ -402,6 +403,7 @@ import type { ChannelPollSettings } from "@/api/modules";
 import { getChannelName } from "@/utils/formatters";
 
 const message = useMessage();
+const route = useRoute();
 
 // ===== 异步三态 =====
 const initialLoading = ref(true);
@@ -524,6 +526,7 @@ const autoPollConfiguredCount = computed(
 );
 
 // ===== 数据加载（含三态处理） =====
+let openedRequestedPoll = false;
 async function loadData(isRefresh = false) {
   if (isRefresh) {
     refreshing.value = true;
@@ -598,6 +601,12 @@ async function loadData(isRefresh = false) {
     // 加载成功后记录快照，作为「未保存修改」的基准
     savedGlobalPollSnapshot.value = JSON.stringify(globalPoll);
     savedWelcomeSnapshot.value = JSON.stringify(welcomeConfig);
+    const requestedChannel = route.query.channel;
+    if (!openedRequestedPoll && typeof requestedChannel === "string" && channels.value.includes(requestedChannel)) {
+      openedRequestedPoll = true;
+      activeTab.value = "poll";
+      openChannelPoll(requestedChannel);
+    }
   } catch {
     loadError.value = true;
     message.error("加载数据失败");
