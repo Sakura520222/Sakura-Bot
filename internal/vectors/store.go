@@ -30,7 +30,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -43,9 +42,10 @@ import (
 // 契约常量（qa-bot-go/README.md「SQLite 向量存储契约」，冻结）：
 // 文件名、schema_version 期望值与默认 top_k。
 const (
-	dbFileName      = "lite_index.sqlite3"
-	defaultTopK     = 20
-	requiredVersion = 1
+	dbFileName        = "lite_index.sqlite3"
+	defaultTopK       = 20
+	requiredVersion   = 1
+	searchCacheBudget = 16 << 20 // estimated retained bytes per collection
 )
 
 var (
@@ -85,9 +85,8 @@ type Hit struct {
 }
 
 // Store 是 SQLite(WAL) 向量存储：
-//   - 只读模式（New）：首次 Search 惰性加载两表为归一化矩阵；每次 Search 前查询
-//     store_meta 两版本号（README 硬规则 2：WAL 下主文件 mtime 不可靠，禁用 stat 方案），
-//     任一变化则整表重载并原子指针交换。
+//   - 只读模式（New）：每次 Search 前检查 store_meta 版本，惰性缓存小集合。
+//     超过预算的集合按 SQLite 快照流式检索。
 //   - 读写模式（NewReadWrite）：单写连接串行执行显式 BEGIN IMMEDIATE 事务，每次写
 //     同步自增 store_meta 版本号并增量更新内存快照（零全表重载开销，同时让跨进程只读
 //     sakura-qa 通过版本号感知写入）。
@@ -96,10 +95,12 @@ type Store struct {
 	dbFile      string // {VECTOR_DB_PATH}/lite_index.sqlite3
 	readOnly    bool   // New 为 true，NewReadWrite 为 false
 	expectedDim int    // NewReadWrite 校验维度（默认 1024）；New 为 0（由表内行推导）
+	cacheBudget int64  // estimated retained bytes per collection
 	schemaReady bool   // 读写连接已完成幂等建表标记（重置连接时清零）
 
 	mu      sync.Mutex                // 串行化连接管理、写事务、版本检查与整表重载
 	db      *sql.DB                   // 连接池；失败即重置为 nil，保证下次重试
+	diskDB  *sql.DB                   // single read-only connection for uncached scans
 	current atomic.Pointer[*snapshot] // 当前内存矩阵快照，原子交换
 }
 
@@ -109,9 +110,10 @@ type Store struct {
 func New(vectorDBPath string) *Store {
 	file := filepath.Join(vectorDBPath, dbFileName)
 	return &Store{
-		dbFile:   file,
-		dsn:      buildDSN(file),
-		readOnly: true,
+		dbFile:      file,
+		dsn:         buildDSN(file),
+		readOnly:    true,
+		cacheBudget: searchCacheBudget,
 	}
 }
 
@@ -128,6 +130,7 @@ func NewReadWrite(vectorDBPath string, expectedDim int) *Store {
 		dsn:         buildRWDSN(file),
 		readOnly:    false,
 		expectedDim: expectedDim,
+		cacheBudget: searchCacheBudget,
 	}
 }
 
@@ -165,10 +168,11 @@ func buildDSN(file string) string {
 	return "file:" + p + "?mode=ro&_busy_timeout=5000"
 }
 
-// Close 释放只读连接池（幂等）。已加载的内存快照保留，进程退出前由 main 调用。
+// Close releases the connections and cached matrices.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.current.Store(nil)
 	return s.resetDBLocked()
 }
 
@@ -176,12 +180,16 @@ func (s *Store) Close() error {
 // 下一次操作重新打开（失败不锁存）。
 func (s *Store) resetDBLocked() error {
 	s.schemaReady = false
-	if s.db == nil {
-		return nil
+	var errs []error
+	if s.db != nil {
+		errs = append(errs, s.db.Close())
+		s.db = nil
 	}
-	db := s.db
-	s.db = nil
-	return db.Close()
+	if s.diskDB != nil {
+		errs = append(errs, s.diskDB.Close())
+		s.diskDB = nil
+	}
+	return errors.Join(errs...)
 }
 
 // Search 以归一化点积（余弦）检索，返回按相似度降序的最多 top_k 条结果。
@@ -208,14 +216,6 @@ func (s *Store) Search(ctx context.Context, queryVec []float32, opts Options) ([
 	if s.expectedDim > 0 && len(queryVec) != s.expectedDim {
 		return nil, ErrDimensionMismatch
 	}
-	if err := s.ensureFresh(ctx); err != nil {
-		return nil, err
-	}
-	snap := s.current.Load()
-	if snap == nil || *snap == nil {
-		return nil, ErrNotReady
-	}
-
 	topK := opts.TopK
 	if topK <= 0 {
 		topK = defaultTopK
@@ -224,42 +224,54 @@ func (s *Store) Search(ctx context.Context, queryVec []float32, opts Options) ([
 	before := parseISODateTimePtr(opts.DateBefore) // 同上
 	q := normalizeCopy(queryVec)                   // 归一化查询向量，点积即余弦
 
+	s.mu.Lock()
+	if err := s.ensureFreshLocked(ctx); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	snap := *s.current.Load()
+	usesDisk := (collection != "messages" && snap.summaries.diskOnly) ||
+		(collection != "summaries" && snap.messages.diskOnly)
+	if usesDisk {
+		reader, err := s.diskReaderLocked()
+		s.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return s.searchDisk(ctx, reader, collection, q, topK, opts.ChannelID, after, before)
+	}
+	s.mu.Unlock()
+
 	switch collection {
 	case "summaries":
-		return searchCollection((*snap).summaries, q, topK, opts.ChannelID, after, before)
+		return searchCollection(snap.summaries, q, topK, opts.ChannelID, after, before)
 	case "messages":
-		return searchCollection((*snap).messages, q, topK, opts.ChannelID, after, before)
+		return searchCollection(snap.messages, q, topK, opts.ChannelID, after, before)
 	default: // "all"
 		// 先 summaries 后 messages 追加（稳定排序保持该插入序，对齐 search_all）。
-		sumHits, err := searchCollection((*snap).summaries, q, topK, opts.ChannelID, after, before)
+		sumHits, err := searchCollection(snap.summaries, q, topK, opts.ChannelID, after, before)
 		if err != nil {
 			return nil, err
 		}
-		msgHits, err := searchCollection((*snap).messages, q, topK, opts.ChannelID, after, before)
+		msgHits, err := searchCollection(snap.messages, q, topK, opts.ChannelID, after, before)
 		if err != nil {
 			return nil, err
 		}
-		hits := make([]Hit, 0, len(sumHits)+len(msgHits))
-		hits = append(hits, sumHits...)
-		hits = append(hits, msgHits...)
-		sort.SliceStable(hits, func(i, j int) bool { return hits[i].Similarity > hits[j].Similarity })
-		if len(hits) > topK {
-			hits = hits[:topK]
-		}
-		return hits, nil
+		return mergeHits(sumHits, msgHits, topK), nil
 	}
 }
 
-// ensureFresh 保证 s.current 指向与磁盘 store_meta 版本一致的快照：
-// 版本未变直接复用；任一版本变化（或尚未加载）则两表整表重载并原子交换，
-// 重载成功后调用 debug.FreeOSMemory 归还内存（重载瞬态新旧矩阵并存约
-// 2×15MB，见 README 硬规则 5/GOMEMLIMIT 与设计 §17-9）。任何打开/查询失败
-// 都重置连接池（不锁存）；已有快照时短暂降级为陈旧数据并告警，无快照时
-// 返回包装 ErrNotReady 的错误。
-func (s *Store) ensureFresh(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func mergeHits(summaries, messages []Hit, topK int) []Hit {
+	hits := make([]Hit, 0, len(summaries)+len(messages))
+	hits = append(hits, summaries...)
+	hits = append(hits, messages...)
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].Similarity > hits[j].Similarity })
+	return hits[:min(len(hits), topK)]
+}
 
+// ensureFreshLocked refreshes stale collection caches while retaining the
+// existing fallback on a temporary SQLite error.
+func (s *Store) ensureFreshLocked(ctx context.Context) error {
 	if !s.readOnly {
 		// 读写模式：如数据库文件被外部删除则丢弃旧句柄与旧快照后自动重建。
 		if s.db != nil {
@@ -298,10 +310,14 @@ func (s *Store) ensureFresh(ctx context.Context) error {
 		}
 		return fmt.Errorf("%w: %w", ErrNotReady, err)
 	}
-	if cur := s.current.Load(); cur != nil && *cur != nil && !(*cur).versionsChanged(vers) {
-		return nil
+	var prev *snapshot
+	if cur := s.current.Load(); cur != nil && *cur != nil {
+		prev = *cur
+		if !prev.versionsChanged(vers) {
+			return nil
+		}
 	}
-	snap, err := s.loadSnapshot(ctx, vers)
+	snap, err := s.loadSnapshot(ctx, prev)
 	if err != nil {
 		_ = s.resetDBLocked()
 		if cur := s.current.Load(); cur != nil && *cur != nil {
@@ -311,7 +327,6 @@ func (s *Store) ensureFresh(ctx context.Context) error {
 		return fmt.Errorf("%w: %w", ErrNotReady, err)
 	}
 	s.current.Store(&snap)
-	debug.FreeOSMemory()
 	return nil
 }
 
@@ -344,14 +359,17 @@ type versions struct {
 // schema_version 不为 1、任一向量表缺失均返回错误（由调用方映射为
 // ErrNotReady）。每次 Search 前仅这两条微秒级 SELECT（README 硬规则 2）。
 func (s *Store) readVersions(ctx context.Context) (versions, error) {
-	var vers versions
 	s.ensureDB()
 	if s.db == nil {
-		return vers, errors.New("无法打开只读连接")
+		return versions{}, errors.New("无法打开只读连接")
 	}
+	return readSQLiteVersions(ctx, s.db)
+}
 
+func readSQLiteVersions(ctx context.Context, reader sqliteReader) (versions, error) {
+	var vers versions
 	meta := map[string]int64{}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := reader.QueryContext(ctx,
 		"SELECT key, value FROM store_meta WHERE key IN ('schema_version','summaries_version','messages_version')")
 	if err != nil {
 		return vers, err // store_meta 表缺失在此暴露
@@ -379,7 +397,7 @@ func (s *Store) readVersions(ctx context.Context) (versions, error) {
 	vers.msgVer = versionVal{set: metaKeyExists(meta, "messages_version"), val: meta["messages_version"]}
 
 	// 表存在性核查：契约两表同时创建，任一缺失即整体未就绪。
-	missing, err := s.missingTables(ctx, "summaries_vectors", "messages_vectors")
+	missing, err := missingTables(ctx, reader, TableSummaries, TableMessages)
 	if err != nil {
 		return vers, err
 	}
@@ -390,11 +408,11 @@ func (s *Store) readVersions(ctx context.Context) (versions, error) {
 }
 
 // missingTables 返回给定表中不存在于 sqlite_master 的表名（保持传入顺序）。
-func (s *Store) missingTables(ctx context.Context, names ...string) ([]string, error) {
+func missingTables(ctx context.Context, reader sqliteReader, names ...string) ([]string, error) {
 	var missing []string
 	for _, name := range names {
 		var one string
-		err := s.db.QueryRowContext(ctx,
+		err := reader.QueryRowContext(ctx,
 			"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", name).Scan(&one)
 		if errors.Is(err, sql.ErrNoRows) {
 			missing = append(missing, name)

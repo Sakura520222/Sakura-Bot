@@ -12,7 +12,6 @@ package vectors
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
@@ -258,7 +257,7 @@ func (s *Store) GetRows(ctx context.Context, collection string, filter GetFilter
 }
 
 // queryStoredRows 执行单次 SQL 查询并按 filter 投影解析结果。
-func queryStoredRows(ctx context.Context, db *sql.DB, table string, filter GetFilter) ([]StoredRow, error) {
+func queryStoredRows(ctx context.Context, db sqliteRowsReader, table string, filter GetFilter) ([]StoredRow, error) {
 	cols := []string{"id", "dim", "stored_at"}
 	if filter.IncludeDocs {
 		cols = append(cols, "document")

@@ -691,7 +691,20 @@ func (s *Store) syncMemoryUpsertLocked(ctx context.Context, conn *sql.Conn, tabl
 	} else {
 		target = prev.messages
 	}
-	updated := cloneAndUpsertCollection(target, table, s.expectedDim, rows)
+	updated := target
+	if !target.diskOnly {
+		// The existing cache plus all incoming rows is a conservative upper
+		// bound. Check before allocating a replacement matrix.
+		size := target.cacheSize
+		for _, row := range rows {
+			size += estimateCachedRowSize(row.id, row.document, row.metadataJSON, len(row.blob))
+		}
+		if size > s.cacheBudget {
+			updated = &collectionData{name: table, diskOnly: true}
+		} else {
+			updated = cloneAndUpsertCollection(target, table, s.expectedDim, rows)
+		}
+	}
 	next := &snapshot{
 		vers:      newVers,
 		summaries: prev.summaries,
@@ -723,7 +736,10 @@ func (s *Store) syncMemoryRemoveLocked(ctx context.Context, conn *sql.Conn, isSu
 	} else {
 		target = prev.messages
 	}
-	updated := cloneAndRemoveCollection(target, removedIDs)
+	updated := target
+	if !target.diskOnly {
+		updated = cloneAndRemoveCollection(target, removedIDs)
+	}
 	next := &snapshot{
 		vers:      newVers,
 		summaries: prev.summaries,
@@ -789,6 +805,7 @@ func cloneAndUpsertCollection(src *collectionData, table string, dim int, rows [
 	dst := &collectionData{
 		name:      src.name,
 		dim:       effectiveDim,
+		rowSizes:  make([]int64, 0, capHint),
 		vecs:      make([]float32, 0, capHint*effectiveDim),
 		ids:       make([]string, 0, capHint),
 		documents: make([]string, 0, capHint),
@@ -799,6 +816,9 @@ func cloneAndUpsertCollection(src *collectionData, table string, dim int, rows [
 	}
 
 	appendPrepared := func(p preparedWriteRow) {
+		size := estimateCachedRowSize(p.id, p.document, p.metadataJSON, len(p.blob))
+		dst.rowSizes = append(dst.rowSizes, size)
+		dst.cacheSize += size
 		dst.vecs = append(dst.vecs, p.normVec...)
 		dst.ids = append(dst.ids, p.id)
 		dst.documents = append(dst.documents, p.document)
@@ -809,6 +829,8 @@ func cloneAndUpsertCollection(src *collectionData, table string, dim int, rows [
 		dst.hasDate = append(dst.hasDate, ok)
 	}
 	appendExisting := func(i int) {
+		dst.rowSizes = append(dst.rowSizes, src.rowSizes[i])
+		dst.cacheSize += src.rowSizes[i]
 		dst.vecs = append(dst.vecs, src.vecs[i*effectiveDim:(i+1)*effectiveDim]...)
 		dst.ids = append(dst.ids, src.ids[i])
 		dst.documents = append(dst.documents, src.documents[i])
@@ -858,6 +880,7 @@ func cloneAndRemoveCollection(src *collectionData, removedIDs []string) *collect
 	dst := &collectionData{
 		name:      src.name,
 		dim:       dim,
+		rowSizes:  make([]int64, 0, len(src.ids)),
 		vecs:      make([]float32, 0, len(src.ids)*dim),
 		ids:       make([]string, 0, len(src.ids)),
 		documents: make([]string, 0, len(src.ids)),
@@ -870,6 +893,8 @@ func cloneAndRemoveCollection(src *collectionData, removedIDs []string) *collect
 		if _, ok := drop[id]; ok {
 			continue
 		}
+		dst.rowSizes = append(dst.rowSizes, src.rowSizes[i])
+		dst.cacheSize += src.rowSizes[i]
 		dst.vecs = append(dst.vecs, src.vecs[i*dim:(i+1)*dim]...)
 		dst.ids = append(dst.ids, id)
 		dst.documents = append(dst.documents, src.documents[i])

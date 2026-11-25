@@ -22,7 +22,8 @@ import (
 	"time"
 )
 
-// snapshot 是一次整表加载的不可变内存镜像，通过原子指针交换发布。
+// snapshot contains one versioned entry per collection. Oversized collections
+// retain only a marker and use an on-disk scan.
 type snapshot struct {
 	vers      versions
 	summaries *collectionData
@@ -30,7 +31,7 @@ type snapshot struct {
 }
 
 // versionsChanged 报告磁盘 store_meta 版本与快照是否不一致
-// （任一 collection 版本变化即触发两表整表重载）。
+// （仅重载版本变化的缓存集合）。
 func (s *snapshot) versionsChanged(v versions) bool {
 	return s.vers.sumVer != v.sumVer || s.vers.msgVer != v.msgVer
 }
@@ -41,6 +42,9 @@ func (s *snapshot) versionsChanged(v versions) bool {
 type collectionData struct {
 	name      string
 	dim       int
+	diskOnly  bool
+	cacheSize int64
+	rowSizes  []int64
 	vecs      []float32
 	ids       []string
 	documents []string
@@ -50,17 +54,50 @@ type collectionData struct {
 	hasDate   []bool      // created_at 存在且可解析
 }
 
-// loadSnapshot 整表加载两 collection，构成新快照（调用方在成功后原子交换）。
-func (s *Store) loadSnapshot(ctx context.Context, vers versions) (*snapshot, error) {
-	summaries, err := loadCollection(ctx, s.db, "summaries_vectors", s.expectedDim)
+type sqliteRowsReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+type sqliteReader interface {
+	sqliteRowsReader
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// loadSnapshot reads the versions and the replacement collections from the
+// same transaction so a concurrent WAL writer cannot mix two revisions.
+func (s *Store) loadSnapshot(ctx context.Context, prev *snapshot) (*snapshot, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
-	messages, err := loadCollection(ctx, s.db, "messages_vectors", s.expectedDim)
+	defer tx.Rollback()
+	vers, err := readSQLiteVersions(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	return &snapshot{vers: vers, summaries: summaries, messages: messages}, nil
+	var next snapshot
+	next.vers = vers
+	if prev != nil {
+		if prev.summaries != nil && (prev.vers.sumVer == vers.sumVer || prev.summaries.diskOnly) {
+			next.summaries = prev.summaries
+		}
+		if prev.messages != nil && (prev.vers.msgVer == vers.msgVer || prev.messages.diskOnly) {
+			next.messages = prev.messages
+		}
+	}
+	if next.summaries == nil {
+		next.summaries, err = loadCollection(ctx, tx, TableSummaries, s.expectedDim, s.cacheBudget)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if next.messages == nil {
+		next.messages, err = loadCollection(ctx, tx, TableMessages, s.expectedDim, s.cacheBudget)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &next, tx.Commit()
 }
 
 // loadCollection 整表加载一个向量表（README SQLite 契约冻结的表结构：
@@ -68,7 +105,7 @@ func (s *Store) loadSnapshot(ctx context.Context, vers versions) (*snapshot, err
 // 行按 id 排序，保证并列相似度时的稳定顺序。契约违规的行（BLOB 长度与
 // dim 不符、行间维度不一致）跳过并告警，不使整表加载失败——与 Python 版
 // 「单条坏数据不拖垮检索」的容错方向一致。
-func loadCollection(ctx context.Context, db *sql.DB, name string, expectedDim int) (*collectionData, error) {
+func loadCollection(ctx context.Context, db sqliteRowsReader, name string, expectedDim int, budget int64) (*collectionData, error) {
 	data := &collectionData{name: name, dim: expectedDim}
 	rows, err := db.QueryContext(ctx,
 		"SELECT id, embedding, document, metadata_json, dim FROM "+name+" ORDER BY id")
@@ -88,7 +125,7 @@ func loadCollection(ctx context.Context, db *sql.DB, name string, expectedDim in
 			return nil, err
 		}
 		// 契约：embedding BLOB = 小端 float32 × dim（README 硬规则 10）。
-		if dim <= 0 || int64(len(embedding)) != dim*4 {
+		if dim <= 0 || len(embedding)%4 != 0 || int64(len(embedding)/4) != dim {
 			skipped++
 			continue
 		}
@@ -98,6 +135,12 @@ func loadCollection(ctx context.Context, db *sql.DB, name string, expectedDim in
 			skipped++
 			continue
 		}
+		size := estimateCachedRowSize(id, document, metadataJSON, len(embedding))
+		if size > budget-data.cacheSize {
+			return &collectionData{name: name, diskOnly: true}, nil
+		}
+		data.cacheSize += size
+		data.rowSizes = append(data.rowSizes, size)
 
 		vec := make([]float32, data.dim)
 		for i := 0; i < data.dim; i++ {
@@ -129,6 +172,12 @@ func loadCollection(ctx context.Context, db *sql.DB, name string, expectedDim in
 		slog.Warn("向量表存在无法解析的 metadata_json，按空元数据处理", "table", name, "count", badMetadata)
 	}
 	return data, nil
+}
+
+// This is a budget for the retained matrix, document and decoded metadata,
+// including an allowance for row bookkeeping and JSON/map expansion.
+func estimateCachedRowSize(id, doc, metadata string, embeddingBytes int) int64 {
+	return int64(embeddingBytes) + int64(len(id)) + int64(len(doc)) + 3*int64(len(metadata)) + 512
 }
 
 // decodeMetadata 解析 metadata_json（契约要求非空 JSON 对象）；
