@@ -13,7 +13,7 @@
 | **P0** | 架构地基与现有顽疾先行治理（DB 迁移框架、规范 `telegram_chat_id`、`Tenant/Community/ManagedChat` + `ScopedDB` + SQL Linter、`configstore` + 本地配置导入、4 语种 `ctx` i18n、WebUI 核心减负） | 🟢 **已完成（已上生产实测验收）** | 完成 M0.1 ~ M0.5，V1~V3 迁移生产实测零损耗 |
 | **P1** | 双栈统一身份认证、封堵 CORS/反代安全漏洞、`/api/v1/*` 契约、`ObjectStorage` + 信封加密、共享 Bot 防噪声邻居限流、Webhook 安全入站、`/admin/*` 物理分域隔离、RBAC/ABAC + Telegram 端内权限映射、Bot-First 防抢注接入、拆解 `sakura-main`/`sakura-qa` 单机耦合 | 🟡 **部分完成**。Bot-First 绑定回执已接入主 Bot 和 WebUI，见 §5.6。共享 Bot 限流、端内权限映射与 Webhook 队列仍待接入 | 按 §5.5.1 核对各组件的运行范围 |
 | **P2** | SaaS 商业化 MVP（LLM 扩展 Usage + 断流估算、无单次 Token 硬截断、在途敞口保护 + 幂等账本、BYOK SSRF 分模式校验、Plans/PaymentProvider、WebUI AI 与商业域拆分） | 🟢 **已完成（M2.1 ~ M2.4 落地并部署实测）** ⚠️ 计费引擎与 BYOK 凭据尚无生产调用方，见 §5.5.1 | 准备进入 P3 多副本向量库、知识网络、Custom Bot 与 UserBot Worker |
-| **P3** | 多副本 `VectorStore`（Qdrant / 分区 SQLite）、三层知识网络、Custom Bot、独立 `sakura-worker` + UserBot 托管池/Edge Relay、三模式转发同步 | ⬜ 待启动 | — |
+| **P3** | 多副本 `VectorStore`（Qdrant / 分区 SQLite）、三层知识网络、Custom Bot、独立 `sakura-worker` + UserBot 托管池/Edge Relay、三模式转发同步 | 🟡 进行中 | 自部署 SQLite 有界检索已上线，见 §5.7 |
 | **P4** | 持久化 Outbox（`SKIP LOCKED` + 分区锁保序）、AI Agent Runtime + Policy Engine、可视化 Workflow Engine | ⬜ 待启动 | — |
 | **P5** | 开放公开注册、外部 REST API / Webhook、跨频道知识图谱裁剪、数据导出与租户彻底注销、全链路压测与安全审计 | ⬜ 待启动 | — |
 
@@ -176,7 +176,7 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 
 资产接入先完成了 §5.5.2 的安全前置项。租户管理员可通过真实 Telegram 回执登记受管会话，见 §5.6。
 
-1. **抽象多形态 `VectorStore`**：SaaS 托管直连 Qdrant（可选 pgvector，多副本读写 + `tenant_id` Payload 过滤）；自部署升级为按空间/模型分区的 SQLite WAL + LRU 内存控制。
+1. **抽象多形态 `VectorStore`**。自部署的存量 SQLite 先完成有界检索。按空间和模型分区、SaaS Qdrant 多副本读写及租户过滤仍待接入，见 §5.7。
 2. **三层知识体系与安全围栏**：Platform Shared Knowledge（统一模型 + 准入配额 + 不可信数据围栏防间接 Prompt Injection）、Private Knowledge（BYOK Embedding 独立集合）、Public Wiki（`wiki_spaces` + 自定义域名 OIDC 票据交换）与共享毫秒级撤销闭环。
 3. **统一 `TelegramExecutor` 与 Custom Bot**：租户自有白标 Custom Bot（独立限流池）接入统一 Webhook 路由 `/webhooks/telegram/bot/{account_id}`。
 4. **独立 `sakura-worker` 与 UserBot 托管池 / Edge Relay**：租约分片管理多租户 UserBot 连接、共享 `mtproto_peer_cache` 持久化、Web 扫码/2FA 有状态登录流及可选轻量 Edge Relay 推送协议。
@@ -317,6 +317,22 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 cd /root/Sakura-Bot
 SAKURA_BOT_IMAGE=sakura-bot:saas-3.0-bind-prev-6e313d7a5de2 docker compose up -d --no-deps --no-build --pull never sakura-summary-bot
 ```
+
+---
+
+## 5.7 P3 自部署 SQLite 有界检索
+
+- `0f8afa0` 已部署到 `linux-server:/root/Sakura-Bot`。主 Bot、助手和 WebUI 沿用现有 SQLite 索引与查询入口。生产探针读到 290 条总结向量、23,946 条消息向量，容器健康。
+- 每进程的总结、消息集合各有 16 MiB 的缓存估算预算，小集合按版本缓存。超过预算的集合用独立只读连接逐行评分，保留精确 Top-K，再读取命中文档。全库查询的评分和正文读取使用同一 WAL 快照。隔离测试验证了写入可以在扫描期间提交。[SQLite WAL 并发说明](https://www.sqlite.org/wal.html#concurrency)
+- 在服务器上用线上索引的只读备份和 `GOMEMLIMIT=96MiB` 比较新旧 Linux 二进制。全库、单集合、频道与时间过滤共五组查询的结果摘要一致。
+
+  | 指标 | 原版 | 有界检索 |
+  |---|---:|---:|
+  | 冷启动后的首次全库查询 | 3,250 ms | 852 ms |
+  | 热全库查询中位耗时 | 135 ms | 486 ms |
+  | 探针回收后的保留堆 | 135.9 MiB | 2.6 MiB |
+
+- 全量 Go 测试、`go vet ./...`、租户 SQL 门禁通过。回切可使用 `sakura-bot:saas-3.0-rights-598e8a9`，上线前的 SQLite 备份在服务器的 `/root/sakura-vector-search-4tUC0qZp/index-fixture/`。
 
 ---
 
