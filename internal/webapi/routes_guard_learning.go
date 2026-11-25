@@ -44,7 +44,12 @@ func (s *Server) guardLearningConfig(w http.ResponseWriter, _ *http.Request, g *
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings": g.Config().AILearning,
 		"defaults": guard.DefaultAILearningSettings(),
-		"runtime":  map[string]any{"worker_running": learning.IsRunning(), "cached_rules": learning.Cache().CachedCount()},
+		"runtime": map[string]any{
+			"worker_running": learning.IsRunning(),
+			"cached_rules":   learning.Cache().CachedCount(),
+			"parallelism":    guard.AILearningConcurrency,
+			"max_attempts":   guarddb.AILearningMaxAttempts,
+		},
 	})
 }
 

@@ -414,10 +414,10 @@
                 <n-button secondary :loading="aiRecordsLoading" @click="resetAiRecords">查询 / 刷新</n-button>
               </div>
               <p v-if="aiJobCounts" class="hint-line">
-                队列状态：{{ Object.entries(aiJobCounts).map(([status, count]) => `${aiJobStatusName(status)} ${count}`).join(' · ') || '暂无任务' }}
+                <span v-if="aiRuntime?.parallelism">并发上限 {{ aiRuntime.parallelism }} · </span>{{ aiJobSummary }}
               </p>
-              <n-data-table size="small" :columns="aiJobColumns" :data="aiJobs" :loading="aiRecordsLoading" :bordered="false" :scroll-x="980" />
-              <div class="pager"><n-pagination v-model:page="aiJobPage" :page-size="20" :item-count="aiJobTotal" @update:page="loadAiJobs" /></div>
+              <n-data-table size="small" :columns="aiJobColumns" :data="aiJobs" :loading="aiRecordsLoading" :bordered="false" :scroll-x="1135" />
+              <div class="pager"><n-pagination v-model:page="aiJobPage" :page-size="20" :item-count="aiJobTotal" @update:page="() => loadAiJobs()" /></div>
             </n-tab-pane>
           </n-tabs>
         </div>
@@ -650,7 +650,7 @@ import {
   backfillAISamples, getAISamples, getGuardJoinedGroups, getGuardConfig, getGuardRecords, getVerificationDiagnostics, manageAIRule, removeGuardBlacklist, reviewAISample,
   retryAILearningJob, retryGuardCase, reviewGuardCase, saveAILearningSettings, saveGuardSettings, saveGuardRetention,
   saveGuardNicknameKeywords, setAIRuleScopes, setGuardWhitelist, updateAIRuleAction,
-  type AILearningJob, type AILearningSettings, type AIRule, type AIRuleHit, type AISample,
+  type AILearningJob, type AILearningQuery, type AILearningRuntime, type AILearningSettings, type AIRule, type AIRuleHit, type AISample,
   type GuardAction, type GuardChat, type GuardGroup, type GuardRecord, type GuardRule, type GuardTable,
 } from "@/api/guard";
 import { createAutosave, type Autosave, saveError } from "@/composables/autosave";
@@ -726,7 +726,7 @@ const retentionEditor = shallowRef<Autosave<{ retention_days: number }> | null>(
 const nicknameEditor = shallowRef<Autosave<{ nickname_keywords: string[] }> | null>(null);
 // ── AI 智能风控：全局设置自动保存 + 规则/样本/任务三视图 ──
 const aiLearningEditor = shallowRef<Autosave<AILearningSettings> | null>(null);
-const aiRuntime = ref<{ worker_running: boolean; cached_rules: number } | null>(null);
+const aiRuntime = ref<AILearningRuntime | null>(null);
 const aiTab = ref<"rules" | "samples" | "jobs">("rules");
 const aiRules = ref<AIRule[]>([]), aiSamples = ref<AISample[]>([]), aiJobs = ref<AILearningJob[]>([]);
 const aiRuleTotal = ref(0), aiSampleTotal = ref(0), aiJobTotal = ref(0);
@@ -735,6 +735,9 @@ const aiRuleStatus = ref<string | null>(null), aiRuleType = ref<string | null>(n
 const aiSampleLabel = ref<string | null>(null), aiJobStatus = ref<string | null>(null);
 const aiSampleSource = ref<string | null>(null);
 const aiJobCounts = ref<Record<string, number> | null>(null);
+const aiRetryingJobs = ref(new Set<string>());
+let aiJobFilters: AILearningQuery = {};
+let aiJobRequests = 0;
 const aiFilterChat = ref("");
 const backfillRunning = ref(false);
 const backfillProgress = ref<{ scanned: number; confirmed: number; failed: number; next: string | null; cursor: string } | null>(null);
@@ -848,6 +851,10 @@ const aiSampleLabelNames: Record<string, string> = { pending: "待验证", posit
 const aiSampleSourceNames: Record<string, string> = Object.fromEntries(aiSourceOptions.map(option => [option.value, option.label]));
 const aiJobStatusNames: Record<string, string> = { queued: "排队中", running: "分析中", done: "已完成", manual: "转人工", skipped: "已跳过" };
 const aiJobStatusName = (value: string) => aiJobStatusNames[value] || value;
+const aiJobSummary = computed(() => ["running", "queued", "manual", "done", "skipped"]
+  .filter(status => aiJobCounts.value?.[status])
+  .map(status => `${aiJobStatusName(status)} ${aiJobCounts.value?.[status]}`).join(" · ") || "暂无任务");
+const aiPendingJobs = computed(() => (aiJobCounts.value?.queued ?? 0) + (aiJobCounts.value?.running ?? 0));
 const aiRuleStatusOptions = Object.entries(aiRuleStatusNames).map(([value, label]) => ({ label, value }));
 const aiRuleTypeOptions = [
   { label: "昵称", value: "nickname" }, { label: "用户名", value: "username" }, { label: "消息", value: "message" },
@@ -1143,28 +1150,39 @@ function manageAISample(row: AISample, action: "confirm" | "correct" | "delete")
   if (action === "delete") dialog.warning({ title: "删除样本证据", content: "样本将退出学习，保留去重和纠错记录。", positiveText: "删除", negativeText: "取消", onPositiveClick: update });
   else void update();
 }
-async function loadAiJobs() {
+async function loadAiJobs(background = false) {
   const request = ++aiRequest;
-  aiRecordsLoading.value = true;
+  aiJobRequests++;
+  if (!background) aiRecordsLoading.value = true;
   try {
-    const params: Record<string, unknown> = { limit: 20, offset: (aiJobPage.value - 1) * 20 };
-    const chat = aiChatId();
-    if (chat !== undefined) params.chat_id = chat;
-    if (aiJobStatus.value) params.status = aiJobStatus.value;
-    const result = await getAILearningJobs(params);
+    const result = await getAILearningJobs({ ...aiJobFilters, limit: 20, offset: (aiJobPage.value - 1) * 20 });
     if (request === aiRequest) {
       aiJobs.value = result.rows;
       aiJobTotal.value = result.total;
       aiJobCounts.value = result.counts;
     }
-  } catch (error) { if (request === aiRequest) report(error); }
-  finally { if (request === aiRequest) aiRecordsLoading.value = false; }
+  } catch (error) { if (!background && request === aiRequest) report(error); }
+  finally {
+    aiJobRequests--;
+    if (request === aiRequest) aiRecordsLoading.value = false;
+  }
 }
 function resetAiRecords() {
   if (aiTab.value === "rules") { aiRulePage.value = 1; void loadAiRules(); }
   else if (aiTab.value === "samples") { aiSamplePage.value = 1; void loadAiSamples(); }
-  else { aiJobPage.value = 1; void loadAiJobs(); }
+  else {
+    aiJobPage.value = 1;
+    aiJobFilters = { chat_id: aiChatId(), status: aiJobStatus.value ?? undefined };
+    void loadAiJobs();
+  }
 }
+watch([aiTab, aiPendingJobs], ([tab, pending], _, onCleanup) => {
+  if (tab !== "jobs" || pending === 0) return;
+  const timer = window.setInterval(() => {
+    if (!document.hidden && !aiRecordsLoading.value && aiJobRequests === 0) void loadAiJobs(true);
+  }, 3000);
+  onCleanup(() => window.clearInterval(timer));
+});
 async function openAiRule(rule: AIRule) {
   aiRuleDetail.value = rule;
   aiRuleHits.value = [];
@@ -1325,28 +1343,72 @@ const aiSampleColumns = computed<DataTableColumns<AISample>>(() => [
     h(NButton, { quaternary: true, size: "small", type: "error", onClick: () => manageAISample(row, "delete") }, () => "删除"),
   ] },
 ]);
+const aiJobErrors: Record<string, string> = {
+  extractor_failed: "模型提取失败（旧记录）",
+  model_unconfigured: "未配置风控模型",
+  model_auth_failed: "模型鉴权失败",
+  model_not_found: "模型或接口不存在",
+  model_request_rejected: "模型拒绝了请求参数",
+  model_rate_limited: "模型服务限流",
+  model_timeout: "模型响应超时",
+  model_unavailable: "模型服务暂不可用",
+  model_incomplete: "模型响应中断",
+  model_output_truncated: "模型输出被截断",
+  model_content_filtered: "模型服务拦截了内容",
+  model_empty_response: "模型返回空响应",
+  invalid_json: "模型返回的规则格式无效",
+  sample_encoding_failed: "样本无法读取",
+  sample_ineligible: "样本已纠正或移除",
+  learning_disabled: "风控学习已关闭",
+  storage_failed: "数据库操作失败",
+  worker_interrupted: "服务中断，等待恢复",
+};
+const aiJobStatusTone: Record<AILearningJob["status"], string> = {
+  queued: "neutral", running: "accent", done: "success", manual: "warning", skipped: "neutral",
+};
+const aiJobTime = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  hourCycle: "h23", timeZone: "UTC",
+});
+function renderAiJobTime(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "—" : h("time", { datetime: value, title: value }, aiJobTime.format(date));
+}
+function renderAiJobResult(job: AILearningJob) {
+  if (job.error) {
+    const http = job.payload?.http_status ? ` · HTTP ${job.payload.http_status}` : "";
+    return h("span", { title: job.error + http }, (aiJobErrors[job.error] ?? "任务处理失败") + http);
+  }
+  if (job.status === "done" && typeof job.payload?.extracted === "number") {
+    return job.payload.extracted > 0 ? `提取 ${job.payload.extracted} 条规则` : "未提取到可用规则";
+  }
+  return "—";
+}
 const aiJobColumns = computed<DataTableColumns<AILearningJob>>(() => [
+  { title: "状态", key: "status", width: 92, render: row => h("span", { class: `gpill ${aiJobStatusTone[row.status] ?? "neutral"}` }, aiJobStatusName(row.status)) },
+  { title: "结果 / 原因", key: "error", width: 205, render: renderAiJobResult },
+  { title: "样本", key: "sample_id", width: 130, render: row => h("span", { class: "g-rid" }, row.sample_id.slice(0, 12)) },
   { title: "群组", key: "chat_id", width: 150 },
   { title: "用户", key: "user_id", width: 110 },
-  { title: "样本", key: "sample_id", width: 130, render: row => h("span", { class: "g-rid" }, row.sample_id.slice(0, 12)) },
-  { title: "状态", key: "status", width: 90, render: row => aiJobStatusName(row.status) },
-  { title: "尝试", key: "attempts", width: 64 },
-  { title: "错误", key: "error", width: 150, ellipsis: { tooltip: true } },
-  { title: "重试时间（UTC）", key: "retry_at", width: 170 },
-  { title: "更新（UTC）", key: "updated_at", width: 170 },
+  { title: "尝试", key: "attempts", width: 78, render: row => aiRuntime.value?.max_attempts ? `${row.attempts} / ${aiRuntime.value.max_attempts}` : row.attempts },
+  { title: "下次重试（UTC）", key: "retry_at", width: 170, render: row => row.status === "queued" && row.attempts > 0 ? renderAiJobTime(row.retry_at) : "—" },
+  { title: "更新（UTC）", key: "updated_at", width: 170, render: row => renderAiJobTime(row.updated_at) },
   {
     title: "操作", key: "actions", width: 96, align: "right",
     render: row => row.status === "manual"
-      ? h(NButton, { size: "small", quaternary: true, type: "primary", onClick: () => retryAiJob(row) }, () => "重新排队")
+      ? h(NButton, { size: "small", quaternary: true, type: "primary", loading: aiRetryingJobs.value.has(row.sample_id), onClick: () => retryAiJob(row) }, () => "重新排队")
       : "—",
   },
 ]);
 async function retryAiJob(job: AILearningJob) {
+  if (aiRetryingJobs.value.has(job.sample_id)) return;
+  aiRetryingJobs.value.add(job.sample_id);
   try {
     await retryAILearningJob(job.sample_id);
     message.success("任务已重新排队");
-    await loadAiJobs();
+    if (aiTab.value === "jobs") await loadAiJobs();
   } catch (error) { report(error); }
+  finally { aiRetryingJobs.value.delete(job.sample_id); }
 }
 
 // ── 配置加载 / 刷新（保留冲刷未保存输入的保护逻辑） ──

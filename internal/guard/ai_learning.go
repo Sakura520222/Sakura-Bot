@@ -379,7 +379,6 @@ func matchAIRuleValue(rule guarddb.ActiveAIRule, target, original string) *Match
 // AILearning 管理风控样本采集、异步规则抽取、自动激活、负反馈熔断及跨群共享（对齐 ai_learning.py）。
 type AILearning struct {
 	repo      *guarddb.Repository
-	appCfg    *config.Config
 	getCfg    func() GuardConfig
 	completer Completer
 	cache     *AIRuleCache
@@ -403,9 +402,11 @@ func NewAILearning(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	if completer == nil && appCfg != nil {
+		completer = llm.NewPurposeClient(appCfg, "guard", llm.WithLogger(logger))
+	}
 	return &AILearning{
 		repo:      repo,
-		appCfg:    appCfg,
 		getCfg:    getCfg,
 		completer: completer,
 		cache:     NewAIRuleCache(),
@@ -446,17 +447,13 @@ func (l *AILearning) Start(ctx context.Context) {
 // Stop 停止后台学习协程。
 func (l *AILearning) Stop() {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	if !l.running {
-		l.mu.Unlock()
 		return
 	}
-	l.running = false
-	cancel := l.cancel
-	l.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+	l.cancel()
 	l.wg.Wait()
+	l.running = false
 }
 
 // Wake 唤醒后台学习循环并触发缓存刷新。
@@ -622,12 +619,17 @@ func (l *AILearning) ReviewSample(ctx context.Context, sampleID, action, actor s
 		}
 		switch action {
 		case "confirm":
-			pos := "positive"
-			queued := "queued"
-			if err := st.SaveAISample(ctx, cur, guarddb.AISampleUpdate{Label: &pos, Status: &queued, ClearErr: true}); err != nil {
+			return st.Atomic(ctx, func(tx *guarddb.Store) error {
+				pos, queued := "positive", "queued"
+				if err := tx.SaveAISample(ctx, cur, guarddb.AISampleUpdate{Label: &pos, Status: &queued, ClearErr: true}); err != nil {
+					return err
+				}
+				if err := tx.EnqueueAILearningJob(ctx, sampleID, chatID, userID); err != nil {
+					return err
+				}
+				_, err := tx.RequeueAILearningJob(ctx, sampleID, true)
 				return err
-			}
-			return st.EnqueueAILearningJob(ctx, sampleID, chatID, userID)
+			})
 		case "correct":
 			neg := "negative"
 			skipped := "skipped"
@@ -720,13 +722,21 @@ func (l *AILearning) loop(ctx context.Context) {
 	defer cacheTicker.Stop()
 	defer maintTicker.Stop()
 
-	for {
+	active := make(map[string]bool, AILearningConcurrency)
+	finished := make(chan string, AILearningConcurrency)
+	var jobs sync.WaitGroup
+	defer jobs.Wait()
+
+	for ctx.Err() == nil {
+		l.dispatchLearningJobs(ctx, active, finished, &jobs)
 		select {
 		case <-ctx.Done():
 			return
 		case <-l.wakeCh:
 			_ = l.cache.Reload(ctx, l.repo, l.getCfg().AILearning.SharedRulesEnabled)
-			l.processDueJobs(ctx)
+		case sampleID := <-finished:
+			delete(active, sampleID)
+			_ = l.cache.Reload(ctx, l.repo, l.getCfg().AILearning.SharedRulesEnabled)
 		case <-cacheTicker.C:
 			_ = l.cache.Reload(ctx, l.repo, l.getCfg().AILearning.SharedRulesEnabled)
 		case <-maintTicker.C:
@@ -738,178 +748,8 @@ func (l *AILearning) loop(ctx context.Context) {
 				_, _ = l.repo.CleanupAIRuleHits(ctx, retDays)
 			}
 		case <-pollTicker.C:
-			l.processDueJobs(ctx)
 		}
 	}
-}
-
-func (l *AILearning) processDueJobs(ctx context.Context) {
-	if l.repo == nil || l.repo.DB == nil {
-		return
-	}
-	due, err := l.repo.DueAILearningJobs(ctx, 5)
-	if err != nil || len(due) == 0 {
-		return
-	}
-	for _, job := range due {
-		if ctx.Err() != nil {
-			return
-		}
-		l.runSingleLearningJob(ctx, job)
-	}
-	_ = l.cache.Reload(ctx, l.repo, l.getCfg().AILearning.SharedRulesEnabled)
-}
-
-func (l *AILearning) runSingleLearningJob(ctx context.Context, rawJob guarddb.Row) {
-	sampleID := rowStr(rawJob, "sample_id")
-	userID := rowInt64(rawJob, "user_id")
-	chatID := rowInt64(rawJob, "chat_id")
-	token := rowStr(rawJob, "token")
-	if sampleID == "" || userID == 0 {
-		return
-	}
-	if !l.Enabled(chatID) {
-		_ = l.repo.WithLock(ctx, userID, func(st *guarddb.Store) error {
-			errCode := "learning_disabled"
-			_, _ = st.SaveAILearningJob(ctx, sampleID, token, "skipped", map[string]any{}, 0, &errCode)
-			return nil
-		})
-		return
-	}
-
-	var claimed guarddb.Row
-	var samplesCtx []guarddb.Row
-	cfg := l.getCfg().AILearning
-	_ = l.repo.WithLock(ctx, userID, func(st *guarddb.Store) error {
-		var cerr error
-		claimed, cerr = st.ClaimAILearningJob(ctx, sampleID, token, guarddb.AILearningLeaseDuration)
-		if cerr != nil || claimed == nil {
-			return cerr
-		}
-		curSample, _ := st.GetAISample(ctx, sampleID)
-		if curSample != nil {
-			samplesCtx = append(samplesCtx, curSample)
-		}
-		sim, _ := st.SimilarAISamples(ctx, chatID, time.Now().UTC(), cfg.AnalysisWindowDays, cfg.HistorySampleLimit)
-		for _, s := range sim {
-			if rowStr(s, "id") != sampleID {
-				samplesCtx = append(samplesCtx, s)
-			}
-		}
-		return nil
-	})
-	if claimed == nil || rowStr(claimed, "status") != "running" {
-		return
-	}
-	newToken := rowStr(claimed, "token")
-
-	// 锁外调用 LLM 抽取候选规则。
-	comp, modelName := l.resolveCompleter()
-	if comp == nil {
-		return
-	}
-	validIDs := make(map[string]bool, len(samplesCtx))
-	sampleSummaries := make([]map[string]any, 0, len(samplesCtx))
-	for _, s := range samplesCtx {
-		sid := rowStr(s, "id")
-		validIDs[sid] = true
-		sampleSummaries = append(sampleSummaries, map[string]any{
-			"id":      sid,
-			"label":   rowStr(s, "label"),
-			"payload": rowPayload(s),
-		})
-	}
-	promptBytes, _ := json.Marshal(map[string]any{
-		"chat_id": chatID,
-		"targets": cfg.Targets,
-		"samples": sampleSummaries,
-	})
-	callCtx, cancel := context.WithTimeout(ctx, 170*time.Second)
-	resp, llmErr := comp.CompleteChat(callCtx, llm.CompleteRequest{
-		Model:          modelName,
-		Temperature:    llm.Float64(0),
-		ResponseFormat: &llm.ResponseFormat{Type: "json_object"},
-		Messages: []llm.Message{
-			{Role: "system", Content: llm.Str(`你是社群风控规则提取器。根据违规样本归纳高准度特征规则，输出严格 JSON: {"rules":[{"rule_type":"message|link|nickname|username|pattern","match_kind":"keyword|domain|regex","value":"...","confidence":0.9,"explanation":"...","evidence_sample_ids":["..."]}]}`)},
-			{Role: "user", Content: llm.Str(string(promptBytes))},
-		},
-	})
-	cancel()
-
-	_ = l.repo.WithLock(ctx, userID, func(st *guarddb.Store) error {
-		if llmErr != nil || resp == nil || resp.FinishReason != "stop" {
-			_, _, _ = st.FailOrRetryAILearningJob(ctx, claimed, map[string]any{}, time.Minute, "extractor_failed")
-			return nil
-		}
-		var parsed struct {
-			Rules []CandidateRule `json:"rules"`
-		}
-		if err := json.Unmarshal([]byte(extractJSONObject(resp.Content)), &parsed); err != nil {
-			_, _, _ = st.FailOrRetryAILearningJob(ctx, claimed, map[string]any{}, time.Minute, "invalid_json")
-			return nil
-		}
-		sanitized := SanitizeCandidateRules(parsed.Rules, validIDs)
-		for _, cand := range sanitized {
-			normVal := cand.Value
-			if cand.MatchKind == "keyword" {
-				normVal = NormalizeText(cand.Value)
-			}
-			rKey := guarddb.RuleKey(chatID, cand.RuleType, cand.MatchKind, normVal)
-			actorStr := "system:ai_learning"
-			upserted, uerr := st.UpsertAIRule(ctx, guarddb.AIRuleUpsert{
-				ID:              newUUIDHex(),
-				RuleKey:         rKey,
-				ChatID:          chatID,
-				RuleType:        cand.RuleType,
-				MatchKind:       cand.MatchKind,
-				Value:           cand.Value,
-				NormalizedValue: normVal,
-				Action:          cfg.DefaultAction,
-				Status:          "candidate",
-				Confidence:      cand.Confidence,
-				Model:           &modelName,
-				Actor:           &actorStr,
-				Explanation:     cand.Explanation,
-				SampleIDs:       cand.EvidenceSampleIDs,
-			})
-			if uerr != nil || upserted == nil {
-				continue
-			}
-			allIDs := parseAnyStringSlice(upserted["sample_ids"])
-			linkedSamples, _ := st.AISamplesByIDs(ctx, allIDs)
-			_ = st.RefreshAIRuleStats(ctx, rowStr(upserted, "id"), linkedSamples)
-			refreshed, _ := st.GetAIRuleLocked(ctx, rowStr(upserted, "id"))
-			if refreshed != nil && cfg.Activation == "auto" && rowStr(refreshed, "status") == "candidate" {
-				if rowInt64(refreshed, "positives") >= int64(cfg.MinPositiveSamples) &&
-					rowInt64(refreshed, "reporters") >= int64(cfg.MinReporters) &&
-					rowInt64(refreshed, "target_users") >= int64(cfg.MinTargetUsers) &&
-					cand.Confidence >= cfg.MinConfidence {
-					_ = st.SetAIRuleStatus(ctx, refreshed, "active", guarddb.AIRuleStatusOptions{
-						Actor:       "system:auto_activate",
-						Activate:    true,
-						ExpiresDays: cfg.RuleExpiryDays,
-					})
-				}
-			}
-		}
-		if sp, _ := st.GetAISample(ctx, sampleID); sp != nil {
-			learned := "learned"
-			_ = st.SaveAISample(ctx, sp, guarddb.AISampleUpdate{Status: &learned})
-		}
-		_, _ = st.SaveAILearningJob(ctx, sampleID, newToken, "done", map[string]any{"extracted": len(sanitized)}, 0, nil)
-		return nil
-	})
-}
-
-func (l *AILearning) resolveCompleter() (Completer, string) {
-	if l.completer != nil {
-		return l.completer, "guard-test"
-	}
-	if l.appCfg != nil {
-		c := l.appCfg.EffectiveAIConfig("guard", "summary")
-		return llm.NewPurposeClient(l.appCfg, "guard"), c.Model
-	}
-	return nil, ""
 }
 
 func extractJSONObject(s string) string {

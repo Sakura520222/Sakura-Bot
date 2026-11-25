@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	// AILearningLeaseDuration AI 学习任务默认认领租约时长（6 分钟，覆盖最长 180s 模型推理，ai_learning.py:1008）。
+	// AILearningLeaseDuration 未续租的运行中任务在此期限后可重新认领。
 	AILearningLeaseDuration = 6 * time.Minute
 	// AILearningMaxAttempts AI 学习任务最大尝试次数（5 次失败后转人工 manual，ai_learning.py:42）。
 	AILearningMaxAttempts = 5
@@ -286,7 +286,7 @@ func (s *Store) SimilarAISamples(ctx context.Context, chatID int64, before time.
 	sinceUTC := beforeUTC.Add(-time.Duration(windowDays) * 24 * time.Hour)
 	return s.All(ctx, `
 		SELECT * FROM moderation_ai_samples
-		WHERE chat_id=? AND created_at>=? AND created_at<=? AND label<>'negative'
+		WHERE chat_id=? AND created_at>=? AND created_at<=? AND label<>'negative' AND status<>'invalid'
 		ORDER BY created_at DESC LIMIT ?
 	`, chatID, db.MysqlDatetime6(sinceUTC), db.MysqlDatetime6(beforeUTC), limit)
 }
@@ -413,7 +413,7 @@ func (s *Store) ClaimAILearningJob(ctx context.Context, sampleID, expectedToken 
 
 	changed, err := s.Exec(ctx, `
 		UPDATE moderation_ai_learning_jobs
-		SET status='running',token=?,attempts=attempts+1,retry_at=?,updated_at=?
+		SET status='running',token=?,attempts=attempts+1,payload='{}',error=NULL,retry_at=?,updated_at=?
 		WHERE sample_id=? AND token=?
 		  AND status IN ('queued','running') AND retry_at<=?
 	`, newToken, leaseStr, nowStr, sampleID, expectedToken, nowStr)
@@ -421,6 +421,25 @@ func (s *Store) ClaimAILearningJob(ctx context.Context, sampleID, expectedToken 
 		return nil, err
 	}
 	return s.GetAILearningJob(ctx, sampleID)
+}
+
+// RenewAILearningJobLease 延长仍有效的租约，保留最近状态变更时间。
+func (s *Store) RenewAILearningJobLease(ctx context.Context, sampleID, token string) (bool, error) {
+	now := db.NowUTC()
+	changed, err := s.Exec(ctx, `
+		UPDATE moderation_ai_learning_jobs SET retry_at=?
+		WHERE sample_id=? AND token=? AND status='running' AND retry_at>?
+	`, db.MysqlDatetime6(now.Add(AILearningLeaseDuration)), sampleID, token, db.MysqlDatetime6(now))
+	return changed > 0, err
+}
+
+// LockAILearningJob 在写入规则前验证租约并锁定任务行，直到事务结束。
+func (s *Store) LockAILearningJob(ctx context.Context, sampleID, token string) (bool, error) {
+	row, err := s.One(ctx, `
+		SELECT id FROM moderation_ai_learning_jobs
+		WHERE sample_id=? AND token=? AND status='running' AND retry_at>? FOR UPDATE
+	`, sampleID, token, db.MysqlDatetime6(db.NowUTC()))
+	return row != nil, err
 }
 
 // SaveAILearningJob 按当前持有 token 保存学习任务状态（ai_learning_repository.py:233-249）。
@@ -442,7 +461,7 @@ func (s *Store) SaveAILearningJob(ctx context.Context, sampleID, token, state st
 	changed, err := s.Exec(ctx, `
 		UPDATE moderation_ai_learning_jobs
 		SET status=?,payload=?,error=?,retry_at=?,updated_at=?
-		WHERE sample_id=? AND token=?
+		WHERE sample_id=? AND token=? AND status='running'
 	`, state, db.EncodeJSONMust(payload), errArg, retryStr, nowStr, sampleID, token)
 	return changed > 0, err
 }
@@ -459,8 +478,8 @@ func (s *Store) RetryAILearningJobLater(ctx context.Context, sampleID, token str
 	now := db.NowUTC()
 	_, err := s.Exec(ctx, `
 		UPDATE moderation_ai_learning_jobs
-		SET status='queued',attempts=GREATEST(0,attempts-1),retry_at=?,error=?,updated_at=?
-		WHERE sample_id=? AND token=?
+		SET status='queued',attempts=GREATEST(0,attempts-1),payload='{}',retry_at=?,error=?,updated_at=?
+		WHERE sample_id=? AND token=? AND status='running'
 	`, db.MysqlDatetime6(now.Add(delay)), errArg, db.MysqlDatetime6(now), sampleID, token)
 	return err
 }
@@ -489,13 +508,13 @@ func (s *Store) RequeueAILearningJob(ctx context.Context, sampleID string, after
 	now := db.MysqlDatetime6(db.NowUTC())
 	query := `
 		UPDATE moderation_ai_learning_jobs
-		SET status='queued',token=?,attempts=0,retry_at=?,error=NULL,updated_at=?
+		SET status='queued',token=?,attempts=0,payload='{}',retry_at=?,error=NULL,updated_at=?
 		WHERE sample_id=? AND status IN ('manual')
 	`
 	if afterSampleReview {
 		query = `
 			UPDATE moderation_ai_learning_jobs
-			SET status='queued',token=?,attempts=0,retry_at=?,error=NULL,updated_at=?
+			SET status='queued',token=?,attempts=0,payload='{}',retry_at=?,error=NULL,updated_at=?
 			WHERE sample_id=? AND status IN ('manual','skipped')
 		`
 	}
@@ -531,6 +550,12 @@ func (r *Repository) ListAILearningJobs(ctx context.Context, chatID *int64, stat
 		clauses = append(clauses, "chat_id=?")
 		values = append(values, *chatID)
 	}
+	countWhere := ""
+	var countArgs []any
+	if chatID != nil {
+		countWhere = " WHERE chat_id=?"
+		countArgs = []any{*chatID}
+	}
 	if status != "" {
 		clauses = append(clauses, "status=?")
 		values = append(values, status)
@@ -554,7 +579,7 @@ func (r *Repository) ListAILearningJobs(ctx context.Context, chatID *int64, stat
 		if e != nil {
 			return e
 		}
-		countRows, e = s.All(ctx, "SELECT status, COUNT(*) AS total FROM moderation_ai_learning_jobs GROUP BY status")
+		countRows, e = s.All(ctx, "SELECT status, COUNT(*) AS total FROM moderation_ai_learning_jobs"+countWhere+" GROUP BY status", countArgs...)
 		if e != nil {
 			return e
 		}
@@ -641,32 +666,15 @@ func parseStringListField(v any) []string {
 	return []string{}
 }
 
-// UpsertAIRule 按 rule_key 幂等创建或合并支持样本（已拒绝规则不自动复活，ai_learning_repository.py:305-349）。
+// UpsertAIRule 在事务内合并支持样本或创建候选规则，保留规则的现有状态与处置动作。
 func (s *Store) UpsertAIRule(ctx context.Context, in AIRuleUpsert) (Row, error) {
 	now := db.MysqlDatetime6(db.NowUTC())
-	existing, err := s.AIRuleByKey(ctx, in.RuleKey)
-	if err != nil {
-		return nil, err
-	}
 	var modelArg, actorArg any
 	if in.Model != nil && *in.Model != "" {
 		modelArg = *in.Model
 	}
 	if in.Actor != nil && *in.Actor != "" {
 		actorArg = *in.Actor
-	}
-
-	if existing != nil {
-		merged := dedupStrings(append(parseStringListField(existing["sample_ids"]), in.SampleIDs...))
-		if _, err := s.Exec(ctx, `
-			UPDATE moderation_ai_rules
-			SET sample_ids=?,confidence=GREATEST(confidence,?),explanation=?,model=?,updated_at=?
-			WHERE id=?
-		`, db.EncodeJSONMust(merged), in.Confidence, truncateUTF8(in.Explanation, 1024),
-			modelArg, now, rowString(existing, "id")); err != nil {
-			return nil, err
-		}
-		return s.AIRuleByKey(ctx, in.RuleKey)
 	}
 
 	id := in.ID
@@ -688,19 +696,31 @@ func (s *Store) UpsertAIRule(ctx context.Context, in AIRuleUpsert) (Row, error) 
 		(id,rule_key,chat_id,rule_type,match_kind,value,normalized_value,action,status,
 		 confidence,model,actor,explanation,sample_ids,created_at,updated_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON DUPLICATE KEY UPDATE id=id
 	`, id, in.RuleKey, in.ChatID, in.RuleType, in.MatchKind,
 		truncateUTF8(in.Value, 512), truncateUTF8(in.NormalizedValue, 512),
 		action, status, in.Confidence, modelArg, actorArg,
 		truncateUTF8(in.Explanation, 1024), db.EncodeJSONMust(sampleIDs), now, now); err != nil {
 		return nil, err
 	}
-	return s.AIRuleByKey(ctx, in.RuleKey)
-}
-
-// AIRuleByKey 按 rule_key 查询规则（ai_learning_repository.py:350-353）。
-func (s *Store) AIRuleByKey(ctx context.Context, ruleKey string) (Row, error) {
-	row, err := s.One(ctx, "SELECT * FROM moderation_ai_rules WHERE rule_key=?", ruleKey)
-	return decodeAIRuleRow(row), err
+	// 相同规则的并发写入会在唯一键处排队，锁定读取得上一事务提交的证据。
+	row, err := s.One(ctx, "SELECT * FROM moderation_ai_rules WHERE rule_key=? FOR UPDATE", in.RuleKey)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return nil, fmt.Errorf("AI 规则写入后未找到规则键 %q", in.RuleKey)
+	}
+	merged := dedupStrings(append(parseStringListField(row["sample_ids"]), sampleIDs...))
+	if _, err := s.Exec(ctx, `
+		UPDATE moderation_ai_rules
+		SET sample_ids=?,confidence=GREATEST(confidence,?),explanation=?,model=?,updated_at=?
+		WHERE id=?
+	`, db.EncodeJSONMust(merged), in.Confidence, truncateUTF8(in.Explanation, 1024),
+		modelArg, now, rowString(row, "id")); err != nil {
+		return nil, err
+	}
+	return s.GetAIRuleLocked(ctx, rowString(row, "id"))
 }
 
 // GetAIRule 按规则 ID 查询规则（ai_learning_repository.py:355-358）。

@@ -359,9 +359,16 @@ export interface AILearningJob {
   status: "queued" | "running" | "done" | "manual" | "skipped";
   attempts: number;
   error: string | null;
+  payload?: { extracted?: number; http_status?: number };
   retry_at: string;
   created_at: string;
   updated_at: string;
+}
+export interface AILearningRuntime {
+  worker_running: boolean;
+  cached_rules: number;
+  parallelism?: number;
+  max_attempts?: number;
 }
 export interface AIRuleHit {
   id: number;
@@ -378,7 +385,7 @@ export async function saveAILearningSettings(changes: Partial<AILearningSettings
   return (await api.patch<{ success: boolean; settings: AILearningSettings }>("/guard/ai-learning", { changes, previous })).data.settings;
 }
 export async function getAILearningRuntime() {
-  return (await api.get<{ settings: AILearningSettings; defaults: AILearningSettings; runtime: { worker_running: boolean; cached_rules: number } }>("/guard/ai-learning")).data;
+  return (await api.get<{ settings: AILearningSettings; defaults: AILearningSettings; runtime: AILearningRuntime }>("/guard/ai-learning")).data;
 }
 export interface AILearningQuery {
   chat_id?: number;
