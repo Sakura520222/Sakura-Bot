@@ -65,8 +65,8 @@
           <div class="channel-identity">
             <span class="channel-icon" aria-hidden="true"><ChannelOutlined /></span>
             <div class="channel-copy">
-              <strong class="channel-name">{{ getChannelName(channel.url) }}</strong>
-              <span v-if="getChannelName(channel.url) !== channel.url" class="channel-raw">{{ channel.url }}</span>
+              <strong class="channel-name">{{ getChannelName(channel.url, channel.username) }}</strong>
+              <span v-if="getChannelName(channel.url, channel.username) !== channel.url" class="channel-raw">{{ channel.url }}</span>
             </div>
           </div>
           <dl class="channel-settings">
@@ -92,7 +92,7 @@
               size="small"
               quaternary
               type="primary"
-              :aria-label="`生成总结 ${getChannelName(channel.url)}`"
+              :aria-label="`生成总结 ${getChannelName(channel.url, channel.username)}`"
               :loading="generating.has(channel.url)"
               :disabled="generating.has(channel.url)"
               @click="handleGenerate(channel.url)"
@@ -105,13 +105,13 @@
                   size="small"
                   quaternary
                   type="error"
-                  :aria-label="`删除 ${getChannelName(channel.url)}`"
+                  :aria-label="`删除 ${getChannelName(channel.url, channel.username)}`"
                   :loading="deletingUrl === channel.url"
                 >
                   删除
                 </n-button>
               </template>
-              删除后 {{ getChannelName(channel.url) }} 将退出监控，其定时任务与投票设置会被一并清除，且不可恢复。确定删除？
+              删除后 {{ getChannelName(channel.url, channel.username) }} 将退出监控，其定时任务与投票设置会被一并清除，且不可恢复。确定删除？
             </n-popconfirm>
           </div>
         </li>
@@ -244,7 +244,7 @@ const filteredChannels = computed(() => {
     if (!kw) return true;
     return (
       (row.url || "").toLowerCase().includes(kw) ||
-      (getChannelName(row.url) || "").toLowerCase().includes(kw)
+      (getChannelName(row.url, row.username) || "").toLowerCase().includes(kw)
     );
   });
 });

@@ -25,6 +25,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
 )
 
@@ -281,7 +282,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 
 // ────────────────────────────── /api/channels ──────────────────────────────
 
-func (s *Server) handleGetChannels(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleGetChannels(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Config == nil {
 		writeEnvelopeOK(w, map[string]any{"channels": []any{}, "total": 0}, "")
 		return
@@ -289,6 +290,7 @@ func (s *Server) handleGetChannels(w http.ResponseWriter, _ *http.Request) {
 	chs := s.deps.Config.Channels()
 	scheds := s.deps.Config.SummarySchedules()
 	polls := s.deps.Config.PollSettings()
+	names := s.monitoredChannelUsernames(r, chs)
 
 	items := make([]map[string]any, 0, len(chs))
 	for _, ch := range chs {
@@ -296,6 +298,7 @@ func (s *Server) handleGetChannels(w http.ResponseWriter, _ *http.Request) {
 		_, hasPoll := polls[ch]
 		items = append(items, map[string]any{
 			"url":               ch,
+			"username":          names[ch],
 			"has_schedule":      hasSched,
 			"has_poll_settings": hasPoll,
 		})
@@ -304,6 +307,50 @@ func (s *Server) handleGetChannels(w http.ResponseWriter, _ *http.Request) {
 		"channels": items,
 		"total":    len(items),
 	}, "")
+}
+
+func (s *Server) monitoredChannelUsernames(r *http.Request, channels []string) map[string]string {
+	names := make(map[string]string)
+	var peers *mtproto.PeerCache
+	if s.deps.BotClient != nil {
+		peers = s.deps.BotClient.Peers()
+	}
+	lookup := make(map[string]int64)
+	for _, channel := range channels {
+		ref := strings.TrimPrefix(config.ComparableChannelKey(channel), "c/")
+		idText, _, _ := strings.Cut(ref, "/")
+		id, err := strconv.ParseInt(idText, 10, 64)
+		if err != nil || id == 0 {
+			continue
+		}
+		if id > 0 {
+			id = mtproto.ChannelMarkedID(id)
+		}
+		if peers != nil {
+			if peer, ok := peers.GetByMarkedID(id); ok && peer.Username != "" {
+				names[channel] = peer.Username
+				continue
+			}
+		}
+		lookup[channel] = id
+	}
+	if len(lookup) == 0 || s.tenantRepo == nil {
+		return names
+	}
+	chats, err := s.tenantRepo.ListManagedChats(r.Context())
+	if err != nil {
+		return names
+	}
+	byID := make(map[int64]string)
+	for _, chat := range chats {
+		if chat.ChatType == tenant.ChatTypeChannel && chat.Username != "" {
+			byID[chat.TelegramChatID] = chat.Username
+		}
+	}
+	for ref, id := range lookup {
+		names[ref] = byID[id]
+	}
+	return names
 }
 
 func (s *Server) handleAddChannel(w http.ResponseWriter, r *http.Request) {

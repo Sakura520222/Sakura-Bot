@@ -346,7 +346,14 @@ func (s *Server) handleV1VerifyAndBindChat(w http.ResponseWriter, r *http.Reques
 		r.Context(), communityID, body.Token, botID, s.effectiveChatBindVerifier(botID),
 	)
 	if err != nil {
+		var missing *botRightsRequired
 		switch {
+		case errors.As(err, &missing):
+			_, username := s.bindingBot()
+			writeV1Error(w, http.StatusPreconditionFailed, "BOT_RIGHTS_REQUIRED", "主机器人缺少 Telegram 管理权限", map[string]string{
+				"missing":   strings.Join(missing.rights, ","),
+				"grant_url": telegramAdminGrantURL(username, missing.channel, missing.rights),
+			})
 		case errors.Is(err, tenantstore.ErrInvalidBindChallenge):
 			writeV1Error(w, http.StatusBadRequest, "INVALID_BIND_CHALLENGE", err.Error(), nil)
 		case errors.Is(err, tenantstore.ErrBindReceiptRequired):
@@ -392,13 +399,25 @@ type directBotBindVerifier struct {
 	botID int64
 }
 
+type botRightsRequired struct {
+	channel bool
+	rights  []string
+}
+
+func (e *botRightsRequired) Error() string { return "main bot is missing required chat permissions" }
+
+func (v directBotBindVerifier) botMembership(ctx context.Context, chatID int64) (*models.ChatMember, error) {
+	member, err := v.api.GetChatMember(ctx, v.token, chatID, v.botID)
+	var apiErr *tg.BotAPIError
+	if errors.As(err, &apiErr) && (apiErr.ErrorCode == http.StatusBadRequest || apiErr.ErrorCode == http.StatusForbidden) {
+		return nil, tenantstore.ErrBotNotReady
+	}
+	return member, err
+}
+
 func (v directBotBindVerifier) VerifyChat(ctx context.Context, chatID, telegramUserID int64) (tenantstore.VerifiedChat, error) {
-	botMember, err := v.api.GetChatMember(ctx, v.token, chatID, v.botID)
+	botMember, err := v.botMembership(ctx, chatID)
 	if err != nil {
-		var apiErr *tg.BotAPIError
-		if errors.As(err, &apiErr) && (apiErr.ErrorCode == http.StatusBadRequest || apiErr.ErrorCode == http.StatusForbidden) {
-			return tenantstore.VerifiedChat{}, tenantstore.ErrBotNotReady
-		}
 		return tenantstore.VerifiedChat{}, err
 	}
 	if !mapTelegramMemberStatus(botMember).IsAdmin() {
@@ -417,6 +436,10 @@ func (v directBotBindVerifier) VerifyChat(ctx context.Context, chatID, telegramU
 	}
 	if chat.ID != chatID {
 		return tenantstore.VerifiedChat{}, tenantstore.ErrInvalidBindChat
+	}
+	isChannel := chat.Type == models.ChatTypeChannel
+	if missing := tg.MissingCommunityChatRights(botMember, isChannel); len(missing) > 0 {
+		return tenantstore.VerifiedChat{}, &botRightsRequired{channel: isChannel, rights: missing}
 	}
 	return tenantstore.VerifiedChat{Type: tenant.ChatType(chat.Type), Title: chat.Title, Username: chat.Username}, nil
 }

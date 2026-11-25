@@ -51,20 +51,21 @@ func (o *chatOnboarding) handleStart(ctx context.Context, msg *mtproto.IncomingM
 		return true
 	}
 
-	rights := &models.ChatAdministratorRights{CanManageChat: true}
+	groupRights := tg.CommunityChatAdminRights(false)
+	channelRights := tg.CommunityChatAdminRights(true)
 	keyboard := models.ReplyKeyboardMarkup{
 		ResizeKeyboard: true, OneTimeKeyboard: true,
 		Keyboard: [][]models.KeyboardButton{{
 			{
 				Text: i18n.TLang(picker.Locale, "onboarding.telegram.group", nil),
 				RequestChat: &models.KeyboardButtonRequestChat{
-					RequestID: picker.RequestID, UserAdministratorRights: rights, BotAdministratorRights: rights,
+					RequestID: picker.RequestID, UserAdministratorRights: groupRights, BotAdministratorRights: groupRights,
 				},
 			},
 			{
 				Text: i18n.TLang(picker.Locale, "onboarding.telegram.channel", nil),
 				RequestChat: &models.KeyboardButtonRequestChat{
-					RequestID: -picker.RequestID, ChatIsChannel: true, UserAdministratorRights: rights, BotAdministratorRights: rights,
+					RequestID: -picker.RequestID, ChatIsChannel: true, UserAdministratorRights: channelRights, BotAdministratorRights: channelRights,
 				},
 			},
 		}},
@@ -72,7 +73,7 @@ func (o *chatOnboarding) handleStart(ctx context.Context, msg *mtproto.IncomingM
 	text := i18n.TLang(picker.Locale, "onboarding.telegram.select", map[string]string{
 		"tenant": picker.TenantName, "community": picker.CommunityName,
 	})
-	o.send(ctx, msg.ChatID, text, keyboard)
+	o.send(ctx, msg.ChatID, text+"\n\n"+i18n.TLang(picker.Locale, "onboarding.telegram.permissions", nil), keyboard)
 	return true
 }
 

@@ -20,6 +20,11 @@ export interface BindChallenge {
   expires_at: string;
 }
 
+export interface ManagedChatPermissions {
+  missing: string[];
+  grant_url: string;
+}
+
 interface V1Result<T> {
   code: string;
   data: T;
@@ -49,12 +54,30 @@ export async function verifyBindChallenge(id: string, token: string) {
   return data.data;
 }
 
+export async function getManagedChatPermissions(community: string, asset: string) {
+  const { data } = await apiClient.get<V1Result<ManagedChatPermissions>>(
+    `${communityPath(community)}/managed-chats/${encodeURIComponent(asset)}/permissions`,
+  );
+  return data.data;
+}
+
+export async function removeManagedChat(community: string, asset: string) {
+  await apiClient.delete(`${communityPath(community)}/managed-chats/${encodeURIComponent(asset)}`);
+}
+
+export function bindingPermissions(error: unknown): ManagedChatPermissions | null {
+  if (!isAxiosError(error) || error.response?.data?.code !== "BOT_RIGHTS_REQUIRED") return null;
+  const params = error.response.data.params;
+  return { missing: (params?.missing ?? "").split(",").filter(Boolean), grant_url: params?.grant_url ?? "" };
+}
+
 export function bindingErrorKey(error: unknown) {
   const code = isAxiosError(error) ? error.response?.data?.code : undefined;
   switch (code) {
     case "BIND_RECEIPT_REQUIRED": return "onboarding.error.pending";
     case "CHAT_ADMIN_REQUIRED": return "onboarding.error.admin";
     case "BOT_NOT_READY": return "onboarding.error.bot";
+    case "BOT_RIGHTS_REQUIRED": return "onboarding.permissions.missing";
     case "CHAT_ALREADY_BOUND": return "onboarding.error.bound";
     case "INVALID_BIND_CHALLENGE": return "onboarding.error.expired";
     case "INVALID_BIND_CHAT": return "onboarding.error.chat";

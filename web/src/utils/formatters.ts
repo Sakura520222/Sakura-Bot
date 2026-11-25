@@ -7,8 +7,13 @@
  * @param url 频道 URL 或 ID
  * @returns 格式化后的名称（如 @channel_name）
  */
-export function getChannelName(url: string | undefined | null): string {
+export function getChannelName(url: string | undefined | null, username?: string): string {
+  const handle = username?.trim().replace(/^@/, "");
+  if (handle && /^[A-Za-z0-9_]+$/.test(handle)) return "@" + handle;
   if (!url) return "-";
+  const ref = url.replace(/^https:\/\/t\.me\//, "");
+  const numeric = /^(?:c\/)?(-?\d+)(?:\/.*)?$/.exec(ref);
+  if (numeric) return "ID " + numeric[1];
   return String(url).replace("https://t.me/", "@");
 }
 

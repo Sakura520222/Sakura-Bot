@@ -240,7 +240,7 @@ func (o *OnboardingService) VerifyAndBindChat(ctx context.Context, communityID, 
 		return nil, err
 	}
 	if receipt.managedChatID.Valid {
-		return o.repo.GetManagedChat(ctx, receipt.managedChatID.String)
+		return o.completedManagedChat(ctx, receipt.managedChatID.String)
 	}
 	if !receipt.userID.Valid || !receipt.chatID.Valid {
 		return nil, ErrBindReceiptRequired
@@ -287,13 +287,21 @@ func (o *OnboardingService) VerifyAndBindChat(ctx context.Context, communityID, 
 			return nil, readErr
 		}
 		if latest.managedChatID.Valid {
-			return o.repo.GetManagedChat(ctx, latest.managedChatID.String)
+			return o.completedManagedChat(ctx, latest.managedChatID.String)
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
 	return chat, nil
+}
+
+func (o *OnboardingService) completedManagedChat(ctx context.Context, id string) (*tenant.ManagedChat, error) {
+	chat, err := o.repo.GetManagedChat(ctx, id)
+	if errors.Is(err, ErrNotFound) {
+		return nil, ErrInvalidBindChallenge
+	}
+	return chat, err
 }
 
 func (o *OnboardingService) loadReceipt(ctx context.Context, tc tenant.Context, communityID string, digest []byte, botID int64) (bindReceipt, error) {

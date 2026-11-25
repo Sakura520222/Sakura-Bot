@@ -53,6 +53,15 @@
         </n-alert>
         <n-alert v-if="bindingError" :type="bindingError === 'onboarding.error.pending' ? 'info' : 'error'" role="status">
           {{ t(bindingError) }}
+          <template v-if="bindPermissions">
+            <ul class="missing-rights">
+              <li v-for="right in bindPermissions.missing" :key="right">{{ t(`onboarding.right.${right}`) }}</li>
+            </ul>
+            <n-button
+              v-if="bindPermissions.grant_url" tag="a" :href="bindPermissions.grant_url"
+              target="_blank" rel="noopener noreferrer" size="small" secondary
+            >{{ t("onboarding.permissions.grant") }}</n-button>
+          </template>
         </n-alert>
         <n-alert v-if="confirmed" type="success" role="status">
           {{ t("onboarding.success", { chat: confirmed }) }}
@@ -121,12 +130,52 @@
               <n-button v-else quaternary size="small" @click="copyChatID(chat.telegram_chat_id)">
                 {{ t("onboarding.monitor.copy_id") }}
               </n-button>
+              <template v-if="canBind">
+                <n-button quaternary size="small" @click="openPermissions(chat)">
+                  {{ t("onboarding.permissions.action") }}
+                </n-button>
+                <n-popconfirm @positive-click="unbindChat(chat)">
+                  <template #trigger>
+                    <n-button quaternary type="error" size="small" :loading="removing.has(chat.id)">
+                      {{ t("onboarding.unbind.action") }}
+                    </n-button>
+                  </template>
+                  <span class="unbind-confirmation">
+                    {{ t("onboarding.unbind.confirm", { chat: chat.title || chat.telegram_chat_id }) }}
+                  </span>
+                </n-popconfirm>
+              </template>
             </div>
           </li>
         </ul>
       </section>
     </n-card>
   </n-spin>
+
+  <n-modal v-model:show="showPermissions" preset="card" class="modal-responsive" :title="t('onboarding.permissions.action')">
+    <div class="permissions-body" v-if="permissionTarget">
+      <strong>{{ permissionTarget.name }}</strong>
+      <n-skeleton v-if="permissionsLoading" text :repeat="3" />
+      <n-alert v-else-if="permissionsError" type="error">{{ t("onboarding.permissions.load_error") }}</n-alert>
+      <n-alert v-else-if="permissions?.missing.length" type="warning" :title="t('onboarding.permissions.missing')">
+        <ul class="missing-rights">
+          <li v-for="right in permissions.missing" :key="right">{{ t(`onboarding.right.${right}`) }}</li>
+        </ul>
+        <p>{{ t("onboarding.permissions.choose_chat", { chat: permissionTarget.name }) }}</p>
+      </n-alert>
+      <n-alert v-else-if="permissions" type="success">{{ t("onboarding.permissions.ready") }}</n-alert>
+    </div>
+    <template #footer>
+      <div class="permissions-actions">
+        <n-button :disabled="permissionsLoading" @click="loadPermissions">
+          {{ t("onboarding.permissions.refresh") }}
+        </n-button>
+        <n-button v-if="permissions?.grant_url" type="primary" round tag="a" :href="permissions.grant_url"
+          target="_blank" rel="noopener noreferrer"
+        >{{ t("onboarding.permissions.grant") }}</n-button>
+      </div>
+    </template>
+  </n-modal>
 </template>
 
 <script setup lang="ts">
@@ -138,8 +187,9 @@ import { AddOutlined, ChannelOutlined, SecurityOutlined } from "@/components/ico
 import { useChannelSummary } from "@/composables/useChannelSummary";
 import { channelMonitorReference, findMonitoredChannel } from "@/utils/monitoring-channels";
 import {
-  bindingErrorKey, createBindChallenge, listCommunities, listManagedChats, verifyBindChallenge,
-  type BindChallenge, type Community, type ManagedChat,
+  bindingErrorKey, bindingPermissions, createBindChallenge, getManagedChatPermissions,
+  listCommunities, listManagedChats, removeManagedChat, verifyBindChallenge,
+  type BindChallenge, type Community, type ManagedChat, type ManagedChatPermissions,
 } from "../../api/onboarding";
 import { useI18n } from "../../i18n";
 
@@ -161,11 +211,18 @@ const reloadChats = ref(0);
 const challenge = ref<BindChallenge | null>(null);
 const operation = ref<"create" | "verify" | null>(null);
 const bindingError = ref("");
+const bindPermissions = ref<ManagedChatPermissions | null>(null);
 const confirmed = ref("");
 const monitored = ref<ChannelInfo[]>([]);
 const monitoringLoaded = ref(false);
 const monitorError = ref(false);
 const adding = ref(new Set<string>());
+const removing = ref(new Set<string>());
+const showPermissions = ref(false);
+const permissionTarget = ref<{ community: string; id: string; name: string } | null>(null);
+const permissions = ref<ManagedChatPermissions | null>(null);
+const permissionsLoading = ref(false);
+const permissionsError = ref(false);
 
 const assetRows = computed(() => chats.value.map((chat) => ({
   chat,
@@ -219,6 +276,50 @@ async function copyChatID(id: number) {
   }
 }
 
+function openPermissions(chat: ManagedChat) {
+  permissionTarget.value = { community: communityID.value, id: chat.id, name: chat.title || String(chat.telegram_chat_id) };
+  permissions.value = null;
+  showPermissions.value = true;
+  void loadPermissions();
+}
+
+async function loadPermissions() {
+  const target = permissionTarget.value;
+  if (!target) return;
+  permissionsLoading.value = true;
+  permissionsError.value = false;
+  try {
+    const result = await getManagedChatPermissions(target.community, target.id);
+    if (permissionTarget.value === target) permissions.value = result;
+  } catch {
+    if (permissionTarget.value === target) {
+      permissionsError.value = true;
+      permissions.value = null;
+    }
+  } finally {
+    if (permissionTarget.value === target) permissionsLoading.value = false;
+  }
+}
+
+async function unbindChat(chat: ManagedChat) {
+  if (removing.value.has(chat.id)) return;
+  const community = communityID.value;
+  removing.value.add(chat.id);
+  try {
+    await removeManagedChat(community, chat.id);
+    if (communityID.value === community) {
+      confirmed.value = "";
+      chats.value = chats.value.filter((item) => item.id !== chat.id);
+      reloadChats.value++;
+    }
+    message.success(t("onboarding.unbind.success"));
+  } catch {
+    message.error(t("onboarding.unbind.error"));
+  } finally {
+    removing.value.delete(chat.id);
+  }
+}
+
 async function loadCommunities() {
   loadingCommunities.value = true;
   communityError.value = false;
@@ -237,6 +338,7 @@ async function loadCommunities() {
 function resetBinding() {
   challenge.value = null;
   bindingError.value = "";
+  bindPermissions.value = null;
   confirmed.value = "";
 }
 
@@ -273,6 +375,7 @@ async function confirmBinding() {
   if (!challenge.value || operation.value) return;
   operation.value = "verify";
   bindingError.value = "";
+  bindPermissions.value = null;
   try {
     const chat = await verifyBindChallenge(communityID.value, challenge.value.token);
     challenge.value = null;
@@ -280,6 +383,7 @@ async function confirmBinding() {
     reloadChats.value++;
   } catch (error) {
     bindingError.value = bindingErrorKey(error);
+    bindPermissions.value = bindingPermissions(error);
     if (bindingError.value === "onboarding.error.expired") challenge.value = null;
   } finally {
     operation.value = null;
@@ -290,6 +394,25 @@ onMounted(loadCommunities);
 </script>
 
 <style scoped>
+.permissions-body {
+  display: grid;
+  gap: 12px;
+}
+.permissions-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.missing-rights {
+  margin: 6px 0 10px;
+  padding-inline-start: 20px;
+  list-style: disc;
+}
+.unbind-confirmation {
+  display: block;
+  max-width: min(300px, calc(100vw - 72px));
+}
 .asset-card {
   container: managed-chats / inline-size;
 }
@@ -384,7 +507,7 @@ onMounted(loadCommunities);
   font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
-@container managed-chats (max-width: 640px) {
+@container managed-chats (max-width: 800px) {
   .chat-row {
     grid-template-columns: minmax(0, 1fr) auto;
   }

@@ -74,6 +74,8 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/communities/{community_id}/managed-chats", s.handleV1ListManagedChats)
 	mux.HandleFunc("POST /api/v1/communities/{community_id}/bind-challenges", s.handleV1CreateBindChallenge)
 	mux.HandleFunc("POST /api/v1/communities/{community_id}/managed-chats/verify", s.handleV1VerifyAndBindChat)
+	mux.HandleFunc("GET /api/v1/communities/{community_id}/managed-chats/{asset_id}/permissions", s.handleV1ManagedChatPermissions)
+	mux.HandleFunc("DELETE /api/v1/communities/{community_id}/managed-chats/{asset_id}", s.handleV1RemoveManagedChat)
 	mux.HandleFunc("GET /api/v1/admin/overview", s.handleV1AdminOverview)
 	mux.HandleFunc("GET /api/v1/admin/invites", s.handleV1AdminListInvites)
 	mux.HandleFunc("POST /api/v1/admin/invites", s.handleV1AdminCreateInvite)

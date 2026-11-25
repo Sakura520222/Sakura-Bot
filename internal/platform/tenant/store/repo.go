@@ -241,6 +241,27 @@ func (r *Repository) GetManagedChat(ctx context.Context, managedChatID string) (
 	return &mc, nil
 }
 
+// RemoveManagedChat releases the community binding. The Telegram membership and
+// the independently configured legacy features have their own lifecycle.
+func (r *Repository) RemoveManagedChat(ctx context.Context, communityID, managedChatID string) error {
+	tenantID, err := r.scoped.TenantID(ctx)
+	if err != nil {
+		return err
+	}
+	result, err := r.scoped.ExecContext(ctx,
+		`DELETE FROM managed_chats WHERE tenant_id = ? AND community_id = ? AND id = ?`,
+		tenantID, communityID, managedChatID,
+	)
+	if err != nil {
+		return err
+	}
+	deleted, err := result.RowsAffected()
+	if err == nil && deleted == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
 // ListManagedChats 仅返回当前租户拥有的受管 Chat 列表。
 func (r *Repository) ListManagedChats(ctx context.Context) ([]tenant.ManagedChat, error) {
 	tenantID, err := r.scoped.TenantID(ctx)

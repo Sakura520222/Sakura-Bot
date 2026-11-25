@@ -30,6 +30,7 @@ export async function refreshToken() {
 
 export interface ChannelInfo {
   url: string;
+  username?: string;
   has_schedule: boolean;
   has_poll_settings: boolean;
 }

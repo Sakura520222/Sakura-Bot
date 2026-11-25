@@ -213,6 +213,28 @@ func testBotFirstOnboarding(t *testing.T, platformDB *database.PlatformDB) {
 			t.Fatalf("failed claim was marked complete: %v", err)
 		}
 	}
+	owned, err := repo.ResolveChatOwner(ctx, channelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerCtx, otherCtx, completed := ctxA, ctxB, tokenA
+	if owned.CommunityID == communityB {
+		ownerCtx, otherCtx, completed = ctxB, ctxA, tokenB
+	}
+	if err := repo.RemoveManagedChat(otherCtx, owned.CommunityID, owned.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-tenant cancellation was not blocked: %v", err)
+	}
+	if err := repo.RemoveManagedChat(ownerCtx, owned.CommunityID, owned.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := web.VerifyAndBindChat(ownerCtx, owned.CommunityID, completed, botID, valid); !errors.Is(err, ErrInvalidBindChallenge) {
+		t.Fatalf("old completed receipt should not restore the binding: %v", err)
+	}
+	fresh := create(ctxA, communityA)
+	confirm(fresh, ownerA)
+	if _, err := web.VerifyAndBindChat(ctxA, communityA, fresh, botID, valid); err != nil {
+		t.Fatalf("fresh challenge could not bind the released channel: %v", err)
+	}
 	expired := create(ctxA, communityA)
 	digest, _ := bindDigest(expired)
 	if _, err := platformDB.Raw().ExecContext(ctx, `UPDATE chat_bind_challenges SET expires_at = '2026-01-01 00:00:00' WHERE tenant_id = ? AND challenge_hash = ?`, tcA.TenantID, digest[:]); err != nil {
