@@ -203,6 +203,11 @@ type StreamDiagnostics struct {
 
 func (s *Stream) Diagnostics() StreamDiagnostics { return s.diagnostics }
 
+func (s *Stream) interruption(err error) *IncompleteStreamError {
+	return &IncompleteStreamError{Cause: err, Usage: s.EffectiveUsage(),
+		Unconfirmed: !s.result.Usage.HasReportedTokens() && s.receivedOutputChars == 0 && s.receivedReasoningChars == 0}
+}
+
 // EffectiveUsage 返回本次流式调用的最终可落账 Token 用量：
 // 若供应商已回报真实 Usage 则直接返回（provider_reported）；
 // 若发生断流、取消或兼容端点未回报 Usage，则基于已发送字节与已接收字符数返回本地估算兜底（estimated_fallback）。

@@ -92,6 +92,12 @@ func openP2BillingServer(t *testing.T, deployMode netpolicy.DeployMode) (*Server
 			reasoning_micros_per_1m INTEGER, min_reserve_micros INTEGER, context_window INTEGER, active BOOLEAN,
 			created_at TEXT NOT NULL, UNIQUE(provider, model, price_version)
 		)`,
+		`CREATE TABLE billing_inference_calls (
+			id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor_id TEXT NOT NULL, billing_mode TEXT NOT NULL,
+			provider TEXT NOT NULL, model TEXT NOT NULL, price_json TEXT, usage_json TEXT,
+			state TEXT NOT NULL, evidence_ref TEXT NOT NULL DEFAULT '', resolved_by TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL DEFAULT '',
+			retry_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+		)`,
 		`CREATE TABLE billing_exposures (
 			id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
 			model TEXT NOT NULL, reserved_micros INTEGER NOT NULL, status TEXT NOT NULL,

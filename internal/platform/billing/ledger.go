@@ -246,12 +246,12 @@ func (s *Service) SetCreditTier(ctx context.Context, tier string, creditLimitMic
 //     低余额预付账号严格受在途槽位数与最小软预占保护，100% 阻断 `$0.01` 并发 200 请求刷穿攻击，
 //     同时绝不对单次正常长上下文/长输出请求施加人为 max_tokens 硬截断！
 func (s *Service) AdmitAndReserve(ctx context.Context, req AdmitRequest) (*AdmitResult, error) {
-	return s.admit(ctx, req, false)
+	return s.admit(ctx, req, nil)
 }
 
 // admit can claim an idempotency key exclusively before dispatching an upstream request.
 // The durable marker also protects BYOK requests, without consuming a platform slot.
-func (s *Service) admit(ctx context.Context, req AdmitRequest, exclusive bool) (*AdmitResult, error) {
+func (s *Service) admit(ctx context.Context, req AdmitRequest, call *SettleRequest) (*AdmitResult, error) {
 	tenantID, err := s.scoped.TenantID(ctx)
 	if err != nil {
 		return nil, err
@@ -319,7 +319,7 @@ func (s *Service) admit(ctx context.Context, req AdmitRequest, exclusive bool) (
 	}
 
 	// BYOK 模式：平台零收费、不扣 Credits、不占用平台敞口槽位。
-	if mode == BillingModeBYOK && !exclusive {
+	if mode == BillingModeBYOK && call == nil {
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
@@ -337,7 +337,7 @@ func (s *Service) admit(ctx context.Context, req AdmitRequest, exclusive bool) (
 		return nil, err
 	}
 	if scanErr := expRow.Scan(&existingID, &existingRes, &status); scanErr == nil {
-		if exclusive || status != "open" {
+		if call != nil || status != "open" {
 			return nil, ErrCallAlreadyClaimed
 		}
 		if err := tx.Commit(); err != nil {
@@ -355,7 +355,7 @@ func (s *Service) admit(ctx context.Context, req AdmitRequest, exclusive bool) (
 
 	if mode == BillingModeBYOK {
 		minReserve = 0
-	} else if err := s.checkPlatformCapacity(ctx, tx, acc, minReserve, nowStr); err != nil {
+	} else if err := s.checkPlatformCapacity(ctx, tx, acc, minReserve); err != nil {
 		return nil, err
 	}
 
@@ -367,6 +367,11 @@ func (s *Service) admit(ctx context.Context, req AdmitRequest, exclusive bool) (
 		VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)
 	`, expID, tenantID, idem, strings.TrimSpace(req.Model), minReserve, expUntilStr, nowStr, nowStr); err != nil {
 		return nil, fmt.Errorf("登记在途软预占失败: %w", err)
+	}
+	if call != nil {
+		if err := recordAdmittedCall(ctx, tx, expID, *call, nowStr, expUntilStr); err != nil {
+			return nil, err
+		}
 	}
 	if minReserve > 0 {
 		if _, err := tx.ExecContext(ctx, `
@@ -383,15 +388,15 @@ func (s *Service) admit(ctx context.Context, req AdmitRequest, exclusive bool) (
 	return &AdmitResult{ExposureID: expID, ReservedMicros: minReserve, BillingMode: mode}, nil
 }
 
-func (s *Service) checkPlatformCapacity(ctx context.Context, tx *database.TenantTx, acc Account, minReserve int64, nowStr string) error {
+func (s *Service) checkPlatformCapacity(ctx context.Context, tx *database.TenantTx, acc Account, minReserve int64) error {
 	if acc.SpendableMicros() < minReserve {
 		return ErrInsufficientBalance
 	}
 	var openCount int
 	cntRow, err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM billing_exposures
-		WHERE tenant_id = ? AND status = 'open' AND reserved_micros > 0 AND expires_at > ?
-	`, acc.TenantID, nowStr)
+		WHERE tenant_id = ? AND status = 'open' AND reserved_micros > 0
+	`, acc.TenantID)
 	if err != nil {
 		return err
 	}
@@ -493,6 +498,8 @@ func (s *Service) SettleUsage(ctx context.Context, req SettleRequest) (*SettleRe
 			BalanceAfterMicros: balance,
 			AlreadySettled:     true,
 		}, nil
+	} else if !errors.Is(scanErr, sql.ErrNoRows) {
+		return nil, scanErr
 	}
 
 	// 3. 若存在对应在途软预占，原子释放之。
@@ -516,12 +523,17 @@ func (s *Service) SettleUsage(ctx context.Context, req SettleRequest) (*SettleRe
 		if reserved < 0 {
 			reserved = 0
 		}
+	} else if !errors.Is(scanErr, sql.ErrNoRows) {
+		return nil, scanErr
 	}
 
 	// 4. 计算实际费用：BYOK 永远零平台 Token 收费（RFC §8.2/§8.3）。
 	costMicros := int64(0)
 	if mode == BillingModePlatform {
 		costMicros = CalculateCostMicros(req.Usage, req.Price)
+		if costMicros < 0 || balance < math.MinInt64+costMicros {
+			return nil, ErrEvidence
+		}
 	}
 	newBalance := balance - costMicros
 
@@ -793,6 +805,8 @@ func (s *Service) reconcileExpiredExposures(ctx context.Context, tx *database.Te
 	res, err := tx.ExecContext(ctx, `
 		UPDATE billing_exposures SET status = 'expired', updated_at = ?
 		WHERE tenant_id = ? AND status = 'open' AND expires_at <= ?
+		  AND NOT EXISTS (SELECT 1 FROM billing_inference_calls c
+		    WHERE c.tenant_id=billing_exposures.tenant_id AND c.id=billing_exposures.id AND c.state NOT IN ('settled','voided'))
 	`, nowStr, tenantID, nowStr)
 	if err != nil {
 		return 0, err

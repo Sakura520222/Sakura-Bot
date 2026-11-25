@@ -70,10 +70,8 @@ func (s *Server) managedKnowledgeChat(w http.ResponseWriter, r *http.Request) (*
 		return nil, false
 	}
 	tc, _ := tenant.FromContext(r.Context())
-	// Asset-level role assignments do not exist yet. Limit access to
-	// tenant-wide administrators until communities have scoped grants.
-	if !tc.HasRole(tenant.RoleTenantOwner, tenant.RoleTenantAdmin) {
-		writeV1Error(w, http.StatusForbidden, "FORBIDDEN", "私有知识仅向租户管理员开放", nil)
+	if !tc.HasRole(tenant.RoleTenantOwner, tenant.RoleTenantAdmin) && tc.CommunityRoles[r.PathValue("community_id")] != tenant.RoleCommunityAdmin {
+		writeV1Error(w, http.StatusForbidden, "FORBIDDEN", "需要此社区的管理权限", nil)
 		return nil, false
 	}
 	chat, err := s.tenantRepo.GetManagedChat(r.Context(), r.PathValue("asset_id"))

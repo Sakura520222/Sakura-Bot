@@ -73,6 +73,8 @@ test("P0 WebUI routes split Security, unify Communities, and remove DatabaseView
   // P1 物理分域：平台运维后台隔离至 /admin/* 并要求 platform_owner 权限。
   assert.equal(router.resolve("/admin/runtime").name, "AdminRuntime");
   assert.equal(router.resolve("/admin/runtime").meta.requiresPlatformOwner, true);
+  assert.equal(router.resolve("/admin/telegram").name, "AdminTelegram");
+  assert.equal(router.resolve("/admin/telegram").meta.requiresPlatformOwner, true);
   assert.equal(router.resolve("/admin/pricing").name, "AdminPricing");
   assert.equal(router.resolve("/admin/pricing").meta.requiresPlatformOwner, true);
   assert.equal(router.resolve("/admin/commands").name, "AdminCommands");

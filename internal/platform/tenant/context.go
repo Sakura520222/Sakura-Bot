@@ -15,6 +15,7 @@ package tenant
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -28,12 +29,13 @@ var (
 
 // Context 承载已由认证/路由层校验过的请求级租户隔离上下文（RFC §3.1 / §4.2）。
 type Context struct {
-	TenantID    string
-	CommunityID string
-	ActorID     string
-	Roles       []string
-	Locale      string
-	TraceID     string
+	CommunityRoles map[string]string
+	TenantID       string
+	CommunityID    string
+	ActorID        string
+	Roles          []string
+	Locale         string
+	TraceID        string
 }
 
 type tenantContextKey struct{}
@@ -45,6 +47,7 @@ func WithContext(ctx context.Context, tc Context) context.Context {
 	tc.ActorID = strings.TrimSpace(tc.ActorID)
 	tc.Locale = strings.TrimSpace(tc.Locale)
 	tc.TraceID = strings.TrimSpace(tc.TraceID)
+	tc.CommunityRoles = maps.Clone(tc.CommunityRoles)
 	if len(tc.Roles) > 0 {
 		tc.Roles = slices.Clone(tc.Roles)
 	}

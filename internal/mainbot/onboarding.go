@@ -9,7 +9,7 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/go-telegram/bot/models"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
@@ -46,34 +46,8 @@ func (o *chatOnboarding) handleStart(ctx context.Context, msg *mtproto.IncomingM
 		}
 		return true
 	}
-	if picker.Selected {
-		o.send(ctx, msg.ChatID, i18n.TLang(picker.Locale, "onboarding.telegram.selected", nil), nil)
-		return true
-	}
-
-	groupRights := tg.CommunityChatAdminRights(false)
-	channelRights := tg.CommunityChatAdminRights(true)
-	keyboard := models.ReplyKeyboardMarkup{
-		ResizeKeyboard: true, OneTimeKeyboard: true,
-		Keyboard: [][]models.KeyboardButton{{
-			{
-				Text: i18n.TLang(picker.Locale, "onboarding.telegram.group", nil),
-				RequestChat: &models.KeyboardButtonRequestChat{
-					RequestID: picker.RequestID, UserAdministratorRights: groupRights, BotAdministratorRights: groupRights,
-				},
-			},
-			{
-				Text: i18n.TLang(picker.Locale, "onboarding.telegram.channel", nil),
-				RequestChat: &models.KeyboardButtonRequestChat{
-					RequestID: -picker.RequestID, ChatIsChannel: true, UserAdministratorRights: channelRights, BotAdministratorRights: channelRights,
-				},
-			},
-		}},
-	}
-	text := i18n.TLang(picker.Locale, "onboarding.telegram.select", map[string]string{
-		"tenant": picker.TenantName, "community": picker.CommunityName,
-	})
-	o.send(ctx, msg.ChatID, text+"\n\n"+i18n.TLang(picker.Locale, "onboarding.telegram.permissions", nil), keyboard)
+	text, markup := botapi.PickerReply(picker)
+	o.send(ctx, msg.ChatID, text, markup)
 	return true
 }
 

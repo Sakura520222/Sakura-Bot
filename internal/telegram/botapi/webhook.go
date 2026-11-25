@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -34,6 +35,8 @@ type SecretResolver func(ctx context.Context, accountID string) (secret string, 
 
 // UpdateEnqueuer 将经过验签的原始 Telegram Update 投递至异步事件总线或任务队列。
 type UpdateEnqueuer func(ctx context.Context, accountID string, updateID int64, rawPayload json.RawMessage) error
+
+var ErrInvalidUpdate = errors.New("invalid Telegram update")
 
 // WebhookHandler 实现防密钥泄漏、恒定时间校验与异步解耦的 Bot Webhook 入口。
 type WebhookHandler struct {
@@ -90,7 +93,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var envelope struct {
 		UpdateID int64 `json:"update_id"`
 	}
-	if err := json.Unmarshal(raw, &envelope); err != nil {
+	if err := json.Unmarshal(raw, &envelope); err != nil || envelope.UpdateID <= 0 {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -102,6 +105,10 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.enqueue(r.Context(), accountID, envelope.UpdateID, json.RawMessage(raw)); err != nil {
+		if errors.Is(err, ErrInvalidUpdate) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

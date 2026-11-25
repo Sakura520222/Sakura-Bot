@@ -19,6 +19,8 @@ func (s *Server) registerV1AIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/ai/platform-model", s.handleV1PlatformModel)
 	mux.HandleFunc("POST /api/v1/admin/model-prices", s.handleV1PublishPrice)
 	mux.HandleFunc("GET /api/v1/admin/model-prices", s.handleV1PublishedPrices)
+	mux.HandleFunc("GET /api/v1/admin/inference-reviews", s.handleInferenceReviews)
+	mux.HandleFunc("POST /api/v1/admin/inference-reviews/{id}", s.handleInferenceDecision)
 }
 
 func (s *Server) platformModel() llm.AIConfig {
@@ -96,7 +98,7 @@ func (s *Server) handleV1PlatformModel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) mayManagePrices(w http.ResponseWriter, r *http.Request) bool {
 	if err := rbac.Authorize(s.rbacSubject(r), rbac.PermPlatformAdmin, rbac.Resource{}); err != nil {
-		writeV1Error(w, http.StatusForbidden, "PLATFORM_ADMIN_REQUIRED", "发布价格需要平台所有者权限", nil)
+		writeV1Error(w, http.StatusForbidden, "PLATFORM_ADMIN_REQUIRED", "平台财务操作需要平台所有者权限", nil)
 		return false
 	}
 	if s.billingSvc == nil {
@@ -104,6 +106,53 @@ func (s *Server) mayManagePrices(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	return true
+}
+
+func (s *Server) handleInferenceReviews(w http.ResponseWriter, r *http.Request) {
+	if !s.mayManagePrices(w, r) {
+		return
+	}
+	after := r.URL.Query().Get("after")
+	if after != "" && !inferenceID.MatchString(after) {
+		s.tenantAIError(w, billing.ErrInferenceInput)
+		return
+	}
+	items, err := s.billingSvc.Reviews(r.Context(), after)
+	if err != nil {
+		s.tenantAIError(w, err)
+		return
+	}
+	next := ""
+	if len(items) > 50 {
+		items = items[:50]
+		next = items[len(items)-1].ID
+	}
+	writeV1OK(w, http.StatusOK, map[string]any{"items": items, "next": next}, "")
+}
+
+var inferenceID = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+func (s *Server) handleInferenceDecision(w http.ResponseWriter, r *http.Request) {
+	if !s.mayManagePrices(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if !inferenceID.MatchString(id) {
+		s.tenantAIError(w, billing.ErrCallNotFound)
+		return
+	}
+	var decision billing.ReviewDecision
+	if err := readJSONBody(r, &decision, 8192); err != nil {
+		s.tenantAIError(w, billing.ErrEvidence)
+		return
+	}
+	u, _ := UserFromContext(r.Context())
+	if err := s.billingSvc.ResolveInference(r.Context(), id, u.UserID, decision); err != nil {
+		s.tenantAIError(w, err)
+		return
+	}
+	s.recordAudit(r, "inference.reconcile", id, decision.Action, true, "推理账务核对已完成", 0)
+	writeV1OK(w, http.StatusOK, map[string]string{"id": id, "decision": decision.Action}, "")
 }
 
 func (s *Server) handleV1PublishedPrices(w http.ResponseWriter, r *http.Request) {
@@ -144,6 +193,8 @@ func (s *Server) tenantAIError(w http.ResponseWriter, err error) {
 	}{
 		{billing.ErrInferenceInput, 400, "INVALID_INPUT"}, {billing.ErrInvalidPrice, 400, "INVALID_PRICE"},
 		{billing.ErrPriceChanged, 409, "PRICE_CHANGED"},
+		{billing.ErrAwaitingReview, 502, "INFERENCE_AWAITING_REVIEW"}, {billing.ErrCallState, 409, "DECISION_CONFLICT"},
+		{billing.ErrEvidence, 400, "INVALID_RECONCILIATION"}, {billing.ErrCallNotFound, 404, "CALL_NOT_FOUND"},
 		{billing.ErrPriceConflict, 409, "PRICE_VERSION_CONFLICT"}, {billing.ErrCallAlreadyClaimed, 409, "CALL_ALREADY_CLAIMED"},
 		{billing.ErrAIDisabled, 403, "AI_DISABLED"}, {billing.ErrInsufficientBalance, 402, "INSUFFICIENT_BALANCE"},
 		{billing.ErrInflightLimitExceeded, 429, "INFLIGHT_LIMIT_EXCEEDED"}, {billing.ErrBYOKNotFound, 404, "BYOK_NOT_FOUND"},

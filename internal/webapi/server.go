@@ -38,6 +38,8 @@ import (
 
 // Deps contains the services owned by the main Bot process.
 type Deps struct {
+	BindingBotIdentity       func(context.Context) (int64, string)
+	ControlPlane             bool
 	Context                  context.Context
 	Config                   *config.Config
 	DB                       *db.Manager
@@ -70,6 +72,7 @@ type Deps struct {
 	PrivateKnowledge         *privateKnowledge
 	ChatBindVerifier         tenantstore.ChatBindVerifier
 	WebhookHandler           *botapi.WebhookHandler
+	WebhookQueue             botapi.QueueOperations
 	Billing                  *billing.Service
 	Payments                 *billing.PaymentRouter
 	BYOK                     *billing.BYOKStore
@@ -243,6 +246,12 @@ func (s *Server) StopSummaryJobs() {
 func (s *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	s.registerV1Routes(mux)
+	if s.deps.ControlPlane {
+		mux.HandleFunc("GET /api/health", s.handleHealthReady)
+		mux.HandleFunc("GET /api/wiki/account/callback", s.wikiAccountCallback)
+		mux.HandleFunc("/", s.serveStatic)
+		return mux
+	}
 	s.registerCoreRoutes(mux)
 	s.registerDocsRoutes(mux)
 	s.registerAIRoutes(mux)
@@ -277,7 +286,7 @@ func (s *Server) botToken() string {
 }
 
 func (s *Server) devMode() bool {
-	return s.deps.Config != nil && s.deps.Config.Env != nil && s.deps.Config.WebUIDevMode()
+	return !s.deps.ControlPlane && s.deps.Config != nil && s.deps.Config.Env != nil && s.deps.Config.WebUIDevMode()
 }
 
 func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {

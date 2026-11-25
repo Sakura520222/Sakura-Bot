@@ -132,6 +132,7 @@
 </template>
 
 <script setup lang="ts">
+import { isTenantPage } from "@/router/tenant-pages";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Component } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { version as webuiVersion } from "../../package.json";
@@ -189,7 +190,7 @@ interface MenuGroupDef {
 }
 
 // RFC §11.3：重构为 6 个边界清晰的一级功能域，移除租户端危险裸库编辑入口 DatabaseView。
-const menuGroups = computed<MenuGroupDef[]>(() => [
+const allGroups = computed<MenuGroupDef[]>(() => [
   {
     key: "group-overview",
     label: t("platform.nav.overview"),
@@ -238,6 +239,7 @@ const menuGroups = computed<MenuGroupDef[]>(() => [
     label: t("platform.nav.settings"),
     items: [
       { key: "/userbot", label: t("platform.nav.telegram_accounts"), icon: UserOutlined },
+      ...(session.value?.csrf_token ? [{ key: "/team", label: t("team.title"), icon: UserOutlined }] : []),
       { key: "/billing", label: t("platform.nav.billing"), icon: BarChartOutlined },
     ],
   },
@@ -248,6 +250,8 @@ const menuGroups = computed<MenuGroupDef[]>(() => [
           label: "平台运维 (/admin)",
           items: [
             { key: "/admin/runtime", label: t("platform.nav.admin_runtime"), icon: BuildOutlined },
+            { key: "/admin/telegram", label: t("webhook.title"), icon: BuildOutlined },
+            { key: "/admin/invites", label: t("platform.invites.title"), icon: UserOutlined },
             { key: "/admin/pricing", label: t("ai.pricing.title"), icon: BarChartOutlined },
             { key: "/admin/commands", label: "命令中心", icon: TerminalOutlined },
           ],
@@ -255,6 +259,13 @@ const menuGroups = computed<MenuGroupDef[]>(() => [
       ]
     : []),
 ]);
+
+const menuGroups = computed(() => {
+  if (session.value?.legacy_admin_access !== false) return allGroups.value;
+  return allGroups.value
+    .map(group => ({ ...group, items: group.items.filter(item => isTenantPage(item.key)) }))
+    .filter(group => group.items.length > 0);
+});
 
 const currentGroup = computed(() => menuGroups.value.find((group) => group.items.some((item) => item.key === route.path)));
 const currentItem = computed(() => currentGroup.value?.items.find((item) => item.key === route.path));

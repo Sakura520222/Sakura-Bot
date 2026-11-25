@@ -364,6 +364,17 @@ func (s *Service) CheckResourceEntitlement(ctx context.Context, metric string, t
 // AdmitManagedChat runs in the same transaction as the challenge and asset insert.
 // Locking the tenant before the first snapshot read serializes confirmations across replicas.
 func (s *Service) AdmitManagedChat(ctx context.Context, tx *database.TenantTx) error {
+	return s.admitResource(ctx, tx.QueryRowContext, "managed_chats")
+}
+
+// AdmitTeamResource runs on the transaction which creates a community or activates a member.
+func (s *Service) AdmitTeamResource(ctx context.Context, tx *sql.Tx, metric string) error {
+	return s.admitResource(ctx, func(ctx context.Context, q string, args ...any) (*sql.Row, error) {
+		return tx.QueryRowContext(ctx, q, args...), nil
+	}, metric)
+}
+
+func (s *Service) admitResource(ctx context.Context, queryRow func(context.Context, string, ...any) (*sql.Row, error), metric string) error {
 	if s == nil {
 		return errors.New("套餐服务尚未就绪")
 	}
@@ -371,7 +382,7 @@ func (s *Service) AdmitManagedChat(ctx context.Context, tx *database.TenantTx) e
 	if err != nil {
 		return err
 	}
-	row, err := tx.QueryRowContext(ctx, `SELECT id AS tenant_id FROM tenants WHERE id = ? AND status = 'active'`+s.forUpdateSuffix(), tid)
+	row, err := queryRow(ctx, `SELECT id AS tenant_id FROM tenants WHERE id = ? AND status = 'active'`+s.forUpdateSuffix(), tid)
 	if err != nil {
 		return err
 	}
@@ -379,20 +390,17 @@ func (s *Service) AdmitManagedChat(ctx context.Context, tx *database.TenantTx) e
 	if err := row.Scan(&lockedID); err != nil {
 		return err
 	}
-	row, err = tx.QueryRowContext(ctx, `SELECT COALESCE(s.plan_code,'free'), COALESCE(s.status,'active'), CAST(s.current_period_end AS CHAR),
+	row, err = queryRow(ctx, `SELECT COALESCE(s.plan_code,'free'), COALESCE(s.status,'active'), CAST(s.current_period_end AS CHAR),
 		CAST(s.grace_until AS CHAR), COALESCE(p.grace_period_days,f.grace_period_days), CAST(COALESCE(p.entitlements,f.entitlements) AS CHAR),
-		CAST(f.entitlements AS CHAR), (SELECT COUNT(*) FROM managed_chats m WHERE m.tenant_id=t.id)
-		FROM tenants t LEFT JOIN tenant_subscriptions s ON s.tenant_id=t.id
-		JOIN plans f ON f.code='free'
-		LEFT JOIN plans p ON p.code=s.plan_code AND p.active=TRUE WHERE t.id=?`, tid)
+		CAST(f.entitlements AS CHAR) FROM tenants t LEFT JOIN tenant_subscriptions s ON s.tenant_id=t.id
+		JOIN plans f ON f.code='free' LEFT JOIN plans p ON p.code=s.plan_code AND p.active=TRUE WHERE t.id=?`, tid)
 	if err != nil {
 		return err
 	}
 	var sub Subscription
 	var end, grace sql.NullString
 	var entRaw, freeRaw string
-	var current int
-	if err := row.Scan(&sub.PlanCode, &sub.Status, &end, &grace, &sub.Plan.GracePeriodDays, &entRaw, &freeRaw, &current); err != nil {
+	if err := row.Scan(&sub.PlanCode, &sub.Status, &end, &grace, &sub.Plan.GracePeriodDays, &entRaw, &freeRaw); err != nil {
 		return err
 	}
 	if end.Valid {
@@ -417,7 +425,27 @@ func (s *Service) AdmitManagedChat(ctx context.Context, tx *database.TenantTx) e
 	if err := json.Unmarshal([]byte(entRaw), &ent); err != nil {
 		return err
 	}
-	if current >= ent.MaxManagedChats {
+	var countSQL string
+	var limit int
+	switch metric {
+	case "managed_chats":
+		countSQL, limit = `SELECT COUNT(*) FROM managed_chats WHERE tenant_id=?`, ent.MaxManagedChats
+	case "communities":
+		countSQL, limit = `SELECT COUNT(*) FROM communities WHERE tenant_id=?`, ent.MaxCommunities
+	case "members":
+		countSQL, limit = `SELECT COUNT(*) FROM tenant_members WHERE tenant_id=? AND status='active'`, ent.MaxMembers
+	default:
+		return errors.New("未知的套餐资源类型")
+	}
+	row, err = queryRow(ctx, countSQL, tid)
+	if err != nil {
+		return err
+	}
+	var current int
+	if err := row.Scan(&current); err != nil {
+		return err
+	}
+	if current >= limit {
 		if sub.Status == SubStatusDowngradedReadOnly {
 			return ErrSubscriptionReadOnly
 		}

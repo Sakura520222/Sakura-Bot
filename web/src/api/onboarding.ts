@@ -4,6 +4,9 @@ import apiClient from "./client";
 export interface Community {
   id: string;
   name: string;
+  slug: string;
+  locale: string;
+  telegram_admin_sync_policy: "sync_moderator" | "strict_webui_only";
 }
 
 export interface ManagedChat {
@@ -41,7 +44,7 @@ function communityPath(id: string) {
 }
 
 export async function listCommunities() {
-  const { data } = await apiClient.get<V1Result<{ items: Community[]; can_bind_chats: boolean }>>("/v1/communities");
+  const { data } = await apiClient.get<V1Result<{ items: Community[]; can_bind_chats: boolean; community_roles?: Record<string,string> }>>("/v1/communities");
   return data.data;
 }
 

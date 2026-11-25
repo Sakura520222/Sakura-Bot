@@ -1,5 +1,5 @@
 import { readonly, ref } from "vue";
-import apiClient from "./client";
+import apiClient, { setDisplayedTenant } from "./client";
 
 export interface AuthSessionData {
   authenticated: boolean;
@@ -52,6 +52,7 @@ export async function fetchSession(force = false): Promise<AuthSessionData> {
         legacy_token_auth: true,
       };
       sessionState.value = data;
+      setDisplayedTenant(data.tenant_id);
       return data;
     })
     .finally(() => {
@@ -121,6 +122,7 @@ export async function logoutV1(): Promise<void> {
     await apiClient.post("/v1/auth/logout");
   } finally {
     localStorage.removeItem("sakura_bot_token");
+    setDisplayedTenant();
     clearCachedSession();
   }
 }
@@ -130,6 +132,7 @@ export async function logoutAllV1(): Promise<void> {
     await apiClient.post("/v1/auth/logout-all");
   } finally {
     localStorage.removeItem("sakura_bot_token");
+    setDisplayedTenant();
     clearCachedSession();
   }
 }

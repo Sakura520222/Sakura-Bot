@@ -24,6 +24,9 @@ func main() {
 
 func run() int {
 	showVersion := flag.Bool("version", false, "显示版本")
+	controlPlane := flag.Bool("control-plane", false, "启动托管控制台/API 服务")
+	setupOwner := flag.String("bootstrap-owner", "", "从服务器初始化本地平台所有者，值为用户名")
+	ownerPasswordFile := flag.String("owner-password-file", "", "本地所有者密码文件，仅用于 --bootstrap-owner")
 	migratePlatform := flag.Bool("migrate-platform", false, "执行平台数据库版本迁移后退出")
 	webOnly := flag.Bool("web-only", false, "仅启动 WebUI，不连接 Telegram 或 MySQL")
 	loginUserBot := flag.Bool("login-userbot", false, "交互登录 UserBot 并保存会话")
@@ -35,18 +38,32 @@ func run() int {
 		return 0
 	}
 	modes := 0
-	for _, enabled := range []bool{*migratePlatform, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors} {
+	for _, enabled := range []bool{*controlPlane, *setupOwner != "", *migratePlatform, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors} {
 		if enabled {
 			modes++
 		}
 	}
-	if flag.NArg() != 0 || modes > 1 {
+	if flag.NArg() != 0 || modes > 1 || (*setupOwner == "") != (*ownerPasswordFile == "") {
 		flag.Usage()
 		return 2
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *controlPlane {
+		if err := mainbot.RunControlPlane(ctx, config.Default()); err != nil {
+			slog.Error("控制台退出", "error", err)
+			return 1
+		}
+		return 0
+	}
+	if *setupOwner != "" {
+		if err := mainbot.BootstrapOwner(ctx, config.Default(), *setupOwner, *ownerPasswordFile); err != nil {
+			slog.Error("初始化本地所有者失败", "error", err)
+			return 1
+		}
+		return 0
+	}
 	if *migratePlatform {
 		manager := db.NewMain(config.Default())
 		if err := manager.OpenMain(ctx); err != nil {

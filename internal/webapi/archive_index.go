@@ -96,6 +96,11 @@ func (p *privateKnowledge) Close() error {
 }
 
 func (s *Server) archiveIndexChat(w http.ResponseWriter, r *http.Request) (*tenant.ManagedChat, bool) {
+	tc, _ := tenant.FromContext(r.Context())
+	if !tc.HasRole(tenant.RoleTenantOwner, tenant.RoleTenantAdmin) {
+		writeV1Error(w, http.StatusForbidden, "FORBIDDEN", "使用租户向量化凭据需要租户管理员权限", nil)
+		return nil, false
+	}
 	chat, ok := s.archiveChat(w, r)
 	if !ok {
 		return nil, false

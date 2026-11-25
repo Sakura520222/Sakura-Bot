@@ -1,0 +1,56 @@
+# Sakura-Bot 托管控制台部署
+
+`sakura-main --control-plane` 提供租户登录、邀请、社区与资产、模型与钱包、私有索引 API 和 WebUI。两份控制台可以共用 MySQL 和 Qdrant。原有 `docker-compose.yml` 继续启动主 Bot、助手与自部署管理界面。
+
+## 首次启动
+
+在仓库根目录运行以下命令。`deploy/.env` 保存本实例的密码和密钥，权限为仅当前用户可读。部署目录需包含当前版本的源码或已构建的镜像。
+
+```sh
+umask 077
+( set -C
+  {
+    echo "MYSQL_PASSWORD=$(openssl rand -hex 32)"
+    echo "MYSQL_ROOT_PASSWORD=$(openssl rand -hex 32)"
+    echo "QDRANT_API_KEY=$(openssl rand -hex 32)"
+    echo "SAKURA_MASTER_KEK=$(openssl rand -hex 32)"
+  } > deploy/.env
+)
+docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d --build
+curl --fail http://127.0.0.1:8082/api/health/ready
+```
+
+在主机上初始化平台所有者。以下命令从终端读取密码，适用于 Bash。已有本地所有者的实例会拒绝重复初始化。
+
+```bash
+read -rs -p '平台所有者密码（至少 8 个字符）' owner_password
+echo
+printf '%s' "$owner_password" | docker compose --env-file deploy/.env -f deploy/compose.saas.yml exec -T control-plane \
+  sakura-main --bootstrap-owner owner --owner-password-file /dev/stdin
+unset owner_password
+```
+
+控制台默认监听 `127.0.0.1:8082`。从本机访问远程部署可运行 `ssh -L 8082:127.0.0.1:8082 linux-server`，然后打开 `http://127.0.0.1:8082`。对外提供服务时，在 HTTPS 反向代理上配置控制台域名，将 `ALLOWED_ORIGINS` 设为该来源，`TRUSTED_PROXIES` 填入实际连接应用的代理 IP 或网段。平台所有者可在控制台的「注册邀请码」页面或通过 `POST /api/v1/admin/invites` 创建注册邀请码。
+
+## 使用现有基础设施
+
+使用现有 MySQL 8.4 时，为此控制台单独创建数据库与仅能访问该库的用户。将 `MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD` 写入 `deploy/.env`。同一 Docker 主机上的 MySQL 可使用 `host.docker.internal`。依次启动 `qdrant` 与 `control-plane` 两个服务：
+
+```sh
+docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d qdrant
+docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d --no-deps --build control-plane
+```
+
+控制台读取 `QDRANT_URL` 与 `QDRANT_API_KEY`。内置 Qdrant 仅通过 Compose 网络访问。扩展副本时为入口部署负载均衡器，并在各副本使用同一数据库、Qdrant 和 `SAKURA_MASTER_KEK`。单节点 Compose 的固定回环端口用于首个实例。
+
+## 功能配置
+
+| 功能 | 部署设置 |
+| --- | --- |
+| Telegram 控制台身份 | `WIKI_LOGIN_ENABLED`、`WIKI_LOGIN_ORIGIN`、`WIKI_TELEGRAM_CLIENT_SECRET`、`QA_BOT_TOKEN`，在 Telegram 注册 `https://<域名>/api/wiki/account/callback`。`PLATFORM_OWNER_TELEGRAM_IDS` 指定允许映射为平台所有者的数字账号 |
+| 主 Bot 接入 | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_WEBHOOK_SECRET`。提供 `TELEGRAM_WEBHOOK_PUBLIC_URL=https://<域名>/webhooks/telegram/bot/main` 时，控制台消费服务向 Telegram 注册 Webhook。应为同时运行的独立部署配置不同 Bot |
+| 租户 BYOK | 用稳定的 32 字节 `SAKURA_MASTER_KEK` 加密保存。保留密钥及其版本用于恢复备份 |
+| 平台 AI | 设置 `SAKURA_PLATFORM_AI_BASE_URL`、`SAKURA_PLATFORM_AI_API_KEY`、`SAKURA_PLATFORM_AI_MODEL`，由平台所有者在 `/admin/pricing` 发布价格版本 |
+| Stripe 钱包充值 | `STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET` 和 `STRIPE_RETURN_URL=https://<域名>/billing`。在 Stripe 配置 `/api/v1/payments/webhook/stripe`，订阅 `checkout.session.completed` 和 `checkout.session.async_payment_succeeded` |
+
+升级前备份 MySQL、Qdrant 数据和部署密钥，记录正在运行的镜像。使用候选镜像的 `sakura-main --migrate-platform` 在恢复副本上执行迁移。回切应用时使用已记录的旧镜像，保留兼容的新增表。功能交付范围与真实环境验收记录见 [3.0 交接文档](../docs/saas-3.0-handoff.md)。

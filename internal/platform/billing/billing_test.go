@@ -59,6 +59,12 @@ func openBillingTestDB(t *testing.T) (*database.PlatformDB, *Service) {
 			auto_topup_threshold_micros INTEGER NOT NULL, auto_topup_amount_micros INTEGER NOT NULL,
 			low_balance_alert_micros INTEGER NOT NULL, updated_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE billing_inference_calls (
+			id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor_id TEXT NOT NULL, billing_mode TEXT NOT NULL,
+			provider TEXT NOT NULL, model TEXT NOT NULL, price_json TEXT, usage_json TEXT,
+			state TEXT NOT NULL, evidence_ref TEXT NOT NULL DEFAULT '', resolved_by TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL DEFAULT '',
+			retry_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+		)`,
 		`CREATE TABLE billing_exposures (
 			id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
 			model TEXT NOT NULL, reserved_micros INTEGER NOT NULL, status TEXT NOT NULL,

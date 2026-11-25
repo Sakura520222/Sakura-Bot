@@ -43,13 +43,14 @@ type ResponseFormat struct {
 // Temperature 与 MaxTokens 使用指针：nil 时在请求 JSON 中完全省略字段，
 // 显式传 0（如 Float64(0)）时原样编码为 0，对齐 summary_pipeline.py 与 JSON 分类器调用语义。
 type CompleteRequest struct {
-	Model          string          `json:"model,omitempty"`
-	Messages       []Message       `json:"messages"`
-	Temperature    *float64        `json:"temperature,omitempty"`
-	MaxTokens      *int            `json:"max_tokens,omitempty"`
-	ResponseFormat *ResponseFormat `json:"response_format,omitempty"`
-	Tools          json.RawMessage `json:"tools,omitempty"`
-	ToolChoice     string          `json:"tool_choice,omitempty"`
+	ClientRequestID string          `json:"-"`
+	Model           string          `json:"model,omitempty"`
+	Messages        []Message       `json:"messages"`
+	Temperature     *float64        `json:"temperature,omitempty"`
+	MaxTokens       *int            `json:"max_tokens,omitempty"`
+	ResponseFormat  *ResponseFormat `json:"response_format,omitempty"`
+	Tools           json.RawMessage `json:"tools,omitempty"`
+	ToolChoice      string          `json:"tool_choice,omitempty"`
 
 	// OnProgress runs synchronously for each fragment containing text.
 	OnProgress func(context.Context, CompletionProgress) error `json:"-"`
@@ -151,7 +152,7 @@ func (c *Client) CompleteChat(ctx context.Context, req CompleteRequest) (*Comple
 			break
 		}
 		if err != nil {
-			return nil, &IncompleteStreamError{Cause: err, Usage: stream.EffectiveUsage()}
+			return nil, stream.interruption(err)
 		}
 		for _, call := range delta.ToolCalls {
 			AccumulateToolCall(toolCalls, call)
@@ -162,7 +163,7 @@ func (c *Client) CompleteChat(ctx context.Context, req CompleteRequest) (*Comple
 			progress.OutputChars += visible
 			progress.ReceivedChars += visible + delta.reasoningChars
 			if err := req.OnProgress(stream.ctx, progress); err != nil {
-				return nil, &IncompleteStreamError{Cause: err, Usage: stream.EffectiveUsage()}
+				return nil, stream.interruption(err)
 			}
 		}
 	}
@@ -171,10 +172,7 @@ func (c *Client) CompleteChat(ctx context.Context, req CompleteRequest) (*Comple
 	result.Usage = stream.EffectiveUsage()
 	result.FinishReason = stream.Diagnostics().FinishReason
 	if stream.Diagnostics().MalformedChunks > 0 || result.FinishReason == "" || result.FinishReason == "unknown" {
-		return nil, &IncompleteStreamError{
-			Cause: fmt.Errorf("LLM 流式响应不完整（finish_reason=%q）", result.FinishReason),
-			Usage: result.Usage,
-		}
+		return nil, stream.interruption(fmt.Errorf("LLM 流式响应不完整（finish_reason=%q）", result.FinishReason))
 	}
 	result.Content = content.String()
 	if len(toolCalls) > 0 {

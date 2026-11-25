@@ -45,6 +45,7 @@ type Mutation struct {
 	PublishedAt int64
 	Deleted     bool
 	Text        string
+	ChangedAt   int64
 }
 
 type Cursor struct {
@@ -169,10 +170,23 @@ func (s *Store) SetEnabled(ctx context.Context, chat tenant.ManagedChat, enabled
 // message. The archive revision is assigned at commit order so a late event
 // for a different message still becomes visible to polling clients.
 func (s *Store) Apply(ctx context.Context, chat tenant.ManagedChat, pts int64, changes []Mutation) error {
+	return s.apply(ctx, chat, pts, 0, changes)
+}
+
+// ApplyBotPost orders Webhook edits by Telegram edit date and update ID. PTS
+// and Bot API update IDs belong to different sequences and cannot be compared.
+func (s *Store) ApplyBotPost(ctx context.Context, chat tenant.ManagedChat, updateID int64, change Mutation) error {
+	if updateID <= 0 || change.ChangedAt < change.PublishedAt || change.Deleted {
+		return ErrInvalidMutation
+	}
+	return s.apply(ctx, chat, 0, updateID, []Mutation{change})
+}
+
+func (s *Store) apply(ctx context.Context, chat tenant.ManagedChat, pts, updateID int64, changes []Mutation) error {
 	if err := validateChat(ctx, chat); err != nil {
 		return err
 	}
-	if pts <= 0 || len(changes) == 0 {
+	if pts <= 0 && updateID <= 0 || len(changes) == 0 {
 		return ErrInvalidMutation
 	}
 	for _, change := range changes {
@@ -197,7 +211,7 @@ func (s *Store) Apply(ctx context.Context, chat tenant.ManagedChat, pts int64, c
 		next := state.Revision + 1
 		applied := false
 		for _, change := range changes {
-			changed, err := applyMutation(ctx, tx, chat, state, next, pts, change)
+			changed, err := applyMutation(ctx, tx, chat, state, next, pts, updateID, change)
 			if err != nil {
 				return err
 			}
@@ -214,12 +228,12 @@ func (s *Store) Apply(ctx context.Context, chat tenant.ManagedChat, pts int64, c
 	})
 }
 
-func applyMutation(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat, state State, revision, pts int64, change Mutation) (bool, error) {
+func applyMutation(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat, state State, revision, pts, updateID int64, change Mutation) (bool, error) {
 	if !state.Enabled && !change.Deleted && change.Text != "" {
 		return false, nil
 	}
 	row, err := tx.QueryRowContext(ctx, `
-		SELECT telegram_pts, published_at, deleted FROM private_knowledge_sources
+		SELECT telegram_pts, published_at, deleted, content FROM private_knowledge_sources
 		WHERE tenant_id = ? AND community_id = ? AND managed_chat_id = ? AND telegram_message_id = ?
 	`, chat.TenantID, chat.CommunityID, chat.ID, change.MessageID)
 	if err != nil {
@@ -227,22 +241,37 @@ func applyMutation(ctx context.Context, tx *database.TenantTx, chat tenant.Manag
 	}
 	var oldPTS, publishedAt int64
 	var deleted bool
-	err = row.Scan(&oldPTS, &publishedAt, &deleted)
+	var oldContent string
+	err = row.Scan(&oldPTS, &publishedAt, &deleted, &oldContent)
 	exists := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	if exists && (pts <= oldPTS || deleted && !change.Deleted) {
+	if exists && (updateID == 0 && pts <= oldPTS || deleted && !change.Deleted) {
 		return false, nil
 	}
 	if !exists && (!state.Enabled || !change.Deleted && change.PublishedAt < state.EnabledSince) {
 		return false, nil
 	}
+	if updateID > 0 {
+		pts = oldPTS
+	}
+	var clockExists bool
+	if exists && change.ChangedAt > 0 {
+		var apply bool
+		apply, clockExists, err = acceptClock(ctx, tx, chat, change, updateID, publishedAt, oldContent)
+		if err != nil || !apply {
+			return false, err
+		}
+	}
 	if change.Deleted {
 		change.Text = ""
 		change.PublishedAt = publishedAt
 	}
-	if exists {
+	unchanged := exists && change.ChangedAt > 0 && oldContent == change.Text && deleted == change.Deleted
+	if unchanged {
+		_, err = tx.ExecContext(ctx, `UPDATE private_knowledge_sources SET telegram_pts=? WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_message_id=?`, pts, chat.TenantID, chat.CommunityID, chat.ID, change.MessageID)
+	} else if exists {
 		_, err = tx.ExecContext(ctx, `
 			UPDATE private_knowledge_sources
 			SET telegram_pts = ?, revision = ?, published_at = ?, deleted = ?, content = ?
@@ -256,7 +285,10 @@ func applyMutation(ctx context.Context, tx *database.TenantTx, chat tenant.Manag
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, chat.TenantID, chat.CommunityID, chat.ID, change.MessageID, pts, revision, change.PublishedAt, change.Deleted, change.Text)
 	}
-	return err == nil, err
+	if err == nil && change.ChangedAt > 0 {
+		err = saveClock(ctx, tx, chat, change, updateID, clockExists)
+	}
+	return !unchanged && err == nil, err
 }
 
 func (s *Store) List(ctx context.Context, chat tenant.ManagedChat, after Cursor, limit int) (Page, error) {

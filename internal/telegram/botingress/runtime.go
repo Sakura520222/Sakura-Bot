@@ -1,0 +1,287 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package botingress routes signed Bot API updates to a durable, account-scoped inbox.
+package botingress
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
+	"github.com/Sakura520222/Sakura-Bot/internal/tg"
+)
+
+type Runtime struct {
+	Handler                           *botapi.WebhookHandler
+	account, token, secret, publicURL string
+	botID                             int64
+	db                                *database.PlatformDB
+	dialect                           database.Dialect
+	archive                           *knowledgearchive.Store
+	repo                              *tenantstore.Repository
+	onboarding                        *tenantstore.OnboardingService
+	api                               *tg.DirectBotAPI
+	logger                            *slog.Logger
+	now                               func() time.Time
+	wake                              chan struct{}
+	identityMu                        sync.Mutex
+	botUsername                       string
+	identityUntil                     time.Time
+}
+
+func (r *Runtime) Identity(ctx context.Context) (int64, string) {
+	r.identityMu.Lock()
+	defer r.identityMu.Unlock()
+	if !r.now().Before(r.identityUntil) {
+		me, err := r.api.GetMe(ctx, r.token)
+		if err != nil || me == nil || me.ID != r.botID || !me.IsBot || me.Username == "" {
+			r.botUsername = ""
+			r.identityUntil = r.now().Add(3 * time.Second)
+			return 0, ""
+		}
+		r.botUsername = me.Username
+		r.identityUntil = r.now().Add(10 * time.Minute)
+	}
+	if r.botUsername == "" {
+		return 0, ""
+	}
+	return r.botID, r.botUsername
+}
+
+var secretPattern = regexp.MustCompile("^[A-Za-z0-9_-]{1,256}$")
+
+func NewMain(cfg *config.Config, db *database.PlatformDB, dialect database.Dialect, api *tg.DirectBotAPI, logger *slog.Logger) (*Runtime, error) {
+	secret := cfg.TelegramWebhookSecret()
+	endpoint := strings.TrimSpace(cfg.Env.Get("TELEGRAM_WEBHOOK_PUBLIC_URL"))
+	if secret == "" && endpoint == "" {
+		return nil, nil
+	}
+	if !secretPattern.MatchString(secret) {
+		return nil, errors.New("invalid TELEGRAM_WEBHOOK_SECRET")
+	}
+	if endpoint != "" {
+		u, err := url.Parse(endpoint)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.EscapedPath() != "/webhooks/telegram/bot/main" {
+			return nil, errors.New("TELEGRAM_WEBHOOK_PUBLIC_URL must be an HTTPS URL ending in /webhooks/telegram/bot/main")
+		}
+	}
+	token := cfg.TelegramBotToken()
+	botID, ok := tg.BotIDFromToken(token)
+	if !ok {
+		return nil, errors.New("a valid main bot token is required for webhook ingress")
+	}
+	if api == nil {
+		api = tg.NewDirectBotAPI()
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	repo := tenantstore.NewRepository(db)
+	r := &Runtime{account: "main", token: token, botID: botID, secret: secret, publicURL: endpoint, db: db, dialect: dialect,
+		archive: knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
+		api: api, logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
+	r.Handler = botapi.NewWebhookHandler(func(_ context.Context, id string) (string, bool, error) { return secret, id == r.account, nil }, r.enqueue)
+	return r, nil
+}
+
+type message struct {
+	ID       int64 `json:"message_id"`
+	Date     int64 `json:"date"`
+	EditDate int64 `json:"edit_date"`
+	Chat     struct {
+		ID   int64  `json:"id"`
+		Type string `json:"type"`
+	} `json:"chat"`
+	From *struct {
+		ID  int64 `json:"id"`
+		Bot bool  `json:"is_bot"`
+	} `json:"from"`
+	ViaBot     *struct{} `json:"via_bot"`
+	Forward    *struct{} `json:"forward_origin"`
+	SenderChat *struct{} `json:"sender_chat"`
+	GuestUser  *struct{} `json:"guest_bot_caller_user"`
+	GuestChat  *struct{} `json:"guest_bot_caller_chat"`
+	BusinessID string    `json:"business_connection_id"`
+	Text       string    `json:"text"`
+	Caption    string    `json:"caption"`
+	Shared     *struct {
+		RequestID int32 `json:"request_id"`
+		ChatID    int64 `json:"chat_id"`
+	} `json:"chat_shared"`
+}
+
+type update struct {
+	Message *message `json:"message"`
+	Post    *message `json:"channel_post"`
+	Edit    *message `json:"edited_channel_post"`
+}
+
+// Only the fields used by the consumer enter storage. In particular, neither a
+// raw start token nor a full Telegram profile is retained.
+type task struct {
+	User      int64                      `json:"user,omitempty"`
+	ChatID    int64                      `json:"chat_id,omitempty"`
+	RequestID int32                      `json:"request_id,omitempty"`
+	Picker    *tenantstore.BindPicker    `json:"picker,omitempty"`
+	Community string                     `json:"community,omitempty"`
+	Asset     string                     `json:"asset,omitempty"`
+	Source    *knowledgearchive.Mutation `json:"source,omitempty"`
+}
+
+func (r *Runtime) route(ctx context.Context, u update) (string, string, task, error) {
+	if m := u.Message; m != nil {
+		if m.Chat.Type != "private" || m.From == nil || m.From.Bot || m.Chat.ID <= 0 || m.From.ID != m.Chat.ID || m.ViaBot != nil || m.Forward != nil || m.SenderChat != nil || m.GuestUser != nil || m.GuestChat != nil || m.BusinessID != "" {
+			return "", "", task{}, nil
+		}
+		if m.Shared != nil {
+			if m.Shared.RequestID == 0 || m.Shared.RequestID == -1<<31 || m.Shared.ChatID >= 0 {
+				return "", "", task{}, nil
+			}
+			return "selection", "", task{User: m.From.ID, RequestID: m.Shared.RequestID, ChatID: m.Shared.ChatID}, nil
+		}
+		args := strings.Fields(m.Text)
+		if len(args) != 2 || args[0] != "/start" || !strings.HasPrefix(args[1], tenantstore.BindTokenPrefix) {
+			return "", "", task{}, nil
+		}
+		picker, err := r.onboarding.OpenPicker(ctx, r.botID, m.From.ID, args[1])
+		if errors.Is(err, tenantstore.ErrInvalidBindChallenge) {
+			return "", "", task{}, nil
+		}
+		if err != nil {
+			return "", "", task{}, err
+		}
+		return "picker", picker.TenantID, task{User: m.From.ID, Picker: &picker}, nil
+	}
+	m := u.Post
+	if u.Edit != nil {
+		m = u.Edit
+	}
+	if m == nil || m.Chat.Type != "channel" || m.Chat.ID >= 0 || m.ID <= 0 || m.Date <= 0 || m.BusinessID != "" {
+		return "", "", task{}, nil
+	}
+	text := m.Text
+	if text == "" {
+		text = m.Caption
+	}
+	if strings.TrimSpace(text) == "" {
+		if u.Edit == nil {
+			return "", "", task{}, nil
+		}
+		text = ""
+	}
+	if len(text) > vectorstore.MaxTextBytes {
+		return "", "", task{}, nil
+	}
+	changed := m.Date
+	if u.Edit != nil {
+		if m.EditDate < m.Date {
+			return "", "", task{}, nil
+		}
+		changed = m.EditDate
+	}
+	chat, err := r.repo.ResolveChatOwner(ctx, m.Chat.ID)
+	if errors.Is(err, tenantstore.ErrNotFound) {
+		return "", "", task{}, nil
+	}
+	if err != nil {
+		return "", "", task{}, err
+	}
+	if !chat.Enabled || chat.ChatType != tenant.ChatTypeChannel {
+		return "", "", task{}, nil
+	}
+	src := knowledgearchive.Mutation{MessageID: m.ID, PublishedAt: m.Date, ChangedAt: changed, Text: text}
+	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: chat.TenantID, CommunityID: chat.CommunityID})
+	accept, err := r.archive.AcceptWebhookSource(ctx, *chat, src)
+	if !accept || err != nil {
+		return "", "", task{}, err
+	}
+	return "archive", chat.TenantID, task{ChatID: m.Chat.ID, Community: chat.CommunityID, Asset: chat.ID, Source: &src}, nil
+}
+
+func (r *Runtime) enqueue(ctx context.Context, account string, updateID int64, raw json.RawMessage) error {
+	if account != r.account || updateID <= 0 {
+		return errors.New("incorrect bot account or update ID")
+	}
+	var u update
+	if err := json.Unmarshal(raw, &u); err != nil {
+		return botapi.ErrInvalidUpdate
+	}
+	var present int
+	err := r.db.Raw().QueryRowContext(ctx, `SELECT 1 FROM telegram_webhook_inbox WHERE account_id=? AND bot_id=? AND update_id=?`, account, r.botID, updateID).Scan(&present)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	kind, tenantID, job, err := r.route(ctx, u)
+	if err != nil {
+		return err
+	}
+	state := "pending"
+	payload := ""
+	if kind == "" {
+		// Persist only a receipt for ignored deliveries. A retry after a chat
+		// changes owners cannot be routed into its new tenant.
+		state = "ignored"
+	} else {
+		data, err := json.Marshal(job)
+		if err != nil {
+			return err
+		}
+		payload = string(data)
+	}
+	partition := ""
+	if kind == "archive" {
+		partition = "asset:" + job.Asset
+	} else if kind != "" {
+		partition = "user:" + strconv.FormatInt(job.User, 10)
+	}
+	query := `INSERT INTO telegram_webhook_inbox (account_id,bot_id,update_id,tenant_id,partition_key,kind,payload,status,available_at,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`
+	if r.dialect == database.DialectMySQL {
+		query += " ON DUPLICATE KEY UPDATE update_id=update_id"
+	} else {
+		query += " ON CONFLICT(account_id,bot_id,update_id) DO NOTHING"
+	}
+	now := r.now().UnixMilli()
+	if _, err = r.db.Raw().ExecContext(ctx, query, account, r.botID, updateID, tenantID, partition, kind, payload, state, now, now); err != nil {
+		return err
+	}
+	if kind != "" {
+		select {
+		case r.wake <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) register(ctx context.Context) error {
+	if r.publicURL == "" {
+		return nil
+	}
+	var ok bool
+	err := r.api.CallMethod(ctx, r.token, "setWebhook", map[string]any{"url": r.publicURL, "secret_token": r.secret,
+		"allowed_updates": []string{"message", "channel_post", "edited_channel_post"}, "drop_pending_updates": false}, &ok)
+	if err != nil || !ok {
+		return errors.New("Telegram rejected webhook registration or did not respond")
+	}
+	return nil
+}

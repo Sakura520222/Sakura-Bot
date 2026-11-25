@@ -131,10 +131,13 @@ func (r *Repository) ListCommunities(ctx context.Context) ([]tenant.Community, e
 	if err != nil {
 		return nil, err
 	}
-	rows, err := r.scoped.QueryContext(ctx,
-		`SELECT id, tenant_id, slug, name, locale, telegram_admin_sync_policy FROM communities WHERE tenant_id = ? ORDER BY id ASC`,
-		tenantID,
-	)
+	query := `SELECT c.id,c.tenant_id,c.slug,c.name,c.locale,c.telegram_admin_sync_policy FROM communities c WHERE c.tenant_id=?`
+	args := []any{tenantID}
+	if tc, _ := tenant.FromContext(ctx); tc.HasRole(tenant.RoleCommunityMember) {
+		query += ` AND EXISTS (SELECT 1 FROM team_community_grants g WHERE g.tenant_id=c.tenant_id AND g.community_id=c.id AND g.user_id=?)`
+		args = append(args, tc.ActorID)
+	}
+	rows, err := r.scoped.QueryContext(ctx, query+" ORDER BY c.id", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -279,15 +282,32 @@ func (r *Repository) RemoveManagedChat(ctx context.Context, communityID, managed
 
 // ListManagedChats 仅返回当前租户拥有的受管 Chat 列表。
 func (r *Repository) ListManagedChats(ctx context.Context) ([]tenant.ManagedChat, error) {
+	return r.listManagedChats(ctx, "")
+}
+
+func (r *Repository) ListCommunityChats(ctx context.Context, communityID string) ([]tenant.ManagedChat, error) {
+	if communityID == "" {
+		return nil, ErrNotFound
+	}
+	return r.listManagedChats(ctx, communityID)
+}
+
+func (r *Repository) listManagedChats(ctx context.Context, communityID string) ([]tenant.ManagedChat, error) {
 	tenantID, err := r.scoped.TenantID(ctx)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := r.scoped.QueryContext(ctx,
-		`SELECT id, tenant_id, community_id, telegram_chat_id, chat_type, title, COALESCE(username, ''), enabled
-		 FROM managed_chats WHERE tenant_id = ? ORDER BY id ASC`,
-		tenantID,
-	)
+	query := `SELECT id,tenant_id,community_id,telegram_chat_id,chat_type,title,COALESCE(username,''),enabled FROM managed_chats WHERE tenant_id=?`
+	args := []any{tenantID}
+	if communityID != "" {
+		query += " AND community_id=?"
+		args = append(args, communityID)
+	}
+	if tc, _ := tenant.FromContext(ctx); tc.HasRole(tenant.RoleCommunityMember) {
+		query += ` AND EXISTS (SELECT 1 FROM team_community_grants g WHERE g.tenant_id=managed_chats.tenant_id AND g.community_id=managed_chats.community_id AND g.user_id=?)`
+		args = append(args, tc.ActorID)
+	}
+	rows, err := r.scoped.QueryContext(ctx, query+" ORDER BY id", args...)
 	if err != nil {
 		return nil, err
 	}

@@ -24,6 +24,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/configstore"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -290,6 +291,8 @@ func runBot(
 	})
 
 	group, runCtx := errgroup.WithContext(ctx)
+	billingSvc := billing.NewService(manager.PlatformDB(), database.DialectMySQL)
+	group.Go(func() error { billingSvc.RunInferenceRecovery(runCtx, logger); return nil })
 	events := newEventQueue(runCtx, group, logger)
 	var onboarding *chatOnboarding
 	tenantRepo := tenantstore.NewRepository(manager.PlatformDB())
@@ -309,9 +312,11 @@ func runBot(
 	if cfg.WebUIEnabled() {
 		if botID, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
 			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo)
-			onboarding = &chatOnboarding{
-				store: onboardingSvc, botID: botID, token: botOpts.BotToken,
-				api: directBot, locale: cfg.Language, logger: logger,
+			if cfg.Env.Get("TELEGRAM_BINDING_TRANSPORT") != "webhook" {
+				onboarding = &chatOnboarding{
+					store: onboardingSvc, botID: botID, token: botOpts.BotToken,
+					api: directBot, locale: cfg.Language, logger: logger,
+				}
 			}
 		}
 	}
@@ -356,6 +361,7 @@ func runBot(
 			Wiki:       wikiRuntime,
 			TenantRepo: tenantRepo, Onboarding: onboardingSvc,
 			KnowledgeArchive: archive,
+			Billing:          billingSvc,
 			PrivateKnowledge: privateIndex,
 			Logger:           logger, StaticDir: webStaticDir(),
 		})

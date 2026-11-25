@@ -36,6 +36,13 @@ func TestTenantAICompletionHTTP(t *testing.T) {
 			w.WriteHeader(400)
 			return
 		}
+		if strings.Contains(string(raw), "unconfirmed") {
+			if !inferenceID.MatchString(r.Header.Get("X-Client-Request-Id")) {
+				t.Error("missing provider correlation ID")
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"content":"answer"}}]}`)
 		if strings.Contains(string(raw), "break") {
@@ -92,7 +99,7 @@ func TestTenantAICompletionHTTP(t *testing.T) {
 	}
 	nonOwner := tenant.WithContext(context.Background(), tenant.Context{TenantID: "tenant", ActorID: "member", Roles: []string{tenant.RoleTenantOwner}})
 	nonOwner = ContextWithUser(nonOwner, WebUIUser{UserID: "member"})
-	for _, handler := range []http.HandlerFunc{s.handleV1PublishedPrices, s.handleV1PublishPrice} {
+	for _, handler := range []http.HandlerFunc{s.handleV1PublishedPrices, s.handleV1PublishPrice, s.handleInferenceReviews, s.handleInferenceDecision} {
 		w := httptest.NewRecorder()
 		handler(w, httptest.NewRequest("POST", "/", strings.NewReader(price)).WithContext(nonOwner))
 		check(w, 403)
@@ -158,6 +165,37 @@ func TestTenantAICompletionHTTP(t *testing.T) {
 	if err != nil || acc.ReservedExposureMicros != 0 || acc.AvailableBalanceMicros != 10000-16-rows[1].TotalCostMicros {
 		t.Fatalf("account %+v, %v", acc, err)
 	}
+	uncertain := request(route, "uncertain", `{"prompt":"unconfirmed"}`)
+	check(uncertain, 502)
+	if !strings.Contains(uncertain.Body.String(), "INFERENCE_AWAITING_REVIEW") {
+		t.Fatal(uncertain.Body.String())
+	}
+	qReq := httptest.NewRequest("GET", "/api/v1/admin/inference-reviews", nil)
+	for _, c := range cookies {
+		qReq.AddCookie(c)
+	}
+	q := httptest.NewRecorder()
+	s.ServeHTTP(q, qReq)
+	check(q, 200)
+	var queue struct {
+		Data struct {
+			Items []billing.InferenceReview `json:"items"`
+		}
+	}
+	if err := json.Unmarshal(q.Body.Bytes(), &queue); err != nil || len(queue.Data.Items) != 1 || strings.Contains(q.Body.String(), "unconfirmed") {
+		t.Fatal(q.Body.String(), err)
+	}
+	decisionPath := "/api/v1/admin/inference-reviews/" + queue.Data.Items[0].ID
+	check(request(decisionPath, "", `{"action":"settle","usage":{"input_tokens":10}}`), 400)
+	const decision = `{"action":"settle","evidence_ref":"invoice/2026/1","usage":{"input_tokens":10,"output_tokens":5}}`
+	check(request(decisionPath, "", decision), 200)
+	check(request(decisionPath, "", decision), 200)
+	check(request(decisionPath, "", `{"action":"waive","evidence_ref":"different"}`), 409)
+	check(request(route, "uncertain", example), 409)
+	after, err := s.billingSvc.GetAccount(ctx)
+	if err != nil || after.AvailableBalanceMicros != acc.AvailableBalanceMicros-20 || after.ReservedExposureMicros != 0 || count.Load() != 5 {
+		t.Fatal(after, err)
+	}
 }
 
 func TestTenantAISettlesAfterRequesterDisconnects(t *testing.T) {
@@ -201,8 +239,20 @@ func TestTenantAISettlesAfterRequesterDisconnects(t *testing.T) {
 				cancel()
 				t.Fatal("timed out waiting for dispatch")
 			}
-			if err := <-done; err != billing.ErrInferenceProvider {
-				t.Errorf("error %v", err)
+			outcome := <-done
+			if outcome == billing.ErrAwaitingReview {
+				reviews, err := s.billingSvc.Reviews(ctx, "")
+				if err != nil || len(reviews) != 1 || reviews[0].BillingMode != "byok" || reviews[0].Model != "" {
+					t.Fatalf("review queue %+v, %v", reviews, err)
+				}
+				records, err := s.billingSvc.ListUsageRecords(ctx, 10)
+				if err != nil || len(records) != 0 {
+					t.Fatalf("unconfirmed canceled request was billed: %+v %v", records, err)
+				}
+				return
+			}
+			if beforeHeaders || outcome != billing.ErrInferenceProvider {
+				t.Errorf("unexpected outcome %v", outcome)
 			}
 			records, err := s.billingSvc.ListUsageRecords(ctx, 10)
 			if err != nil || len(records) != 1 || records[0].UsageSource != llm.UsageSourceEstimated || records[0].InputTokens == 0 || records[0].TotalCostMicros != 0 {

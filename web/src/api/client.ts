@@ -11,7 +11,19 @@ const apiClient = axios.create({
 
 // 请求拦截器：优先依赖浏览器自动携带的 HttpOnly 会话 Cookie；
 // 若存在迁移期遗留 localStorage Token 则作为兼容 Bearer 附加。
+let displayedTenant = "";
+export function setDisplayedTenant(id?: string) {
+  if (id && displayedTenant && id !== displayedTenant) {
+    window.location.reload();
+    return;
+  }
+  displayedTenant = id ?? "";
+}
+
 apiClient.interceptors.request.use((config) => {
+  if (displayedTenant && !["get","head","options"].includes(config.method?.toLowerCase() ?? "get") && config.url?.startsWith("/v1/") && !config.url.startsWith("/v1/auth/")) {
+    config.headers["X-Tenant-ID"] ??= displayedTenant;
+  }
   const token = localStorage.getItem("sakura_bot_token");
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;

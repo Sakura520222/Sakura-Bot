@@ -50,7 +50,8 @@ func TestMySQLHostedQuotaAndPaymentReplay(t *testing.T) {
 	defer db.Close()
 	db.SetMaxOpenConns(8)
 	migrations := tenantstore.P0Migrations()
-	for _, ms := range [][]database.Migration{migrations[:7], migrations, migrations} {
+	legacyCall := database.NewUUIDv7Hex()
+	for _, ms := range [][]database.Migration{migrations[:7], migrations[:9], migrations, migrations} {
 		runner, err := database.NewMigrationRunner(ms...)
 		if err != nil {
 			t.Fatal(err)
@@ -59,10 +60,23 @@ func TestMySQLHostedQuotaAndPaymentReplay(t *testing.T) {
 		if _, err := runner.Apply(t.Context(), db); err != nil {
 			t.Fatal(err)
 		}
+		if len(ms) == 9 {
+			if _, err := db.Exec(`INSERT INTO billing_exposures (id,tenant_id,idempotency_key,model,status,expires_at)
+				VALUES(?,?,'completion:old','old-model','expired','2020-01-01')`, legacyCall, tenant.DefaultTenantID); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	pdb := database.NewPlatformDB(db)
 	svc := NewService(pdb, database.DialectMySQL)
 	ctx := tenant.WithContext(t.Context(), tenant.Context{TenantID: tenant.DefaultTenantID})
+	if err := svc.RecoverInference(ctx); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := svc.readCall(ctx, legacyCall)
+	if err != nil || legacy.state != "review" || legacy.hasPrice {
+		t.Fatalf("legacy call state %+v %v", legacy, err)
+	}
 
 	// Race independent transactions for the last free-plan slots.
 	var wg sync.WaitGroup
@@ -137,4 +151,23 @@ func TestMySQLHostedQuotaAndPaymentReplay(t *testing.T) {
 		t.Fatalf("balance %+v: %v", acc, err)
 	}
 	t.Run("priced concurrent inference", func(t *testing.T) { verifyMySQLInference(t, ctx, svc) })
+	t.Run("concurrent financial review", func(t *testing.T) {
+		decision := ReviewDecision{Action: "waive", EvidenceRef: "old-provider-case"}
+		var wg sync.WaitGroup
+		errors := make(chan error, 8)
+		for range cap(errors) {
+			wg.Add(1)
+			go func() { defer wg.Done(); errors <- svc.ResolveInference(ctx, legacyCall, "owner", decision) }()
+		}
+		wg.Wait()
+		close(errors)
+		for err := range errors {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if c, err := svc.readCall(ctx, legacyCall); err != nil || c.state != "voided" {
+			t.Fatal(c, err)
+		}
+	})
 }

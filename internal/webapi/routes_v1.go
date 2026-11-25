@@ -80,6 +80,9 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/communities/{community_id}/managed-chats/{asset_id}/permissions", s.handleV1ManagedChatPermissions)
 	mux.HandleFunc("DELETE /api/v1/communities/{community_id}/managed-chats/{asset_id}", s.handleV1RemoveManagedChat)
 	s.registerV1KnowledgeRoutes(mux)
+	mux.HandleFunc("GET /api/v1/admin/telegram/webhooks/{account_id}", s.handleWebhookQueue)
+	mux.HandleFunc("POST /api/v1/admin/telegram/webhooks/{account_id}/{update_id}/retry", s.handleWebhookRetry)
+	s.registerTeamRoutes(mux)
 	mux.HandleFunc("GET /api/v1/admin/overview", s.handleV1AdminOverview)
 	mux.HandleFunc("GET /api/v1/admin/invites", s.handleV1AdminListInvites)
 	mux.HandleFunc("POST /api/v1/admin/invites", s.handleV1AdminCreateInvite)
@@ -148,7 +151,19 @@ func (s *Server) resolveRequestAuth(r *http.Request, now time.Time) (WebUIUser, 
 					Roles:       p.Roles,
 					Locale:      p.Locale,
 				}
-				if tc.TenantID != tenant.DefaultTenantID {
+				if tc.HasRole(tenant.RoleCommunityMember) {
+					tc.CommunityID = ""
+					grants, err := s.identitySvc.CommunityGrants(tenant.WithContext(r.Context(), tc))
+					if err != nil {
+						return WebUIUser{}, tenant.Context{}, false, false
+					}
+					tc.CommunityRoles = grants
+					for cid := range grants {
+						if tc.CommunityID == "" || cid < tc.CommunityID {
+							tc.CommunityID = cid
+						}
+					}
+				} else if tc.TenantID != tenant.DefaultTenantID {
 					tc.CommunityID = ""
 					if s.tenantRepo != nil {
 						tc.CommunityID, _ = s.tenantRepo.DefaultCommunityID(tenant.WithContext(r.Context(), tc))
@@ -157,12 +172,18 @@ func (s *Server) resolveRequestAuth(r *http.Request, now time.Time) (WebUIUser, 
 				return u, tc, true, true
 			}
 		}
+		if s.deps.ControlPlane {
+			return WebUIUser{}, tenant.Context{}, false, false
+		}
 		if u, err := VerifyAccessToken(rawCookie, s.sessionSigningKey(), s.devMode(), now); err == nil {
 			return s.legacyRequestAuth(u, true)
 		}
 	}
 
 	// 3. Bearer / 受控 Query Token。
+	if s.deps.ControlPlane {
+		return WebUIUser{}, tenant.Context{}, false, false
+	}
 	rawTok := s.extractBearerToken(r)
 	if rawTok != "" {
 		if u, err := VerifyAccessToken(rawTok, s.sessionSigningKey(), s.devMode(), now); err == nil {
@@ -234,7 +255,7 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 		"dev_mode":            s.devMode(),
 		"local_auth_ready":    localAuthReady,
 		"needs_local_setup":   selfHosted && localAuthReady && !hasLocalAdmin,
-		"legacy_token_auth":   s.botToken() != "",
+		"legacy_token_auth":   !s.deps.ControlPlane && s.botToken() != "",
 	}
 	if ok {
 		data["user_id"] = u.UserID
@@ -352,6 +373,10 @@ func (s *Server) handleV1AuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 路径 B：迁移期管理 Token / 开发模式登录（同样写入 HttpOnly 会话 Cookie）。
+	if s.deps.ControlPlane {
+		writeV1Error(w, http.StatusForbidden, "LEGACY_AUTH_DISABLED", "请使用平台账号或 Telegram 登录", nil)
+		return
+	}
 	inputTok := strings.TrimSpace(body.Token)
 	if inputTok == "" {
 		writeV1Error(w, http.StatusBadRequest, "MISSING_CREDENTIALS", "请输入用户名和密码，或管理 Token", nil)

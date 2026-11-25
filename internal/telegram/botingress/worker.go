@@ -1,0 +1,310 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package botingress
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
+	"github.com/Sakura520222/Sakura-Bot/internal/tg"
+)
+
+const maxAttempts = 10
+
+type entry struct {
+	partition                   string
+	id, created                 int64
+	kind, tenant, status, lease string
+	attempts                    int
+	body                        task
+}
+
+func (r *Runtime) Run(ctx context.Context) error {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	var cleanup, nextRegister time.Time
+	registered := r.publicURL == ""
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-r.wake:
+		case <-timer.C:
+		}
+		now := r.now()
+		if !registered && !now.Before(nextRegister) {
+			if err := r.register(ctx); err != nil {
+				r.logger.Warn("Telegram Webhook 注册失败，稍后重试", "account", r.account)
+				nextRegister = now.Add(time.Minute)
+			} else {
+				registered = true
+				r.logger.Info("Telegram Webhook 已注册", "account", r.account)
+			}
+		}
+		if !now.Before(cleanup) {
+			if err := r.prune(ctx); err != nil && ctx.Err() == nil {
+				r.logger.Warn("Telegram Webhook 队列清理失败", "account", r.account)
+			}
+			cleanup = now.Add(time.Minute)
+		}
+		worked, err := r.ProcessOne(ctx)
+		delay := time.Second
+		if err != nil && ctx.Err() == nil {
+			r.logger.Warn("Telegram Webhook 消费暂缓", "account", r.account)
+		} else if worked {
+			delay = time.Millisecond
+		}
+		timer.Reset(delay)
+	}
+}
+
+// A worker can reclaim a dead replica's 'working' lease. An interrupted
+// sendMessage is different: Telegram offers no idempotency key. If the
+// response or receipt is lost, keep an 'unknown' receipt and do not resend.
+func (r *Runtime) ProcessOne(ctx context.Context) (bool, error) {
+	var e entry
+	now := r.now().UnixMilli()
+	err := r.db.Raw().QueryRowContext(ctx, `SELECT i.update_id,i.status,i.partition_key FROM telegram_webhook_inbox i
+        WHERE i.account_id=? AND i.bot_id=? AND i.status IN ('pending','working','sending') AND i.available_at<=?
+        AND NOT EXISTS (SELECT 1 FROM telegram_webhook_partitions p WHERE p.account_id=i.account_id AND p.bot_id=i.bot_id AND p.partition_key=i.partition_key AND p.lease_until>?)
+        AND NOT EXISTS (SELECT 1 FROM telegram_webhook_inbox prev WHERE prev.account_id=i.account_id AND prev.bot_id=i.bot_id
+           AND prev.partition_key=i.partition_key AND prev.update_id<i.update_id AND prev.status IN ('pending','working','sending'))
+        ORDER BY i.available_at,i.update_id LIMIT 1`, r.account, r.botID, now, now).Scan(&e.id, &e.status, &e.partition)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	e.lease = database.NewUUIDv7Hex()
+	locked, err := r.acquirePartition(ctx, e, now)
+	if err != nil || !locked {
+		return false, err
+	}
+	defer r.releasePartition(ctx, e)
+	if e.status == "sending" {
+		_, err = r.db.Raw().ExecContext(ctx, `UPDATE telegram_webhook_inbox SET status='unknown',payload='',lease_id='' WHERE account_id=? AND bot_id=? AND update_id=? AND status='sending' AND available_at<=?`, r.account, r.botID, e.id, now)
+		return true, err
+	}
+	result, err := r.db.Raw().ExecContext(ctx, `UPDATE telegram_webhook_inbox SET status='working',lease_id=?,available_at=?
+        WHERE account_id=? AND bot_id=? AND update_id=? AND status IN ('pending','working') AND available_at<=?`,
+		e.lease, r.now().Add(time.Minute).UnixMilli(), r.account, r.botID, e.id, now)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	var raw string
+	err = r.db.Raw().QueryRowContext(ctx, `SELECT created_at,kind,tenant_id,payload,attempts FROM telegram_webhook_inbox
+        WHERE account_id=? AND bot_id=? AND update_id=? AND lease_id=?`, r.account, r.botID, e.id, e.lease).
+		Scan(&e.created, &e.kind, &e.tenant, &raw, &e.attempts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	if err = json.Unmarshal([]byte(raw), &e.body); err != nil {
+		return true, r.finish(ctx, e, "invalid")
+	}
+	if r.now().Sub(time.UnixMilli(e.created)) > 24*time.Hour ||
+		(e.kind == "picker" && r.now().Sub(time.UnixMilli(e.created)) > tenantstore.BindChallengeTTL) {
+		return true, r.finish(ctx, e, "expired")
+	}
+	work, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	if e.kind == "picker" {
+		return true, r.sendPicker(work, e)
+	}
+	switch e.kind {
+	case "selection":
+		_, err = r.onboarding.RecordChatSelection(work, r.botID, e.body.User, e.body.RequestID, e.body.ChatID)
+	case "archive":
+		err = r.storeSource(work, e)
+	default:
+		return true, r.finish(ctx, e, "invalid")
+	}
+	if err != nil {
+		return true, r.retry(ctx, e)
+	}
+	return true, r.finish(ctx, e, "done")
+}
+
+func (r *Runtime) storeSource(ctx context.Context, e entry) error {
+	chat, err := r.repo.ResolveChatOwner(ctx, e.body.ChatID)
+	if errors.Is(err, tenantstore.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if e.body.Source == nil || chat.ID != e.body.Asset || chat.TenantID != e.tenant || chat.CommunityID != e.body.Community || !chat.Enabled || chat.ChatType != tenant.ChatTypeChannel {
+		return nil
+	}
+	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: e.tenant, CommunityID: e.body.Community, ActorID: "bot:" + r.account})
+	err = r.archive.ApplyBotPost(ctx, *chat, e.id, *e.body.Source)
+	if errors.Is(err, knowledgearchive.ErrArchiveChatUnavailable) {
+		return nil
+	}
+	return err
+}
+
+func (r *Runtime) sendPicker(ctx context.Context, e entry) error {
+	if e.body.Picker == nil || e.body.Picker.TenantID != e.tenant || e.body.User <= 0 {
+		return r.finish(ctx, e, "invalid")
+	}
+	wait, err := r.reserveSend(ctx, e.tenant, e.body.User)
+	if err != nil {
+		return r.retry(ctx, e)
+	}
+	if wait > 0 {
+		return r.deferEntry(ctx, e, wait, false)
+	}
+	res, err := r.db.Raw().ExecContext(ctx, `UPDATE telegram_webhook_inbox SET status='sending',available_at=?
+        WHERE account_id=? AND bot_id=? AND update_id=? AND status='working' AND lease_id=?`,
+		r.now().Add(time.Minute).UnixMilli(), r.account, r.botID, e.id, e.lease)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return err
+	}
+	text, keyboard := botapi.PickerReply(*e.body.Picker)
+	messageID, err := r.api.SendMessage(ctx, r.token, tg.DirectSendMessageParams{ChatID: e.body.User, Text: text, ReplyMarkup: keyboard, DisableWebPagePreview: true})
+	if err == nil {
+		if messageID <= 0 {
+			return r.finish(ctx, e, "unknown")
+		}
+		return r.finish(ctx, e, "done")
+	}
+	var flood *tg.RetryAfterError
+	var network *tg.NetworkAPIError
+	var apiErr *tg.BotAPIError
+	if errors.As(err, &flood) {
+		delay := max(time.Second, time.Duration(min(flood.RetryAfter, 86400)*float64(time.Second)))
+		if err := r.floodWait(ctx, delay); err != nil {
+			return err
+		}
+		return r.deferEntry(ctx, e, delay, true)
+	}
+	if !errors.As(err, &network) && errors.As(err, &apiErr) && apiErr.ErrorCode >= 400 && apiErr.ErrorCode < 500 {
+		return r.finish(ctx, e, "rejected")
+	}
+	return r.finish(ctx, e, "unknown")
+}
+
+func (r *Runtime) finish(ctx context.Context, e entry, state string) error {
+	_, err := r.db.Raw().ExecContext(ctx, `UPDATE telegram_webhook_inbox SET status=?,payload='',lease_id='' WHERE account_id=? AND bot_id=? AND update_id=? AND lease_id=?`, state, r.account, r.botID, e.id, e.lease)
+	return err
+}
+
+func (r *Runtime) retry(ctx context.Context, e entry) error {
+	return r.deferEntry(ctx, e, min(time.Second<<min(e.attempts, 8), 5*time.Minute), true)
+}
+
+func (r *Runtime) deferEntry(ctx context.Context, e entry, delay time.Duration, count bool) error {
+	attempts := e.attempts
+	if count {
+		attempts++
+	}
+	state := "pending"
+	if attempts >= maxAttempts {
+		state = "failed"
+	}
+	_, err := r.db.Raw().ExecContext(ctx, `UPDATE telegram_webhook_inbox SET status=?,attempts=?,available_at=?,lease_id=''
+        WHERE account_id=? AND bot_id=? AND update_id=? AND lease_id=?`, state, attempts, r.now().Add(delay).UnixMilli(), r.account, r.botID, e.id, e.lease)
+	return err
+}
+
+func (r *Runtime) prune(ctx context.Context) error {
+	// Telegram retains updates for up to 24 h. Keep metadata-only dedup
+	// receipts for another day. DB failures never acknowledge new updates.
+	q := `DELETE FROM telegram_webhook_inbox WHERE created_at<?`
+	if r.dialect == database.DialectMySQL {
+		q += " LIMIT 5000"
+	}
+	if _, err := r.db.Raw().ExecContext(ctx, q, r.now().Add(-48*time.Hour).UnixMilli()); err != nil {
+		return err
+	}
+	q = `DELETE FROM telegram_webhook_send_limits WHERE next_ms<? AND cooldown_until<?`
+	if r.dialect == database.DialectMySQL {
+		q += " LIMIT 1000"
+	}
+	cutoff := r.now().Add(-time.Hour).UnixMilli()
+	if _, err := r.db.Raw().ExecContext(ctx, q, cutoff, cutoff); err != nil {
+		return err
+	}
+	q = `DELETE FROM telegram_webhook_partitions WHERE lease_until<?`
+	if r.dialect == database.DialectMySQL {
+		q += " LIMIT 1000"
+	}
+	_, err := r.db.Raw().ExecContext(ctx, q, cutoff)
+	return err
+}
+
+// RetryFailed requeues only known-retryable dead letters. Administrators
+// cannot automatically repeat a send with an uncertain delivery outcome.
+func (r *Runtime) RetryFailed(ctx context.Context, updateID int64) (bool, error) {
+	res, err := r.db.Raw().ExecContext(ctx, `UPDATE telegram_webhook_inbox SET status='pending',attempts=0,available_at=?
+        WHERE account_id=? AND bot_id=? AND update_id=? AND status='failed' AND created_at>=?`, r.now().UnixMilli(), r.account, r.botID, updateID, r.now().Add(-24*time.Hour).UnixMilli())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+func (r *Runtime) Counts(ctx context.Context) (map[string]int64, error) {
+	rows, err := r.db.Raw().QueryContext(ctx, `SELECT status,COUNT(*) FROM telegram_webhook_inbox WHERE account_id=? AND bot_id=? GROUP BY status`, r.account, r.botID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := make(map[string]int64)
+	for rows.Next() {
+		var state string
+		var count int64
+		if err := rows.Scan(&state, &count); err != nil {
+			return nil, fmt.Errorf("read webhook queue counts: %w", err)
+		}
+		counts[state] = count
+	}
+	return counts, rows.Err()
+}
+
+func (r *Runtime) AccountID() string { return r.account }
+
+func (r *Runtime) RecentIssues(ctx context.Context) ([]botapi.DeliveryIssue, error) {
+	rows, err := r.db.Raw().QueryContext(ctx, `SELECT update_id,status,kind,attempts,created_at FROM telegram_webhook_inbox
+        WHERE account_id=? AND bot_id=? AND status IN ('unknown','rejected','failed','invalid','expired')
+        ORDER BY created_at DESC,update_id DESC LIMIT 25`, r.account, r.botID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]botapi.DeliveryIssue, 0)
+	cutoff := r.now().Add(-24 * time.Hour).UnixMilli()
+	for rows.Next() {
+		var v botapi.DeliveryIssue
+		var created int64
+		if err := rows.Scan(&v.UpdateID, &v.Status, &v.Kind, &v.Attempts, &created); err != nil {
+			return nil, err
+		}
+		v.Retryable = v.Status == "failed" && created >= cutoff
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}

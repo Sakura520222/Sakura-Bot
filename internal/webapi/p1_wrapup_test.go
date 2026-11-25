@@ -128,6 +128,7 @@ func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.Chat
 		}
 	}
 
+	prepareTeamSchema(t, raw)
 	platformDB := database.NewPlatformDB(raw)
 	idSvc := identity.NewService(platformDB, database.DialectSQLite)
 	tenantRepo := tenantstore.NewRepository(platformDB)

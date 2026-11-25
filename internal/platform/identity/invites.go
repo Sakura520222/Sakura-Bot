@@ -49,66 +49,45 @@ func (s *Service) RefreshSession(ctx context.Context, rawRefreshToken, clientIP,
 	if tok == "" || s == nil || s.platform == nil || s.platform.Raw() == nil {
 		return nil, ErrSessionInvalid
 	}
-	hash := sha256Hex(tok)
-
-	var sessID, userID, tenantID, refreshUntilRaw string
-	var revoked sql.NullString
-	var username, displayName, status, locale string
-	var isOwner bool
-	err := s.platform.Raw().QueryRowContext(ctx, `
-		SELECT s.id, s.user_id, s.tenant_id, CAST(s.refresh_until AS CHAR), CAST(s.revoked_at AS CHAR),
-		       u.username, u.display_name, u.status, u.locale, u.is_platform_owner
-		FROM auth_sessions s
-		JOIN platform_users u ON u.id = s.user_id
-		WHERE s.refresh_hash = ?
-	`, hash).Scan(&sessID, &userID, &tenantID, &refreshUntilRaw, &revoked, &username, &displayName, &status, &locale, &isOwner)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrSessionInvalid
-		}
-		// 存储层故障不等于「刷新令牌无效」：原样上抛，由接口层返回 503 且不清除客户端 Cookie，
-		// 避免数据库瞬时抖动把所有在线用户的登录态一并清掉。
-		return nil, err
-	}
-	if revoked.Valid && strings.TrimSpace(revoked.String) != "" {
-		return nil, ErrSessionInvalid
-	}
-	if status != "active" {
-		return nil, ErrSessionInvalid
-	}
-	until, ok := parseDBTime(refreshUntilRaw)
-	if !ok || time.Now().UTC().After(until) {
-		return nil, ErrSessionInvalid
-	}
-
-	// 原子吊销旧会话（防并发重放同一 Refresh Token）。
-	nowStr := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
-	res, err := s.platform.Raw().ExecContext(ctx,
-		`UPDATE auth_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,
-		nowStr, sessID,
-	)
+	tx, err := s.platform.Raw().BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
+	defer tx.Rollback()
+	var sessID, role, untilRaw string
+	var p Principal
+	err = tx.QueryRowContext(ctx, s.locked(`SELECT s.id, s.tenant_id, CAST(s.refresh_until AS CHAR),u.id,u.username,u.display_name,u.locale,u.is_platform_owner,m.role
+		FROM auth_sessions s JOIN platform_users u ON u.id=s.user_id JOIN tenant_members m ON m.tenant_id=s.tenant_id AND m.user_id=s.user_id
+		WHERE s.refresh_hash=? AND s.revoked_at IS NULL AND u.status='active' AND m.status='active'`), sha256Hex(tok)).
+		Scan(&sessID, &p.TenantID, &untilRaw, &p.UserID, &p.Username, &p.DisplayName, &p.Locale, &p.IsPlatformOwner, &role)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrSessionInvalid
 	}
-
-	// 角色严格取自旧会话所绑定租户内的有效成员关系；成员关系已失效则拒绝续期（失败关闭）。
-	_, role, membershipErr := s.resolveMembership(ctx, userID, tenantID)
-	if membershipErr != nil {
+	if err != nil {
+		return nil, err
+	}
+	until, ok := parseDBTime(untilRaw)
+	if !ok || !until.After(time.Now()) {
 		return nil, ErrSessionInvalid
 	}
-	principal := Principal{
-		UserID:          userID,
-		Username:        username,
-		DisplayName:     displayName,
-		TenantID:        tenantID,
-		Roles:           buildRoles(role, isOwner),
-		IsPlatformOwner: isOwner,
-		Locale:          locale,
+	res, err := tx.ExecContext(ctx, `UPDATE auth_sessions SET revoked_at=? WHERE id=? AND revoked_at IS NULL`, teamNow(), sessID)
+	if err != nil {
+		return nil, err
 	}
-	return s.issueSession(ctx, principal, clientIP, userAgent)
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n != 1 {
+		return nil, ErrSessionInvalid
+	}
+	p.Roles = buildRoles(role, p.IsPlatformOwner)
+	tokens, err := issueSessionWith(ctx, tx, p, clientIP, userAgent)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return tokens, nil
 }
 
 // CreateInviteCode 由平台所有者签发新的内测邀请码。

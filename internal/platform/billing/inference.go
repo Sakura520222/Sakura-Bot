@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -98,55 +97,61 @@ func (s *Service) Complete(ctx context.Context, vault *BYOKStore, platform llm.A
 		defer client.CloseIdleConnections()
 		options = append(options, llm.WithHTTPClient(client))
 	}
-	claim, err := s.admit(ctx, AdmitRequest{IdempotencyKey: idem, Model: cfg.Model, BillingMode: mode, MinReserveMicros: price.MinReserveMicros}, true)
+	settle := SettleRequest{IdempotencyKey: idem, ActorUserID: tc.ActorID, FeatureCode: "ai_completion",
+		BillingMode: mode, Provider: provider, Model: cfg.Model, Price: price}
+	claim, err := s.admit(ctx, AdmitRequest{IdempotencyKey: idem, Model: cfg.Model, BillingMode: mode, MinReserveMicros: price.MinReserveMicros}, &settle)
 	if err != nil {
 		return nil, err
 	}
 	callCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if claim.ReservedMicros > 0 {
-		go s.renewWhileRunning(callCtx, tc.TenantID, claim.ExposureID, cancel)
+	if err := changedCall(s.scoped.ExecContext(ctx, `UPDATE billing_inference_calls SET state='sending',updated_at=?
+		WHERE tenant_id=? AND id=? AND state='admitted'`, s.nowFn().Format(callTimeLayout), tc.TenantID, claim.ExposureID)); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInferenceAccounting, err)
 	}
+	go s.renewWhileRunning(callCtx, tc.TenantID, claim.ExposureID, cancel)
 	client := llm.NewClient(llm.AIConfigFunc(func() llm.AIConfig { return cfg }), options...)
-	res, upstreamErr := client.CompleteChat(callCtx, llm.CompleteRequest{Messages: []llm.Message{{Role: "user", Content: &req.Prompt}}})
+	res, upstreamErr := client.CompleteChat(callCtx, llm.CompleteRequest{ClientRequestID: claim.ExposureID, Messages: []llm.Message{{Role: "user", Content: &req.Prompt}}})
 	cancel()
 	finalCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer finish()
-	var usage llm.Usage
+	state := "ready"
+	var measured *llm.Usage
 	var interrupted *llm.IncompleteStreamError
+	var apiErr *llm.APIError
 	switch {
 	case upstreamErr == nil:
-		usage = res.Usage
+		measured = &res.Usage
+	case errors.As(upstreamErr, &interrupted) && interrupted.Unconfirmed:
+		state = "review"
 	case errors.As(upstreamErr, &interrupted):
-		usage = interrupted.Usage
+		measured = &interrupted.Usage
+	case errors.As(upstreamErr, &apiErr) && (apiErr.StatusCode >= 500 || apiErr.StatusCode == http.StatusRequestTimeout):
+		state = "review"
 	default:
-		if err := s.ReleaseExposure(finalCtx, idem); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrInferenceAccounting, err)
-		}
-		return nil, ErrInferenceProvider
+		state = "voiding"
 	}
-	settle := SettleRequest{IdempotencyKey: idem, ActorUserID: tc.ActorID,
-		FeatureCode: "ai_completion", BillingMode: mode, Provider: provider, Model: cfg.Model, Price: price, Usage: usage}
-	var settled *SettleResult
-	for attempt := 0; attempt < 3; attempt++ {
-		settled, err = s.SettleUsage(finalCtx, settle)
-		if err == nil || finalCtx.Err() != nil {
-			break
-		}
-		select {
-		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
-		case <-finalCtx.Done():
-		}
+	if measured != nil && (measured.ReasoningTokens < 0 || measured.AudioTokens < 0 || measured.ImageTokens < 0 || CalculateCostMicros(*measured, price) < 0) {
+		state = "review"
+		measured = nil
 	}
+	if err := s.stageOutcome(finalCtx, tc.TenantID, claim.ExposureID, state, measured); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInferenceAccounting, err)
+	}
+	if state == "review" {
+		return nil, ErrAwaitingReview
+	}
+	if measured != nil {
+		settle.Usage = *measured
+	}
+	settled, err := s.finishCall(finalCtx, inferenceCall{id: claim.ExposureID, tenantID: tc.TenantID, state: state, request: settle})
 	if err != nil {
-		slog.Error("tenant AI usage settlement failed", "tenant_id", tc.TenantID, "exposure_id", claim.ExposureID, "model", cfg.Model,
-			"price_version", price.PriceVersion, "usage", usage, "error", err)
 		return nil, fmt.Errorf("%w: %w", ErrInferenceAccounting, err)
 	}
 	if upstreamErr != nil {
 		return nil, ErrInferenceProvider
 	}
-	return &Completion{Content: res.Content, Model: cfg.Model, Usage: usage, Settlement: settled}, nil
+	return &Completion{Content: res.Content, Model: cfg.Model, Usage: settle.Usage, Settlement: settled}, nil
 }
 
 func (s *Service) renewWhileRunning(ctx context.Context, tenantID, exposureID string, cancel context.CancelFunc) {
@@ -161,6 +166,9 @@ func (s *Service) renewWhileRunning(ctx context.Context, tenantID, exposureID st
 			until := s.nowFn().Add(DefaultExposureTTL).Format("2006-01-02 15:04:05.000000")
 			result, err := s.scoped.ExecContext(renewCtx,
 				`UPDATE billing_exposures SET expires_at = ? WHERE tenant_id = ? AND id = ? AND status = 'open'`, until, tenantID, exposureID)
+			if err == nil {
+				result, err = s.scoped.ExecContext(renewCtx, `UPDATE billing_inference_calls SET retry_at=? WHERE tenant_id=? AND id=? AND state='sending'`, until, tenantID, exposureID)
+			}
 			done()
 			if err == nil {
 				var count int64

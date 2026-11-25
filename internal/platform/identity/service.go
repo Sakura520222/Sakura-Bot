@@ -312,6 +312,36 @@ func (s *Service) RevokeAllUserSessions(ctx context.Context, userID string) erro
 }
 
 func (s *Service) issueSession(ctx context.Context, principal Principal, clientIP, userAgent string) (*SessionTokens, error) {
+	tx, err := s.platform.Raw().BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var role string
+	err = tx.QueryRowContext(ctx, s.locked(`SELECT m.role,u.is_platform_owner FROM tenant_members m JOIN platform_users u ON u.id=m.user_id
+		WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' AND u.status='active'`), principal.TenantID, principal.UserID).Scan(&role, &principal.IsPlatformOwner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNoTenantMembership
+	}
+	if err != nil {
+		return nil, err
+	}
+	principal.Roles = buildRoles(role, principal.IsPlatformOwner)
+	tokens, err := issueSessionWith(ctx, tx, principal, clientIP, userAgent)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return tokens, nil
+}
+
+type sessionWriter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func issueSessionWith(ctx context.Context, db sessionWriter, principal Principal, clientIP, userAgent string) (*SessionTokens, error) {
 	accessTok, err := randomURLToken(32)
 	if err != nil {
 		return nil, err
@@ -333,7 +363,7 @@ func (s *Service) issueSession(ctx context.Context, principal Principal, clientI
 		userAgent = userAgent[:255]
 	}
 
-	_, err = s.platform.Raw().ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 		INSERT INTO auth_sessions
 			(id, user_id, tenant_id, access_hash, refresh_hash, csrf_token, client_ip, user_agent, access_until, refresh_until, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

@@ -214,6 +214,32 @@ export async function publishModelPrice(price: PublishedModelPrice) {
   await apiClient.post("/v1/admin/model-prices", price);
 }
 
+export interface InferenceReview {
+  id: string;
+  tenant_id: string;
+  billing_mode: string;
+  model?: string;
+  created_at: string;
+  needs_price_version: boolean;
+}
+
+export interface Reconciliation {
+  action: "waive" | "settle";
+  evidence_ref: string;
+  price_version?: string;
+  usage?: Record<string, number>;
+}
+
+export async function getInferenceReviews(after = "") {
+  const res = await apiClient.get<V1Envelope<{ items: InferenceReview[]; next: string }>>("/v1/admin/inference-reviews", { params: { after } });
+  if (!res.data.data) throw new Error(res.data.message);
+  return res.data.data;
+}
+
+export async function reconcileInference(id: string, decision: Reconciliation) {
+  await apiClient.post(`/v1/admin/inference-reviews/${encodeURIComponent(id)}`, decision);
+}
+
 export async function getPlatformModelPrice(): Promise<PlatformModelPrice | null> {
   const res = await apiClient.get<V1Envelope<{ price: PlatformModelPrice | null }>>("/v1/ai/platform-model");
   return res.data.data?.price ?? null;

@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 var (
@@ -187,16 +189,24 @@ func (m *Manager) RecordAuditLog(ctx context.Context, entry AuditEntry) error {
 	if paramsSummary == "" {
 		paramsSummary = "{}"
 	}
+	tenantID := auditTenantID(ctx)
 	_, err := m.DB.ExecContext(ctx, `
 		INSERT INTO system_audit_logs
-		(action, actor, target, params_summary, success, message, duration_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, entry.Action, entry.Actor, entry.Target, paramsSummary, entry.Success, entry.Message, entry.DurationMs)
+		(tenant_id, action, actor, target, params_summary, success, message, duration_ms)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, tenantID, entry.Action, entry.Actor, entry.Target, paramsSummary, entry.Success, entry.Message, entry.DurationMs)
 	if err != nil {
 		slog.Error(fmt.Sprintf("添加系统审计记录失败: %T: %s", err, err))
 		return err
 	}
 	return nil
+}
+
+func auditTenantID(ctx context.Context) string {
+	if tc, ok := tenant.FromContext(ctx); ok && tc.TenantID != "" {
+		return tc.TenantID
+	}
+	return tenant.DefaultTenantID
 }
 
 // ListAuditLogs 获取最近 limit 条系统审计记录（mysql.py:2998-3016）。
@@ -210,10 +220,10 @@ func (m *Manager) ListAuditLogs(ctx context.Context, limit int) ([]AuditRow, err
 	rows, err := m.DB.QueryContext(ctx, `
 		SELECT id, action, actor, target, params_summary, success,
 		       message, duration_ms, created_at
-		FROM system_audit_logs
+		FROM system_audit_logs WHERE tenant_id = ?
 		ORDER BY created_at DESC, id DESC
 		LIMIT ?
-	`, limit)
+	`, auditTenantID(ctx), limit)
 	if err != nil {
 		slog.Error(fmt.Sprintf("获取系统审计记录失败: %T: %s", err, err))
 		return nil, err

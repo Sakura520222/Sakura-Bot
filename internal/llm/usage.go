@@ -198,6 +198,8 @@ func EstimateUsageFromCounts(promptBytes, outputChars, reasoningChars int) Usage
 type IncompleteStreamError struct {
 	Cause error
 	Usage Usage
+	// Unconfirmed means the transport cannot establish that the provider processed the request.
+	Unconfirmed bool
 }
 
 func (e *IncompleteStreamError) Error() string {

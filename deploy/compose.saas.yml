@@ -1,0 +1,76 @@
+name: sakura-saas
+services:
+  control-plane:
+    image: ${SAKURA_BOT_IMAGE:-sakura-bot:saas-local}
+    build:
+      context: ..
+    command: ["sakura-main", "--control-plane"]
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${SAKURA_CONTROL_PORT:-8082}:8080"
+    environment:
+      SAKURA_DEPLOY_MODE: saas
+      WEBUI_HOST: 0.0.0.0
+      WEBUI_PORT: 8080
+      MYSQL_HOST: ${MYSQL_HOST:-mysql}
+      MYSQL_PORT: ${MYSQL_PORT:-3306}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-sakura}
+      MYSQL_USER: ${MYSQL_USER:-sakura}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY}
+      SAKURA_MASTER_KEK: ${SAKURA_MASTER_KEK:?Set SAKURA_MASTER_KEK}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
+      TELEGRAM_WEBHOOK_PUBLIC_URL: ${TELEGRAM_WEBHOOK_PUBLIC_URL:-}
+      QA_BOT_TOKEN: ${QA_BOT_TOKEN:-}
+      WIKI_LOGIN_ENABLED: ${WIKI_LOGIN_ENABLED:-false}
+      WIKI_LOGIN_ORIGIN: ${WIKI_LOGIN_ORIGIN:-}
+      WIKI_TELEGRAM_CLIENT_SECRET: ${WIKI_TELEGRAM_CLIENT_SECRET:-}
+      PLATFORM_OWNER_TELEGRAM_IDS: ${PLATFORM_OWNER_TELEGRAM_IDS:-}
+      SAKURA_PLATFORM_AI_BASE_URL: ${SAKURA_PLATFORM_AI_BASE_URL:-}
+      SAKURA_PLATFORM_AI_API_KEY: ${SAKURA_PLATFORM_AI_API_KEY:-}
+      SAKURA_PLATFORM_AI_MODEL: ${SAKURA_PLATFORM_AI_MODEL:-}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_RETURN_URL: ${STRIPE_RETURN_URL:-}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-sakura}
+      MYSQL_USER: ${MYSQL_USER:-sakura}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "--silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+  qdrant:
+    image: qdrant/qdrant:v1.18.1
+    restart: unless-stopped
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY}
+    volumes:
+      - qdrant-data:/qdrant/storage
+volumes:
+  mysql-data:
+  qdrant-data:

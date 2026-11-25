@@ -35,8 +35,12 @@ func (k channelKnowledgeEvents) message(ctx context.Context, msg *mtproto.Incomi
 			text = ""
 		}
 		if text != "" || edited {
+			changedAt := msg.Date.Unix()
+			if msg.EditDate != nil {
+				changedAt = msg.EditDate.Unix()
+			}
 			changes = []knowledgearchive.Mutation{{
-				MessageID: int64(msg.ID), PublishedAt: msg.Date.Unix(), Text: text,
+				MessageID: int64(msg.ID), PublishedAt: msg.Date.Unix(), ChangedAt: changedAt, Text: text,
 			}}
 		}
 	}

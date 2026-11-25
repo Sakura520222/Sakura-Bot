@@ -108,7 +108,7 @@
           </n-tab-pane>
 
           <!-- Tab 2: 过渡期管理 Token 登录（同样签发 HttpOnly 会话 Cookie） -->
-          <n-tab-pane name="token" tab="管理 Token">
+          <n-tab-pane v-if="legacyTokenAvailable" name="token" tab="管理 Token">
             <n-form
               ref="formRef"
               :model="formData"
@@ -175,6 +175,7 @@ const devLoading = ref(false);
 const sessionChecked = ref(false);
 const isHTTPS = ref(true);
 const devModeAvailable = ref(false);
+const legacyTokenAvailable = ref(false);
 const localAuthReady = ref(false);
 const needsLocalSetup = ref(false);
 const activeTab = ref<"password" | "token" | "telegram">("token");
@@ -346,6 +347,7 @@ onMounted(async () => {
       return;
     }
     devModeAvailable.value = !!s.dev_mode;
+    legacyTokenAvailable.value = s.legacy_token_auth;
     localAuthReady.value = !!s.local_auth_ready;
     needsLocalSetup.value = !!s.needs_local_setup;
     if (s.authenticated) {

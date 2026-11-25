@@ -22,15 +22,16 @@ const (
 
 // 平台与租户标准角色常量（RFC §2.3）。
 const (
-	RolePlatformOwner  = "platform_owner"
-	RolePlatformOps    = "platform_ops"
-	RoleTenantOwner    = "tenant_owner"
-	RoleTenantAdmin    = "tenant_admin"
-	RoleCommunityAdmin = "community_admin"
-	RoleModerator      = "moderator"
-	RoleOperator       = "operator"
-	RoleAnalyst        = "analyst"
-	RoleAuditor        = "auditor"
+	RolePlatformOwner   = "platform_owner"
+	RolePlatformOps     = "platform_ops"
+	RoleTenantOwner     = "tenant_owner"
+	RoleCommunityMember = "community_member"
+	RoleTenantAdmin     = "tenant_admin"
+	RoleCommunityAdmin  = "community_admin"
+	RoleModerator       = "moderator"
+	RoleOperator        = "operator"
+	RoleAnalyst         = "analyst"
+	RoleAuditor         = "auditor"
 )
 
 // TenantStatus 租户生命周期状态。

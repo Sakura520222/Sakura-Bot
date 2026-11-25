@@ -427,6 +427,11 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			}
 			return
 		}
+		// Reject writes composed in a browser tab displaying the previously selected tenant.
+		if expected := r.Header.Get("X-Tenant-ID"); expected != "" && expected != tc.TenantID && isStateChangingMethod(r.Method) {
+			writeV1Error(w, http.StatusConflict, "TENANT_CHANGED", "当前租户已切换，请刷新页面", nil)
+			return
+		}
 		// 通过 Cookie 认证的状态修改请求强制校验同源 Origin / Sec-Fetch-Site 防御 CSRF。
 		if viaCookie && isStateChangingMethod(r.Method) && !s.isSameOriginRequest(r) {
 			if strings.HasPrefix(path, "/api/v1/") {

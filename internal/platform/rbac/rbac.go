@@ -182,6 +182,9 @@ func Authorize(sub Subject, perm Permission, res Resource) error {
 	}
 
 	for _, r := range sub.Roles {
+		if targetTenant != "" && (r == tenant.RolePlatformOwner || r == tenant.RolePlatformOps) {
+			continue
+		}
 		perms, ok := rolePermissions[strings.TrimSpace(r)]
 		if ok && perms[perm] {
 			return nil

@@ -542,6 +542,48 @@ func P0Migrations() []database.Migration {
 				CONSTRAINT fk_payment_receipt_order FOREIGN KEY (order_id) REFERENCES payment_orders(id) ON DELETE CASCADE
 			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`},
 		},
+		inferenceSettlementMigration(),
+		{
+			Version: 11, Name: "telegram_webhook_inbox",
+			Description: "主 Bot 入站去重、可恢复分发及归档双协议版本记录",
+			UpStatements: []string{`CREATE TABLE IF NOT EXISTS telegram_webhook_inbox (
+				account_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				bot_id BIGINT NOT NULL, update_id BIGINT NOT NULL,
+				tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+				kind VARCHAR(24) NOT NULL, payload MEDIUMTEXT NOT NULL,
+				partition_key VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				status VARCHAR(24) NOT NULL DEFAULT 'pending', attempts INT NOT NULL DEFAULT 0,
+				lease_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+				available_at BIGINT NOT NULL, created_at BIGINT NOT NULL,
+				PRIMARY KEY (account_id,bot_id,update_id),
+				KEY idx_webhook_due (account_id,bot_id,status,available_at,update_id),
+				KEY idx_webhook_partition (account_id,bot_id,partition_key,update_id,status),
+				KEY idx_webhook_retention (created_at)
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+				`CREATE TABLE IF NOT EXISTS telegram_webhook_send_limits (
+				account_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, bot_id BIGINT NOT NULL,
+				bucket_key VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				next_ms BIGINT NOT NULL DEFAULT 0, cooldown_until BIGINT NOT NULL DEFAULT 0,
+				PRIMARY KEY (account_id,bot_id,bucket_key), KEY idx_send_limit_cleanup (next_ms)
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+				`CREATE TABLE IF NOT EXISTS telegram_webhook_partitions (
+				account_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, bot_id BIGINT NOT NULL,
+				partition_key VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				lease_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+				lease_until BIGINT NOT NULL DEFAULT 0,
+				PRIMARY KEY (account_id,bot_id,partition_key), KEY idx_webhook_partition_expiry (lease_until)
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+				`CREATE TABLE IF NOT EXISTS private_knowledge_source_clocks (
+				tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				community_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				managed_chat_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+				telegram_message_id BIGINT NOT NULL, changed_at BIGINT NOT NULL, bot_update_id BIGINT NOT NULL,
+				PRIMARY KEY (tenant_id,community_id,managed_chat_id,telegram_message_id),
+				CONSTRAINT fk_private_source_clock FOREIGN KEY (tenant_id,community_id,managed_chat_id,telegram_message_id)
+				 REFERENCES private_knowledge_sources(tenant_id,community_id,managed_chat_id,telegram_message_id) ON DELETE CASCADE
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`},
+		},
+		teamMigration(),
 	}
 }
 

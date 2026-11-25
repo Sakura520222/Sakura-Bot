@@ -184,7 +184,10 @@ func (s *Server) isRequestHTTPS(r *http.Request) bool {
 // 遗留接口只操作默认租户的数据且无逐接口 RBAC，因此必须是默认租户内的所有者/管理员；
 // 迁移期管理 Token 与开发模式身份本身即部署所有者。
 func (s *Server) canAccessLegacyAdminAPI(u WebUIUser, tc tenant.Context) bool {
-	if u.IsDev || u.UserID == "admin" || u.IsPlatformOwner {
+	if s.deps.ControlPlane {
+		return false
+	}
+	if u.IsDev || u.UserID == "admin" {
 		// 平台所有者仍需在其会话所绑定的默认租户内操作，避免带着其他租户的会话进入遗留接口。
 		return tc.TenantID == tenant.DefaultTenantID
 	}

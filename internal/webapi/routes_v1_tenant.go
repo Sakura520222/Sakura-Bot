@@ -33,10 +33,17 @@ func (s *Server) rbacSubject(r *http.Request) rbac.Subject {
 		return rbac.Subject{}
 	}
 	tc, _ := tenant.FromContext(r.Context())
+	roles := tc.Roles
+	if tc.HasRole(tenant.RoleCommunityMember) {
+		roles = []string{tenant.RoleCommunityMember}
+		if role := tc.CommunityRoles[r.PathValue("community_id")]; role != "" {
+			roles = append(roles, role)
+		}
+	}
 	return rbac.Subject{
 		UserID:          u.UserID,
 		TenantID:        tc.TenantID,
-		Roles:           tc.Roles,
+		Roles:           roles,
 		IsPlatformOwner: u.IsPlatformOwner,
 		Authenticated:   true,
 	}
@@ -196,6 +203,11 @@ func (s *Server) handleV1AdminCreateInvite(w http.ResponseWriter, r *http.Reques
 		writeV1Error(w, http.StatusBadRequest, "INVALID_JSON", "无效的请求格式", nil)
 		return
 	}
+	// Cap the conversion at the largest integral hour representable in time.Duration.
+	if body.TTLHours < 0 || int64(body.TTLHours) > int64((time.Duration(1<<63-1))/time.Hour) || body.MaxUses < 0 {
+		writeV1Error(w, http.StatusBadRequest, "INVALID_INVITE_LIMITS", "邀请码有效期或次数无效", nil)
+		return
+	}
 	var ttl time.Duration
 	if body.TTLHours > 0 {
 		ttl = time.Duration(body.TTLHours) * time.Hour
@@ -205,6 +217,7 @@ func (s *Server) handleV1AdminCreateInvite(w http.ResponseWriter, r *http.Reques
 		writeV1Error(w, http.StatusBadRequest, "CREATE_INVITE_FAILED", err.Error(), nil)
 		return
 	}
+	s.recordAudit(r, "platform_invite.create", "", "", true, "已创建注册邀请码", 0)
 	writeV1OK(w, http.StatusCreated, inv, "邀请码已创建")
 }
 
@@ -226,6 +239,7 @@ func (s *Server) handleV1AdminDisableInvite(w http.ResponseWriter, r *http.Reque
 		writeV1Error(w, http.StatusInternalServerError, "DISABLE_INVITE_FAILED", "停用邀请码失败", nil)
 		return
 	}
+	s.recordAudit(r, "platform_invite.disable", "", "", true, "已停用注册邀请码", 0)
 	writeV1OK(w, http.StatusOK, map[string]any{"code": code, "disabled": true}, "邀请码已停用")
 }
 
@@ -237,7 +251,7 @@ func (s *Server) handleV1ListCommunities(w http.ResponseWriter, r *http.Request)
 		writeV1Error(w, http.StatusUnauthorized, "TENANT_CONTEXT_MISSING", "缺少有效租户上下文", nil)
 		return
 	}
-	if err := rbac.Authorize(s.rbacSubject(r), rbac.PermAnalyticsRead, rbac.Resource{TenantID: tc.TenantID}); err != nil {
+	if err := rbac.Authorize(s.rbacSubject(r), rbac.PermAnalyticsRead, rbac.Resource{TenantID: tc.TenantID}); err != nil && !tc.HasRole(tenant.RoleCommunityMember) {
 		writeV1Error(w, http.StatusForbidden, "FORBIDDEN", err.Error(), nil)
 		return
 	}
@@ -254,7 +268,19 @@ func (s *Server) handleV1ListCommunities(w http.ResponseWriter, r *http.Request)
 		items = []tenant.Community{}
 	}
 	canBind := s.onboardingSvc != nil && rbac.Authorize(s.rbacSubject(r), rbac.PermChatBind, rbac.Resource{TenantID: tc.TenantID}) == nil
-	writeV1OK(w, http.StatusOK, map[string]any{"items": items, "can_bind_chats": canBind}, "")
+	if tc.HasRole(tenant.RoleCommunityMember) {
+		visible := make([]tenant.Community, 0, len(tc.CommunityRoles))
+		for _, community := range items {
+			if role := tc.CommunityRoles[community.ID]; role != "" {
+				visible = append(visible, community)
+				if role == tenant.RoleCommunityAdmin && s.onboardingSvc != nil {
+					canBind = true
+				}
+			}
+		}
+		items = visible
+	}
+	writeV1OK(w, http.StatusOK, map[string]any{"items": items, "can_bind_chats": canBind, "community_roles": tc.CommunityRoles}, "")
 }
 
 func (s *Server) handleV1ListManagedChats(w http.ResponseWriter, r *http.Request) {
@@ -272,16 +298,13 @@ func (s *Server) handleV1ListManagedChats(w http.ResponseWriter, r *http.Request
 		return
 	}
 	communityID := strings.TrimSpace(r.PathValue("community_id"))
-	all, err := s.tenantRepo.ListManagedChats(r.Context())
+	filtered, err := s.tenantRepo.ListCommunityChats(r.Context(), communityID)
 	if err != nil {
 		writeV1Error(w, http.StatusInternalServerError, "LIST_CHATS_FAILED", "读取受管群组/频道失败", nil)
 		return
 	}
-	filtered := make([]tenant.ManagedChat, 0, len(all))
-	for _, mc := range all {
-		if communityID == "" || mc.CommunityID == communityID {
-			filtered = append(filtered, mc)
-		}
+	if filtered == nil {
+		filtered = []tenant.ManagedChat{}
 	}
 	writeV1OK(w, http.StatusOK, map[string]any{"items": filtered}, "")
 }
@@ -308,7 +331,7 @@ func (s *Server) handleV1CreateBindChallenge(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-	botID, botUsername := s.bindingBot()
+	botID, botUsername := s.bindingBot(r.Context())
 	ch, err := s.onboardingSvc.CreateBindChallenge(r.Context(), communityID, botID, botUsername)
 	if err != nil {
 		if errors.Is(err, tenantstore.ErrNotFound) {
@@ -360,7 +383,7 @@ func (s *Server) handleV1VerifyAndBindChat(w http.ResponseWriter, r *http.Reques
 		case errors.Is(err, billing.ErrSubscriptionReadOnly):
 			writeV1Error(w, http.StatusForbidden, "SUBSCRIPTION_READ_ONLY", "套餐宽限期已结束，现有接入仍保留", nil)
 		case errors.As(err, &missing):
-			_, username := s.bindingBot()
+			_, username := s.bindingBot(r.Context())
 			writeV1Error(w, http.StatusPreconditionFailed, "BOT_RIGHTS_REQUIRED", "主机器人缺少 Telegram 管理权限", map[string]string{
 				"missing":   strings.Join(missing.rights, ","),
 				"grant_url": telegramAdminGrantURL(username, missing.channel, missing.rights),
@@ -385,7 +408,10 @@ func (s *Server) handleV1VerifyAndBindChat(w http.ResponseWriter, r *http.Reques
 	writeV1OK(w, http.StatusCreated, mc, "受管频道/群组绑定成功")
 }
 
-func (s *Server) bindingBot() (int64, string) {
+func (s *Server) bindingBot(ctx context.Context) (int64, string) {
+	if s.deps.BindingBotIdentity != nil {
+		return s.deps.BindingBotIdentity(ctx)
+	}
 	id, ok := tg.BotIDFromToken(s.botToken())
 	bot := s.deps.BotClient
 	if !ok || bot == nil || !bot.IsConnected() || bot.SelfID() != id {

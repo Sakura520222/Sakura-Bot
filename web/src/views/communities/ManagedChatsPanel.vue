@@ -188,6 +188,7 @@
     :community="archiveTarget.community"
     :asset="archiveTarget.id"
     :name="archiveTarget.name"
+    :can-use-index="canUseIndex"
     @close="archiveTarget = null"
   />
 </template>
@@ -219,7 +220,9 @@ const emptyTheme = { textColor: "var(--sb-text-2)" };
 const communities = ref<Community[]>([]);
 const communityID = ref("");
 const canBind = ref(false);
-const canEditArchive = computed(() => session.value?.roles?.some((role) => role === "tenant_owner" || role === "tenant_admin") === true);
+const communityRoles = ref<Record<string,string>>({});
+const canEditArchive = computed(() => canUseIndex.value || communityRoles.value[communityID.value] === "community_admin");
+const canUseIndex = computed(() => session.value?.roles?.some((role) => role === "tenant_owner" || role === "tenant_admin") === true);
 const archiveTarget = ref<{ community: string; id: string; name: string } | null>(null);
 const loadingCommunities = ref(true);
 const communityError = ref(false);
@@ -347,6 +350,7 @@ async function loadCommunities() {
     communities.value = result.items;
     communityID.value = result.items[0]?.id ?? "";
     canBind.value = result.can_bind_chats;
+    communityRoles.value = result.community_roles ?? {};
   } catch {
     communityError.value = true;
   } finally {

@@ -64,7 +64,7 @@ func (s *Server) handleV1ManagedChatPermissions(w http.ResponseWriter, r *http.R
 		writeV1Error(w, http.StatusInternalServerError, "CHAT_LOOKUP_FAILED", "读取受管会话失败", nil)
 		return
 	}
-	botID, username := s.bindingBot()
+	botID, username := s.bindingBot(r.Context())
 	if s.deps.DirectBotAPI == nil || botID <= 0 {
 		writeV1Error(w, http.StatusServiceUnavailable, "ONBOARDING_UNAVAILABLE", "主机器人暂时无法核对权限", nil)
 		return

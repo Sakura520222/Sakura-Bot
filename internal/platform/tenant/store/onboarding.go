@@ -46,6 +46,7 @@ type BindChallenge struct {
 // BindPicker describes the private Telegram reply keyboard for this challenge.
 // The negative of RequestID is reserved for the channel button.
 type BindPicker struct {
+	TenantID      string
 	RequestID     int32
 	TenantName    string
 	CommunityName string
@@ -168,6 +169,7 @@ func (o *OnboardingService) OpenPicker(ctx context.Context, botID, telegramUserI
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && claimedBy.Valid && claimedBy.Int64 != telegramUserID) {
 		return BindPicker{}, ErrInvalidBindChallenge
 	}
+	picker.TenantID = tenantID
 	if err != nil || claimedBy.Valid {
 		return picker, err
 	}

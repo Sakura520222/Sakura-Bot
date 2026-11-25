@@ -188,17 +188,25 @@ func (c *Client) openChatStream(ctx context.Context, req CompleteRequest, includ
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	httpReq.Header.Set("Accept", "text/event-stream")
+	if req.ClientRequestID != "" {
+		httpReq.Header.Set("X-Client-Request-Id", req.ClientRequestID)
+	}
 
 	var written atomic.Bool
 	httpReq = httpReq.WithContext(httptrace.WithClientTrace(httpReq.Context(), &httptrace.ClientTrace{
-		WroteRequest: func(info httptrace.WroteRequestInfo) { written.Store(info.Err == nil) },
+		WroteHeaders: func() { written.Store(true) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				written.Store(true)
+			}
+		},
 	}))
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
 		timer.Stop()
 		cancel()
 		if written.Load() {
-			return nil, &IncompleteStreamError{Cause: err, Usage: EstimateUsageFromCounts(promptEstimateBytes(len(body), req.Messages), 0, 0)}
+			return nil, &IncompleteStreamError{Cause: err, Unconfirmed: true, Usage: EstimateUsageFromCounts(promptEstimateBytes(len(body), req.Messages), 0, 0)}
 		}
 		return nil, fmt.Errorf("LLM 请求失败: %w", err)
 	}

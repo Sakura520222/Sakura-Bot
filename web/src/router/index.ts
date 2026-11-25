@@ -1,3 +1,4 @@
+import { isTenantPage } from "./tenant-pages";
 import { createRouter, createWebHistory } from "vue-router";
 import { fetchSession } from "../api/auth";
 import { appRoutes } from "./routes.ts";
@@ -27,12 +28,9 @@ router.beforeEach(async (to) => {
     if (to.meta.requiresPlatformOwner && !session.is_platform_owner) {
       return "/";
     }
+    if (session.legacy_admin_access === false && !isTenantPage(to.path)) return "/communities";
     return true;
   } catch {
-    // 后端暂不可达时：仅在本地存在历史令牌时放行（由接口层提示网络错误），否则回登录页。
-    if (localStorage.getItem("sakura_bot_token")) {
-      return true;
-    }
     return "/login";
   }
 });

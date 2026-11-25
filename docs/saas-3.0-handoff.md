@@ -387,6 +387,25 @@ SAKURA_BOT_IMAGE=sakura-bot:saas-3.0-bind-prev-6e313d7a5de2 docker compose up -d
 
 ---
 
+## 5.11 独立托管控制台、推理结算恢复与团队协作（2026-11-26）
+
+`sakura-main --control-plane` 启动带数据库会话的独立控制台，可在没有 MTProto 会话、个人手机号或 Telegram 凭据的情况下使用本地账号、邀请、团队及账单功能。新实例上的管理员通过服务器命令 `--bootstrap-owner` 创建。部署文件及配置示例见 [托管控制台部署](../deploy/saas.md)。服务器仅挂载租户 API 和控制台 OIDC 回调，菜单按当前会话可用的接口展示。
+
+- V10 为租户模型试用保存准入、发送、用量与结算记录。已保存用量的请求可自动补结算。无法确认上游结果的调用保留财务敞口，在 `/admin/pricing` 核对。恢复不会再次请求上游。V9 中缺少价格快照的历史记录需要运营方提供可核对的历史价格版本或免除费用。
+- V12 支持平台内已有用户的双方确认邀请、跨租户切换、内置角色与多社区授权、所有权移交、撤权和移除。社区、成员和受管资产在写事务内校验套餐。切换租户会轮换会话，旧标签页携带旧租户标识的写入会被拒绝。平台所有者可从 `/admin/invites` 管理注册邀请码。团队邀请位于 `/team`。
+- 在两个同时运行的 SaaS 控制台进程和独立 MySQL 8.4 实例上，已从首次所有者登录实测到邀请注册、社区配额、团队加入、切换和移除后撤销。树内测试还覆盖最后一个席位和最后一个社区的竞争。财务恢复、成员配额和 Telegram Webhook 的隔离 MySQL 集成测试均连过三轮。
+- 现阶段 Telegram Webhook 的租户业务范围如下。旧版 QA/总结/Wiki 调用的租户计费、自定义角色及临时授权到期、跨频道知识共享、专用 UserBot 托管、自动化工作流和注销清除等仍在整体路线图内。
+
+### 主 Bot Webhook 配置与投递运维
+
+控制面角色 `sakura-main --control-plane` 支持主 Bot 的私聊绑定选择器、选择回执、受管频道新消息与编辑归档。每个实例使用同一 MySQL，V11 保存收件回执、处理租约、发送配额和归档事件时间。
+
+- 设置 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_WEBHOOK_SECRET` 启用 `POST /webhooks/telegram/bot/main`。反代需要透传 `X-Telegram-Bot-Api-Secret-Token`。可用 `TELEGRAM_WEBHOOK_PUBLIC_URL=https://域名/webhooks/telegram/bot/main` 在启动时向 Telegram 注册该地址，并保留待处理更新。其他方式已完成注册时可留空。切换前先确认这个 Bot 当前的接收端，Telegram 每个 Bot 使用一个 Webhook。[Telegram Webhook 参数](https://core.telegram.org/bots/api#setwebhook)
+- 常规自部署继续通过 MTProto 收取绑定事件。同一 Bot 同时运行旧主进程和 Webhook 控制面时，在旧主进程配置 `TELEGRAM_BINDING_TRANSPORT=webhook`，将绑定选择器交给控制面唯一发送。其他旧功能仍依赖原运行角色。Bot API 的普通频道更新涵盖新增和编辑，撤回继续依赖有权限的 MTProto 监听。仅启动控制面时，Telegram 普通频道撤回无法同步。[Telegram 更新类型](https://core.telegram.org/bots/api#update)
+- 本版本启用 `main` 账号。控制面只接受已验签的投递。频道内容入队前检查归档授权，消费时再校验租户、社区和绑定 UUID。未接入频道、未授权正文及未支持的消息类型只留下不含正文的去重回执。每个 Bot 账号与 Telegram Bot ID 独立去重。先前已入队的同频道更新按编号处理，迟到事件再按源版本校验。
+- 绑定发送共享 MySQL 中的账号、租户和目标会话配额。明确的 Telegram 429 按 `retry_after` 延后。对已发出请求但未收到明确确认的 `sendMessage`，记录 `unknown`，避免重复发送。用户可重新打开有效绑定链接。独立存储故障或可重试的发送最多尝试 10 次。
+- 平台所有者可在 **平台运维 → Telegram 投递** 查看最近的异常和状态计数。仍在 24 小时窗口内的 `failed` 更新支持重新入队。已完成、拒绝和送达未知的任务会清除载荷，队列表按 48 小时窗口分批清理。运维 API 为 `GET /api/v1/admin/telegram/webhooks/main` 和 `POST /api/v1/admin/telegram/webhooks/main/{update_id}/retry`。
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash

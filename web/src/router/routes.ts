@@ -106,6 +106,7 @@ export const appRoutes: RouteRecordRaw[] = [
       },
 
       // 六、租户账号设置与商业化（Tenant Settings & Billing）
+      { path: "team", name: "Team", component: () => import("../views/TeamView.vue") },
       {
         path: "userbot",
         name: "UserBot",
@@ -119,6 +120,12 @@ export const appRoutes: RouteRecordRaw[] = [
 
       // 独立平台运维后台（/admin/*，仅 platform_owner 可访问，与租户工作台物理分域）
       {
+        path: "admin/invites",
+        name: "AdminInvites",
+        component: () => import("../views/billing/PlatformInvitesView.vue"),
+        meta: { requiresPlatformOwner: true },
+      },
+      {
         path: "admin/pricing",
         name: "AdminPricing",
         component: () => import("../views/billing/PricingView.vue"),
@@ -128,6 +135,12 @@ export const appRoutes: RouteRecordRaw[] = [
         path: "admin/runtime",
         name: "AdminRuntime",
         component: () => import("../views/SystemView.vue"),
+        meta: { requiresPlatformOwner: true, adminArea: true },
+      },
+      {
+        path: "admin/telegram",
+        name: "AdminTelegram",
+        component: () => import("../views/admin/TelegramWebhookView.vue"),
         meta: { requiresPlatformOwner: true, adminArea: true },
       },
       {

@@ -36,6 +36,7 @@
       <n-empty v-if="!items.length && !loading" :description="t('ai.pricing.empty')" />
       <n-data-table v-else :data="items" :columns="columns" :scroll-x="660" size="small" :bordered="false" />
     </n-card>
+    <InferenceReviewPanel class="mt-md" />
   </div>
 </template>
 
@@ -45,6 +46,7 @@ import { NButton, useMessage, type DataTableColumns } from "naive-ui";
 import { getPublishedModelPrices, publishModelPrice, type PublishedModelPrice } from "@/api/billing";
 import { saveError } from "@/composables/autosave";
 import { useI18n } from "@/i18n";
+import InferenceReviewPanel from "./InferenceReviewPanel.vue";
 
 const { t } = useI18n();
 const message = useMessage();

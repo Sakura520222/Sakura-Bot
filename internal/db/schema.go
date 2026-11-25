@@ -18,7 +18,31 @@ import (
 	"log/slog"
 
 	"github.com/go-sql-driver/mysql"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
+
+const systemAuditDDL = `CREATE TABLE IF NOT EXISTS system_audit_logs (
+                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                    tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '` + tenant.DefaultTenantID + `',
+                    action VARCHAR(100) NOT NULL,
+                    actor VARCHAR(100) NOT NULL,
+                    target VARCHAR(500),
+                    params_summary TEXT,
+                    success BOOLEAN DEFAULT TRUE,
+                    message TEXT,
+                    duration_ms INT DEFAULT 0,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_system_audit_created (created_at DESC),
+                    INDEX idx_system_audit_action (action),
+                    INDEX idx_system_audit_actor (actor)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+
+// EnsureAuditSchema also supports a control plane deployed without the legacy bot schema.
+func (m *Manager) EnsureAuditSchema(ctx context.Context) error {
+	_, err := m.DB.ExecContext(ctx, systemAuditDDL)
+	return err
+}
 
 // ddlStatements 逐条移植 core/infrastructure/database/mysql.py:138-453
 // _create_tables 的建表 DDL 与 db_version 版本号 upsert（原样拷贝，
@@ -215,20 +239,7 @@ var ddlStatements = []string{
                     INDEX idx_submissions_submitter (submitter_id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 	// 15. WebUI 系统运维审计表（mysql.py:430-446）。
-	`CREATE TABLE IF NOT EXISTS system_audit_logs (
-                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    action VARCHAR(100) NOT NULL,
-                    actor VARCHAR(100) NOT NULL,
-                    target VARCHAR(500),
-                    params_summary TEXT,
-                    success BOOLEAN DEFAULT TRUE,
-                    message TEXT,
-                    duration_ms INT DEFAULT 0,
-                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                    INDEX idx_system_audit_created (created_at DESC),
-                    INDEX idx_system_audit_action (action),
-                    INDEX idx_system_audit_actor (actor)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+	systemAuditDDL,
 	// 16. 图片物理资产与识别缓存表（core/media/image_store.py:13-18）。
 	`CREATE TABLE IF NOT EXISTS image_assets (
                     sha256 CHAR(64) PRIMARY KEY,
