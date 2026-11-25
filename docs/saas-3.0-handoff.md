@@ -13,7 +13,7 @@
 | **P0** | 架构地基与现有顽疾先行治理（DB 迁移框架、规范 `telegram_chat_id`、`Tenant/Community/ManagedChat` + `ScopedDB` + SQL Linter、`configstore` + 本地配置导入、4 语种 `ctx` i18n、WebUI 核心减负） | 🟢 **已完成（已上生产实测验收）** | 完成 M0.1 ~ M0.5，V1~V3 迁移生产实测零损耗 |
 | **P1** | 双栈统一身份认证、封堵 CORS/反代安全漏洞、`/api/v1/*` 契约、`ObjectStorage` + 信封加密、共享 Bot 防噪声邻居限流、Webhook 安全入站、`/admin/*` 物理分域隔离、RBAC/ABAC + Telegram 端内权限映射、Bot-First 防抢注接入、拆解 `sakura-main`/`sakura-qa` 单机耦合 | 🟡 **部分完成**。Bot-First 绑定回执已接入主 Bot 和 WebUI，见 §5.6。共享 Bot 限流、端内权限映射与 Webhook 队列仍待接入 | 按 §5.5.1 核对各组件的运行范围 |
 | **P2** | SaaS 商业化 MVP（LLM 扩展 Usage + 断流估算、无单次 Token 硬截断、在途敞口保护 + 幂等账本、BYOK SSRF 分模式校验、Plans/PaymentProvider、WebUI AI 与商业域拆分） | 🟢 **已完成（M2.1 ~ M2.4 落地并部署实测）** ⚠️ 计费引擎与 BYOK 凭据尚无生产调用方，见 §5.5.1 | 准备进入 P3 多副本向量库、知识网络、Custom Bot 与 UserBot Worker |
-| **P3** | 多副本 `VectorStore`（Qdrant / 分区 SQLite）、三层知识网络、Custom Bot、独立 `sakura-worker` + UserBot 托管池/Edge Relay、三模式转发同步 | 🟡 进行中 | SQLite 有界检索和受管会话私有向量 API 已上线，见 §5.7–5.8 |
+| **P3** | 多副本 `VectorStore`（Qdrant / 分区 SQLite）、三层知识网络、Custom Bot、独立 `sakura-worker` + UserBot 托管池/Edge Relay、三模式转发同步 | 🟡 进行中 | SQLite 有界检索、私有向量 API 和受管频道归档已上线，见 §5.7–5.9 |
 | **P4** | 持久化 Outbox（`SKIP LOCKED` + 分区锁保序）、AI Agent Runtime + Policy Engine、可视化 Workflow Engine | ⬜ 待启动 | — |
 | **P5** | 开放公开注册、外部 REST API / Webhook、跨频道知识图谱裁剪、数据导出与租户彻底注销、全链路压测与安全审计 | ⬜ 待启动 | — |
 
@@ -176,7 +176,7 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 
 资产接入先完成了 §5.5.2 的安全前置项。租户管理员可通过真实 Telegram 回执登记受管会话，见 §5.6。
 
-1. **抽象多形态 `VectorStore`**。受管会话私有向量 API 已支持分区 SQLite 和 Qdrant，见 §5.8。助手检索与频道自动归档仍需接入新的私有索引。
+1. **抽象多形态 `VectorStore`**。私有向量 API 支持分区 SQLite 和 Qdrant，见 §5.8。受管频道已可自动归档并输出增量，见 §5.9。归档变更消费、自动向量化和助手检索仍待接入。
 2. **三层知识体系与安全围栏**：Platform Shared Knowledge（统一模型 + 准入配额 + 不可信数据围栏防间接 Prompt Injection）、Private Knowledge（BYOK Embedding 独立集合）、Public Wiki（`wiki_spaces` + 自定义域名 OIDC 票据交换）与共享毫秒级撤销闭环。
 3. **统一 `TelegramExecutor` 与 Custom Bot**：租户自有白标 Custom Bot（独立限流池）接入统一 Webhook 路由 `/webhooks/telegram/bot/{account_id}`。
 4. **独立 `sakura-worker` 与 UserBot 托管池 / Edge Relay**：租约分片管理多租户 UserBot 连接、共享 `mtproto_peer_cache` 持久化、Web 扫码/2FA 有状态登录流及可选轻量 Edge Relay 推送协议。
@@ -353,6 +353,25 @@ SAKURA_BOT_IMAGE=sakura-bot:saas-3.0-bind-prev-6e313d7a5de2 docker compose up -d
 | `DELETE` | `/vectors` | 提交 `model` 和 `ids`，删除对应记录 |
 
 当前 API 使用 `EMBEDDING_MODEL` / `EMBEDDING_DIMENSION` 指定的模型，向量由调用方提前生成。写入或删除每批至多 32 条，检索默认 20 条、上限 50 条。更换不兼容的 embedding 模型时为新模型设置不同 ID，使存量记录与新模型保持隔离。
+
+---
+
+## 5.9 P3 受管频道私有归档
+
+- `17bb516` 已部署到 `linux-server:/root/Sakura-Bot`，V7 新增归档配置和源消息表，保留 V1–V6 的迁移校验和。线上验证了受管频道的鉴权查询、默认关闭状态和空源列表。现有向量库、主 Bot、助手及公开 Wiki 探针正常。
+- 租户管理员可在「已接入的频道与群组 → 频道归档」开启或暂停。首次开启后，主 Bot 收到的新频道文字消息和媒体说明会进入当前绑定的归档。暂停期间保留已归档内容，Telegram 撤回和清空说明仍可清理原正文。取消接入时归档随绑定清除，确认框会提示这一行为。
+- Telegram 频道 PTS 用于对同一消息的重复和乱序事件去重。归档为每次提交分配单调版本，迟到的其他消息也会出现在增量页。来自其他租户的频道实时事件会跳过默认租户的旧处理链。托管模式中，未绑定频道的实时事件也不会进入该处理链。[Telegram 频道更新顺序](https://core.telegram.org/api/updates#message-related-event-sequences)
+- 源消息增量路径已接线。自动向量化、助手问答检索、历史回填以及归档写入失败后的独立重试仍待实现。
+
+接口前缀为 `/api/v1/communities/{community_id}/managed-chats/{asset_id}/knowledge`，使用租户所有者或管理员会话。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `GET` | `/archive` | 查看开关、开启时间和当前归档版本 |
+| `PUT` | `/archive` | 提交 `{"enabled":true}` 开启，提交 `{"enabled":false}` 暂停 |
+| `GET` | `/sources` | 可传 `after_revision`、`after_message_id`、`limit`。返回 `items`、`next`、`has_more`，下一页沿用 `next` 中的两个游标字段 |
+
+全量 Go 测试、SQL 门禁、57 个 WebUI 测试和构建通过。隔离 MySQL 8.4.10 三轮验证 V6→V7、并发写入、去重、撤回和解绑清理。浏览器覆盖开启、暂停、保存失败及 390 px 布局。迁移前备份在服务器的 `/root/sakura-private-archive-ptWaKIww/managed-chat-schema-before-v7.sql.gz`，回切镜像为 `sakura-bot:saas-3.0-knowledge-608ac22`。
 
 ---
 
