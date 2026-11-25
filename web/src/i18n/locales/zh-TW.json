@@ -96,5 +96,11 @@
   "onboarding.right.edit_messages": "編輯和置頂訊息",
   "onboarding.right.delete_messages": "刪除訊息",
   "onboarding.right.restrict_members": "限制和封鎖成員",
-  "onboarding.right.invite_users": "邀請成員和核准入群要求"
+  "onboarding.right.invite_users": "邀請成員和核准入群要求",
+  "onboarding.archive.action": "頻道歸檔",
+  "onboarding.archive.toggle": "歸檔新訊息",
+  "onboarding.archive.hint": "保存此頻道的文字和媒體說明。暫停後保留已歸檔的內容，並繼續處理撤回。",
+  "onboarding.archive.load_error": "暫時無法讀取頻道歸檔設定。",
+  "onboarding.archive.save_error": "頻道歸檔設定儲存失敗，請再試一次。",
+  "onboarding.archive.unbind": "從社群資產中移除「{chat}」並清除此綁定的頻道歸檔？Telegram 內的 Bot 和獨立設定的監控、排程及防護規則會保留。"
 }

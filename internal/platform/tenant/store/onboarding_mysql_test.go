@@ -59,7 +59,7 @@ func TestMySQLBotFirstOnboardingUpgrade(t *testing.T) {
 	if _, err := upgradeFrom.Apply(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
-	upgradeTo, err := database.NewMigrationRunner(migrations...)
+	upgradeTo, err := database.NewMigrationRunner(migrations[:6]...)
 	if err != nil {
 		t.Fatal(err)
 	}

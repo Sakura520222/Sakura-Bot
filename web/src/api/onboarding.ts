@@ -25,6 +25,12 @@ export interface ManagedChatPermissions {
   grant_url: string;
 }
 
+export interface KnowledgeArchiveState {
+  enabled: boolean;
+  enabled_since: number;
+  revision: number;
+}
+
 interface V1Result<T> {
   code: string;
   data: T;
@@ -63,6 +69,20 @@ export async function getManagedChatPermissions(community: string, asset: string
 
 export async function removeManagedChat(community: string, asset: string) {
   await apiClient.delete(`${communityPath(community)}/managed-chats/${encodeURIComponent(asset)}`);
+}
+
+function knowledgeArchivePath(community: string, asset: string) {
+  return `${communityPath(community)}/managed-chats/${encodeURIComponent(asset)}/knowledge/archive`;
+}
+
+export async function getKnowledgeArchive(community: string, asset: string, signal: AbortSignal) {
+  const { data } = await apiClient.get<V1Result<KnowledgeArchiveState>>(knowledgeArchivePath(community, asset), { signal });
+  return data.data;
+}
+
+export async function saveKnowledgeArchive(community: string, asset: string, enabled: boolean) {
+  const { data } = await apiClient.put<V1Result<KnowledgeArchiveState>>(knowledgeArchivePath(community, asset), { enabled });
+  return data.data;
 }
 
 export function bindingPermissions(error: unknown): ManagedChatPermissions | null {

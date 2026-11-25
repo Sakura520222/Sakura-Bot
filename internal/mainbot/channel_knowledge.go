@@ -1,0 +1,81 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package mainbot
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+)
+
+type channelKnowledgeEvents struct {
+	resolve func(context.Context, int64) (*tenant.ManagedChat, error)
+	apply   func(context.Context, tenant.ManagedChat, int64, []knowledgearchive.Mutation) error
+	saas    bool
+	logger  *slog.Logger
+}
+
+// message returns whether the event can continue to the default tenant's
+// legacy consumers. Only the main Bot supplies private archive content.
+func (k channelKnowledgeEvents) message(ctx context.Context, msg *mtproto.IncomingMessage, mainBot, edited bool) bool {
+	if msg.ChatID >= 0 || (msg.ChannelPTS <= 0 && !msg.IsBroadcast && !msg.IsSupergroup) {
+		return true
+	}
+	var changes []knowledgearchive.Mutation
+	if mainBot && msg.ChannelPTS > 0 && msg.ID > 0 {
+		text := msg.Text
+		if strings.TrimSpace(text) == "" {
+			text = ""
+		}
+		if text != "" || edited {
+			changes = []knowledgearchive.Mutation{{
+				MessageID: int64(msg.ID), PublishedAt: msg.Date.Unix(), Text: text,
+			}}
+		}
+	}
+	return k.route(ctx, msg.ChatID, msg.ChannelPTS, changes)
+}
+
+func (k channelKnowledgeEvents) deleted(ctx context.Context, ev mtproto.DeletedMessagesEvent, mainBot bool) bool {
+	if ev.ChannelID <= 0 {
+		return true
+	}
+	var changes []knowledgearchive.Mutation
+	if mainBot && ev.ChannelPTS > 0 {
+		changes = make([]knowledgearchive.Mutation, 0, len(ev.MessageIDs))
+		for _, id := range ev.MessageIDs {
+			if id > 0 {
+				changes = append(changes, knowledgearchive.Mutation{MessageID: int64(id), Deleted: true})
+			}
+		}
+	}
+	return k.route(ctx, ev.ChatID, ev.ChannelPTS, changes)
+}
+
+func (k channelKnowledgeEvents) route(ctx context.Context, telegramChatID int64, pts int, changes []knowledgearchive.Mutation) bool {
+	chat, err := k.resolve(ctx, telegramChatID)
+	if errors.Is(err, tenantstore.ErrNotFound) {
+		return !k.saas
+	}
+	if err != nil {
+		k.logger.Warn("查询频道租户归属失败，已跳过该事件", "chat_id", telegramChatID, "error", err)
+		return false
+	}
+	if chat.Enabled && chat.ChatType == tenant.ChatTypeChannel && len(changes) > 0 {
+		scopedCtx := tenant.WithContext(ctx, tenant.Context{
+			TenantID: chat.TenantID, CommunityID: chat.CommunityID, ActorID: "main-bot",
+		})
+		if err := k.apply(scopedCtx, *chat, int64(pts), changes); err != nil &&
+			!errors.Is(err, knowledgearchive.ErrArchiveChatUnavailable) && ctx.Err() == nil {
+			k.logger.Warn("写入私有频道归档失败", "asset_id", chat.ID, "pts", pts, "error", err)
+		}
+	}
+	return chat.TenantID == tenant.DefaultTenantID
+}

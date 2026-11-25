@@ -25,6 +25,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
 	"github.com/Sakura520222/Sakura-Bot/internal/scheduler"
@@ -65,6 +66,7 @@ type Deps struct {
 	Identity                 *identity.Service
 	TenantRepo               *tenantstore.Repository
 	Onboarding               *tenantstore.OnboardingService
+	KnowledgeArchive         *knowledgearchive.Store
 	ChatBindVerifier         tenantstore.ChatBindVerifier
 	WebhookHandler           *botapi.WebhookHandler
 	Billing                  *billing.Service

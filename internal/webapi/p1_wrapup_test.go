@@ -27,6 +27,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
@@ -70,6 +71,17 @@ func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.Chat
 			actor_id TEXT NOT NULL, bot_id INTEGER NOT NULL, picker_id INTEGER NOT NULL,
 			telegram_user_id INTEGER, telegram_chat_id INTEGER, is_channel BOOLEAN NOT NULL DEFAULT FALSE,
 			managed_chat_id TEXT, expires_at TEXT NOT NULL, UNIQUE (bot_id, picker_id)
+		)`,
+		`CREATE TABLE private_knowledge_archives (
+			tenant_id TEXT NOT NULL, community_id TEXT NOT NULL, managed_chat_id TEXT NOT NULL,
+			enabled BOOLEAN NOT NULL, enabled_since INTEGER NOT NULL, revision INTEGER NOT NULL,
+			PRIMARY KEY (tenant_id, community_id, managed_chat_id)
+		)`,
+		`CREATE TABLE private_knowledge_sources (
+			tenant_id TEXT NOT NULL, community_id TEXT NOT NULL, managed_chat_id TEXT NOT NULL,
+			telegram_message_id INTEGER NOT NULL, telegram_pts INTEGER NOT NULL, revision INTEGER NOT NULL,
+			published_at INTEGER NOT NULL, deleted BOOLEAN NOT NULL, content TEXT NOT NULL,
+			PRIMARY KEY (tenant_id, community_id, managed_chat_id, telegram_message_id)
 		)`,
 		`CREATE TABLE platform_users (
 			id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
@@ -137,6 +149,7 @@ func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.Chat
 		Identity:         idSvc,
 		TenantRepo:       tenantRepo,
 		Onboarding:       onboarding,
+		KnowledgeArchive: knowledgearchive.NewStore(platformDB.Scoped(), database.DialectSQLite),
 		ChatBindVerifier: verifier,
 		WebhookHandler:   wh,
 	})

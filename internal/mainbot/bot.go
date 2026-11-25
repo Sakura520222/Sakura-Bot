@@ -19,11 +19,13 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/forwarding"
 	"github.com/Sakura520222/Sakura-Bot/internal/guard"
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/configstore"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
@@ -290,11 +292,14 @@ func runBot(
 	group, runCtx := errgroup.WithContext(ctx)
 	events := newEventQueue(runCtx, group, logger)
 	var onboarding *chatOnboarding
-	var tenantRepo *tenantstore.Repository
+	tenantRepo := tenantstore.NewRepository(manager.PlatformDB())
+	archive := knowledgearchive.NewStore(manager.ScopedDB(), database.DialectMySQL)
+	channelKnowledge := channelKnowledgeEvents{
+		resolve: tenantRepo.ResolveChatOwner, apply: archive.Apply, saas: cfg.IsSaaSMode(), logger: logger,
+	}
 	var onboardingSvc *tenantstore.OnboardingService
 	if cfg.WebUIEnabled() {
 		if botID, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
-			tenantRepo = tenantstore.NewRepository(manager.PlatformDB())
 			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo)
 			onboarding = &chatOnboarding{
 				store: onboardingSvc, botID: botID, token: botOpts.BotToken,
@@ -302,7 +307,7 @@ func runBot(
 			}
 		}
 	}
-	bindMessages(events, botOpts.Dispatcher, userOpts.Dispatcher, userClient, router, ragHandler, forward, polls, welcomeHandler, wikiRuntime, onboarding)
+	bindMessages(events, botOpts.Dispatcher, userOpts.Dispatcher, userClient, router, ragHandler, forward, polls, welcomeHandler, wikiRuntime, onboarding, channelKnowledge)
 	bindCallbacks(events, botOpts.Dispatcher, bot, router, welcomeHandler, polls, requests, reviews, wikiRuntime)
 	group.Go(func() error {
 		wikiRuntime.Run(runCtx)
@@ -342,7 +347,8 @@ func runBot(
 			Guard: guardService, QAManager: assistant, TriggerRestart: restart, StartedAt: startedAt, DirectBotAPI: directBot,
 			Wiki:       wikiRuntime,
 			TenantRepo: tenantRepo, Onboarding: onboardingSvc,
-			Logger: logger, StaticDir: webStaticDir(),
+			KnowledgeArchive: archive,
+			Logger:           logger, StaticDir: webStaticDir(),
 		})
 		group.Go(func() error {
 			defer server.StopSummaryJobs()

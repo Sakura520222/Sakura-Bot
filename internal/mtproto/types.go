@@ -99,6 +99,7 @@ type ForwardHeader struct {
 type IncomingMessage struct {
 	ID            int              `json:"id"`
 	ChatID        int64            `json:"chat_id"` // Bot API 标记 ID（频道/超群 -100xxx，普通群 -xxx，私聊 +xxx）
+	ChannelPTS    int              `json:"-"`       // Only set on channel message updates.
 	ChatTitle     string           `json:"chat_title,omitempty"`
 	ChatUsername  string           `json:"chat_username,omitempty"`
 	IsBroadcast   bool             `json:"is_broadcast,omitempty"`
@@ -163,6 +164,7 @@ type UserNameEvent struct {
 type DeletedMessagesEvent struct {
 	ChatID     int64 `json:"chat_id"` // 若全局普通消息删除未知会话则为 0
 	ChannelID  int64 `json:"channel_id,omitempty"`
+	ChannelPTS int   `json:"-"`
 	MessageIDs []int `json:"message_ids"`
 }
 

@@ -96,5 +96,11 @@
   "onboarding.right.edit_messages": "メッセージの編集と固定",
   "onboarding.right.delete_messages": "メッセージの削除",
   "onboarding.right.restrict_members": "メンバーの制限と追放",
-  "onboarding.right.invite_users": "メンバーの招待と参加申請の承認"
+  "onboarding.right.invite_users": "メンバーの招待と参加申請の承認",
+  "onboarding.archive.action": "チャンネルのアーカイブ",
+  "onboarding.archive.toggle": "新着メッセージを保存",
+  "onboarding.archive.hint": "チャンネルのテキストとキャプションを保存します。一時停止しても保存済みの内容は残り、Telegram での削除は反映されます。",
+  "onboarding.archive.load_error": "アーカイブ設定を読み込めませんでした。",
+  "onboarding.archive.save_error": "アーカイブ設定を保存できませんでした。再試行してください。",
+  "onboarding.archive.unbind": "「{chat}」をコミュニティから外し、この接続のアーカイブを消去しますか？Telegram 内のボットと、個別に設定した監視・スケジュール・保護ルールは保持されます。"
 }

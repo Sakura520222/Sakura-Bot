@@ -84,12 +84,12 @@ func (d *Dispatcher) Handle(ctx context.Context, u tg.UpdatesClass) error {
 	case *tg.UpdateShortMessage:
 		msg := shortMessageToTG(v, d.selfIDPtr.Load())
 		var e tg.Entities
-		d.dispatchNewMessageClass(ctx, e, msg)
+		d.dispatchNewMessageClass(ctx, e, msg, 0)
 		return nil
 	case *tg.UpdateShortChatMessage:
 		msg := shortChatMessageToTG(v)
 		var e tg.Entities
-		d.dispatchNewMessageClass(ctx, e, msg)
+		d.dispatchNewMessageClass(ctx, e, msg, 0)
 		return nil
 	default:
 		return d.raw.Handle(ctx, u)
@@ -103,32 +103,29 @@ func (d *Dispatcher) wireRawHandlers() {
 	})
 
 	d.raw.OnAnyNewMessage(func(ctx context.Context, e tg.Entities, msg tg.MessageClass) error {
-		d.dispatchNewMessageClass(ctx, e, msg)
+		d.dispatchNewMessageClass(ctx, e, msg, 0)
+		return nil
+	})
+	d.raw.OnNewChannelMessage(func(ctx context.Context, e tg.Entities, update *tg.UpdateNewChannelMessage) error {
+		d.dispatchNewMessageClass(ctx, e, update.Message, update.Pts)
 		return nil
 	})
 
 	d.raw.OnAnyEditMessage(func(ctx context.Context, e tg.Entities, msg tg.MessageClass) error {
-		if m, ok := msg.(*tg.Message); ok && m != nil {
-			inc := convertTGMessage(m, e, d.peers, d.selfIDPtr.Load())
-			d.emitEditMessage(ctx, inc)
-		}
+		d.dispatchEditedMessage(ctx, e, msg, 0)
+		return nil
+	})
+	d.raw.OnEditChannelMessage(func(ctx context.Context, e tg.Entities, update *tg.UpdateEditChannelMessage) error {
+		d.dispatchEditedMessage(ctx, e, update.Message, update.Pts)
 		return nil
 	})
 
 	d.raw.OnAnyDeleteMessages(func(ctx context.Context, _ tg.Entities, channelID int64, ids []int) error {
-		if len(ids) == 0 {
-			return nil
-		}
-		var chatID int64
-		if channelID > 0 {
-			chatID = ChannelMarkedID(channelID)
-		}
-		ev := DeletedMessagesEvent{
-			ChatID:     chatID,
-			ChannelID:  channelID,
-			MessageIDs: slices.Clone(ids),
-		}
-		d.emitDeletedMessages(ctx, ev)
+		d.dispatchDeletedMessages(ctx, channelID, 0, ids)
+		return nil
+	})
+	d.raw.OnDeleteChannelMessages(func(ctx context.Context, _ tg.Entities, update *tg.UpdateDeleteChannelMessages) error {
+		d.dispatchDeletedMessages(ctx, update.ChannelID, update.Pts, update.Messages)
 		return nil
 	})
 
@@ -245,13 +242,31 @@ func (d *Dispatcher) wireRawHandlers() {
 	})
 }
 
-func (d *Dispatcher) dispatchNewMessageClass(ctx context.Context, e tg.Entities, msg tg.MessageClass) {
+func (d *Dispatcher) dispatchEditedMessage(ctx context.Context, e tg.Entities, msg tg.MessageClass, pts int) {
+	if m, ok := msg.(*tg.Message); ok && m != nil {
+		inc := convertTGMessage(m, e, d.peers, d.selfIDPtr.Load())
+		inc.ChannelPTS = pts
+		d.emitEditMessage(ctx, inc)
+	}
+}
+
+func (d *Dispatcher) dispatchDeletedMessages(ctx context.Context, channelID int64, pts int, ids []int) {
+	if len(ids) > 0 {
+		d.emitDeletedMessages(ctx, DeletedMessagesEvent{
+			ChatID: ChannelMarkedID(channelID), ChannelID: channelID, ChannelPTS: pts,
+			MessageIDs: slices.Clone(ids),
+		})
+	}
+}
+
+func (d *Dispatcher) dispatchNewMessageClass(ctx context.Context, e tg.Entities, msg tg.MessageClass, pts int) {
 	switch m := msg.(type) {
 	case *tg.Message:
 		if m == nil {
 			return
 		}
 		inc := convertTGMessage(m, e, d.peers, d.selfIDPtr.Load())
+		inc.ChannelPTS = pts
 		d.emitNewMessage(ctx, inc)
 	case *tg.MessageService:
 		if m == nil {

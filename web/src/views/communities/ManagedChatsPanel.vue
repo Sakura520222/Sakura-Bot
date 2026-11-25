@@ -131,6 +131,11 @@
                 {{ t("onboarding.monitor.copy_id") }}
               </n-button>
               <template v-if="canBind">
+                <n-button
+                  v-if="canEditArchive && chat.chat_type === 'channel'"
+                  quaternary size="small"
+                  @click="archiveTarget = { community: communityID, id: chat.id, name: chat.title || String(chat.telegram_chat_id) }"
+                >{{ t("onboarding.archive.action") }}</n-button>
                 <n-button quaternary size="small" @click="openPermissions(chat)">
                   {{ t("onboarding.permissions.action") }}
                 </n-button>
@@ -141,7 +146,9 @@
                     </n-button>
                   </template>
                   <span class="unbind-confirmation">
-                    {{ t("onboarding.unbind.confirm", { chat: chat.title || chat.telegram_chat_id }) }}
+                    {{ t(chat.chat_type === "channel" ? "onboarding.archive.unbind" : "onboarding.unbind.confirm", {
+                      chat: chat.title || chat.telegram_chat_id,
+                    }) }}
                   </span>
                 </n-popconfirm>
               </template>
@@ -176,12 +183,20 @@
       </div>
     </template>
   </n-modal>
+  <PrivateArchiveDialog
+    v-if="archiveTarget"
+    :community="archiveTarget.community"
+    :asset="archiveTarget.id"
+    :name="archiveTarget.name"
+    @close="archiveTarget = null"
+  />
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { useMessage } from "naive-ui";
 import { useRouter } from "vue-router";
+import { useAuthSession } from "@/api/auth";
 import { addChannel, getChannels, type ChannelInfo } from "@/api/modules";
 import { AddOutlined, ChannelOutlined, SecurityOutlined } from "@/components/icons";
 import { useChannelSummary } from "@/composables/useChannelSummary";
@@ -192,8 +207,10 @@ import {
   type BindChallenge, type Community, type ManagedChat, type ManagedChatPermissions,
 } from "../../api/onboarding";
 import { useI18n } from "../../i18n";
+import PrivateArchiveDialog from "./PrivateArchiveDialog.vue";
 
 const { t } = useI18n();
+const { session } = useAuthSession();
 const { generating, handleGenerate } = useChannelSummary();
 const message = useMessage();
 const router = useRouter();
@@ -202,6 +219,8 @@ const emptyTheme = { textColor: "var(--sb-text-2)" };
 const communities = ref<Community[]>([]);
 const communityID = ref("");
 const canBind = ref(false);
+const canEditArchive = computed(() => session.value?.roles?.some((role) => role === "tenant_owner" || role === "tenant_admin") === true);
+const archiveTarget = ref<{ community: string; id: string; name: string } | null>(null);
 const loadingCommunities = ref(true);
 const communityError = ref(false);
 const chats = ref<ManagedChat[]>([]);

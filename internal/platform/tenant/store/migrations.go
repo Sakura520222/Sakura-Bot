@@ -475,6 +475,38 @@ func P0Migrations() []database.Migration {
 				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 			},
 		},
+		{
+			Version:     7,
+			Name:        "private_knowledge_archive",
+			Description: "受管频道私有消息归档与单调变更游标",
+			UpStatements: []string{
+				`CREATE TABLE IF NOT EXISTS private_knowledge_archives (
+					tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					community_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					managed_chat_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					enabled BOOLEAN NOT NULL,
+					enabled_since BIGINT NOT NULL,
+					revision BIGINT NOT NULL DEFAULT 0,
+					PRIMARY KEY (tenant_id, community_id, managed_chat_id),
+					CONSTRAINT fk_knowledge_archive_chat FOREIGN KEY (managed_chat_id) REFERENCES managed_chats(id) ON DELETE CASCADE
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+				`CREATE TABLE IF NOT EXISTS private_knowledge_sources (
+					tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					community_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					managed_chat_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+					telegram_message_id BIGINT NOT NULL,
+					telegram_pts BIGINT NOT NULL,
+					revision BIGINT NOT NULL,
+					published_at BIGINT NOT NULL,
+					deleted BOOLEAN NOT NULL,
+					content TEXT NOT NULL,
+					PRIMARY KEY (tenant_id, community_id, managed_chat_id, telegram_message_id),
+					KEY idx_knowledge_sources_cursor (tenant_id, community_id, managed_chat_id, revision, telegram_message_id),
+					CONSTRAINT fk_knowledge_source_archive FOREIGN KEY (tenant_id, community_id, managed_chat_id)
+						REFERENCES private_knowledge_archives(tenant_id, community_id, managed_chat_id) ON DELETE CASCADE
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+			},
+		},
 	}
 }
 

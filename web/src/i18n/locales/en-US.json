@@ -96,5 +96,11 @@
   "onboarding.right.edit_messages": "Edit and pin messages",
   "onboarding.right.delete_messages": "Delete messages",
   "onboarding.right.restrict_members": "Restrict and ban members",
-  "onboarding.right.invite_users": "Invite members and approve join requests"
+  "onboarding.right.invite_users": "Invite members and approve join requests",
+  "onboarding.archive.action": "Channel archive",
+  "onboarding.archive.toggle": "Archive new messages",
+  "onboarding.archive.hint": "Save text and media captions from this channel. Existing content is kept when paused, and Telegram deletions still apply.",
+  "onboarding.archive.load_error": "Could not load channel archive settings.",
+  "onboarding.archive.save_error": "Could not save channel archive settings. Try again.",
+  "onboarding.archive.unbind": "Remove “{chat}” from this community and clear its channel archive? The bot remains in Telegram. Monitoring, schedules, and protection rules are kept."
 }

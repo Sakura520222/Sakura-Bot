@@ -52,27 +52,38 @@ func (s *Server) registerV1KnowledgeRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT "+path+"/vectors", s.handleV1KnowledgeUpsert)
 	mux.HandleFunc("POST "+path+"/search", s.handleV1KnowledgeSearch)
 	mux.HandleFunc("DELETE "+path+"/vectors", s.handleV1KnowledgeDelete)
+	mux.HandleFunc("GET "+path+"/archive", s.handleV1KnowledgeArchiveState)
+	mux.HandleFunc("PUT "+path+"/archive", s.handleV1KnowledgeArchiveSettings)
+	mux.HandleFunc("GET "+path+"/sources", s.handleV1KnowledgeSources)
 }
 
-func (s *Server) privateScope(w http.ResponseWriter, r *http.Request) (vectorstore.Scope, bool) {
+func (s *Server) managedKnowledgeChat(w http.ResponseWriter, r *http.Request) (*tenant.ManagedChat, bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !s.authorizeManagedChatAccess(w, r) {
-		return vectorstore.Scope{}, false
+		return nil, false
 	}
 	tc, _ := tenant.FromContext(r.Context())
 	// Asset-level role assignments do not exist yet. Limit access to
 	// tenant-wide administrators until communities have scoped grants.
 	if !tc.HasRole(tenant.RoleTenantOwner, tenant.RoleTenantAdmin) {
-		writeV1Error(w, http.StatusForbidden, "FORBIDDEN", "私有知识索引仅向租户管理员开放", nil)
-		return vectorstore.Scope{}, false
+		writeV1Error(w, http.StatusForbidden, "FORBIDDEN", "私有知识仅向租户管理员开放", nil)
+		return nil, false
 	}
 	chat, err := s.tenantRepo.GetManagedChat(r.Context(), r.PathValue("asset_id"))
 	switch {
 	case errors.Is(err, tenantstore.ErrNotFound), err == nil && (chat.CommunityID != r.PathValue("community_id") || !chat.Enabled):
 		writeV1Error(w, http.StatusNotFound, "MANAGED_CHAT_NOT_FOUND", "受管会话不存在", nil)
-		return vectorstore.Scope{}, false
+		return nil, false
 	case err != nil:
 		writeV1Error(w, http.StatusInternalServerError, "CHAT_LOOKUP_FAILED", "读取受管会话失败", nil)
+		return nil, false
+	}
+	return chat, true
+}
+
+func (s *Server) privateScope(w http.ResponseWriter, r *http.Request) (vectorstore.Scope, bool) {
+	chat, ok := s.managedKnowledgeChat(w, r)
+	if !ok {
 		return vectorstore.Scope{}, false
 	}
 	if s.privateIndex == nil {

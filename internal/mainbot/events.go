@@ -67,6 +67,7 @@ func bindMessages(
 	queue *eventQueue, bot, user *mtproto.Dispatcher, userClient func() mtproto.Messenger,
 	router *botcmd.Router, ragHandler *rag.Handler, forward *forwarding.Service,
 	polls *poll.Service, welcomes *welcome.Handler, wikiRuntime *wiki.Runtime, onboarding *chatOnboarding,
+	knowledge channelKnowledgeEvents,
 ) {
 	if onboarding != nil {
 		bot.OnChatShared(func(ctx context.Context, ev mtproto.ChatSharedEvent) {
@@ -83,6 +84,9 @@ func bindMessages(
 			if onboarding != nil && onboarding.handleStart(ctx, msg) {
 				return
 			}
+			if !knowledge.message(ctx, msg, true, false) {
+				return
+			}
 			router.HandleMessage(ctx, msg)
 			welcomes.HandleDiscussionMessage(ctx, msg)
 			if userClient() == nil {
@@ -92,14 +96,20 @@ func bindMessages(
 		})
 	})
 	bot.OnMessageEdited(func(ctx context.Context, msg *mtproto.IncomingMessage) {
-		if msg != nil && userClient() == nil {
-			queue.submit(ctx, msg.ChatID, func(ctx context.Context) { ragHandler.HandleIncomingMessage(ctx, msg) })
+		if msg != nil {
+			queue.submit(ctx, msg.ChatID, func(ctx context.Context) {
+				if knowledge.message(ctx, msg, true, true) && userClient() == nil {
+					ragHandler.HandleIncomingMessage(ctx, msg)
+				}
+			})
 		}
 	})
 	bot.OnMessageDeleted(func(ctx context.Context, ev mtproto.DeletedMessagesEvent) {
-		if userClient() == nil {
-			queue.submit(ctx, ev.ChatID, func(ctx context.Context) { ragHandler.HandleDeletedEvent(ctx, ev) })
-		}
+		queue.submit(ctx, ev.ChatID, func(ctx context.Context) {
+			if knowledge.deleted(ctx, ev, true) && userClient() == nil {
+				ragHandler.HandleDeletedEvent(ctx, ev)
+			}
+		})
 	})
 	if user == nil {
 		return
@@ -107,6 +117,9 @@ func bindMessages(
 	user.OnNewMessage(func(ctx context.Context, msg *mtproto.IncomingMessage) {
 		if msg != nil {
 			queue.submit(ctx, msg.ChatID, func(ctx context.Context) {
+				if !knowledge.message(ctx, msg, false, false) {
+					return
+				}
 				ragHandler.HandleIncomingMessage(ctx, msg)
 				forward.HandleIncomingMessage(ctx, msg)
 				wikiRuntime.HandleMessage(ctx, msg)
@@ -116,6 +129,9 @@ func bindMessages(
 	user.OnMessageEdited(func(ctx context.Context, msg *mtproto.IncomingMessage) {
 		if msg != nil {
 			queue.submit(ctx, msg.ChatID, func(ctx context.Context) {
+				if !knowledge.message(ctx, msg, false, true) {
+					return
+				}
 				ragHandler.HandleIncomingMessage(ctx, msg)
 				wikiRuntime.HandleMessage(ctx, msg)
 			})
@@ -123,6 +139,9 @@ func bindMessages(
 	})
 	user.OnMessageDeleted(func(ctx context.Context, ev mtproto.DeletedMessagesEvent) {
 		queue.submit(ctx, ev.ChatID, func(ctx context.Context) {
+			if !knowledge.deleted(ctx, ev, false) {
+				return
+			}
 			ragHandler.HandleDeletedEvent(ctx, ev)
 			wikiRuntime.HandleDelete(ctx, ev)
 		})

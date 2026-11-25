@@ -96,5 +96,11 @@
   "onboarding.right.edit_messages": "编辑和置顶消息",
   "onboarding.right.delete_messages": "删除消息",
   "onboarding.right.restrict_members": "限制和封禁成员",
-  "onboarding.right.invite_users": "邀请成员和审批入群请求"
+  "onboarding.right.invite_users": "邀请成员和审批入群请求",
+  "onboarding.archive.action": "频道归档",
+  "onboarding.archive.toggle": "归档新消息",
+  "onboarding.archive.hint": "保存该频道的文字和媒体说明。暂停后保留已归档内容，仍会处理撤回。",
+  "onboarding.archive.load_error": "暂时无法读取频道归档设置。",
+  "onboarding.archive.save_error": "频道归档设置保存失败，请重试。",
+  "onboarding.archive.unbind": "从社区资产中移除「{chat}」并清除该绑定的频道归档？Telegram 内的 Bot 和独立配置的监控、定时及防护规则会保留。"
 }

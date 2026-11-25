@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
@@ -71,8 +73,23 @@ func TestManagedChatPrivateKnowledgeLifecycle(t *testing.T) {
 		true, 404, "MANAGED_CHAT_NOT_FOUND")
 	expect(http.MethodDelete, knowledge+"/vectors", `{"model":"fixture-model","ids":["one"]}`, true, 200, `"code":"OK"`)
 	expect(http.MethodPost, knowledge+"/search", search, true, 200, `"items":[]`)
+
+	expect(http.MethodGet, knowledge+"/archive", "", true, 200, `"enabled":false`)
+	expect(http.MethodGet, knowledge+"/sources", "", false, 401, "UNAUTHORIZED")
+	expect(http.MethodPut, knowledge+"/archive", `{}`, true, 400, "INVALID_JSON")
+	expect(http.MethodPut, knowledge+"/archive", `{"enabled":true}`, true, 200, `"enabled":true`)
+	if err := server.deps.KnowledgeArchive.Apply(ctx, *chat, 17, []knowledgearchive.Mutation{{
+		MessageID: 5, PublishedAt: time.Now().Unix(), Text: "archived channel post",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	expect(http.MethodGet, knowledge+"/sources", "", true, 200, `"text":"archived channel post"`)
+	expect(http.MethodGet, knowledge+"/sources?after_revision=1", "", true, 400, "INVALID_ARCHIVE_QUERY")
+	expect(http.MethodGet, knowledge+"/sources?after_revision=1&after_message_id=5", "", true, 200, `"items":[]`)
+	expect(http.MethodGet, otherKnowledge+"/sources", "", true, 404, "MANAGED_CHAT_NOT_FOUND")
 	expect(http.MethodDelete, path, "", true, 200, `"code":"OK"`)
 	expect(http.MethodPost, knowledge+"/search", search, true, 404, "MANAGED_CHAT_NOT_FOUND")
+	expect(http.MethodGet, knowledge+"/sources", "", true, 404, "MANAGED_CHAT_NOT_FOUND")
 }
 
 func TestPrivateKnowledgeSelectsDeploymentBackend(t *testing.T) {
