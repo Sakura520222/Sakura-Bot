@@ -2,7 +2,7 @@
 
 > **权威架构总纲：** [Sakura-Bot 3.0 Architecture RFC.md](./Sakura-Bot%203.0%20Architecture%20RFC.md)（Draft 2.2）  
 > **实施分支：** `feat/saas-3.0`（基于 `main` v2.6.4 `8610ce0` 切出）  
-> **最后更新：** 2026-11-24  
+> **最后更新：** 2026-11-25
 
 ---
 
@@ -11,7 +11,7 @@
 | 阶段 | 目标摘要 | 当前状态 | 关键里程碑 / 备注 |
 |---|---|---|---|
 | **P0** | 架构地基与现有顽疾先行治理（DB 迁移框架、规范 `telegram_chat_id`、`Tenant/Community/ManagedChat` + `ScopedDB` + SQL Linter、`configstore` + 本地配置导入、4 语种 `ctx` i18n、WebUI 核心减负） | 🟢 **已完成（已上生产实测验收）** | 完成 M0.1 ~ M0.5，V1~V3 迁移生产实测零损耗 |
-| **P1** | 双栈统一身份认证、封堵 CORS/反代安全漏洞、`/api/v1/*` 契约、`ObjectStorage` + 信封加密、共享 Bot 防噪声邻居限流、Webhook 安全入站、`/admin/*` 物理分域隔离、RBAC/ABAC + Telegram 端内权限映射、Bot-First 防抢注接入、拆解 `sakura-main`/`sakura-qa` 单机耦合 | 🟢 **已完成（全部 M1.1 ~ M1.8 落地并部署实测）** ⚠️ 限流器、端内权限映射、Webhook 队列、Bot-First 绑定回执流目前**只有库实现、未接线**，见 §5.5.1 | 准备进入 P2 商业化 MVP 闭环 |
+| **P1** | 双栈统一身份认证、封堵 CORS/反代安全漏洞、`/api/v1/*` 契约、`ObjectStorage` + 信封加密、共享 Bot 防噪声邻居限流、Webhook 安全入站、`/admin/*` 物理分域隔离、RBAC/ABAC + Telegram 端内权限映射、Bot-First 防抢注接入、拆解 `sakura-main`/`sakura-qa` 单机耦合 | 🟡 **部分完成**。Bot-First 绑定回执已接入主 Bot 和 WebUI，见 §5.6。共享 Bot 限流、端内权限映射与 Webhook 队列仍待接入 | 按 §5.5.1 核对各组件的运行范围 |
 | **P2** | SaaS 商业化 MVP（LLM 扩展 Usage + 断流估算、无单次 Token 硬截断、在途敞口保护 + 幂等账本、BYOK SSRF 分模式校验、Plans/PaymentProvider、WebUI AI 与商业域拆分） | 🟢 **已完成（M2.1 ~ M2.4 落地并部署实测）** ⚠️ 计费引擎与 BYOK 凭据尚无生产调用方，见 §5.5.1 | 准备进入 P3 多副本向量库、知识网络、Custom Bot 与 UserBot Worker |
 | **P3** | 多副本 `VectorStore`（Qdrant / 分区 SQLite）、三层知识网络、Custom Bot、独立 `sakura-worker` + UserBot 托管池/Edge Relay、三模式转发同步 | ⬜ 待启动 | — |
 | **P4** | 持久化 Outbox（`SKIP LOCKED` + 分区锁保序）、AI Agent Runtime + Policy Engine、可视化 Workflow Engine | ⬜ 待启动 | — |
@@ -173,6 +173,9 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 ## 4. 下一步待办清单（交接入口）
 
 ### 下一阶段入口：P3 多副本向量库、三层知识网络、Custom Bot 与内容分发/UserBot 托管
+
+资产接入先完成了 §5.5.2 的安全前置项。租户管理员可通过真实 Telegram 回执登记受管会话，见 §5.6。
+
 1. **抽象多形态 `VectorStore`**：SaaS 托管直连 Qdrant（可选 pgvector，多副本读写 + `tenant_id` Payload 过滤）；自部署升级为按空间/模型分区的 SQLite WAL + LRU 内存控制。
 2. **三层知识体系与安全围栏**：Platform Shared Knowledge（统一模型 + 准入配额 + 不可信数据围栏防间接 Prompt Injection）、Private Knowledge（BYOK Embedding 独立集合）、Public Wiki（`wiki_spaces` + 自定义域名 OIDC 票据交换）与共享毫秒级撤销闭环。
 3. **统一 `TelegramExecutor` 与 Custom Bot**：租户自有白标 Custom Bot（独立限流池）接入统一 Webhook 路由 `/webhooks/telegram/bot/{account_id}`。
@@ -238,7 +241,7 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 
 ### 5.5.1 需要校准的认知：已实现 ≠ 已接线
 
-下列组件目前只作为库存在，**没有接入任何生产调用路径**。§1 与 §2.5 中对应的「已上线 / 已落地」表述应理解为「库已实现并通过单测」：
+下列组件在 2026-11-24 审查时只有库实现。后续接线见 §5.6。
 
 | 组件 | 现状 | 影响 |
 |---|---|---|
@@ -298,6 +301,22 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 | `d3d1e83` | `fix(wiki)` | 19 处位置 `INSERT` 改显式列名；新增对照 DDL 的静态一致性测试；CI 门禁扩到全部包 |
 | `7f9bd41` | `fix(webui)` | 收到 401 先续期再重放；存储不可用时不登出 |
 | `8702485` | `fix(botapi)` | 未接入事件总线时 Webhook 返回 503 |
+
+---
+
+## 5.6 Bot-First 资产接入（2026-11-25）
+
+- `ff1b562` 在「社区与频道群组」提供 15 分钟绑定链接。操作者打开主 Bot 私聊，使用 Telegram 原生选择器选择频道或群组，再返回 WebUI 确认。群组与频道统一走私聊，因为 `startchannel` 不会回传启动参数。[Telegram 深链规范](https://core.telegram.org/api/links#groupchannel-bot-links)
+- V6 为短期 Challenge 和回执建立 `chat_bind_challenges`。使用令牌摘要以及 `(bot_id, picker_id)` 唯一索引路由 Telegram 回执。已关联 Telegram OIDC 的账号须从关联身份发起选择。本地账户使用私聊链接和选择器确认授权。Web 确认绑定到原租户、原社区和原平台账号，实时调用 `getChatMember` / `getChat` 核验权限及元数据。写入资产与完成 Challenge 同事务提交，冲突由 `managed_chats.telegram_chat_id` 唯一键判定。
+- 本轮交付受管资产的登记与列表。Guard、总结、计费配额和转发的租户化接线仍待完成。
+- `go test ./...`、`go vet ./...`、全包租户 SQL 门禁、54 个 WebUI 单测及构建通过。隔离的 MySQL 8.4.10 通过 V5→V6、重复迁移和并发抢占。浏览器使用测试响应验证发起、等待回执、确认及列表更新，并检查 390 px 布局。
+- `linux-server:/root/Sakura-Bot` 已运行 `sakura-bot:saas-3.0-bind-ff1b562`，主 Bot 和助手进程在线。生产探针确认 V6、WebUI、公开 Wiki、登录态生成 Challenge，以及缺少回执时返回 `409 BIND_RECEIPT_REQUIRED`。真实 Telegram 客户端选择频道或群组并完成绑定的验收待进行。
+- 迁移前备份为 `/root/Sakura-Bot/backups/sakura_bot_pre_bind_v6_20261125_202959.sql.gz`。应用回切可使用下面的镜像，保留增量表。
+
+```bash
+cd /root/Sakura-Bot
+SAKURA_BOT_IMAGE=sakura-bot:saas-3.0-bind-prev-6e313d7a5de2 docker compose up -d --no-deps --no-build --pull never sakura-summary-bot
+```
 
 ---
 
