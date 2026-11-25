@@ -13,6 +13,7 @@ test "$(docker run --rm --network none "$image" sakura-main --version)" = "$vers
 docker run --rm --network none "$image" sh -ec '
     test -x /usr/local/bin/sakura-main
     test -x /usr/local/bin/sakura-qa
+    test -x /usr/local/bin/sakura-worker
     test -s /app/web/dist/index.html
     test -s /app/third-party/opencc/LICENSE
     test -s /app/third-party/opencc/NOTICE
