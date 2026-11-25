@@ -22,6 +22,8 @@
             :disabled="!!operation"
           />
           <h3 v-else class="community-name">{{ communities[0]?.name }}</h3>
+          <n-select v-if="canBind && customBots.length" v-model:value="bindBotID" class="community-select"
+            :disabled="!!operation || !!challenge" :aria-label="t('custom.bot_selector')" :options="botOptions" />
           <n-button
             v-if="canBind && !challenge"
             type="primary" round
@@ -35,7 +37,7 @@
         </header>
 
         <n-alert v-if="challenge" type="info" :title="t('onboarding.connect')">
-          <p class="connect-help">{{ t("onboarding.instructions") }}</p>
+          <p class="connect-help">{{ t(bindBotID ? "custom.instructions" : "onboarding.instructions", { bot: selectedBotName }) }}</p>
           <div class="connect-actions">
             <n-button
               tag="a"
@@ -52,7 +54,7 @@
           </div>
         </n-alert>
         <n-alert v-if="bindingError" :type="bindingError === 'onboarding.error.pending' ? 'info' : 'error'" role="status">
-          {{ t(bindingError) }}
+          {{ t(customErrorText(bindingError), { bot: selectedBotName }) }}
           <template v-if="bindPermissions">
             <ul class="missing-rights">
               <li v-for="right in bindPermissions.missing" :key="right">{{ t(`onboarding.right.${right}`) }}</li>
@@ -130,6 +132,11 @@
               <n-button v-else quaternary size="small" @click="copyChatID(chat.telegram_chat_id)">
                 {{ t("onboarding.monitor.copy_id") }}
               </n-button>
+              <n-button
+                v-if="canModerate && chat.chat_type !== 'channel'"
+                quaternary size="small"
+                @click="guardTarget = { community: communityID, id: chat.id, name: chat.title || String(chat.telegram_chat_id) }"
+              >Sakura Guard</n-button>
               <template v-if="canBind">
                 <n-button
                   v-if="canEditArchive && chat.chat_type === 'channel'"
@@ -183,6 +190,8 @@
       </div>
     </template>
   </n-modal>
+  <ManagedGuardDialog v-if="guardTarget" :community="guardTarget.community" :asset="guardTarget.id" :name="guardTarget.name"
+    :can-configure="canEditArchive" @close="guardTarget = null" />
   <PrivateArchiveDialog
     v-if="archiveTarget"
     :community="archiveTarget.community"
@@ -209,6 +218,7 @@ import {
 } from "../../api/onboarding";
 import { useI18n } from "../../i18n";
 import PrivateArchiveDialog from "./PrivateArchiveDialog.vue";
+import ManagedGuardDialog from "./ManagedGuardDialog.vue";
 
 const { t } = useI18n();
 const { session } = useAuthSession();
@@ -220,10 +230,28 @@ const emptyTheme = { textColor: "var(--sb-text-2)" };
 const communities = ref<Community[]>([]);
 const communityID = ref("");
 const canBind = ref(false);
+const bindBotID = ref("");
+const customBots = ref<{id:string;username:string}[]>([]);
+const selectedBotName = computed(() => "@" + (customBots.value.find(bot => bot.id === bindBotID.value)?.username ?? ""));
+function customErrorText(key: string) {
+  const customKeys: Record<string,string> = {
+    "onboarding.error.pending": "custom.picker_pending",
+    "onboarding.error.bot": "custom.picker_rights",
+    "onboarding.error.unavailable": "custom.picker_unavailable",
+  };
+  return bindBotID.value ? (customKeys[key] ?? key) : key;
+}
+const botOptions = computed(() => [
+  {value:"", label:t("custom.platform_bot")},
+  ...customBots.value.map(bot => ({value:bot.id, label:"@" + bot.username})),
+]);
 const communityRoles = ref<Record<string,string>>({});
 const canEditArchive = computed(() => canUseIndex.value || communityRoles.value[communityID.value] === "community_admin");
 const canUseIndex = computed(() => session.value?.roles?.some((role) => role === "tenant_owner" || role === "tenant_admin") === true);
 const archiveTarget = ref<{ community: string; id: string; name: string } | null>(null);
+const guardTarget = ref<{ community: string; id: string; name: string } | null>(null);
+const guardAvailable = ref(false);
+const canModerate = computed(() => guardAvailable.value && (canEditArchive.value || communityRoles.value[communityID.value] === "moderator" || session.value?.roles?.includes("moderator")));
 const loadingCommunities = ref(true);
 const communityError = ref(false);
 const chats = ref<ManagedChat[]>([]);
@@ -350,7 +378,9 @@ async function loadCommunities() {
     communities.value = result.items;
     communityID.value = result.items[0]?.id ?? "";
     canBind.value = result.can_bind_chats;
+    customBots.value = result.custom_bots ?? [];
     communityRoles.value = result.community_roles ?? {};
+    guardAvailable.value = result.managed_guard_available === true;
   } catch {
     communityError.value = true;
   } finally {
@@ -386,7 +416,7 @@ async function startBinding() {
   resetBinding();
   operation.value = "create";
   try {
-    challenge.value = await createBindChallenge(communityID.value);
+    challenge.value = await createBindChallenge(communityID.value, bindBotID.value);
   } catch (error) {
     bindingError.value = bindingErrorKey(error);
   } finally {
@@ -400,7 +430,7 @@ async function confirmBinding() {
   bindingError.value = "";
   bindPermissions.value = null;
   try {
-    const chat = await verifyBindChallenge(communityID.value, challenge.value.token);
+    const chat = await verifyBindChallenge(communityID.value, challenge.value.token, bindBotID.value);
     challenge.value = null;
     confirmed.value = chat.title || String(chat.telegram_chat_id);
     reloadChats.value++;

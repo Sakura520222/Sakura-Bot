@@ -28,8 +28,8 @@ func recordAdmittedCall(ctx context.Context, tx *database.TenantTx, id string, r
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO billing_inference_calls
-		(id,tenant_id,actor_id,billing_mode,provider,model,price_json,state,retry_at,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,'admitted',?,?,?)`, id, tx.TenantID(), req.ActorUserID, req.BillingMode, req.Provider, req.Model, string(price), expires, now, now)
+		(id,tenant_id,actor_id,billing_mode,provider,model,price_json,feature_code,community_id,managed_chat_id,state,retry_at,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,'admitted',?,?,?)`, id, tx.TenantID(), req.ActorUserID, req.BillingMode, req.Provider, req.Model, string(price), req.FeatureCode, req.CommunityID, req.ManagedChatID, expires, now, now)
 	return err
 }
 
@@ -45,7 +45,7 @@ func (s *Service) readCall(ctx context.Context, id string) (inferenceCall, error
 		return inferenceCall{}, err
 	}
 	row, err := s.scoped.QueryRowContext(ctx, `SELECT c.id,c.tenant_id,c.state,c.evidence_ref,c.decision,c.resolved_by,
-		e.idempotency_key,c.actor_id,c.billing_mode,c.provider,c.model,c.price_json,c.usage_json
+		e.idempotency_key,c.actor_id,c.billing_mode,c.provider,c.model,c.price_json,c.usage_json,c.feature_code,c.community_id,c.managed_chat_id
 		FROM billing_inference_calls c JOIN billing_exposures e ON e.id=c.id AND e.tenant_id=c.tenant_id
 		WHERE c.tenant_id=? AND c.id=?`, tid, id)
 	if err != nil {
@@ -54,9 +54,8 @@ func (s *Service) readCall(ctx context.Context, id string) (inferenceCall, error
 	var c inferenceCall
 	var price, usage []byte
 	r := &c.request
-	r.FeatureCode = "ai_completion"
 	err = row.Scan(&c.id, &c.tenantID, &c.state, &c.evidence, &c.decision, &c.resolvedBy,
-		&r.IdempotencyKey, &r.ActorUserID, &r.BillingMode, &r.Provider, &r.Model, &price, &usage)
+		&r.IdempotencyKey, &r.ActorUserID, &r.BillingMode, &r.Provider, &r.Model, &price, &usage, &r.FeatureCode, &r.CommunityID, &r.ManagedChatID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, ErrCallNotFound
 	}

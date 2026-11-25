@@ -44,6 +44,7 @@ type AdmitResult struct {
 type SettleRequest struct {
 	IdempotencyKey string
 	CommunityID    string
+	ManagedChatID  string
 	ActorUserID    string
 	FeatureCode    string
 	BillingMode    string // platform | byok
@@ -541,13 +542,13 @@ func (s *Service) SettleUsage(ctx context.Context, req SettleRequest) (*SettleRe
 	recPublicID := database.NewUUIDv7Hex()
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO ai_usage_records
-			(public_id, tenant_id, community_id, actor_user_id, feature_code, idempotency_key,
+			(public_id, tenant_id, community_id, managed_chat_id, actor_user_id, feature_code, idempotency_key,
 			 billing_mode, provider, model, usage_source,
 			 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, image_tokens, audio_tokens,
 			 price_version, total_cost_micros, settlement_status, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'settled', ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'settled', ?)
 	`,
-		recPublicID, tenantID, strings.TrimSpace(req.CommunityID), strings.TrimSpace(req.ActorUserID),
+		recPublicID, tenantID, strings.TrimSpace(req.CommunityID), req.ManagedChatID, strings.TrimSpace(req.ActorUserID),
 		strings.TrimSpace(req.FeatureCode), idem,
 		mode, strings.TrimSpace(req.Provider), strings.TrimSpace(req.Model), string(source),
 		req.Usage.PromptTokens, req.Usage.CompletionTokens, req.Usage.CacheReadTokens, req.Usage.CacheWriteTokens,
@@ -724,7 +725,7 @@ func (s *Service) ListUsageRecords(ctx context.Context, limit int) ([]UsageRecor
 		limit = 50
 	}
 	rows, err := s.scoped.QueryContext(ctx, `
-		SELECT public_id, tenant_id, community_id, actor_user_id, feature_code, idempotency_key,
+		SELECT public_id, tenant_id, community_id, managed_chat_id, actor_user_id, feature_code, idempotency_key,
 		       billing_mode, provider, model, usage_source,
 		       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, image_tokens, audio_tokens,
 		       price_version, total_cost_micros, settlement_status, CAST(created_at AS CHAR)
@@ -743,7 +744,7 @@ func (s *Service) ListUsageRecords(ctx context.Context, limit int) ([]UsageRecor
 		var r UsageRecord
 		var src, createdRaw string
 		if err := rows.Scan(
-			&r.PublicID, &r.TenantID, &r.CommunityID, &r.ActorUserID, &r.FeatureCode, &r.IdempotencyKey,
+			&r.PublicID, &r.TenantID, &r.CommunityID, &r.ManagedChatID, &r.ActorUserID, &r.FeatureCode, &r.IdempotencyKey,
 			&r.BillingMode, &r.Provider, &r.Model, &src,
 			&r.InputTokens, &r.OutputTokens, &r.CacheReadTokens, &r.CacheWriteTokens, &r.ReasoningTokens, &r.ImageTokens, &r.AudioTokens,
 			&r.PriceVersion, &r.TotalCostMicros, &r.SettlementStatus, &createdRaw,

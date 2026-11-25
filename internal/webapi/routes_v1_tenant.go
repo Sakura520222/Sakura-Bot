@@ -24,6 +24,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 )
 
@@ -280,7 +281,15 @@ func (s *Server) handleV1ListCommunities(w http.ResponseWriter, r *http.Request)
 		}
 		items = visible
 	}
-	writeV1OK(w, http.StatusOK, map[string]any{"items": items, "can_bind_chats": canBind, "community_roles": tc.CommunityRoles}, "")
+	var customBots []botingress.CustomAccount
+	if canBind && s.deps.CustomBots != nil {
+		customBots, err = s.deps.CustomBots.List(r.Context(), true)
+		if err != nil {
+			customBotError(w, err)
+			return
+		}
+	}
+	writeV1OK(w, http.StatusOK, map[string]any{"items": items, "can_bind_chats": canBind, "custom_bots": customBots, "community_roles": tc.CommunityRoles, "managed_guard_available": s.deps.ManagedGuard != nil}, "")
 }
 
 func (s *Server) handleV1ListManagedChats(w http.ResponseWriter, r *http.Request) {
@@ -325,13 +334,31 @@ func (s *Server) handleV1CreateBindChallenge(w http.ResponseWriter, r *http.Requ
 		writeV1Error(w, http.StatusServiceUnavailable, "ONBOARDING_UNAVAILABLE", "社区接入服务尚未就绪", nil)
 		return
 	}
+	var body struct {
+		AccountID string `json:"account_id"`
+	}
 	if r.ContentLength != 0 {
-		if err := readJSONBody(r, &struct{}{}, 16*1024); err != nil {
+		if err := readJSONBody(r, &body, 16*1024); err != nil {
 			writeV1Error(w, http.StatusBadRequest, "INVALID_JSON", "无效的请求格式", nil)
 			return
 		}
 	}
-	botID, botUsername := s.bindingBot(r.Context())
+	var botID int64
+	var botUsername string
+	if body.AccountID != "" {
+		if s.deps.CustomBots == nil {
+			customBotError(w, botingress.ErrCustomInactive)
+			return
+		}
+		a, _, err := s.deps.CustomBots.Binding(r.Context(), body.AccountID)
+		if err != nil {
+			customBotError(w, err)
+			return
+		}
+		botID, botUsername = a.BotID, a.Username
+	} else {
+		botID, botUsername = s.bindingBot(r.Context())
+	}
 	ch, err := s.onboardingSvc.CreateBindChallenge(r.Context(), communityID, botID, botUsername)
 	if err != nil {
 		if errors.Is(err, tenantstore.ErrNotFound) {
@@ -365,26 +392,53 @@ func (s *Server) handleV1VerifyAndBindChat(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var body struct {
-		Token string `json:"token"`
+		Token     string `json:"token"`
+		AccountID string `json:"account_id"`
 	}
 	if err := readJSONBody(r, &body, 32*1024); err != nil {
 		writeV1Error(w, http.StatusBadRequest, "INVALID_JSON", "无效的绑定核验请求", nil)
 		return
 	}
 	botID, _ := tg.BotIDFromToken(s.botToken())
-	mc, err := s.onboardingSvc.VerifyAndBindChat(
-		r.Context(), communityID, body.Token, botID, s.effectiveChatBindVerifier(botID),
+	service := s.onboardingSvc
+	verifier := s.effectiveChatBindVerifier(botID)
+	var customUsername string
+	if body.AccountID != "" {
+		if s.deps.CustomBots == nil {
+			customBotError(w, botingress.ErrCustomInactive)
+			return
+		}
+		account, token, err := s.deps.CustomBots.Binding(r.Context(), body.AccountID)
+		if err != nil {
+			customBotError(w, err)
+			return
+		}
+		botID, customUsername = account.BotID, account.Username
+		if s.deps.DirectBotAPI == nil {
+			customBotError(w, botingress.ErrCustomUnavailable)
+			return
+		}
+		verifier = directBotBindVerifier{api: s.deps.DirectBotAPI, token: token, botID: botID}
+		service = service.WithChatBinding(s.deps.CustomBots.Attach(account))
+	}
+	mc, err := service.VerifyAndBindChat(
+		r.Context(), communityID, body.Token, botID, verifier,
 	)
 	if err != nil {
 		var missing *botRightsRequired
 		switch {
+		case errors.Is(err, botingress.ErrCustomInactive):
+			customBotError(w, err)
 		case errors.Is(err, billing.ErrEntitlementExceeded):
 			writeV1Error(w, http.StatusConflict, "MANAGED_CHAT_LIMIT", "当前套餐的受管频道与群组数量已达上限", nil)
 		case errors.Is(err, billing.ErrSubscriptionReadOnly):
 			writeV1Error(w, http.StatusForbidden, "SUBSCRIPTION_READ_ONLY", "套餐宽限期已结束，现有接入仍保留", nil)
 		case errors.As(err, &missing):
-			_, username := s.bindingBot(r.Context())
-			writeV1Error(w, http.StatusPreconditionFailed, "BOT_RIGHTS_REQUIRED", "主机器人缺少 Telegram 管理权限", map[string]string{
+			username := customUsername
+			if username == "" {
+				_, username = s.bindingBot(r.Context())
+			}
+			writeV1Error(w, http.StatusPreconditionFailed, "BOT_RIGHTS_REQUIRED", "所选机器人缺少 Telegram 管理权限", map[string]string{
 				"missing":   strings.Join(missing.rights, ","),
 				"grant_url": telegramAdminGrantURL(username, missing.channel, missing.rights),
 			})

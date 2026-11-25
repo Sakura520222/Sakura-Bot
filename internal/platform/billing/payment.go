@@ -155,6 +155,10 @@ type CheckoutOrder struct {
 var ErrInvalidQuote = errors.New("充值金额须为 1 至 10,000 美元，订单请求标识须为 16 至 64 字节")
 
 func (r *PaymentRouter) CreateCheckout(ctx context.Context, provider, requestKey string, cents int64) (*CheckoutOrder, error) {
+	return r.createCheckout(ctx, provider, requestKey, cents, nil)
+}
+
+func (r *PaymentRouter) createCheckout(ctx context.Context, provider, requestKey string, cents int64, plan *planQuote) (*CheckoutOrder, error) {
 	tc, err := tenant.RequireContext(ctx)
 	if err != nil {
 		return nil, err
@@ -171,12 +175,16 @@ func (r *PaymentRouter) CreateCheckout(ctx context.Context, provider, requestKey
 	externalID := key
 	var checkoutURL string
 	if stripe, ok := p.(*StripeCheckout); ok {
-		externalID, checkoutURL, err = stripe.create(ctx, cents, key)
+		label, product := "Sakura-Bot Credits", "wallet"
+		if plan != nil {
+			label, product = fmt.Sprintf("Sakura-Bot %s (%d months)", plan.Code, plan.Months), "subscription_term"
+		}
+		externalID, checkoutURL, err = stripe.create(ctx, cents, key, label, product)
 		if err != nil {
 			return nil, err
 		}
 	}
-	id, err := r.RecordOrder(ctx, provider, externalID, cents*10_000)
+	id, err := r.recordQuote(ctx, provider, externalID, cents*10_000, plan)
 	if err != nil {
 		return nil, err
 	}
@@ -215,6 +223,10 @@ var (
 
 // RecordOrder persists the server's quote before the checkout URL is released.
 func (r *PaymentRouter) RecordOrder(ctx context.Context, provider, externalID string, amount int64) (string, error) {
+	return r.recordQuote(ctx, provider, externalID, amount, nil)
+}
+
+func (r *PaymentRouter) recordQuote(ctx context.Context, provider, externalID string, amount int64, plan *planQuote) (string, error) {
 	tc, err := tenant.RequireContext(ctx)
 	if err != nil {
 		return "", err
@@ -222,28 +234,67 @@ func (r *PaymentRouter) RecordOrder(ctx context.Context, provider, externalID st
 	if provider == "" || externalID == "" || len(externalID) > 128 || amount <= 0 {
 		return "", ErrPaymentOrderMismatch
 	}
-	orderID := database.NewUUIDv7Hex()
-	now := r.billing.nowFn().Format("2006-01-02 15:04:05.000000")
-	_, insertErr := r.billing.scoped.ExecContext(ctx, `INSERT INTO payment_orders
-		(id, tenant_id, provider, external_order_id, external_event_id, amount_micros, currency, credits_micros, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, '', ?, 'USD', ?, 'pending', ?, ?)`, orderID, tc.TenantID, provider, externalID, amount, amount, now, now)
-	if insertErr == nil {
-		return orderID, nil
-	}
-
-	row, err := r.billing.scoped.QueryRowContext(ctx, `SELECT id, amount_micros FROM payment_orders
-		WHERE tenant_id = ? AND provider = ? AND external_order_id = ?`, tc.TenantID, provider, externalID)
+	unlock := r.billing.lockIfSQLite()
+	defer unlock()
+	tx, err := r.billing.scoped.BeginTenantTx(ctx, nil)
 	if err != nil {
 		return "", err
 	}
-	var previousAmount int64
-	if err := row.Scan(&orderID, &previousAmount); err != nil {
-		return "", insertErr
+	defer tx.Rollback()
+	id := database.NewUUIDv7Hex()
+	credits := amount
+	if plan != nil {
+		credits = 0
 	}
-	if previousAmount != amount {
+	now := r.billing.nowFn().Format(callTimeLayout)
+	insert := `INSERT INTO payment_orders
+		(id, tenant_id, provider, external_order_id, external_event_id, amount_micros, currency, credits_micros, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, '', ?, 'USD', ?, 'pending', ?, ?)`
+	if r.billing.dialect == database.DialectMySQL {
+		insert += " ON DUPLICATE KEY UPDATE id=id"
+	} else {
+		insert += " ON CONFLICT(provider,external_order_id) DO NOTHING"
+	}
+	if _, err = tx.ExecContext(ctx, insert, id, tc.TenantID, provider, externalID, amount, credits, now, now); err != nil {
+		return "", err
+	}
+	row, err := tx.QueryRowContext(ctx, `SELECT id, amount_micros, credits_micros FROM payment_orders
+		WHERE tenant_id=? AND provider=? AND external_order_id=?`+r.billing.forUpdateSuffix(), tc.TenantID, provider, externalID)
+	if err != nil {
+		return "", err
+	}
+	var storedID string
+	var storedAmount, storedCredits int64
+	if err = row.Scan(&storedID, &storedAmount, &storedCredits); errors.Is(err, sql.ErrNoRows) {
+		return "", ErrPaymentOrderMismatch
+	} else if err != nil {
+		return "", err
+	}
+	if storedAmount != amount || storedCredits != credits {
 		return "", ErrPaymentOrderMismatch
 	}
-	return orderID, nil
+	if plan != nil {
+		if id == storedID {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO billing_plan_purchases (order_id,tenant_id,plan_code,months,monthly_grant_micros,grace_days,operator_id)
+				VALUES(?,?,?,?,?,?,?)`, id, tc.TenantID, plan.Code, plan.Months, plan.Grant, plan.Grace, plan.Operator); err != nil {
+				return "", err
+			}
+		} else {
+			row, err := tx.QueryRowContext(ctx, `SELECT plan_code,months FROM billing_plan_purchases WHERE tenant_id=? AND order_id=?`, tc.TenantID, storedID)
+			if err != nil {
+				return "", err
+			}
+			var code string
+			var months int
+			if err := row.Scan(&code, &months); err != nil {
+				return "", err
+			}
+			if plan.Code != code || plan.Months != months {
+				return "", ErrPaymentOrderMismatch
+			}
+		}
+	}
+	return storedID, tx.Commit()
 }
 
 // ApplyPaidEvent handles authenticated operator credits. Public callbacks can only settle existing orders.
@@ -280,7 +331,11 @@ func (r *PaymentRouter) settleOrder(ctx context.Context, provider, externalID, e
 	}
 	unlock := r.billing.lockIfSQLite()
 	defer unlock()
-	tx, err := r.billing.scoped.BeginTenantTx(ctx, nil)
+	var options *sql.TxOptions
+	if r.billing.dialect == database.DialectMySQL {
+		options = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := r.billing.scoped.BeginTenantTx(ctx, options)
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +350,7 @@ func (r *PaymentRouter) settleOrder(ctx context.Context, provider, externalID, e
 	if err := row.Scan(&id, &canonicalID, &expected, &unit, &credits, &status); err != nil {
 		return nil, err
 	}
-	if externalID != canonicalID || paid != expected || !strings.EqualFold(currency, unit) || credits <= 0 || (status != "pending" && status != "paid") {
+	if externalID != canonicalID || paid != expected || !strings.EqualFold(currency, unit) || credits < 0 || (status != "pending" && status != "paid") {
 		return nil, ErrPaymentOrderMismatch
 	}
 	// Replays for one order are valid. A provider event cannot settle a second order.
@@ -331,7 +386,25 @@ func (r *PaymentRouter) settleOrder(ctx context.Context, provider, externalID, e
 		digest := sha256.Sum256([]byte(ledgerKey))
 		ledgerKey = "payment:sha256:" + hex.EncodeToString(digest[:])
 	}
-	balance, duplicate, err := r.billing.creditTopUpTx(ctx, tx, tid, credits, LedgerTypeTopUp, ledgerKey, id, note)
+	var balance int64
+	var duplicate bool
+	if credits == 0 {
+		duplicate = status == "paid"
+		if !duplicate {
+			err = r.billing.activatePurchasedTerm(ctx, tx, tid, id)
+		}
+		if err == nil {
+			row, readErr := tx.QueryRowContext(ctx, `SELECT available_balance_micros FROM billing_accounts WHERE tenant_id=?`, tid)
+			if readErr != nil {
+				return nil, readErr
+			}
+			if err := row.Scan(&balance); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		balance, duplicate, err = r.billing.creditTopUpTx(ctx, tx, tid, credits, LedgerTypeTopUp, ledgerKey, id, note)
+	}
 	if err != nil {
 		return nil, err
 	}

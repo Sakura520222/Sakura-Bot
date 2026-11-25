@@ -238,7 +238,8 @@ const allGroups = computed<MenuGroupDef[]>(() => [
     key: "group-settings",
     label: t("platform.nav.settings"),
     items: [
-      { key: "/userbot", label: t("platform.nav.telegram_accounts"), icon: UserOutlined },
+      ...(session.value?.legacy_admin_access || (session.value?.deploy_mode === "saas" && session.value?.roles?.some(r => r === "tenant_admin" || r === "tenant_owner"))
+        ? [{ key: "/userbot", label: t("platform.nav.telegram_accounts"), icon: UserOutlined }] : []),
       ...(session.value?.csrf_token ? [{ key: "/team", label: t("team.title"), icon: UserOutlined }] : []),
       { key: "/billing", label: t("platform.nav.billing"), icon: BarChartOutlined },
     ],
@@ -251,6 +252,7 @@ const allGroups = computed<MenuGroupDef[]>(() => [
           items: [
             { key: "/admin/runtime", label: t("platform.nav.admin_runtime"), icon: BuildOutlined },
             { key: "/admin/telegram", label: t("webhook.title"), icon: BuildOutlined },
+            { key: "/admin/tenants", label: t("platform.terms.title"), icon: UserOutlined },
             { key: "/admin/invites", label: t("platform.invites.title"), icon: UserOutlined },
             { key: "/admin/pricing", label: t("ai.pricing.title"), icon: BarChartOutlined },
             { key: "/admin/commands", label: "命令中心", icon: TerminalOutlined },
@@ -337,11 +339,8 @@ function toggleDarkMode() {
 
 async function checkBotStatus() {
   try {
-    const res = await fetch("/api/health");
-    if (res.ok) {
-      const data = await res.json();
-      botOnline.value = data.status === "ok";
-    }
+    const res = await fetch("/api/health/ready", { cache: "no-store" });
+    botOnline.value = res.ok && (await res.json()).data?.status === "ready";
   } catch {
     botOnline.value = false;
   }

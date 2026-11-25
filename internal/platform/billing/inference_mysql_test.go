@@ -9,8 +9,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 )
 
 func verifyMySQLInference(t *testing.T, ctx context.Context, svc *Service) {
@@ -63,5 +67,35 @@ func verifyMySQLInference(t *testing.T, ctx context.Context, svc *Service) {
 	balance, err := svc.GetAccount(ctx)
 	if err != nil || winners != 1 || dispatched.Load() != 1 || balance.ReservedExposureMicros != 0 || balance.AvailableBalanceMicros != before.AvailableBalanceMicros-17 {
 		t.Fatalf("winners=%d dispatched=%d before=%+v after=%+v err=%v", winners, dispatched.Load(), before, balance, err)
+	}
+	chats, err := tenantstore.NewRepository(svc.platform).ListManagedChats(ctx)
+	if err != nil || len(chats) == 0 {
+		t.Fatal(chats, err)
+	}
+	chat := chats[0]
+	a := knowledgearchive.NewStore(svc.platform.Scoped(), database.DialectMySQL)
+	if _, err := a.SetEnabled(ctx, chat, true); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := a.SetChannelAI(ctx, chat, knowledgearchive.ChannelAISettings{Model: p.Model, Summary: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Apply(ctx, chat, 1, []knowledgearchive.Mutation{{MessageID: 7, PublishedAt: time.Now().Unix() + 3, Text: "isolated MySQL channel post"}}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.CompleteChannel(ctx, nil, config, CompletionRequest{Prompt: "summary", Model: p.Model, PriceVersion: p.PriceVersion}, "mysql-summary", chat, ChannelSummary, func(ctx context.Context) ([]llm.Message, error) {
+		sources, err := a.ChannelSources(ctx, chat, settings.Version, false, 1, nil)
+		if err != nil {
+			return nil, err
+		}
+		return []llm.Message{{Role: "user", Content: &sources[0].Text}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := svc.ListUsageRecords(ctx, 1)
+	if err != nil || len(rows) != 1 || rows[0].ManagedChatID != chat.ID || rows[0].CommunityID != chat.CommunityID || rows[0].FeatureCode != ChannelSummary {
+		t.Fatal(rows, err)
 	}
 }

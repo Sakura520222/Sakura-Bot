@@ -293,6 +293,7 @@ func runBot(
 	group, runCtx := errgroup.WithContext(ctx)
 	billingSvc := billing.NewService(manager.PlatformDB(), database.DialectMySQL)
 	group.Go(func() error { billingSvc.RunInferenceRecovery(runCtx, logger); return nil })
+	group.Go(func() error { billingSvc.RunPlanGrants(runCtx, logger); return nil })
 	events := newEventQueue(runCtx, group, logger)
 	var onboarding *chatOnboarding
 	tenantRepo := tenantstore.NewRepository(manager.PlatformDB())

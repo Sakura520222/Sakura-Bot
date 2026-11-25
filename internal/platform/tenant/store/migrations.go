@@ -584,6 +584,10 @@ func P0Migrations() []database.Migration {
 			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`},
 		},
 		teamMigration(),
+		managedGuardMigration(),
+		channelAIMigration(),
+		customBotMigration(),
+		prepaidPlanMigration(),
 	}
 }
 

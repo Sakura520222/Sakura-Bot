@@ -29,6 +29,11 @@ func TestInferenceJournalRecoversAcrossCrashBoundaries(t *testing.T) {
 	begin := func(key string, sending bool) (string, SettleRequest) {
 		t.Helper()
 		r := SettleRequest{IdempotencyKey: "completion:" + key, ActorUserID: "u", FeatureCode: "ai_completion", BillingMode: "platform", Provider: "platform", Model: "m", Price: price}
+		if key == "ready" {
+			r.FeatureCode = ChannelSummary
+			r.ManagedChatID = "asset"
+			r.CommunityID = "community"
+		}
 		c, err := svc.admit(ctx, AdmitRequest{IdempotencyKey: r.IdempotencyKey, BillingMode: r.BillingMode, Model: r.Model}, &r)
 		if err != nil {
 			t.Fatal(err)
@@ -110,6 +115,11 @@ func TestInferenceJournalRecoversAcrossCrashBoundaries(t *testing.T) {
 	records, err := restarted.ListUsageRecords(ctx, 10)
 	if err != nil || len(records) != 3 {
 		t.Fatal(records, err)
+	}
+	for _, record := range records {
+		if record.IdempotencyKey == "completion:ready" && (record.FeatureCode != ChannelSummary || record.ManagedChatID != "asset" || record.CommunityID != "community") {
+			t.Fatalf("recovery lost channel attribution: %+v", record)
+		}
 	}
 	foreign := tenant.WithContext(ctx, tenant.Context{TenantID: "other"})
 	if _, err := restarted.readCall(foreign, unknown); !errors.Is(err, ErrCallNotFound) {

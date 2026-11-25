@@ -80,9 +80,11 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/communities/{community_id}/managed-chats/{asset_id}/permissions", s.handleV1ManagedChatPermissions)
 	mux.HandleFunc("DELETE /api/v1/communities/{community_id}/managed-chats/{asset_id}", s.handleV1RemoveManagedChat)
 	s.registerV1KnowledgeRoutes(mux)
+	s.registerManagedGuard(mux)
 	mux.HandleFunc("GET /api/v1/admin/telegram/webhooks/{account_id}", s.handleWebhookQueue)
 	mux.HandleFunc("POST /api/v1/admin/telegram/webhooks/{account_id}/{update_id}/retry", s.handleWebhookRetry)
 	s.registerTeamRoutes(mux)
+	s.registerCustomBotRoutes(mux)
 	mux.HandleFunc("GET /api/v1/admin/overview", s.handleV1AdminOverview)
 	mux.HandleFunc("GET /api/v1/admin/invites", s.handleV1AdminListInvites)
 	mux.HandleFunc("POST /api/v1/admin/invites", s.handleV1AdminCreateInvite)
@@ -90,7 +92,13 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 
 	// 3.0 统一 Telegram Bot API Webhook 安全入站（Header X-Telegram-Bot-Api-Secret-Token 恒定时间校验）
 	if s.webhookHandler != nil {
-		mux.Handle("POST /webhooks/telegram/bot/{account_id}", s.webhookHandler)
+		mux.HandleFunc("POST /webhooks/telegram/bot/{account_id}", func(w http.ResponseWriter, r *http.Request) {
+			if s.deps.CustomBots != nil && strings.HasPrefix(r.PathValue("account_id"), "custom-") {
+				s.deps.CustomBots.ServeHTTP(w, r)
+				return
+			}
+			s.webhookHandler.ServeHTTP(w, r)
+		})
 	}
 
 	// P2 商业化闭环：套餐、账务与用量、BYOK 加密凭据、统一支付 Webhook

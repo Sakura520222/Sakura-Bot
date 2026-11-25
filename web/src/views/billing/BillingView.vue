@@ -121,7 +121,16 @@
             <template v-if="overview.stripe_checkout">
               <n-divider />
               <n-form inline label-placement="top" @submit.prevent="handleCheckout">
-                <n-form-item :label="t('billing.checkout.amount')">
+                <n-form-item :label="t('billing.term.purchase')">
+                  <n-select v-model:value="checkoutProduct" :options="checkoutProducts" style="min-width: 150px" />
+                </n-form-item>
+                <n-form-item v-if="selectedPlan" :label="t('billing.term.duration')">
+                  <n-select v-model:value="termMonths" :options="termOptions" style="min-width: 110px" />
+                </n-form-item>
+                <n-form-item v-if="selectedPlan" :label="t('billing.term.total')">
+                  <n-text>{{ formatMicrosUSD(selectedPlan.monthly_price_micros * termMonths) }}</n-text>
+                </n-form-item>
+                <n-form-item v-else :label="t('billing.checkout.amount')">
                   <n-input-number v-model:value="checkoutUSD" :min="1" :max="10000" :precision="2" :step="5" />
                 </n-form-item>
                 <n-form-item label=" ">
@@ -129,6 +138,12 @@
                 </n-form-item>
               </n-form>
             </template>
+
+            <n-list v-if="terms.length">
+              <n-list-item v-for="term in terms" :key="term.starts_at">
+                {{ term.plan_code }} · {{ new Date(term.starts_at * 1000).toLocaleDateString() }} – {{ new Date(term.ends_at * 1000).toLocaleDateString() }}
+              </n-list-item>
+            </n-list>
 
             <template v-if="session?.is_platform_owner">
               <n-divider />
@@ -170,7 +185,7 @@
 </template>
 
 <script setup lang="ts">
-import { h, onMounted, reactive, ref } from "vue";
+import { computed, h, onMounted, reactive, ref } from "vue";
 import { NTag, useMessage, type DataTableColumns } from "naive-ui";
 import { useAuthSession } from "@/api/auth";
 import { useI18n } from "@/i18n";
@@ -183,6 +198,8 @@ import {
   getPlans,
   redeemCredits,
   startStripeCheckout,
+  getPurchasedTerms,
+  type PurchasedTerm,
   updateBillingSettings,
   type BillingOverview,
   type LedgerEntryItem,
@@ -201,7 +218,19 @@ const savingSettings = ref(false);
 const redeeming = ref(false);
 const checkingOut = ref(false);
 const checkoutUSD = ref<number | null>(5);
-let checkoutAttempt: { cents: number; key: string } | undefined;
+const checkoutProduct = ref("");
+const termMonths = ref(1);
+const terms = ref<PurchasedTerm[]>([]);
+const selectedPlan = computed(() => plans.value.find(plan => plan.code === checkoutProduct.value));
+const checkoutProducts = computed(() => [
+  { label: t("billing.term.wallet"), value: "" },
+  ...plans.value.filter(plan => plan.active && plan.monthly_price_micros > 0).map(plan => ({ label: plan.name, value: plan.code })),
+]);
+const termOptions = computed(() => [
+  { label: t("billing.term.month"), value: 1 },
+  { label: t("billing.term.year"), value: 12 },
+]);
+let checkoutAttempt: { cents: number; selection: string; key: string } | undefined;
 
 const overview = ref<BillingOverview | null>(null);
 const plans = ref<PlanInfo[]>([]);
@@ -221,7 +250,9 @@ const redeemForm = reactive({
 });
 
 const usageColumns: DataTableColumns<UsageRecordItem> = [
-  { title: "功能", key: "feature_code" },
+  { title: "功能", key: "feature_code", render: row => row.feature_code === "channel_summary" ? t("channelAi.summary") :
+    row.feature_code === "channel_question" ? t("channelAi.question") : row.feature_code },
+  { title: () => t("channelAi.asset"), key: "managed_chat_id", ellipsis: {tooltip:true}, render: row => row.managed_chat_id || "—" },
   { title: "模型", key: "model" },
   {
     title: "模式",
@@ -255,16 +286,18 @@ async function loadAll() {
   loading.value = true;
   loadError.value = "";
   try {
-    const [ov, pl, us, lg] = await Promise.all([
+    const [ov, pl, us, lg, purchased] = await Promise.all([
       getBillingOverview(),
       getPlans(),
       getBillingUsage(50),
       getBillingLedger(50),
+      getPurchasedTerms(),
     ]);
     overview.value = ov;
     plans.value = pl;
     usageRecords.value = us;
     ledgerEntries.value = lg;
+    terms.value = purchased;
     settingsForm.alertUSD = ov.account.low_balance_alert_micros / 1_000_000;
     settingsForm.autoTopUpEnabled = ov.account.auto_topup_enabled;
     settingsForm.autoThresholdUSD = ov.account.auto_topup_threshold_micros / 1_000_000;
@@ -308,15 +341,18 @@ async function saveAlertSettings() {
 }
 
 async function handleCheckout() {
-  const cents = Math.round((checkoutUSD.value ?? 0) * 100);
+  const plan = selectedPlan.value;
+  const term = plan ? { plan_code: plan.code, months: termMonths.value } : undefined;
+  const selection = term ? term.plan_code + "/" + term.months : "wallet";
+  const cents = plan ? (plan.monthly_price_micros / 10_000) * termMonths.value : Math.round((checkoutUSD.value ?? 0) * 100);
   if (checkingOut.value || cents < 100 || cents > 1_000_000) return;
   checkingOut.value = true;
   try {
-    if (!checkoutAttempt || checkoutAttempt.cents !== cents) {
+    if (!checkoutAttempt || checkoutAttempt.cents !== cents || checkoutAttempt.selection !== selection) {
       const bytes = crypto.getRandomValues(new Uint8Array(16));
-      checkoutAttempt = { cents, key: Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("") };
+      checkoutAttempt = { cents, selection, key: Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("") };
     }
-    const url = await startStripeCheckout(cents, checkoutAttempt.key);
+    const url = await startStripeCheckout(cents, checkoutAttempt.key, term);
     checkoutAttempt = undefined;
     window.location.assign(url);
   } catch (problem) {

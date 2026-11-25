@@ -265,8 +265,19 @@ func (s *Service) UpsertSubscription(ctx context.Context, planCode string, perio
 
 	nowStr := s.nowFn().Format("2006-01-02 15:04:05.000000")
 	startStr := periodStart.UTC().Format("2006-01-02 15:04:05.000000")
+	err = s.writeSubscription(ctx, s.scoped, tenantID, plan.Code, startStr, endArg, graceArg, nowStr)
+	if err != nil {
+		return nil, fmt.Errorf("更新订阅套餐失败: %w", err)
+	}
+	return s.GetSubscription(ctx)
+}
+
+func (s *Service) writeSubscription(ctx context.Context, writer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, tenantID, code, startStr string, endArg, graceArg any, nowStr string) error {
+	var err error
 	if s.dialect == database.DialectSQLite {
-		_, err = s.scoped.ExecContext(ctx, `
+		_, err = writer.ExecContext(ctx, `
 			INSERT INTO tenant_subscriptions
 				(tenant_id, plan_code, status, current_period_start, current_period_end, grace_until, updated_at)
 			VALUES (?, ?, 'active', ?, ?, ?, ?)
@@ -277,9 +288,9 @@ func (s *Service) UpsertSubscription(ctx context.Context, planCode string, perio
 				current_period_end = excluded.current_period_end,
 				grace_until = excluded.grace_until,
 				updated_at = excluded.updated_at
-		`, tenantID, plan.Code, startStr, endArg, graceArg, nowStr)
+		`, tenantID, code, startStr, endArg, graceArg, nowStr)
 	} else {
-		_, err = s.scoped.ExecContext(ctx, `
+		_, err = writer.ExecContext(ctx, `
 			INSERT INTO tenant_subscriptions
 				(tenant_id, plan_code, status, current_period_start, current_period_end, grace_until, updated_at)
 			VALUES (?, ?, 'active', ?, ?, ?, ?)
@@ -290,12 +301,9 @@ func (s *Service) UpsertSubscription(ctx context.Context, planCode string, perio
 				current_period_end = VALUES(current_period_end),
 				grace_until = VALUES(grace_until),
 				updated_at = VALUES(updated_at)
-		`, tenantID, plan.Code, startStr, endArg, graceArg, nowStr)
+		`, tenantID, code, startStr, endArg, graceArg, nowStr)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("更新订阅套餐失败: %w", err)
-	}
-	return s.GetSubscription(ctx)
+	return err
 }
 
 // CheckResourceEntitlement 校验租户新增/启用某类托管资源是否满足当前套餐与宽限期策略。
@@ -424,6 +432,15 @@ func (s *Service) admitResource(ctx context.Context, queryRow func(context.Conte
 	var ent Entitlements
 	if err := json.Unmarshal([]byte(entRaw), &ent); err != nil {
 		return err
+	}
+	if metric == "custom_bot" {
+		if ent.CustomBot {
+			return nil
+		}
+		if sub.Status == SubStatusDowngradedReadOnly {
+			return ErrSubscriptionReadOnly
+		}
+		return ErrEntitlementExceeded
 	}
 	var countSQL string
 	var limit int

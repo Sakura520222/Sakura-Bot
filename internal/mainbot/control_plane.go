@@ -71,15 +71,28 @@ func RunControlPlane(ctx context.Context, cfg *config.Config) error {
 		}
 		return err
 	}
+	billingSvc := billing.NewService(manager.PlatformDB(), database.DialectMySQL)
+	deps.Billing = billingSvc
+	custom, err := botingress.OpenCustomAccounts(cfg, manager.PlatformDB(), database.DialectMySQL, deps.DirectBotAPI, billingSvc, slog.Default())
+	if err != nil {
+		if index != nil {
+			_ = index.Close()
+		}
+		return err
+	}
 	if ingress != nil {
 		deps.WebhookHandler = ingress.Handler
 		deps.WebhookQueue = ingress
+		deps.ManagedGuard = ingress.ManagedGuard()
 		deps.BindingBotIdentity = ingress.Identity
 		group.Go(func() error { return ingress.Run(runCtx) })
 	}
-	billingSvc := billing.NewService(manager.PlatformDB(), database.DialectMySQL)
-	deps.Billing = billingSvc
+	if custom != nil {
+		deps.CustomBots = custom
+		group.Go(func() error { return custom.Run(runCtx) })
+	}
 	group.Go(func() error { billingSvc.RunInferenceRecovery(runCtx, slog.Default()); return nil })
+	group.Go(func() error { billingSvc.RunPlanGrants(runCtx, slog.Default()); return nil })
 	if index != nil {
 		deps.PrivateKnowledge = index
 		defer index.Close()

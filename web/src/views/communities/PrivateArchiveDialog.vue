@@ -25,6 +25,11 @@
         />
       </div>
       <archive-index-panel v-if="state && canUseIndex" :community="community" :asset="asset" />
+      <n-collapse v-if="state?.enabled">
+        <n-collapse-item :title="t('channelAi.title')" name="channel-ai">
+          <ChannelAIPanel :community="community" :asset="asset" />
+        </n-collapse-item>
+      </n-collapse>
       <n-alert v-if="error" type="error" role="status">
         {{ t(error) }}
       </n-alert>
@@ -43,6 +48,7 @@ import { onMounted, onUnmounted, ref } from "vue";
 import { getKnowledgeArchive, saveKnowledgeArchive, type KnowledgeArchiveState } from "@/api/onboarding";
 import { useI18n } from "@/i18n";
 import ArchiveIndexPanel from "./ArchiveIndexPanel.vue";
+import ChannelAIPanel from "./ChannelAIPanel.vue";
 
 const props = defineProps<{ community: string; asset: string; name: string; canUseIndex: boolean }>();
 const emit = defineEmits<{ close: [] }>();

@@ -110,7 +110,7 @@ export const appRoutes: RouteRecordRaw[] = [
       {
         path: "userbot",
         name: "UserBot",
-        component: () => import("../views/UserBotView.vue"),
+        component: () => import("../views/TelegramAccountsView.vue"),
       },
       {
         path: "billing",
@@ -119,6 +119,12 @@ export const appRoutes: RouteRecordRaw[] = [
       },
 
       // 独立平台运维后台（/admin/*，仅 platform_owner 可访问，与租户工作台物理分域）
+      {
+        path: "admin/tenants",
+        name: "AdminTenants",
+        component: () => import("../views/billing/PlatformTenantsView.vue"),
+        meta: { requiresPlatformOwner: true },
+      },
       {
         path: "admin/invites",
         name: "AdminInvites",

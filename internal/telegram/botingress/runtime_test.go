@@ -55,6 +55,10 @@ func TestInboxAndTenantDispatch(t *testing.T) {
 }
 
 func TestMySQLWebhookIngress(t *testing.T) {
+	withMySQLIngress(t, exercise)
+}
+
+func withMySQLIngress(t *testing.T, exercise func(*testing.T, *sql.DB, database.Dialect)) {
 	dsn := os.Getenv("MYSQL_TEST_DSN")
 	if dsn == "" {
 		t.Skip("MYSQL_TEST_DSN not configured")
@@ -110,7 +114,7 @@ func exercise(t *testing.T, db *sql.DB, dialect database.Dialect) {
 				Drop    bool     `json:"drop_pending_updates"`
 				Allowed []string `json:"allowed_updates"`
 			}
-			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Secret != "test-secret" || body.Drop || len(body.Allowed) != 3 || !strings.HasSuffix(body.URL, "/webhooks/telegram/bot/main") {
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Secret != "test-secret" || body.Drop || len(body.Allowed) != 4 || !strings.HasSuffix(body.URL, "/webhooks/telegram/bot/main") {
 				t.Error("invalid setWebhook request")
 			}
 			registered.Add(1)

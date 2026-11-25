@@ -142,6 +142,7 @@ func CalculateCostMicros(u llm.Usage, p ModelPrice) int64 {
 
 // UsageRecord 表示对外暴露的 AI 用量明细（仅暴露 UUIDv7 public_id，绝不暴露自增整型 ID）。
 type UsageRecord struct {
+	ManagedChatID    string          `json:"managed_chat_id,omitempty"`
 	PublicID         string          `json:"id"`
 	TenantID         string          `json:"tenant_id"`
 	CommunityID      string          `json:"community_id,omitempty"`

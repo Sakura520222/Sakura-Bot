@@ -51,7 +51,10 @@ func TestControlPlaneExposesTenantAPIWithDatabaseSessions(t *testing.T) {
 	req = httptest.NewRequest("GET", "/api/health", nil)
 	rec = httptest.NewRecorder()
 	s.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("Docker readiness alias: %d", rec.Code)
+	var health struct {
+		Status string `json:"status"`
+	}
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &health) != nil || health.Status != "ok" {
+		t.Fatalf("legacy health: %d %s", rec.Code, rec.Body)
 	}
 }

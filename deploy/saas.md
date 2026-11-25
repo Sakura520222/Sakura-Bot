@@ -49,8 +49,16 @@ docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d --no-deps
 | --- | --- |
 | Telegram 控制台身份 | `WIKI_LOGIN_ENABLED`、`WIKI_LOGIN_ORIGIN`、`WIKI_TELEGRAM_CLIENT_SECRET`、`QA_BOT_TOKEN`，在 Telegram 注册 `https://<域名>/api/wiki/account/callback`。`PLATFORM_OWNER_TELEGRAM_IDS` 指定允许映射为平台所有者的数字账号 |
 | 主 Bot 接入 | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_WEBHOOK_SECRET`。提供 `TELEGRAM_WEBHOOK_PUBLIC_URL=https://<域名>/webhooks/telegram/bot/main` 时，控制台消费服务向 Telegram 注册 Webhook。应为同时运行的独立部署配置不同 Bot |
+| 租户自有 Bot | `CUSTOM_BOT_WEBHOOK_ORIGIN` 指向本实例的公开 HTTPS 来源。租户管理员在 Telegram 账号页接入、轮换或停用自己的 Bot |
 | 租户 BYOK | 用稳定的 32 字节 `SAKURA_MASTER_KEK` 加密保存。保留密钥及其版本用于恢复备份 |
 | 平台 AI | 设置 `SAKURA_PLATFORM_AI_BASE_URL`、`SAKURA_PLATFORM_AI_API_KEY`、`SAKURA_PLATFORM_AI_MODEL`，由平台所有者在 `/admin/pricing` 发布价格版本 |
 | Stripe 钱包充值 | `STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET` 和 `STRIPE_RETURN_URL=https://<域名>/billing`。在 Stripe 配置 `/api/v1/payments/webhook/stripe`，订阅 `checkout.session.completed` 和 `checkout.session.async_payment_succeeded` |
 
 升级前备份 MySQL、Qdrant 数据和部署密钥，记录正在运行的镜像。使用候选镜像的 `sakura-main --migrate-platform` 在恢复副本上执行迁移。回切应用时使用已记录的旧镜像，保留兼容的新增表。功能交付范围与真实环境验收记录见 [3.0 交接文档](../docs/saas-3.0-handoff.md)。
+
+
+## 套餐与线下收款
+
+托管钱包和套餐均支持 Stripe 一次性付款。租户可在账单页选择充值，或预付一个月或一年的套餐。年度金额为月价乘以 12，月度赠金按服务月发放。新购买的服务期接在已有付费期限之后，按首日的日历日期续算，遇到短月取该月末日。账单页展示已购买的当前与未来服务期。
+
+银行转账或其他渠道到账后，平台所有者可在「租户订阅」选择租户、套餐和期限，录入到账金额与收款凭证编号。核销会记录操作人，并以凭证编号去重。当前租户看到的套餐、社区与成员配额取自生效中的服务期。公网真实支付需另行配置并验收商户账号。

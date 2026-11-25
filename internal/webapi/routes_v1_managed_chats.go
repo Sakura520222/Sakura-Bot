@@ -11,6 +11,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 )
 
@@ -64,12 +65,36 @@ func (s *Server) handleV1ManagedChatPermissions(w http.ResponseWriter, r *http.R
 		writeV1Error(w, http.StatusInternalServerError, "CHAT_LOOKUP_FAILED", "读取受管会话失败", nil)
 		return
 	}
-	botID, username := s.bindingBot(r.Context())
+	var botID int64
+	var username string
+	token := s.botToken()
+	if s.deps.ControlPlane || s.deps.CustomBots != nil {
+		accountID, err := s.tenantRepo.BoundCustomBot(r.Context(), chat.ID)
+		if err != nil {
+			customBotError(w, err)
+			return
+		}
+		if accountID != "" {
+			if s.deps.CustomBots == nil {
+				customBotError(w, botingress.ErrCustomUnavailable)
+				return
+			}
+			a, credential, err := s.deps.CustomBots.Binding(r.Context(), accountID)
+			if err != nil {
+				customBotError(w, err)
+				return
+			}
+			botID, username, token = a.BotID, a.Username, credential
+		}
+	}
+	if botID == 0 {
+		botID, username = s.bindingBot(r.Context())
+	}
 	if s.deps.DirectBotAPI == nil || botID <= 0 {
 		writeV1Error(w, http.StatusServiceUnavailable, "ONBOARDING_UNAVAILABLE", "主机器人暂时无法核对权限", nil)
 		return
 	}
-	verifier := directBotBindVerifier{api: s.deps.DirectBotAPI, token: s.botToken(), botID: botID}
+	verifier := directBotBindVerifier{api: s.deps.DirectBotAPI, token: token, botID: botID}
 	member, err := verifier.botMembership(r.Context(), chat.TelegramChatID)
 	if err != nil && !errors.Is(err, tenantstore.ErrBotNotReady) {
 		writeV1Error(w, http.StatusBadGateway, "TELEGRAM_PERMISSIONS_UNAVAILABLE", "Telegram 权限暂时无法核对", nil)

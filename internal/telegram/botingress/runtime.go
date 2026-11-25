@@ -21,6 +21,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
@@ -28,6 +29,9 @@ import (
 )
 
 type Runtime struct {
+	guard                             *managedguard.Store
+	customOwner                       string
+	customGeneration                  int64
 	Handler                           *botapi.WebhookHandler
 	account, token, secret, publicURL string
 	botID                             int64
@@ -94,6 +98,7 @@ func NewMain(cfg *config.Config, db *database.PlatformDB, dialect database.Diale
 	}
 	repo := tenantstore.NewRepository(db)
 	r := &Runtime{account: "main", token: token, botID: botID, secret: secret, publicURL: endpoint, db: db, dialect: dialect,
+		guard:   managedguard.New(db.Scoped(), dialect),
 		archive: knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
 		api: api, logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
 	r.Handler = botapi.NewWebhookHandler(func(_ context.Context, id string) (string, bool, error) { return secret, id == r.account, nil }, r.enqueue)
@@ -101,10 +106,12 @@ func NewMain(cfg *config.Config, db *database.PlatformDB, dialect database.Diale
 }
 
 type message struct {
-	ID       int64 `json:"message_id"`
-	Date     int64 `json:"date"`
-	EditDate int64 `json:"edit_date"`
-	Chat     struct {
+	Entities        []messageEntity `json:"entities"`
+	CaptionEntities []messageEntity `json:"caption_entities"`
+	ID              int64           `json:"message_id"`
+	Date            int64           `json:"date"`
+	EditDate        int64           `json:"edit_date"`
+	Chat            struct {
 		ID   int64  `json:"id"`
 		Type string `json:"type"`
 	} `json:"chat"`
@@ -127,14 +134,18 @@ type message struct {
 }
 
 type update struct {
-	Message *message `json:"message"`
-	Post    *message `json:"channel_post"`
-	Edit    *message `json:"edited_channel_post"`
+	ID            int64    `json:"update_id"`
+	EditedMessage *message `json:"edited_message"`
+	Message       *message `json:"message"`
+	Post          *message `json:"channel_post"`
+	Edit          *message `json:"edited_channel_post"`
 }
 
 // Only the fields used by the consumer enter storage. In particular, neither a
 // raw start token nor a full Telegram profile is retained.
 type task struct {
+	GuardCase string                     `json:"guard_case,omitempty"`
+	MessageID int64                      `json:"message_id,omitempty"`
 	User      int64                      `json:"user,omitempty"`
 	ChatID    int64                      `json:"chat_id,omitempty"`
 	RequestID int32                      `json:"request_id,omitempty"`
@@ -145,6 +156,21 @@ type task struct {
 }
 
 func (r *Runtime) route(ctx context.Context, u update) (string, string, task, error) {
+	if r.customOwner == "" && r.guard != nil {
+		m := u.Message
+		if u.EditedMessage != nil {
+			m = u.EditedMessage
+		}
+		if m != nil && (m.Chat.Type == "group" || m.Chat.Type == "supergroup") {
+			return r.routeGuard(ctx, u.ID, m, u.EditedMessage != nil)
+		}
+	}
+	if r.customOwner != "" {
+		if u.Message == nil || u.Message.Chat.Type != "private" {
+			return "", "", task{}, nil
+		}
+		ctx = tenant.WithContext(ctx, tenant.Context{TenantID: r.customOwner})
+	}
 	if m := u.Message; m != nil {
 		if m.Chat.Type != "private" || m.From == nil || m.From.Bot || m.Chat.ID <= 0 || m.From.ID != m.Chat.ID || m.ViaBot != nil || m.Forward != nil || m.SenderChat != nil || m.GuestUser != nil || m.GuestChat != nil || m.BusinessID != "" {
 			return "", "", task{}, nil
@@ -153,7 +179,7 @@ func (r *Runtime) route(ctx context.Context, u update) (string, string, task, er
 			if m.Shared.RequestID == 0 || m.Shared.RequestID == -1<<31 || m.Shared.ChatID >= 0 {
 				return "", "", task{}, nil
 			}
-			return "selection", "", task{User: m.From.ID, RequestID: m.Shared.RequestID, ChatID: m.Shared.ChatID}, nil
+			return "selection", r.customOwner, task{User: m.From.ID, RequestID: m.Shared.RequestID, ChatID: m.Shared.ChatID}, nil
 		}
 		args := strings.Fields(m.Text)
 		if len(args) != 2 || args[0] != "/start" || !strings.HasPrefix(args[1], tenantstore.BindTokenPrefix) {
@@ -166,6 +192,7 @@ func (r *Runtime) route(ctx context.Context, u update) (string, string, task, er
 		if err != nil {
 			return "", "", task{}, err
 		}
+		picker.CustomBot = r.customOwner != ""
 		return "picker", picker.TenantID, task{User: m.From.ID, Picker: &picker}, nil
 	}
 	m := u.Post
@@ -248,7 +275,7 @@ func (r *Runtime) enqueue(ctx context.Context, account string, updateID int64, r
 		payload = string(data)
 	}
 	partition := ""
-	if kind == "archive" {
+	if kind == "archive" || kind == "guard" {
 		partition = "asset:" + job.Asset
 	} else if kind != "" {
 		partition = "user:" + strconv.FormatInt(job.User, 10)
@@ -278,8 +305,12 @@ func (r *Runtime) register(ctx context.Context) error {
 		return nil
 	}
 	var ok bool
+	allowed := []string{"message", "edited_message", "channel_post", "edited_channel_post"}
+	if r.customOwner != "" {
+		allowed = []string{"message"}
+	}
 	err := r.api.CallMethod(ctx, r.token, "setWebhook", map[string]any{"url": r.publicURL, "secret_token": r.secret,
-		"allowed_updates": []string{"message", "channel_post", "edited_channel_post"}, "drop_pending_updates": false}, &ok)
+		"allowed_updates": allowed, "drop_pending_updates": false}, &ok)
 	if err != nil || !ok {
 		return errors.New("Telegram rejected webhook registration or did not respond")
 	}

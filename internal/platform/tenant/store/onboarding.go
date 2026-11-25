@@ -46,6 +46,7 @@ type BindChallenge struct {
 // BindPicker describes the private Telegram reply keyboard for this challenge.
 // The negative of RequestID is reserved for the channel button.
 type BindPicker struct {
+	CustomBot     bool `json:"custom_bot,omitempty"`
 	TenantID      string
 	RequestID     int32
 	TenantName    string
@@ -67,6 +68,7 @@ type ChatBindVerifier interface {
 type OnboardingService struct {
 	repo             *Repository
 	admitManagedChat func(context.Context, *database.TenantTx) error
+	afterBind        func(context.Context, *database.TenantTx, *tenant.ManagedChat) error
 }
 
 func NewOnboardingService(repo *Repository) *OnboardingService {
@@ -75,7 +77,15 @@ func NewOnboardingService(repo *Repository) *OnboardingService {
 
 // WithManagedChatAdmission returns a WebUI service with an in-transaction quota check.
 func (o *OnboardingService) WithManagedChatAdmission(check func(context.Context, *database.TenantTx) error) *OnboardingService {
-	return &OnboardingService{repo: o.repo, admitManagedChat: check}
+	copy := *o
+	copy.admitManagedChat = check
+	return &copy
+}
+
+func (o *OnboardingService) WithChatBinding(after func(context.Context, *database.TenantTx, *tenant.ManagedChat) error) *OnboardingService {
+	copy := *o
+	copy.afterBind = after
+	return &copy
 }
 
 func (o *OnboardingService) CreateBindChallenge(ctx context.Context, communityID string, botID int64, botUsername string) (*BindChallenge, error) {
@@ -150,6 +160,7 @@ func (o *OnboardingService) OpenPicker(ctx context.Context, botID, telegramUserI
 	var picker BindPicker
 	var tenantID string
 	var claimedBy sql.NullInt64
+	expected, _ := tenant.FromContext(ctx)
 	// Platform routing derives the tenant from the token digest and Bot account.
 	err := o.repo.platform.Raw().QueryRowContext(ctx, `
 		SELECT b.tenant_id, b.picker_id, t.name, c.name, t.default_locale,
@@ -157,12 +168,12 @@ func (o *OnboardingService) OpenPicker(ctx context.Context, botID, telegramUserI
 		FROM chat_bind_challenges b
 		JOIN tenants t ON t.id = b.tenant_id
 		JOIN communities c ON c.tenant_id = b.tenant_id AND c.id = b.community_id
-		WHERE b.challenge_hash = ? AND b.bot_id = ? AND b.expires_at > ? AND t.status = 'active'
+		WHERE b.challenge_hash = ? AND b.bot_id = ? AND b.expires_at > ? AND t.status = 'active' AND (?='' OR b.tenant_id=?)
 		  AND NOT EXISTS (
 			SELECT 1 FROM user_identities ui
 			WHERE ui.user_id = b.actor_id AND ui.provider = 'telegram_oidc' AND ui.subject <> ?
 		  )
-	`, digest[:], botID, now, strconv.FormatInt(telegramUserID, 10)).Scan(
+	`, digest[:], botID, now, expected.TenantID, expected.TenantID, strconv.FormatInt(telegramUserID, 10)).Scan(
 		&tenantID, &picker.RequestID, &picker.TenantName, &picker.CommunityName, &picker.Locale,
 		&claimedBy, &picker.Selected,
 	)
@@ -200,11 +211,12 @@ func (o *OnboardingService) RecordChatSelection(ctx context.Context, botID, tele
 		requestID = -requestID
 	}
 	now := time.Now().UTC().Format(dbTimeLayout)
+	expected, _ := tenant.FromContext(ctx)
 	var tenantID string
 	err := o.repo.platform.Raw().QueryRowContext(ctx, `
 		SELECT tenant_id FROM chat_bind_challenges
-		WHERE bot_id = ? AND picker_id = ? AND telegram_user_id = ? AND telegram_chat_id IS NULL AND expires_at > ?
-	`, botID, requestID, telegramUserID, now).Scan(&tenantID)
+		WHERE bot_id = ? AND picker_id = ? AND telegram_user_id = ? AND telegram_chat_id IS NULL AND expires_at > ? AND (?='' OR tenant_id=?)
+	`, botID, requestID, telegramUserID, now, expected.TenantID, expected.TenantID).Scan(&tenantID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -291,7 +303,13 @@ func (o *OnboardingService) VerifyAndBindChat(ctx context.Context, communityID, 
 				return err
 			}
 		}
-		return insertManagedChat(ctx, tx, chat)
+		if err := insertManagedChat(ctx, tx, chat); err != nil {
+			return err
+		}
+		if o.afterBind != nil {
+			return o.afterBind(ctx, tx, chat)
+		}
+		return nil
 	})
 	if errors.Is(err, ErrInvalidBindChallenge) {
 		// A concurrent confirmation may have completed while Telegram was queried.

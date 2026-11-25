@@ -34,13 +34,13 @@ func NewStripeCheckout(secret, webhookSecret, returnURL string) (*StripeCheckout
 
 func (*StripeCheckout) Name() string { return PaymentProviderStripe }
 
-func (p *StripeCheckout) create(ctx context.Context, cents int64, key string) (string, string, error) {
+func (p *StripeCheckout) create(ctx context.Context, cents int64, key, label, product string) (string, string, error) {
 	form := url.Values{
 		"mode": {"payment"}, "success_url": {p.returnURL}, "cancel_url": {p.returnURL},
 		"line_items[0][quantity]": {"1"}, "line_items[0][price_data][currency]": {"usd"},
 		"line_items[0][price_data][unit_amount]":        {strconv.FormatInt(cents, 10)},
-		"line_items[0][price_data][product_data][name]": {"Sakura-Bot Credits"},
-		"metadata[sakura_product]":                      {"wallet"}, "adaptive_pricing[enabled]": {"false"},
+		"line_items[0][price_data][product_data][name]": {label},
+		"metadata[sakura_product]":                      {product}, "adaptive_pricing[enabled]": {"false"},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.stripe.com/v1/checkout/sessions", strings.NewReader(form.Encode()))
 	if err != nil {
@@ -120,7 +120,7 @@ func (p *StripeCheckout) VerifyWebhook(payload []byte, header string) (*PaymentW
 	if ev.Type != "checkout.session.completed" && ev.Type != "checkout.session.async_payment_succeeded" {
 		return nil, nil
 	}
-	if session.Metadata.Product != "wallet" || session.Mode != "payment" || session.PaymentStatus != "paid" {
+	if (session.Metadata.Product != "wallet" && session.Metadata.Product != "subscription_term") || session.Mode != "payment" || session.PaymentStatus != "paid" {
 		return nil, nil
 	}
 	if ev.ID == "" || session.Currency != "usd" || session.AmountTotal < 100 || session.AmountTotal > 1_000_000 || !strings.HasPrefix(session.ID, "cs_") {

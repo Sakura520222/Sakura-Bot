@@ -150,6 +150,13 @@ func TestMySQLHostedQuotaAndPaymentReplay(t *testing.T) {
 	if err != nil || acc.AvailableBalanceMicros != 5_000_000 {
 		t.Fatalf("balance %+v: %v", acc, err)
 	}
+	t.Run("prepaid terms", func(t *testing.T) {
+		customer, _, err := tenantstore.NewRepository(pdb).CreateTenant(t.Context(), "prepaid", "Plan buyer", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		verifyPrepaidTerms(t, tenant.WithContext(t.Context(), tenant.Context{TenantID: customer.ID}), svc)
+	})
 	t.Run("priced concurrent inference", func(t *testing.T) { verifyMySQLInference(t, ctx, svc) })
 	t.Run("concurrent financial review", func(t *testing.T) {
 		decision := ReviewDecision{Action: "waive", EvidenceRef: "old-provider-case"}

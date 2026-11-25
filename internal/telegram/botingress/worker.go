@@ -125,8 +125,17 @@ func (r *Runtime) ProcessOne(ctx context.Context) (bool, error) {
 	}
 	work, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
+	if r.customOwner != "" {
+		if e.tenant != r.customOwner || (e.kind != "picker" && e.kind != "selection") {
+			return true, r.finish(ctx, e, "invalid")
+		}
+		work = tenant.WithContext(work, tenant.Context{TenantID: r.customOwner})
+	}
 	if e.kind == "picker" {
 		return true, r.sendPicker(work, e)
+	}
+	if e.kind == "guard" {
+		return true, r.moderate(work, ctx, e)
 	}
 	switch e.kind {
 	case "selection":
@@ -172,9 +181,13 @@ func (r *Runtime) sendPicker(ctx context.Context, e entry) error {
 	if wait > 0 {
 		return r.deferEntry(ctx, e, wait, false)
 	}
-	res, err := r.db.Raw().ExecContext(ctx, `UPDATE telegram_webhook_inbox SET status='sending',available_at=?
-        WHERE account_id=? AND bot_id=? AND update_id=? AND status='working' AND lease_id=?`,
-		r.now().Add(time.Minute).UnixMilli(), r.account, r.botID, e.id, e.lease)
+	query := `UPDATE telegram_webhook_inbox SET status='sending',available_at=? WHERE account_id=? AND bot_id=? AND update_id=? AND status='working' AND lease_id=?`
+	args := []any{r.now().Add(time.Minute).UnixMilli(), r.account, r.botID, e.id, e.lease}
+	if r.customOwner != "" {
+		query += ` AND EXISTS(SELECT 1 FROM tenant_custom_bots c WHERE c.tenant_id=? AND c.bot_id=? AND c.generation=? AND c.status='active')`
+		args = append(args, r.customOwner, r.botID, r.customGeneration)
+	}
+	res, err := r.db.Raw().ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -252,7 +265,10 @@ func (r *Runtime) prune(ctx context.Context) error {
 		q += " LIMIT 1000"
 	}
 	_, err := r.db.Raw().ExecContext(ctx, q, cutoff)
-	return err
+	if err != nil || r.guard == nil {
+		return err
+	}
+	return r.pruneGuard(ctx)
 }
 
 // RetryFailed requeues only known-retryable dead letters. Administrators

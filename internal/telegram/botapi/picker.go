@@ -12,8 +12,12 @@ import (
 
 // PickerReply renders the same rights and request IDs for both Telegram transports.
 func PickerReply(picker tenantstore.BindPicker) (string, any) {
+	selected, prompt := "onboarding.telegram.selected", "onboarding.telegram.select"
+	if picker.CustomBot {
+		selected, prompt = "custom.picker_selected", "custom.picker_prompt"
+	}
 	if picker.Selected {
-		return i18n.TLang(picker.Locale, "onboarding.telegram.selected", nil), nil
+		return i18n.TLang(picker.Locale, selected, nil), nil
 	}
 
 	groupRights := tg.CommunityChatAdminRights(false)
@@ -35,7 +39,7 @@ func PickerReply(picker tenantstore.BindPicker) (string, any) {
 			},
 		}},
 	}
-	text := i18n.TLang(picker.Locale, "onboarding.telegram.select", map[string]string{
+	text := i18n.TLang(picker.Locale, prompt, map[string]string{
 		"tenant": picker.TenantName, "community": picker.CommunityName,
 	})
 	return text + "\n\n" + i18n.TLang(picker.Locale, "onboarding.telegram.permissions", nil), keyboard

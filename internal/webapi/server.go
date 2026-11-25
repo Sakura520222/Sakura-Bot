@@ -26,11 +26,13 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
 	"github.com/Sakura520222/Sakura-Bot/internal/scheduler"
 	"github.com/Sakura520222/Sakura-Bot/internal/summary"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/Sakura520222/Sakura-Bot/internal/vectors"
 	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
@@ -38,6 +40,7 @@ import (
 
 // Deps contains the services owned by the main Bot process.
 type Deps struct {
+	CustomBots               *botingress.CustomAccounts
 	BindingBotIdentity       func(context.Context) (int64, string)
 	ControlPlane             bool
 	Context                  context.Context
@@ -69,6 +72,7 @@ type Deps struct {
 	TenantRepo               *tenantstore.Repository
 	Onboarding               *tenantstore.OnboardingService
 	KnowledgeArchive         *knowledgearchive.Store
+	ManagedGuard             *managedguard.Store
 	PrivateKnowledge         *privateKnowledge
 	ChatBindVerifier         tenantstore.ChatBindVerifier
 	WebhookHandler           *botapi.WebhookHandler
@@ -135,6 +139,9 @@ func New(deps Deps) *Server {
 		deployMode = netpolicy.DeployModeSaaS
 	}
 	if deps.DB != nil && deps.DB.DB != nil {
+		if deps.ControlPlane && deps.ManagedGuard == nil {
+			deps.ManagedGuard = managedguard.New(deps.DB.ScopedDB(), database.DialectMySQL)
+		}
 		if idSvc == nil {
 			idSvc = identity.NewService(deps.DB.PlatformDB(), database.DialectMySQL)
 		}
@@ -247,7 +254,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	s.registerV1Routes(mux)
 	if s.deps.ControlPlane {
-		mux.HandleFunc("GET /api/health", s.handleHealthReady)
+		mux.HandleFunc("GET /api/health", s.handleHealth)
 		mux.HandleFunc("GET /api/wiki/account/callback", s.wikiAccountCallback)
 		mux.HandleFunc("/", s.serveStatic)
 		return mux

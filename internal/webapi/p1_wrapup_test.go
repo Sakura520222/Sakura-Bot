@@ -79,6 +79,9 @@ func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.Chat
 			available_at INTEGER DEFAULT 0, lease_id TEXT DEFAULT '', failures INTEGER DEFAULT 0,
 			UNIQUE(tenant_id,community_id,managed_chat_id,active_marker)
 		)`,
+		`CREATE TABLE private_channel_ai_settings (tenant_id TEXT,community_id TEXT,managed_chat_id TEXT,version TEXT,
+			summary_enabled BOOLEAN,assistant_enabled BOOLEAN,credential_id TEXT,model TEXT,PRIMARY KEY(tenant_id,community_id,managed_chat_id),
+			FOREIGN KEY(managed_chat_id) REFERENCES managed_chats(id) ON DELETE CASCADE)`,
 		`CREATE TABLE private_knowledge_archives (
 			tenant_id TEXT NOT NULL, community_id TEXT NOT NULL, managed_chat_id TEXT NOT NULL,
 			enabled BOOLEAN NOT NULL, enabled_since INTEGER NOT NULL, revision INTEGER NOT NULL,

@@ -349,3 +349,22 @@ func (r *Repository) ResolveChatOwner(ctx context.Context, rawChatID int64) (*te
 	mc.ChatType = tenant.ChatType(ct)
 	return &mc, nil
 }
+
+// BoundCustomBot reads the executor chosen when the current tenant bound the asset.
+// The association is retained when its credentials are temporarily unavailable.
+func (r *Repository) BoundCustomBot(ctx context.Context, asset string) (string, error) {
+	tid, err := r.scoped.TenantID(ctx)
+	if err != nil {
+		return "", err
+	}
+	row, err := r.scoped.QueryRowContext(ctx, `SELECT account_id FROM custom_bot_chat_bindings WHERE tenant_id=? AND managed_chat_id=?`, tid, asset)
+	if err != nil {
+		return "", err
+	}
+	var id string
+	err = row.Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}

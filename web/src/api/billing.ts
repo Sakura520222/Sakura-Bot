@@ -65,6 +65,8 @@ export interface BillingOverview {
 }
 
 export interface UsageRecordItem {
+  community_id?: string;
+  managed_chat_id?: string;
   id: string;
   feature_code: string;
   billing_mode: string;
@@ -145,10 +147,24 @@ export async function getBillingLedger(limit = 50): Promise<LedgerEntryItem[]> {
   return res.data?.data?.items ?? [];
 }
 
-export async function startStripeCheckout(amountCents: number, requestKey: string): Promise<string> {
+export interface PurchasedTerm {
+  plan_code: string;
+  starts_at: number;
+  ends_at: number;
+  months: number;
+  months_granted: number;
+  monthly_grant_micros: number;
+}
+
+export async function getPurchasedTerms(): Promise<PurchasedTerm[]> {
+  const res = await apiClient.get<V1Envelope<{ items: PurchasedTerm[] }>>("/v1/billing/purchased-terms");
+  return res.data.data?.items ?? [];
+}
+
+export async function startStripeCheckout(amountCents: number, requestKey: string, term?: { plan_code: string; months: number }): Promise<string> {
   const res = await apiClient.post<V1Envelope<{ checkout_url: string }>>(
     "/v1/billing/checkout",
-    { provider: "stripe", amount_cents: amountCents },
+    { provider: "stripe", amount_cents: amountCents, ...term },
     { headers: { "Idempotency-Key": requestKey } },
   );
   const url = res.data.data?.checkout_url;

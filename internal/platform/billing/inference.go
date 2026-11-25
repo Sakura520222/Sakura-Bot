@@ -45,6 +45,28 @@ type Completion struct {
 // Complete dispatches one explicitly requested tenant operation, then settles in a
 // separate cancellation scope so disconnecting the HTTP client cannot skip the ledger.
 func (s *Service) Complete(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, idem string) (*Completion, error) {
+	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: "ai_completion"}, nil)
+}
+
+const (
+	ChannelSummary  = "channel_summary"
+	ChannelQuestion = "channel_question"
+)
+
+// CompleteChannel admits the tenant and claims the idempotency key before any
+// potentially paid retrieval. The server builds its messages from authorized sources.
+func (s *Service) CompleteChannel(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, idem string, chat tenant.ManagedChat, feature string, prepare func(context.Context) ([]llm.Message, error)) (*Completion, error) {
+	tid, err := tenant.RequireTenantID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if chat.TenantID != tid || !chat.Enabled || chat.ChatType != tenant.ChatTypeChannel || chat.ID == "" || chat.CommunityID == "" || (feature != ChannelSummary && feature != ChannelQuestion) || prepare == nil {
+		return nil, ErrInferenceInput
+	}
+	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: feature, CommunityID: chat.CommunityID, ManagedChatID: chat.ID}, prepare)
+}
+
+func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, idem string, settle SettleRequest, prepare func(context.Context) ([]llm.Message, error)) (*Completion, error) {
 	tc, err := tenant.RequireContext(ctx)
 	if err != nil {
 		return nil, err
@@ -97,21 +119,42 @@ func (s *Service) Complete(ctx context.Context, vault *BYOKStore, platform llm.A
 		defer client.CloseIdleConnections()
 		options = append(options, llm.WithHTTPClient(client))
 	}
-	settle := SettleRequest{IdempotencyKey: idem, ActorUserID: tc.ActorID, FeatureCode: "ai_completion",
-		BillingMode: mode, Provider: provider, Model: cfg.Model, Price: price}
+	settle.IdempotencyKey, settle.ActorUserID, settle.BillingMode = idem, tc.ActorID, mode
+	settle.Provider, settle.Model, settle.Price = provider, cfg.Model, price
 	claim, err := s.admit(ctx, AdmitRequest{IdempotencyKey: idem, Model: cfg.Model, BillingMode: mode, MinReserveMicros: price.MinReserveMicros}, &settle)
 	if err != nil {
 		return nil, err
 	}
 	callCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	messages := []llm.Message{{Role: "user", Content: &req.Prompt}}
+	if prepare != nil {
+		messages, err = prepare(callCtx)
+		if err != nil || len(messages) == 0 {
+			closeCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer finish()
+			now := s.nowFn().Format(callTimeLayout)
+			closeErr := changedCall(s.scoped.ExecContext(closeCtx, `UPDATE billing_inference_calls SET state='voiding',retry_at=?,updated_at=?
+				WHERE tenant_id=? AND id=? AND state='admitted'`, now, now, tc.TenantID, claim.ExposureID))
+			if closeErr == nil {
+				_, closeErr = s.finishCall(closeCtx, inferenceCall{id: claim.ExposureID, tenantID: tc.TenantID, state: "voiding", request: settle})
+			}
+			if closeErr != nil {
+				return nil, fmt.Errorf("%w: %w", ErrInferenceAccounting, closeErr)
+			}
+			if err == nil {
+				err = ErrInferenceInput
+			}
+			return nil, err
+		}
+	}
 	if err := changedCall(s.scoped.ExecContext(ctx, `UPDATE billing_inference_calls SET state='sending',updated_at=?
 		WHERE tenant_id=? AND id=? AND state='admitted'`, s.nowFn().Format(callTimeLayout), tc.TenantID, claim.ExposureID)); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInferenceAccounting, err)
 	}
 	go s.renewWhileRunning(callCtx, tc.TenantID, claim.ExposureID, cancel)
 	client := llm.NewClient(llm.AIConfigFunc(func() llm.AIConfig { return cfg }), options...)
-	res, upstreamErr := client.CompleteChat(callCtx, llm.CompleteRequest{ClientRequestID: claim.ExposureID, Messages: []llm.Message{{Role: "user", Content: &req.Prompt}}})
+	res, upstreamErr := client.CompleteChat(callCtx, llm.CompleteRequest{ClientRequestID: claim.ExposureID, Messages: messages})
 	cancel()
 	finalCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer finish()

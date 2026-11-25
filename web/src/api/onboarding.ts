@@ -1,5 +1,6 @@
 import { isAxiosError } from "axios";
 import apiClient from "./client";
+import type { PlatformModelPrice, TenantCompletion } from "./billing";
 
 export interface Community {
   id: string;
@@ -44,7 +45,7 @@ function communityPath(id: string) {
 }
 
 export async function listCommunities() {
-  const { data } = await apiClient.get<V1Result<{ items: Community[]; can_bind_chats: boolean; community_roles?: Record<string,string> }>>("/v1/communities");
+  const { data } = await apiClient.get<V1Result<{ items: Community[]; can_bind_chats: boolean; community_roles?: Record<string,string>; custom_bots?: {id: string; username: string}[] | null; managed_guard_available?: boolean }>>("/v1/communities");
   return data.data;
 }
 
@@ -53,13 +54,13 @@ export async function listManagedChats(id: string, signal: AbortSignal) {
   return data.data.items;
 }
 
-export async function createBindChallenge(id: string) {
-  const { data } = await apiClient.post<V1Result<BindChallenge>>(`${communityPath(id)}/bind-challenges`, {});
+export async function createBindChallenge(id: string, account = "") {
+  const { data } = await apiClient.post<V1Result<BindChallenge>>(`${communityPath(id)}/bind-challenges`, account ? { account_id: account } : {});
   return data.data;
 }
 
-export async function verifyBindChallenge(id: string, token: string) {
-  const { data } = await apiClient.post<V1Result<ManagedChat>>(`${communityPath(id)}/managed-chats/verify`, { token });
+export async function verifyBindChallenge(id: string, token: string, account = "") {
+  const { data } = await apiClient.post<V1Result<ManagedChat>>(`${communityPath(id)}/managed-chats/verify`, account ? { token, account_id: account } : { token });
   return data.data;
 }
 
@@ -110,6 +111,44 @@ export async function searchArchive(community: string, asset: string, query: str
 
 export async function getKnowledgeArchive(community: string, asset: string, signal: AbortSignal) {
   const { data } = await apiClient.get<V1Result<KnowledgeArchiveState>>(knowledgeArchivePath(community, asset), { signal });
+  return data.data;
+}
+
+export interface ChannelAISettings {
+  version: string;
+  summary_enabled: boolean;
+  assistant_enabled: boolean;
+  model: string;
+  credential_id?: string;
+}
+
+export interface ChannelAIState extends ChannelAISettings {
+  archive_enabled: boolean;
+  byok: boolean;
+  can_manage: boolean;
+  platform_price: PlatformModelPrice | null;
+}
+
+export interface ChannelAIAnswer {
+  completion: TenantCompletion;
+  sources: {message_id: number; published_at: number; url?: string}[];
+  retrieval: "recent" | "keyword_recent" | "semantic";
+}
+
+export async function getChannelAI(community: string,asset: string,signal: AbortSignal) {
+  const {data} = await apiClient.get<V1Result<ChannelAIState>>(knowledgeArchivePath(community,asset)+"/ai",{signal});
+  return data.data;
+}
+
+export async function saveChannelAI(community: string,asset: string,input: ChannelAISettings,signal: AbortSignal) {
+  const {data} = await apiClient.put<V1Result<ChannelAIState>>(knowledgeArchivePath(community,asset)+"/ai",input,{signal});
+  return data.data;
+}
+
+export async function runChannelAI(community: string,asset: string,operation: "summary" | "question",
+    input: {version: string; price_version?: string; question?: string; limit?: number},key: string,signal: AbortSignal) {
+  const {data} = await apiClient.post<V1Result<ChannelAIAnswer>>(`${knowledgeArchivePath(community,asset)}/ai/${operation}`,
+    input,{signal,timeout:0,headers:{"Idempotency-Key":key}});
   return data.data;
 }
 

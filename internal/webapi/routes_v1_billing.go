@@ -25,11 +25,14 @@ import (
 
 func (s *Server) registerV1BillingRoutes(mux *http.ServeMux) {
 	s.registerV1AIRoutes(mux)
+	mux.HandleFunc("GET /api/v1/admin/billing/tenants", s.handleBillingTenants)
+	mux.HandleFunc("POST /api/v1/admin/billing/tenants/{tenant_id}/paid-terms", s.handleOfflinePlan)
 	mux.HandleFunc("GET /api/v1/plans", s.handleV1ListPlans)
 	mux.HandleFunc("GET /api/v1/billing/overview", s.handleV1BillingOverview)
 	mux.HandleFunc("PUT /api/v1/billing/settings", s.handleV1BillingUpdateSettings)
 	mux.HandleFunc("GET /api/v1/billing/usage", s.handleV1BillingUsage)
 	mux.HandleFunc("GET /api/v1/billing/ledger", s.handleV1BillingLedger)
+	mux.HandleFunc("GET /api/v1/billing/purchased-terms", s.handleV1PurchasedTerms)
 	mux.HandleFunc("POST /api/v1/billing/checkout", s.handleV1BillingCheckout)
 	mux.HandleFunc("POST /api/v1/billing/redeem", s.handleV1BillingRedeem)
 	mux.HandleFunc("GET /api/v1/byok/credentials", s.handleV1ListBYOK)
@@ -168,6 +171,24 @@ func (s *Server) handleV1BillingLedger(w http.ResponseWriter, r *http.Request) {
 	writeV1OK(w, http.StatusOK, map[string]any{"items": items}, "")
 }
 
+func (s *Server) handleV1PurchasedTerms(w http.ResponseWriter, r *http.Request) {
+	tc, err := tenant.RequireContext(r.Context())
+	if err != nil || rbac.Authorize(s.rbacSubject(r), rbac.PermAnalyticsRead, rbac.Resource{TenantID: tc.TenantID}) != nil {
+		writeV1Error(w, 403, "FORBIDDEN", "无权读取账单", nil)
+		return
+	}
+	if s.billingSvc == nil {
+		writeV1Error(w, 503, "BILLING_UNAVAILABLE", "服务暂不可用", nil)
+		return
+	}
+	items, err := s.billingSvc.ListPurchasedTerms(r.Context())
+	if err != nil {
+		writeV1Error(w, 503, "BILLING_UNAVAILABLE", "服务暂不可用", nil)
+		return
+	}
+	writeV1OK(w, 200, map[string]any{"items": items}, "")
+}
+
 func (s *Server) handleV1BillingCheckout(w http.ResponseWriter, r *http.Request) {
 	tc, err := tenant.RequireContext(r.Context())
 	if err != nil {
@@ -183,6 +204,8 @@ func (s *Server) handleV1BillingCheckout(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body struct {
+		Plan     string `json:"plan_code"`
+		Months   int    `json:"months"`
 		Provider string `json:"provider"`
 		Cents    int64  `json:"amount_cents"`
 	}
@@ -190,9 +213,14 @@ func (s *Server) handleV1BillingCheckout(w http.ResponseWriter, r *http.Request)
 		writeV1Error(w, 400, "INVALID_JSON", "无效的订单", nil)
 		return
 	}
-	order, err := s.paymentRouter.CreateCheckout(r.Context(), body.Provider, r.Header.Get("Idempotency-Key"), body.Cents)
+	var order *billing.CheckoutOrder
+	if body.Plan != "" || body.Months != 0 {
+		order, err = s.paymentRouter.CreatePlanCheckout(r.Context(), body.Provider, r.Header.Get("Idempotency-Key"), body.Plan, body.Months, body.Cents)
+	} else {
+		order, err = s.paymentRouter.CreateCheckout(r.Context(), body.Provider, r.Header.Get("Idempotency-Key"), body.Cents)
+	}
 	switch {
-	case errors.Is(err, billing.ErrInvalidQuote), errors.Is(err, billing.ErrUnknownPaymentProvider), errors.Is(err, billing.ErrPaymentOrderMismatch):
+	case errors.Is(err, billing.ErrPlanQuote), errors.Is(err, billing.ErrInvalidQuote), errors.Is(err, billing.ErrUnknownPaymentProvider), errors.Is(err, billing.ErrPaymentOrderMismatch):
 		writeV1Error(w, 400, "INVALID_CHECKOUT", err.Error(), nil)
 	case err != nil:
 		writeV1Error(w, 503, "CHECKOUT_UNAVAILABLE", "暂时无法创建支付订单，请重试", nil)

@@ -62,6 +62,9 @@ func (s *Server) registerV1KnowledgeRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+path+"/archive/index", s.handleArchiveIndexState)
 	mux.HandleFunc("PUT "+path+"/archive/index", s.handleArchiveIndexSettings)
 	mux.HandleFunc("POST "+path+"/archive/search", s.handleArchiveIndexSearch)
+	mux.HandleFunc("GET "+path+"/archive/ai", s.handleChannelAIState)
+	mux.HandleFunc("PUT "+path+"/archive/ai", s.handleChannelAISettings)
+	mux.HandleFunc("POST "+path+"/archive/ai/{operation}", s.handleChannelAI)
 }
 
 func (s *Server) managedKnowledgeChat(w http.ResponseWriter, r *http.Request) (*tenant.ManagedChat, bool) {

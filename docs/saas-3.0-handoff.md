@@ -406,6 +406,21 @@ SAKURA_BOT_IMAGE=sakura-bot:saas-3.0-bind-prev-6e313d7a5de2 docker compose up -d
 - 绑定发送共享 MySQL 中的账号、租户和目标会话配额。明确的 Telegram 429 按 `retry_after` 延后。对已发出请求但未收到明确确认的 `sendMessage`，记录 `unknown`，避免重复发送。用户可重新打开有效绑定链接。独立存储故障或可重试的发送最多尝试 10 次。
 - 平台所有者可在 **平台运维 → Telegram 投递** 查看最近的异常和状态计数。仍在 24 小时窗口内的 `failed` 更新支持重新入队。已完成、拒绝和送达未知的任务会清除载荷，队列表按 48 小时窗口分批清理。运维 API 为 `GET /api/v1/admin/telegram/webhooks/main` 和 `POST /api/v1/admin/telegram/webhooks/main/{update_id}/retry`。
 
+### 受管群 Sakura Guard
+
+V13 为每次群组绑定保存独立策略和案件。控制台「社区与频道群组」中，租户所有者、租户管理员或该社区管理员可打开群组的 **Sakura Guard**，先用「仅记录」核对命中，再选择「删除命中消息」。社区审核员可查看案件、复核及取消仍在队列中的删除。新绑定默认关闭。策略按版本保存，同时修改会提示重新加载。
+
+- 每群最多 24 条规则，规则可针对消息正文、媒体说明或链接。关键词使用现有 Guard 的归一化匹配，正则在保存时校验并在匹配时使用现有时间预算。Bot API 的隐藏链接也参与链接匹配。配置删除模式及实际执行时分别检查主 Bot 的权限，执行前另行查询发言者群身份。群主、管理员、匿名身份和身份无法确认的消息不会执行删除。[Telegram 删除消息权限](https://core.telegram.org/bots/api#deletemessage)
+- 主 Bot Webhook 需接收 `message` 与 `edited_message`。由控制面注册时会提交所需更新列表。主 Bot 收到普通成员群消息后，只将匹配证据的短摘录写入对应绑定的案件。执行删除之前已入库的正常编辑、人工取消、策略变更或解绑都会阻止该旧任务。相同 Telegram 消息删除重试时，已不存在的消息按实际状态记录。Custom Bot 的绑定选择器和自部署原有的 Guard 规则独立运行。迁移同一群时应关闭旧规则后再启用新策略，避免两个处理端同时执行管理操作。
+- 「案件」和「审计记录」各显示最近 50 条。清理任务保留案件及审计 30 天，仅用于防止迟到编辑覆盖的无命中版本标记保留 48 小时。解绑会清除该绑定的 Guard 记录。接口前缀为 `/api/v1/communities/{community_id}/managed-chats/{asset_id}/guard`，支持 `GET/PUT` 策略、`GET /cases`、`GET /audit` 和 `POST /cases/{case_id}/review`。
+
+## 5.12 频道 AI、自有 Bot 与付费服务期（2026-11-26）
+
+- V13 支持上一节的受管群 Guard。V14 在受管频道归档页接入频道总结和问答。租户管理员选择平台模型或本租户 BYOK 并开启功能，获授权的社区管理员可以调用。用量及恢复记录保存租户、社区和频道归属。问答优先检索私有索引，未启用索引时只在最近 100 条归档中匹配关键词。交付答案前会重新校验来源和权限，页面展示原始 Telegram 消息链接。
+- V15 支持租户自有 Bot 的加密凭据、专用 Webhook 账户、独立发送配额、租户内白标绑定、轮换和停用。`CUSTOM_BOT_WEBHOOK_ORIGIN` 为公开 HTTPS 来源，亦可由主 Bot 的 `TELEGRAM_WEBHOOK_PUBLIC_URL` 推导。同一 Bot ID 全平台唯一，平台主 Bot 和助手预留。真实 Telegram 注册和授权需要对应租户的 Bot 和域名。
+- V16 支持账单页通过 Stripe 一次性购买按月或按年的预付服务期，按成交时的价格与每月赠金建单。下单成功后等待已验证的付款回调，服务期按付款顺序衔接。运营方可在 `/admin/tenants` 登记已确认的线下收款，凭证编号重复提交不会再增加服务期。月度赠金的进度持久化，可跨副本补发。银行卡自动续费、主动自动充值、退款及争议对账仍待实施。
+- `72e22e9` 的独立控制台已在 `linux-server:/root/Sakura-Bot/hosted` 启动，监听 `127.0.0.1:8082`，使用独立 `sakura_saas` 数据库和 Qdrant。运营账号为 `owner`，初始密码位于服务器权限为 `0600` 的 `/root/Sakura-Bot/hosted/owner-password`。原 `127.0.0.1:8081` 实例使用 `ed70603`。对新租户、套餐和 Bot 的写回归均在隔离库运行。
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash

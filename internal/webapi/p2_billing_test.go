@@ -93,6 +93,7 @@ func openP2BillingServer(t *testing.T, deployMode netpolicy.DeployMode) (*Server
 			created_at TEXT NOT NULL, UNIQUE(provider, model, price_version)
 		)`,
 		`CREATE TABLE billing_inference_calls (
+			feature_code TEXT NOT NULL DEFAULT 'ai_completion',community_id TEXT NOT NULL DEFAULT '',managed_chat_id TEXT NOT NULL DEFAULT '',
 			id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor_id TEXT NOT NULL, billing_mode TEXT NOT NULL,
 			provider TEXT NOT NULL, model TEXT NOT NULL, price_json TEXT, usage_json TEXT,
 			state TEXT NOT NULL, evidence_ref TEXT NOT NULL DEFAULT '', resolved_by TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL DEFAULT '',
@@ -105,6 +106,7 @@ func openP2BillingServer(t *testing.T, deployMode netpolicy.DeployMode) (*Server
 			UNIQUE(tenant_id, idempotency_key)
 		)`,
 		`CREATE TABLE ai_usage_records (
+			managed_chat_id TEXT NOT NULL DEFAULT '',
 			id INTEGER PRIMARY KEY AUTOINCREMENT, public_id TEXT NOT NULL UNIQUE,
 			tenant_id TEXT NOT NULL, community_id TEXT NOT NULL, actor_user_id TEXT NOT NULL,
 			feature_code TEXT NOT NULL, idempotency_key TEXT NOT NULL, billing_mode TEXT NOT NULL,
