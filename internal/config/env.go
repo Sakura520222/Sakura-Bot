@@ -82,6 +82,8 @@ const (
 	KeyEmbeddingAPIBase   = "EMBEDDING_API_BASE"
 	KeyEmbeddingModel     = "EMBEDDING_MODEL"
 	KeyEmbeddingDimension = "EMBEDDING_DIMENSION"
+	KeyQdrantURL          = "QDRANT_URL"
+	KeyQdrantAPIKey       = "QDRANT_API_KEY"
 	KeyMessageSourceDir   = "MESSAGE_SOURCE_DIR"
 	KeySummaryAuditDir    = "SUMMARY_AUDIT_DIR"
 

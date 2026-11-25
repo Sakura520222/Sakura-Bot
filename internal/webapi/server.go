@@ -93,6 +93,7 @@ type Server struct {
 	handler        http.Handler
 	startedAt      time.Time
 	summaryJobs    *summaryJobs
+	privateIndex   *privateKnowledge
 }
 
 // New builds the handler for both the API and the Vue application.
@@ -191,8 +192,27 @@ func New(deps Deps) *Server {
 	if deps.Context != nil && deps.SummaryService != nil {
 		s.summaryJobs = newSummaryJobs(deps.Context, deps.Logger, deps.SummaryService.GenerateChannelSummary)
 	}
+	if deps.Config != nil && deps.Config.Env != nil && tenantRepo != nil {
+		index, err := newPrivateKnowledge(deps.Config)
+		if err != nil {
+			s.logger.Warn("私有向量索引配置不可用", "error", err)
+		}
+		s.privateIndex = index
+	}
 	s.handler = s.wrapMiddlewares(s.routes())
 	return s
+}
+
+// ClosePrivateKnowledge releases the vector index resources owned by this server.
+func (s *Server) ClosePrivateKnowledge() {
+	if s.privateIndex == nil {
+		return
+	}
+	if store, ok := s.privateIndex.store.(interface{ Close() error }); ok {
+		if err := store.Close(); err != nil {
+			s.logger.Warn("关闭私有向量索引失败", "error", err)
+		}
+	}
 }
 
 // StopSummaryJobs cancels outstanding WebUI summaries and waits for the workers to exit.

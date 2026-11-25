@@ -346,6 +346,7 @@ func runBot(
 		})
 		group.Go(func() error {
 			defer server.StopSummaryJobs()
+			defer server.ClosePrivateKnowledge()
 			return serveWeb(runCtx, cfg, logger, server)
 		})
 	}

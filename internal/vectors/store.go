@@ -121,6 +121,12 @@ func New(vectorDBPath string) *Store {
 // expectedDim <= 0 时默认取 DefaultDimension (1024)。
 // 构造时不触碰磁盘；首次操作时惰性创建目录、以 WAL 模式打开单连接并初始化表结构。
 func NewReadWrite(vectorDBPath string, expectedDim int) *Store {
+	return NewReadWriteWithCacheBudget(vectorDBPath, expectedDim, searchCacheBudget)
+}
+
+// NewReadWriteWithCacheBudget sets the estimated retained bytes per collection.
+// A zero budget uses the on-disk search path for non-empty collections.
+func NewReadWriteWithCacheBudget(vectorDBPath string, expectedDim int, bytesPerCollection int64) *Store {
 	if expectedDim <= 0 {
 		expectedDim = DefaultDimension
 	}
@@ -130,7 +136,7 @@ func NewReadWrite(vectorDBPath string, expectedDim int) *Store {
 		dsn:         buildRWDSN(file),
 		readOnly:    false,
 		expectedDim: expectedDim,
-		cacheBudget: searchCacheBudget,
+		cacheBudget: max(bytesPerCollection, 0),
 	}
 }
 
