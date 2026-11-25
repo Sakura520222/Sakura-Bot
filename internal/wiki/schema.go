@@ -206,7 +206,8 @@ var SchemaStatements = func() []string {
         FOREIGN KEY(page_id) REFERENCES wiki_pages(id) ON DELETE CASCADE,
         FOREIGN KEY(channel_id) REFERENCES wiki_channels(id) ON DELETE CASCADE,
         INDEX wiki_revision_page(page_id,created_at), INDEX wiki_revision_job(job_id),
-        INDEX wiki_feed_latest(created_at DESC,page_id DESC)
+        INDEX wiki_feed_latest(created_at DESC,page_id DESC),
+        INDEX wiki_revision_visibility(id,channel_id,approved,rejected)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		ddlRevisionReviews,
 		`CREATE TABLE IF NOT EXISTS wiki_evidence (
@@ -292,18 +293,23 @@ var AdditiveAlterStatements = []string{
 	`ALTER TABLE wiki_chunks ADD COLUMN applied_key CHAR(64) NOT NULL DEFAULT ''`,
 	`ALTER TABLE wiki_publications ADD COLUMN content_hash CHAR(64) NOT NULL DEFAULT ''`,
 	`ALTER TABLE wiki_page_revisions ADD INDEX wiki_feed_latest(created_at DESC,page_id DESC)`,
+	`ALTER TABLE wiki_page_revisions ADD INDEX wiki_revision_visibility(id,channel_id,approved,rejected), ALGORITHM=INPLACE, LOCK=NONE`,
 	`ALTER TABLE wiki_sources ADD INDEX wiki_source_album(channel_id,media_group,source_type,message_id)`,
 }
 
 // ChannelVisibleSQL 生成公开频道可见性 SQL 谓词（对齐 core/wiki/schema.py:CHANNEL_VISIBLE 与 internal/db/wiki.go）。
 func ChannelVisibleSQL(alias string) string {
+	return channelVisibleAtExpr(alias, "UTC_TIMESTAMP(6)")
+}
+
+func channelVisibleAtExpr(alias, nowExpr string) string {
 	a := strings.TrimSpace(alias)
 	if a == "" {
 		a = "c"
 	}
 	return fmt.Sprintf(`%s.enabled=TRUE AND %s.public=TRUE AND %s.access_verified=TRUE
-    AND %s.username IS NOT NULL AND %s.verified_until>UTC_TIMESTAMP(6)
-    AND %s.published_revision IS NOT NULL`, a, a, a, a, a, a)
+    AND %s.username IS NOT NULL AND %s.verified_until>%s
+    AND %s.published_revision IS NOT NULL`, a, a, a, a, a, nowExpr, a)
 }
 
 // RevisionEvidenceSQL 生成修订证据链有效性与未撤销检查 SQL 谓词（对齐 core/wiki/schema.py:REVISION_EVIDENCE）。
@@ -356,6 +362,10 @@ func publishableEvidenceSQL() string {
 
 // VisibleSQL 组合频道、修订及隐藏主题过滤的完整公开读取谓词（对齐 core/wiki/reader.py:VISIBLE）。
 func VisibleSQL(chanAlias, revAlias, pageAlias string) string {
+	return visibleAtExpr(chanAlias, revAlias, pageAlias, "UTC_TIMESTAMP(6)")
+}
+
+func visibleAtExpr(chanAlias, revAlias, pageAlias, nowExpr string) string {
 	c := strings.TrimSpace(chanAlias)
 	if c == "" {
 		c = "c"
@@ -366,7 +376,7 @@ func VisibleSQL(chanAlias, revAlias, pageAlias string) string {
 	}
 	return fmt.Sprintf(`%s AND %s
     AND NOT JSON_CONTAINS(JSON_EXTRACT(%s.config,'$.hidden_topics'),JSON_QUOTE(%s.topic))`,
-		ChannelVisibleSQL(c), RevisionVisibleSQL(revAlias, p), c, p)
+		channelVisibleAtExpr(c, nowExpr), RevisionVisibleSQL(revAlias, p), c, p)
 }
 
 // ExtractTableName 从 CREATE TABLE IF NOT EXISTS <name> 语句提取表名（用于诊断日志）。

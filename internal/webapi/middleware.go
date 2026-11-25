@@ -377,7 +377,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			status := bw.status
 			bodyBytes := bw.buf.Bytes()
 
-			if status == http.StatusOK && strings.HasPrefix(ct, "application/json") {
+			if status == http.StatusOK && strings.HasPrefix(ct, "application/json") && bw.header.Get("ETag") == "" {
 				sum := sha256.Sum256(bodyBytes)
 				hexTag := hex.EncodeToString(sum[:])
 				etag := fmt.Sprintf(`W/"%s"`, hexTag)

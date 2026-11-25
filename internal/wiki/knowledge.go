@@ -432,9 +432,11 @@ func (k *Knowledge) ApplyExtraction(ctx context.Context, job *JobRecord, chunk C
 // ApplyAlbum 将多图相册或图文单贴的多模态提取结果原子落入 wiki_pages、wiki_facts、wiki_edges 与 wiki_albums。
 func (k *Knowledge) ApplyAlbum(ctx context.Context, job *JobRecord, group string, sources []SourceRecord, title, topic string, facts []map[string]any, relations []Relation) error {
 	channelID := job.ChannelID
-	return k.store.WithTx(ctx, func(tx *sql.Tx) error {
+	bumpedGeneration := false
+	err := k.store.WithTx(ctx, func(tx *sql.Tx) error {
 		var cid string
-		if err := tx.QueryRowContext(ctx, "SELECT id FROM wiki_channels WHERE id=? FOR UPDATE", channelID).Scan(&cid); err != nil {
+		var pubRev sql.NullString
+		if err := tx.QueryRowContext(ctx, "SELECT id, published_revision FROM wiki_channels WHERE id=? FOR UPDATE", channelID).Scan(&cid, &pubRev); err != nil {
 			return err
 		}
 		if err := k.store.FenceJob(ctx, tx, job); err != nil {
@@ -568,9 +570,11 @@ func (k *Knowledge) ApplyAlbum(ctx context.Context, job *JobRecord, group string
 
 		if len(facts) > 0 {
 			if mapString(decodeMapJSON(albumOverride), "title") == "" {
-				if _, err := tx.ExecContext(ctx, "UPDATE wiki_pages SET title=?, topic=? WHERE id=?", truncateRunesSimple(title, 160), truncateRunesSimple(topic, 160), pageID); err != nil {
+				bumped, err := updateAlbumPageMetaTx(ctx, tx, channelID, pageID, pubRev.String, truncateRunesSimple(title, 160), truncateRunesSimple(topic, 160))
+				if err != nil {
 					return err
 				}
+				bumpedGeneration = bumped
 			}
 			byID := make(map[string]SourceRecord, len(sources))
 			for _, s := range sources {
@@ -629,6 +633,42 @@ func (k *Knowledge) ApplyAlbum(ctx context.Context, job *JobRecord, group string
 		_, err = tx.ExecContext(ctx, "UPDATE wiki_albums SET page_id=?, pending=FALSE WHERE channel_id=? AND media_group=?", pageArg, channelID, group)
 		return err
 	})
+	if err == nil && bumpedGeneration && job != nil {
+		job.Mu.Lock()
+		if _, ok := job.Progress["source_generation"]; ok {
+			job.Progress["source_generation"] = mapInt64(job.Progress, "source_generation") + 1
+		}
+		job.Mu.Unlock()
+	}
+	return err
+}
+
+// updateAlbumPageMetaTx 更新相册词条的标题与主题，并返回是否推进了频道版本标记。
+//
+// 已发布词条的 topic 参与 hidden_topics 可见性判定，主题一旦变化必须在同一事务推进 source_generation，
+// 否则公开频道列表缓存会继续按旧主题计数。调用方刚用 INSERT IGNORE 建出的词条，读回的主题已等于
+// 新主题，不会触发；主题从空串变为隐藏主题同样算变化，不能排除。
+func updateAlbumPageMetaTx(ctx context.Context, tx *sql.Tx, channelID, pageID, publishedRevision, title, topic string) (bool, error) {
+	var oldTopic string
+	_ = tx.QueryRowContext(ctx, "SELECT topic FROM wiki_pages WHERE id=?", pageID).Scan(&oldTopic)
+	if _, err := tx.ExecContext(ctx, "UPDATE wiki_pages SET title=?, topic=? WHERE id=?", title, topic, pageID); err != nil {
+		return false, err
+	}
+	if oldTopic == topic || publishedRevision == "" {
+		return false, nil
+	}
+	// 只有当前发布快照里的词条才影响公开可见性；查询出错时让事务失败，而不是悄悄跳过递增。
+	var published int
+	if err := tx.QueryRowContext(ctx, "SELECT 1 FROM wiki_publication_pages WHERE publication_id=? AND page_id=? LIMIT 1", publishedRevision, pageID).Scan(&published); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE wiki_channels SET source_generation=source_generation+1 WHERE id=?", channelID); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func sameSourceHashes(a, b []SourceRecord) bool {

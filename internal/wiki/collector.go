@@ -1033,7 +1033,12 @@ func (c *Collector) RepairExclusions(ctx context.Context, channel *ChannelRecord
 						restored = append(restored, item.msgID)
 					}
 				} else {
-					_, _ = c.store.DB.ExecContext(ctx, "UPDATE wiki_sources SET excluded=TRUE, exclusion_reason='unavailable' WHERE id=?", item.id)
+					// 消息已无法从 Telegram 取回：把来源标记为排除。翻转时在同一事务推进频道版本标记，
+					// 否则引用它的公开词条已经不可见，而公开频道列表缓存仍按旧状态计数。
+					_ = c.store.WithTx(ctx, func(tx *sql.Tx) error {
+						_, err := excludeUnavailableSourceTx(ctx, tx, channel.ID, item.id)
+						return err
+					})
 				}
 			}
 		}

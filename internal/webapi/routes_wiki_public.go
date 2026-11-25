@@ -141,11 +141,22 @@ func (s *Server) wikiResponse(w http.ResponseWriter, value any, err error, found
 }
 
 func (s *Server) publicWikiChannels(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.deps.WikiReader.Channels(r.Context())
-	if rows == nil {
-		rows = []map[string]any{}
+	body, etag, err := s.deps.WikiReader.ChannelsPayload(r.Context())
+	if err != nil {
+		s.wikiResponse(w, nil, err, false)
+		return
 	}
-	s.wikiResponse(w, rows, err, true)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-cache, must-revalidate")
+	if matchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
 }
 
 func (s *Server) publicWikiVisibility(w http.ResponseWriter, r *http.Request) {

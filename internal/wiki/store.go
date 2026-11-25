@@ -226,6 +226,41 @@ func (s *Store) exec(ctx context.Context) sqlExecutor {
 	return s.DB
 }
 
+func (s *Store) inSnapshot(ctx context.Context) bool {
+	if s == nil {
+		return false
+	}
+	h, ok := ctx.Value(snapshotCtxKey{}).(*snapshotHolder)
+	return ok && h != nil && h.store == s && h.tx != nil
+}
+
+// excludeUnavailableSourceTx 把已无法从 Telegram 取回的来源标记为排除，并返回它是否由「未排除」
+// 翻转为「排除」。只有发生翻转才在同一事务推进频道 source_generation：这一翻转会让引用该来源的
+// 公开词条立即不可见，公开频道列表缓存靠它失效。
+//
+// 翻转与否以 UPDATE 的 WHERE 和实际影响行数为准，不能依赖调用方更早读到的旧值：期间来源可能已被
+// 其他路径恢复，按旧值判断会漏掉递增。先锁频道行再写来源行，与 PutSource 等写路径保持相同的
+// 加锁顺序，避免两条路径互相等待成死锁。
+func excludeUnavailableSourceTx(ctx context.Context, tx *sql.Tx, channelID, sourceID string) (bool, error) {
+	var cid string
+	if err := tx.QueryRowContext(ctx, "SELECT id FROM wiki_channels WHERE id=? FOR UPDATE", channelID).Scan(&cid); err != nil {
+		return false, err
+	}
+	res, err := tx.ExecContext(ctx, "UPDATE wiki_sources SET excluded=TRUE, exclusion_reason='unavailable' WHERE id=? AND channel_id=? AND excluded=FALSE", sourceID, channelID)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if affected == 0 {
+		return false, nil
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE wiki_channels SET source_generation=source_generation+1 WHERE id=?", channelID)
+	return true, err
+}
+
 // WithSnapshot 在 REPEATABLE READ 只读事务快照内运行 fn；嵌套调用自动复用同一事务。
 func (s *Store) WithSnapshot(ctx context.Context, fn func(ctx context.Context, tx *sql.Tx) error) error {
 	if s == nil || s.DB == nil {

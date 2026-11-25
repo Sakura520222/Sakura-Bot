@@ -11,14 +11,18 @@
 package wiki
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	stdhtml "html"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +34,13 @@ const (
 		JOIN wiki_publication_pages pp ON pp.publication_id=c.published_revision
 		JOIN wiki_pages p ON p.id=pp.page_id AND p.channel_id=c.id
 		JOIN wiki_page_revisions r ON r.id=pp.revision_id AND r.channel_id=c.id`
+
+	// channelsJoinSQL 仅用于公开频道列表聚合：该查询不访问 r.document / r.search_text 等宽列，
+	// 显式指定覆盖索引 wiki_revision_visibility 避免优化器继续选择较宽的 PRIMARY 聚簇索引。
+	channelsJoinSQL = `FROM wiki_channels c
+		JOIN wiki_publication_pages pp ON pp.publication_id=c.published_revision
+		JOIN wiki_pages p ON p.id=pp.page_id AND p.channel_id=c.id
+		JOIN wiki_page_revisions r FORCE INDEX (wiki_revision_visibility) ON r.id=pp.revision_id AND r.channel_id=c.id`
 
 	cardFieldsSQL = `p.id, p.slug, p.kind, p.topic, c.id AS channel_id, c.title AS channel_title,
 		c.published_revision, r.id AS revision_id, r.created_at,
@@ -429,15 +440,21 @@ func formatGraphNode(row map[string]any) map[string]any {
 
 // PublicReader 实现严格脱敏、REPEATABLE READ 一致性快照隔离的公开 Wiki 只读模型（对齐 core/wiki/reader.py）。
 type PublicReader struct {
-	store     *Store
-	knowledge *Knowledge
+	store         *Store
+	knowledge     *Knowledge
+	channelsCache *channelsCache
+
+	// 测试钩子：默认 nil，生产路径直接执行 SQL。
+	channelsStateHook    func(ctx context.Context) (channelsState, error)
+	channelsSnapshotHook func(ctx context.Context) (channelsState, []map[string]any, error)
 }
 
 // NewPublicReader 创建公开 Wiki 读取器。
 func NewPublicReader(store *Store) *PublicReader {
 	return &PublicReader{
-		store:     store,
-		knowledge: NewKnowledge(store),
+		store:         store,
+		knowledge:     NewKnowledge(store),
+		channelsCache: newChannelsCache(defaultChannelsCacheMaxEntries, defaultChannelsFlightTimeout),
 	}
 }
 
@@ -506,39 +523,248 @@ func (r *PublicReader) Bookmarks(ctx context.Context, pageIDs []string) ([]map[s
 }
 
 // Channels 返回所有拥有至少一个公开可见词条的频道列表（最多 200 个）。
+// 每次调用都会向数据库校验当前公开频道集合、版本与返回元数据；缓存命中时跳过逐词条聚合，返回防御性拷贝。
 func (r *PublicReader) Channels(ctx context.Context) ([]map[string]any, error) {
+	entry, err := r.loadChannelsCached(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cloneChannelRows(entry.rows), nil
+}
+
+// ChannelsPayload 返回频道列表的 JSON 字节切片拷贝与强一致弱 ETag，供 HTTP 条件请求复用。
+func (r *PublicReader) ChannelsPayload(ctx context.Context) ([]byte, string, error) {
+	entry, err := r.loadChannelsCached(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	return bytes.Clone(entry.jsonBytes), entry.etag, nil
+}
+
+func (r *PublicReader) loadChannelsCached(ctx context.Context) (*channelsCacheEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// 调用方已经处在外部快照事务中或未启用缓存时，直接绕过缓存，避免跨快照污染。
+	if r.channelsCache == nil || (r.channelsStateHook == nil && r.store.inSnapshot(ctx)) {
+		rows, err := r.queryChannelsDirect(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return encodeChannelsEntry("", rows)
+	}
+
+	reqState, err := r.readChannelsState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !reqState.cacheable || reqState.key == "" {
+		rows, err := r.queryChannelsDirect(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return encodeChannelsEntry("", rows)
+	}
+	if entry, ok := r.channelsCache.get(reqState.key); ok {
+		return entry, nil
+	}
+	// 无任何满足 ChannelVisibleSQL 的频道时，结果必然为空列表，无需启动重查询。
+	if reqState.visibleCount == 0 {
+		entry, err := encodeChannelsEntry(reqState.key, []map[string]any{})
+		if err != nil {
+			return nil, err
+		}
+		r.channelsCache.put(entry)
+		return entry, nil
+	}
+	return r.channelsCache.getOrLoad(ctx, reqState.key, r.loadChannelsSnapshot)
+}
+
+func (r *PublicReader) readChannelsState(ctx context.Context) (channelsState, error) {
+	if r.channelsStateHook != nil {
+		return r.channelsStateHook(ctx)
+	}
+	if r.store == nil || r.store.DB == nil {
+		return channelsState{}, errors.New("wiki database pool is not initialized")
+	}
+	return queryChannelsState(ctx, r.store.DB, "UTC_TIMESTAMP(6)")
+}
+
+func (r *PublicReader) loadChannelsSnapshot(ctx context.Context) (channelsState, []map[string]any, error) {
+	if r.channelsSnapshotHook != nil {
+		return r.channelsSnapshotHook(ctx)
+	}
+	var (
+		snapState channelsState
+		out       []map[string]any
+	)
+	err := r.store.WithSnapshot(ctx, func(sCtx context.Context, tx *sql.Tx) error {
+		var rawNow any
+		if err := tx.QueryRowContext(sCtx, "SELECT UTC_TIMESTAMP(6)").Scan(&rawNow); err != nil {
+			return err
+		}
+		snapNow := scanNullableTime(rawNow)
+		if snapNow == nil {
+			return errors.New("failed to read MySQL UTC_TIMESTAMP(6)")
+		}
+		nowArg := db.MysqlDatetime6(*snapNow)
+
+		// 在同一 REPEATABLE READ 快照与同一 MySQL 时钟刻点下读取版本与聚合结果，
+		// 保证缓存结果严格绑定到对应的快照版本。
+		st, err := queryChannelsState(sCtx, tx, "?", nowArg)
+		if err != nil {
+			return err
+		}
+		snapState = st
+		if st.visibleCount == 0 {
+			out = []map[string]any{}
+			return nil
+		}
+		rows, err := queryChannelsRows(sCtx, tx, channelsJoinSQL, "?", nowArg)
+		if err != nil {
+			return err
+		}
+		out = rows
+		return nil
+	})
+	return snapState, out, err
+}
+
+func (r *PublicReader) queryChannelsDirect(ctx context.Context) ([]map[string]any, error) {
+	if r.channelsSnapshotHook != nil {
+		_, rows, err := r.channelsSnapshotHook(ctx)
+		return rows, err
+	}
 	var out []map[string]any
 	err := r.store.WithSnapshot(ctx, func(sCtx context.Context, tx *sql.Tx) error {
-		q := fmt.Sprintf(`
+		rows, err := queryChannelsRows(sCtx, tx, channelsJoinSQL, "UTC_TIMESTAMP(6)")
+		if err != nil {
+			return err
+		}
+		out = rows
+		return nil
+	})
+	return out, err
+}
+
+func queryChannelsState(ctx context.Context, exec sqlExecutor, nowExpr string, args ...any) (channelsState, error) {
+	q := fmt.Sprintf(`
+		SELECT c.id, c.title, c.username, c.coverage, c.updated_at,
+		       c.published_revision, c.source_generation,
+		       JSON_EXTRACT(c.config, '$.hidden_topics') AS hidden_topics
+		FROM wiki_channels c
+		WHERE %s
+		ORDER BY c.updated_at DESC, c.id ASC
+	`, channelVisibleAtExpr("c", nowExpr))
+	rows, err := exec.QueryContext(ctx, q, args...)
+	if err != nil {
+		return channelsState{}, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	hasher := sha256.New()
+	_, _ = hasher.Write([]byte("wiki_channels_v1|"))
+	count := 0
+	for rows.Next() {
+		count++
+		if count > maxCacheableVisibleChannels {
+			return channelsState{visibleCount: count, cacheable: false}, nil
+		}
+		var (
+			id, title, pubRev string
+			username          sql.NullString
+			coverageRaw       []byte
+			updatedRaw        any
+			sourceGen         int64
+			hiddenTopics      sql.NullString
+		)
+		if err := rows.Scan(&id, &title, &username, &coverageRaw, &updatedRaw, &pubRev, &sourceGen, &hiddenTopics); err != nil {
+			return channelsState{}, err
+		}
+		updatedStr := ""
+		if t := scanNullableTime(updatedRaw); t != nil {
+			updatedStr = FormatISO(*t)
+		} else if s, ok := updatedRaw.(string); ok {
+			updatedStr = s
+		} else if b, ok := updatedRaw.([]byte); ok {
+			updatedStr = string(b)
+		}
+		writeStateField(hasher, id)
+		writeStateField(hasher, title)
+		if username.Valid {
+			writeStateField(hasher, "1:"+username.String)
+		} else {
+			writeStateField(hasher, "0:")
+		}
+		writeStateBytes(hasher, coverageRaw)
+		writeStateField(hasher, updatedStr)
+		writeStateField(hasher, pubRev)
+		writeStateField(hasher, strconv.FormatInt(sourceGen, 10))
+		if hiddenTopics.Valid {
+			writeStateField(hasher, "1:"+hiddenTopics.String)
+		} else {
+			writeStateField(hasher, "0:")
+		}
+		_, _ = hasher.Write([]byte("\n"))
+	}
+	if err := rows.Err(); err != nil {
+		return channelsState{}, err
+	}
+	writeStateField(hasher, strconv.Itoa(count))
+	return channelsState{
+		key:          hex.EncodeToString(hasher.Sum(nil)),
+		visibleCount: count,
+		cacheable:    true,
+	}, nil
+}
+
+func writeStateField(h interface{ Write([]byte) (int, error) }, v string) {
+	_, _ = h.Write([]byte(strconv.Itoa(len(v))))
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write([]byte(v))
+	_, _ = h.Write([]byte("|"))
+}
+
+func writeStateBytes(h interface{ Write([]byte) (int, error) }, v []byte) {
+	_, _ = h.Write([]byte(strconv.Itoa(len(v))))
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write(v)
+	_, _ = h.Write([]byte("|"))
+}
+
+func buildChannelsQuerySQL(joinSQL, nowExpr string) string {
+	return fmt.Sprintf(`
 			SELECT c.id, c.title, c.username, c.coverage, c.updated_at,
 			       c.published_revision, COUNT(p.id) AS page_count
 			%s WHERE %s
 			GROUP BY c.id
 			ORDER BY c.updated_at DESC
 			LIMIT 200
-		`, pageJoinSQL, VisibleSQL("c", "r", "p"))
-		rows, err := QueryRowsMap(sCtx, tx, q)
-		if err != nil {
-			return err
-		}
-		out = make([]map[string]any, 0, len(rows))
-		for _, row := range rows {
-			cov := decodeMapJSON([]byte(mapString(row, "coverage")))
-			cid := mapString(row, "id")
-			out = append(out, map[string]any{
-				"id":             cid,
-				"title":          row["title"],
-				"username":       row["username"],
-				"coverage":       PublicCoverage(cov),
-				"updated_at":     row["updated_at"],
-				"publication_id": row["published_revision"],
-				"page_count":     mapInt(row, "page_count"),
-				"url":            "/wiki/" + cid,
-			})
-		}
-		return nil
-	})
-	return out, err
+		`, joinSQL, visibleAtExpr("c", "r", "p", nowExpr))
+}
+
+func queryChannelsRows(ctx context.Context, exec sqlExecutor, joinSQL, nowExpr string, args ...any) ([]map[string]any, error) {
+	q := buildChannelsQuerySQL(joinSQL, nowExpr)
+	rows, err := QueryRowsMap(ctx, exec, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		cov := decodeMapJSON([]byte(mapString(row, "coverage")))
+		cid := mapString(row, "id")
+		out = append(out, map[string]any{
+			"id":             cid,
+			"title":          row["title"],
+			"username":       row["username"],
+			"coverage":       PublicCoverage(cov),
+			"updated_at":     row["updated_at"],
+			"publication_id": row["published_revision"],
+			"page_count":     mapInt(row, "page_count"),
+			"url":            "/wiki/" + cid,
+		})
+	}
+	return out, nil
 }
 
 // Channel 返回单个公开频道门户信息；若频道不存在或未满足公开可见性条件，返回 (nil, nil)。
