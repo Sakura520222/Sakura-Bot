@@ -140,7 +140,7 @@ func (l *LocalFSStorage) directory(ctx context.Context, module, id string, creat
 }
 
 func (l *LocalFSStorage) Put(ctx context.Context, module, id string, data []byte, contentType string) (*ObjectMeta, error) {
-	if len(data) > MaxObjectBytes {
+	if len(data) > objectLimit(module) {
 		return nil, ErrObjectTooLarge
 	}
 	dir, key, err := l.directory(ctx, module, id, true)
@@ -216,7 +216,7 @@ func (l *LocalFSStorage) Get(ctx context.Context, module, id string) ([]byte, er
 		return nil, err
 	}
 	defer f.Close()
-	return boundedRead(f)
+	return boundedRead(f, objectLimit(module))
 }
 func (l *LocalFSStorage) Delete(ctx context.Context, module, id string) error {
 	dir, _, err := l.directory(ctx, module, id, false)

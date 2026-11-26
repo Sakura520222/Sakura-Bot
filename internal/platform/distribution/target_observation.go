@@ -56,7 +56,7 @@ func (s *Store) observeTarget(ctx context.Context, tx *database.TenantTx, tenant
 		reason = TargetHistoryUnavailable
 	}
 	for _, m := range affected {
-		if _, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='conflict',reason_code=?,lease_id='',updated_at=?
+		if _, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='conflict',reason_code=?,lease_id='',updated_at=?,media_pending=FALSE,media_asset=''
  WHERE tenant_id=? AND community_id=? AND rule_id=? AND id=?`,
 			reason, s.now().UnixMilli(), tenantID, community, m.RuleID, m.ID); err != nil {
 			return false, err

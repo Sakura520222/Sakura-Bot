@@ -36,6 +36,8 @@ func FromMTProto(msg *mtproto.IncomingMessage, edited bool) (Content, bool) {
 			m.Spoiler = v.Spoiler
 		case *tg.MessageMediaDocument:
 			m.Spoiler = v.Spoiler
+		case *tg.MessageMediaPaidMedia:
+			m.Protected = true
 		}
 	}
 	if edited {

@@ -202,6 +202,13 @@ func NewClientFromTG(raw *tg.Client, opts ...ClientOption) *Client {
 	return c
 }
 
+// NewClientFromTelegram wraps the running session, including its media DCs.
+func NewClientFromTelegram(native *telegram.Client, opts ...ClientOption) *Client {
+	c := NewClientFromTG(native.API(), opts...)
+	c.tgClient = native
+	return c
+}
+
 // API 返回底层 *tg.Client。
 func (c *Client) API() *tg.Client {
 	c.mu.RLock()

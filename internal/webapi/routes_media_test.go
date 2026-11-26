@@ -21,7 +21,8 @@ import (
 func TestCommunityMediaHTTPIsolationAndLifecycle(t *testing.T) {
 	var db *sql.DB
 	s := openP1WrapupServer(t, "", nil, nil, func(raw *sql.DB) { db = raw })
-	if _, err := db.Exec(`CREATE TABLE media_objects(id TEXT,tenant_id TEXT,community_id TEXT,object_id TEXT UNIQUE,module TEXT,backend TEXT,name TEXT,content_type TEXT,size_bytes INTEGER,digest TEXT,status TEXT,created_ms INTEGER,due_ms INTEGER,PRIMARY KEY(tenant_id,module,community_id,id))`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE media_objects(id TEXT,tenant_id TEXT,community_id TEXT,object_id TEXT UNIQUE,module TEXT,backend TEXT,name TEXT,content_type TEXT,size_bytes INTEGER,digest TEXT,status TEXT,created_ms INTEGER,due_ms INTEGER,PRIMARY KEY(tenant_id,module,community_id,id));
+ CREATE TABLE forward_message_mappings(tenant_id TEXT,community_id TEXT,media_asset TEXT);`); err != nil {
 		t.Fatal(err)
 	}
 	local, err := storage.NewLocalFSStorage(t.TempDir())

@@ -48,7 +48,8 @@ func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batc
 		if m.Status != want || m.Lease != b.Lease {
 			return false, nil
 		}
-		if m.Update != before.Update || m.Changed != before.Changed || m.SourcePTS != before.SourcePTS || m.Deleted != before.Deleted {
+		if m.Update != before.Update || m.Changed != before.Changed || m.SourcePTS != before.SourcePTS || m.Deleted != before.Deleted ||
+			m.MediaPending || m.MediaAsset != before.MediaAsset {
 			stale = true
 		}
 	}
@@ -165,6 +166,7 @@ func (s *Store) Dispatch(ctx context.Context, b Batch, pre Outcome, deliver Deli
 				hash = applied.hash()
 			}
 			clearDesired := state == "sent" || state == "marked" || state == "removed" || state == "retained" || state == "unknown" || reason == "protected_content"
+			releaseMedia := clearDesired || state == "conflict" || reason == "external_media_unsupported" || reason == "external_media_too_large"
 			if m.Deleted && (state == "marked" || state == "removed" || state == "retained") {
 				raw = ""
 			}
@@ -173,8 +175,10 @@ func (s *Store) Dispatch(ctx context.Context, b Batch, pre Outcome, deliver Deli
 			if state == "sent" || state == "marked" || state == "removed" {
 				appliedAt = now.UnixMilli()
 			}
-			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET target_message_id=?,sync_status=?,reason_code=?,attempts=?,due_at=?,updated_at=?,lease_id='',applied_json=?,applied_hash=?,target_applied_at=?,desired_json=CASE WHEN ? THEN '' ELSE desired_json END WHERE tenant_id=? AND rule_id=? AND id=? AND lease_id=?`,
-				target, state, reason, attempts, now.Add(o.Delay).UnixMilli(), now.UnixMilli(), raw, hash, appliedAt, clearDesired, b.Rule.Tenant, b.Rule.ID, m.ID, b.Lease)
+			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET target_message_id=?,sync_status=?,reason_code=?,attempts=?,due_at=?,updated_at=?,lease_id='',applied_json=?,applied_hash=?,target_applied_at=?,
+ desired_json=CASE WHEN ? THEN '' ELSE desired_json END,media_asset=CASE WHEN ? THEN '' ELSE media_asset END
+ WHERE tenant_id=? AND rule_id=? AND id=? AND lease_id=?`,
+				target, state, reason, attempts, now.Add(o.Delay).UnixMilli(), now.UnixMilli(), raw, hash, appliedAt, clearDesired, releaseMedia, b.Rule.Tenant, b.Rule.ID, m.ID, b.Lease)
 			if err != nil {
 				return err
 			}

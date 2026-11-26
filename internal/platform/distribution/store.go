@@ -221,7 +221,7 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 				if _, err = tx.ExecContext(ctx, `DELETE FROM forward_reconciliation WHERE tenant_id=? AND community_id=? AND rule_id=?`, tc.TenantID, c, r.ID); err != nil {
 					return err
 				}
-				_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='paused',reason_code='rule_paused',lease_id='',desired_json='' WHERE tenant_id=? AND rule_id=? AND sync_status IN ('pending','working','failed')`, tc.TenantID, r.ID)
+				_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='paused',reason_code='rule_paused',lease_id='',desired_json='',media_pending=FALSE,media_asset='' WHERE tenant_id=? AND rule_id=? AND sync_status IN ('pending','working','failed')`, tc.TenantID, r.ID)
 				if err != nil {
 					return err
 				}

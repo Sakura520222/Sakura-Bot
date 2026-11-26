@@ -321,7 +321,12 @@ func (s *Store) RetireWiki(ctx context.Context, tx *sql.Tx, module, id string) e
 func (s *Store) Collect(ctx context.Context) error {
 	now := time.Now().UnixMilli()
 	//nolint:tenantsql // The lifecycle worker discovers orphaned or abandoned objects across tenants; deletion uses their recorded owner.
-	_, err := s.db.ExecContext(ctx, `UPDATE media_objects SET status='deleting',due_ms=? WHERE backend=? AND ((status='staging' AND due_ms<=?) OR (module='community-media' AND status='active' AND NOT EXISTS(SELECT 1 FROM communities c WHERE c.id=media_objects.community_id AND c.tenant_id=media_objects.tenant_id)))`, now, s.backend, now)
+	_, err := s.db.ExecContext(ctx, `UPDATE media_objects SET status='deleting',due_ms=? WHERE backend=? AND
+ ((status='staging' AND due_ms<=?) OR (module='community-media' AND status='active' AND NOT EXISTS(
+   SELECT 1 FROM communities c WHERE c.id=media_objects.community_id AND c.tenant_id=media_objects.tenant_id))
+  OR (module=? AND status='active' AND due_ms<=? AND NOT EXISTS(
+   SELECT 1 FROM forward_message_mappings m WHERE m.tenant_id=media_objects.tenant_id AND m.community_id=media_objects.community_id AND m.media_asset=media_objects.id)))`,
+		now, s.backend, now, storage.ForwardingMediaModule, now)
 	if err != nil {
 		return err
 	}

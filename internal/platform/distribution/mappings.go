@@ -13,33 +13,35 @@ import (
 )
 
 type Mapping struct {
-	ID          string  `json:"id"`
-	RuleID      string  `json:"rule_id"`
-	SourceID    int64   `json:"source_message_id"`
-	TargetID    int64   `json:"target_message_id"`
-	Status      string  `json:"status"`
-	Reason      string  `json:"reason"`
-	Attempts    int     `json:"attempts"`
-	Album       string  `json:"album,omitempty"`
-	Changed     int64   `json:"source_time"`
-	Update      int64   `json:"source_update"`
-	SourcePTS   int64   `json:"-"`
-	Deleted     bool    `json:"deleted"`
-	Bot         int64   `json:"-"`
-	Due         int64   `json:"-"`
-	Lease       string  `json:"-"`
-	Desired     Content `json:"-"`
-	Applied     Content `json:"-"`
-	AppliedHash string  `json:"-"`
-	AppliedAt   int64   `json:"-"`
+	ID           string  `json:"id"`
+	RuleID       string  `json:"rule_id"`
+	SourceID     int64   `json:"source_message_id"`
+	TargetID     int64   `json:"target_message_id"`
+	Status       string  `json:"status"`
+	Reason       string  `json:"reason"`
+	Attempts     int     `json:"attempts"`
+	Album        string  `json:"album,omitempty"`
+	Changed      int64   `json:"source_time"`
+	Update       int64   `json:"source_update"`
+	SourcePTS    int64   `json:"-"`
+	Deleted      bool    `json:"deleted"`
+	Bot          int64   `json:"-"`
+	Due          int64   `json:"-"`
+	Lease        string  `json:"-"`
+	Desired      Content `json:"-"`
+	Applied      Content `json:"-"`
+	AppliedHash  string  `json:"-"`
+	AppliedAt    int64   `json:"-"`
+	MediaPending bool    `json:"-"`
+	MediaAsset   string  `json:"-"`
 }
 
-const mapFields = "id,rule_id,source_message_id,target_message_id,sync_status,reason_code,attempts,source_grouped_id,source_time,source_update,source_pts,source_deleted,bot_id,due_at,lease_id,desired_json,applied_json,applied_hash,target_applied_at"
+const mapFields = "id,rule_id,source_message_id,target_message_id,sync_status,reason_code,attempts,source_grouped_id,source_time,source_update,source_pts,source_deleted,bot_id,due_at,lease_id,desired_json,applied_json,applied_hash,target_applied_at,media_pending,media_asset"
 
 func scanMap(row scanner) (Mapping, error) {
 	var m Mapping
 	var d, a string
-	err := row.Scan(&m.ID, &m.RuleID, &m.SourceID, &m.TargetID, &m.Status, &m.Reason, &m.Attempts, &m.Album, &m.Changed, &m.Update, &m.SourcePTS, &m.Deleted, &m.Bot, &m.Due, &m.Lease, &d, &a, &m.AppliedHash, &m.AppliedAt)
+	err := row.Scan(&m.ID, &m.RuleID, &m.SourceID, &m.TargetID, &m.Status, &m.Reason, &m.Attempts, &m.Album, &m.Changed, &m.Update, &m.SourcePTS, &m.Deleted, &m.Bot, &m.Due, &m.Lease, &d, &a, &m.AppliedHash, &m.AppliedAt, &m.MediaPending, &m.MediaAsset)
 	if err == nil && d != "" {
 		err = json.Unmarshal([]byte(d), &m.Desired)
 	}
@@ -99,7 +101,7 @@ func (s *Store) Retry(ctx context.Context, c, rule, id string) error {
 		} else if err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',attempts=0,due_at=0,lease_id='' WHERE tenant_id=? AND community_id=? AND rule_id=? AND (id=? OR (?<>'' AND ?=0 AND source_grouped_id=? AND target_message_id=0)) AND sync_status IN ('failed','blocked') AND reason_code NOT IN ('protected_content','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid')`, tid, c, rule, id, album, target, album)
+		res, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',attempts=0,due_at=0,lease_id='' WHERE tenant_id=? AND community_id=? AND rule_id=? AND (id=? OR (?<>'' AND ?=0 AND source_grouped_id=? AND target_message_id=0)) AND sync_status IN ('failed','blocked') AND reason_code NOT IN ('protected_content','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid','external_media_unsupported','external_media_too_large')`, tid, c, rule, id, album, target, album)
 		if err != nil {
 			return err
 		}
@@ -250,7 +252,22 @@ func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule
 		}
 	} else if c.Protected {
 		state, reason = "blocked", "protected_content"
-	} else {
+	}
+	var mediaPending bool
+	var asset string
+	if !deleted && !c.Protected {
+		if r.External != nil && c.Kind != "text" {
+			c.Media.File = ""
+			switch {
+			case ExternalMediaLimit(c.Kind) == 0 || c.Media.Unique == "":
+				state, reason = "blocked", "external_media_unsupported"
+			case SameSourceMedia(c, m.Applied):
+			case m.MediaAsset != "" && m.Desired.Kind == c.Kind && m.Desired.Media.Unique == c.Media.Unique:
+				asset = m.MediaAsset
+			default:
+				mediaPending, reason = true, "external_media_waiting"
+			}
+		}
 		raw, err := json.Marshal(c)
 		if err != nil {
 			return err
@@ -262,6 +279,9 @@ func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule
 	unresolvedConflict := m.Status == "conflict" && (!deleted || m.Reason != SourceHistoryUnavailable)
 	if exists && (m.Status == "sending" || m.Status == "working" || m.Status == "unknown" || unresolvedConflict) {
 		state, reason = m.Status, m.Reason
+	}
+	if state == "unknown" || state == "conflict" {
+		mediaPending, asset = false, ""
 	}
 	now := s.now().UnixMilli()
 	due := now
@@ -277,11 +297,11 @@ func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET source_time=?,source_update=?,source_pts=?,source_deleted=?,desired_json=?,source_grouped_id=?,sync_status=?,reason_code=?,due_at=?,attempts=0,updated_at=? WHERE tenant_id=? AND rule_id=? AND id=?`,
-			clock, seq, pts, deleted, payload, album, state, reason, due, now, r.Tenant, r.ID, m.ID)
+		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET source_time=?,source_update=?,source_pts=?,source_deleted=?,desired_json=?,source_grouped_id=?,sync_status=?,reason_code=?,due_at=?,attempts=0,updated_at=?,media_pending=?,media_asset=? WHERE tenant_id=? AND rule_id=? AND id=?`,
+			clock, seq, pts, deleted, payload, album, state, reason, due, now, mediaPending, asset, r.Tenant, r.ID, m.ID)
 	} else {
-		_, err = tx.ExecContext(ctx, `INSERT INTO forward_message_mappings(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,source_grouped_id,target_chat_id,bot_id,source_time,source_update,source_pts,source_deleted,desired_json,applied_json,sync_status,reason_code,due_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?)`, database.NewUUIDv7Hex(), r.Tenant, r.Community, r.ID, r.SourceChat, c.ID, album, r.TargetChat, bot, clock, seq, pts, deleted, payload, state, reason, due, now)
+		_, err = tx.ExecContext(ctx, `INSERT INTO forward_message_mappings(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,source_grouped_id,target_chat_id,bot_id,source_time,source_update,source_pts,source_deleted,desired_json,applied_json,sync_status,reason_code,due_at,updated_at,media_pending,media_asset)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?)`, database.NewUUIDv7Hex(), r.Tenant, r.Community, r.ID, r.SourceChat, c.ID, album, r.TargetChat, bot, clock, seq, pts, deleted, payload, state, reason, due, now, mediaPending, asset)
 	}
 	if err == nil && !exists && album != "" && state == "pending" {
 		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',due_at=? WHERE tenant_id=? AND rule_id=? AND source_grouped_id=? AND target_message_id=0 AND sync_status='blocked' AND reason_code='album_incomplete' AND desired_json<>''`, due, r.Tenant, r.ID, album)
@@ -317,6 +337,9 @@ func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
       JOIN tenants tn ON tn.id=r.tenant_id AND tn.status='active'`+sourceJoins+`
       JOIN managed_chats dst ON dst.id=r.target_asset AND dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.enabled=TRUE AND dst.chat_type='channel'
       WHERE `+usableSource+` AND m.bot_id=? AND (r.enabled=TRUE OR m.sync_status='sending') AND m.sync_status IN ('pending','working','sending') AND m.due_at<=?
+      AND (m.sync_status='sending' OR (m.media_pending=FALSE AND (m.target_message_id>0 OR m.source_grouped_id='' OR NOT EXISTS (
+       SELECT 1 FROM forward_message_mappings album WHERE album.tenant_id=m.tenant_id AND album.rule_id=m.rule_id AND album.bot_id=m.bot_id
+        AND album.source_grouped_id=m.source_grouped_id AND album.media_pending=TRUE AND album.sync_status IN ('pending','working')))))
       AND (m.sync_status='sending' OR m.target_message_id>0 OR m.source_deleted=TRUE OR NOT EXISTS (
        SELECT 1 FROM forward_reconciliation f WHERE f.tenant_id=m.tenant_id AND f.rule_id=m.rule_id AND f.bot_id=m.bot_id AND f.side='source' AND (f.status='catching_up' OR f.backfill_pts>0)))
       AND NOT EXISTS (SELECT 1 FROM forward_message_mappings prev WHERE prev.tenant_id=m.tenant_id AND prev.rule_id=m.rule_id AND prev.bot_id=m.bot_id
@@ -353,7 +376,7 @@ func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
 			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='unknown',reason_code='unconfirmed_send',lease_id='' WHERE tenant_id=? AND rule_id=? AND lease_id=? AND sync_status='sending'`, tid, id, m.Lease)
 			return err
 		}
-		if !r.Enabled || (m.Status != "pending" && m.Status != "working") {
+		if !r.Enabled || m.MediaPending || (m.Status != "pending" && m.Status != "working") {
 			return nil
 		}
 		b := Batch{Rule: r, Lease: database.NewUUIDv7Hex(), Items: []Mapping{m}, Publish: m.TargetID == 0 && !m.Deleted}
@@ -371,6 +394,7 @@ func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
 			b.Items = nil
 			var latest int64
 			var problem string
+			var waiting bool
 			for rows.Next() {
 				item, err := scanMap(rows)
 				if err != nil {
@@ -388,6 +412,7 @@ func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
 				if item.Status != "pending" && item.Status != "working" {
 					problem = "album_incomplete"
 				}
+				waiting = waiting || item.MediaPending && (item.Status == "pending" || item.Status == "working")
 				if item.Due > latest {
 					latest = item.Due
 				}
@@ -396,6 +421,9 @@ func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
 			rows.Close()
 			if err = rows.Err(); err != nil {
 				return err
+			}
+			if waiting {
+				return nil
 			}
 			if latest > now && problem == "" {
 				_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET due_at=? WHERE tenant_id=? AND id=?`, latest, tid, m.ID)

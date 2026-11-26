@@ -68,23 +68,29 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 	defer db.Close()
 	ctx := t.Context()
 	all := tenantstore.P0Migrations()
-	var baseline []database.Migration
-	for _, migration := range all {
-		if migration.Version < 51 {
-			baseline = append(baseline, migration)
+	through := func(version int) {
+		t.Helper()
+		var migrations []database.Migration
+		for _, m := range all {
+			if m.Version <= version {
+				migrations = append(migrations, m)
+			}
+		}
+		runner, err := database.NewMigrationRunner(migrations...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runner.LockName = name
+		if _, err = runner.Apply(ctx, db); err != nil {
+			t.Fatal(err)
 		}
 	}
-	before, e := database.NewMigrationRunner(baseline...)
-	if e != nil {
-		t.Fatal(e)
-	}
-	before.LockName = name
-	if _, e = before.Apply(ctx, db); e != nil {
-		t.Fatal(e)
-	}
+	through(50)
 	pdb := database.NewPlatformDB(db)
 	repo := tenantstore.NewRepository(pdb)
 	checkLegacyRule := seedLegacyForwarding(t, db, repo)
+	through(51)
+	checkLegacyMedia := seedLegacyMedia(t, db, repo)
 	migration, e := database.NewMigrationRunner(all...)
 	if e != nil {
 		t.Fatal(e)
@@ -97,6 +103,7 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 		t.Fatalf("repeat %+v %v", again, e)
 	}
 	checkLegacyRule()
+	checkLegacyMedia()
 	dir := t.TempDir()
 	env := filepath.Join(dir, ".env")
 	if e = os.WriteFile(env, []byte("SAKURA_DEPLOY_MODE=saas\nSAKURA_HOSTED_USERBOTS=true\nSAKURA_MASTER_KEK=v1:synthetic-userbot-test-key-value\nTELEGRAM_BOT_TOKEN=81:test\nTELEGRAM_WEBHOOK_SECRET=test-secret\n"), 0600); e != nil {
@@ -244,6 +251,7 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 		t.Fatal(e)
 	}
 	exerciseHostedForwarding(t, db, cfg, s, worker2, a, b, com, id, *chat, rawSession)
+	exerciseHostedMedia(t, db, cfg, s, worker2, a, b, com, id, *chat, rawSession)
 	if _, e := s.StartHistory(a, id, com, chat.ID, 4, 10, true, ""); !errors.Is(e, ErrNotFound) {
 		t.Fatalf("disabled archive %v", e)
 	}
@@ -348,6 +356,42 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 	var count int
 	if e := db.QueryRow(`SELECT COUNT(*) FROM userbot_peer_cache WHERE account_id=?`, id).Scan(&count); e != nil || count != 0 {
 		t.Fatal("peer cache retained")
+	}
+}
+
+func seedLegacyMedia(t *testing.T, db *sql.DB, repo *tenantstore.Repository) func() {
+	t.Helper()
+	tc, community, err := repo.CreateTenant(t.Context(), "legacy-media", "Legacy external attachment", "en-US", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := tenant.WithContext(t.Context(), tenant.Context{TenantID: tc.ID, CommunityID: community.ID})
+	target, err := repo.BindManagedChat(ctx, community.ID, -1001234567010, tenant.ChatTypeChannel, "Fixture target", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, rule, mapping := database.NewUUIDv7Hex(), database.NewUUIDv7Hex(), database.NewUUIDv7Hex()
+	if _, err = db.Exec(`INSERT INTO external_source_chats(id,tenant_id,community_id,telegram_chat_id,username,source_ref,title)
+ VALUES(?,?,?,-1001234567011,'legacy_media','-1001234567011','Fixture source')`, source, tc.ID, community.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO forwarding_rules(id,tenant_id,community_id,external_source,source_userbot,target_asset,mode,sync_edits,delete_policy,enabled,enabled_since,revision,created_by,updated_by)
+ VALUES(?,?,?,?,?,?,'copy',TRUE,'mark',FALSE,100,1,'fixture','fixture')`, rule, tc.ID, community.ID, source, database.NewUUIDv7Hex(), target.ID); err != nil {
+		t.Fatal(err)
+	}
+	const legacyJSON = `{"message_id":18,"date":101,"changed":101,"kind":"photo","text":"keep caption","media":{"file_id":"legacy-source-session-reference","file_unique_id":"90118"}}`
+	if _, err = db.Exec(`INSERT INTO forward_message_mappings(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,target_chat_id,bot_id,source_time,source_update,desired_json,applied_json,sync_status,reason_code,updated_at)
+ VALUES(?,?,?,?,-1001234567011,18,?,81,101,0,?,'','blocked','external_media_unavailable',105000)`, mapping, tc.ID, community.ID, rule, target.TelegramChatID, legacyJSON); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		var desired, state, reason, asset string
+		var pending bool
+		err := db.QueryRow(`SELECT desired_json,sync_status,reason_code,media_asset,media_pending FROM forward_message_mappings WHERE id=?`, mapping).Scan(&desired, &state, &reason, &asset, &pending)
+		if err != nil || state != "pending" || reason != "external_media_waiting" || asset != "" || !pending ||
+			strings.Contains(desired, "legacy-source-session-reference") || !strings.Contains(desired, "keep caption") || !strings.Contains(desired, "90118") {
+			t.Fatalf("V51 attachment upgrade failed: %s %s %v", state, reason, err)
+		}
 	}
 }
 

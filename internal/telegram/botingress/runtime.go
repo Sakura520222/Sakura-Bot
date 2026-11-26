@@ -28,6 +28,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
@@ -42,6 +43,7 @@ type Runtime struct {
 	assistantEngine                   AssistantEngine
 	smartRewrite                      distribution.Rewrite
 	targetReader                      channelMessageReader
+	forwardingMedia                   *mediaassets.Store
 	pollingAssistant                  bool
 	qaWebhookKeys                     *crypto.KeyRing
 	qaLegacy                          LegacyQADispatch

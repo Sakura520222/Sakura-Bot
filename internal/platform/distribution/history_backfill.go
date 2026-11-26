@@ -137,7 +137,7 @@ func (s *Store) finishBackfill(ctx context.Context, tx *database.TenantTx, work 
 			// Telegram could no longer expose this message. Without an actual
 			// delete update, preserve its target and mark existing mappings.
 			if _, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings
- SET sync_status='conflict',reason_code=?,lease_id='',updated_at=?
+ SET sync_status='conflict',reason_code=?,lease_id='',updated_at=?,media_pending=FALSE,media_asset=''
  WHERE tenant_id=? AND community_id=? AND rule_id=? AND bot_id=? AND source_chat_id=? AND source_message_id=?
    AND source_deleted=FALSE AND source_pts<=? AND updated_at<? AND sync_status IN ('sent','pending','working','failed','blocked')`,
 				SourceHistoryUnavailable, s.now().UnixMilli(), r.Tenant, r.Community, r.ID, work.BotID, r.SourceChat, id, page.SnapshotPTS, work.claimedAt); err != nil {

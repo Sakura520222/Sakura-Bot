@@ -130,6 +130,9 @@ func (t Telegram) Login(ctx context.Context, expected int64, d Dialog) error {
 	})
 }
 func (t Telegram) run(ctx context.Context, a Access, fn func(context.Context, *tg.Client) error) ([]byte, error) {
+	return t.runClient(ctx, a, func(c context.Context, client *telegram.Client) error { return fn(c, client.API()) })
+}
+func (t Telegram) runClient(ctx context.Context, a Access, fn func(context.Context, *telegram.Client) error) ([]byte, error) {
 	var mem session.StorageMemory
 	if e := mem.StoreSession(ctx, a.Session); e != nil {
 		return nil, e
@@ -139,7 +142,7 @@ func (t Telegram) run(ctx context.Context, a Access, fn func(context.Context, *t
 		if e := verifySelf(ctx, c, a.Expected); e != nil {
 			return e
 		}
-		return fn(ctx, c.API())
+		return fn(ctx, c)
 	})
 	if e != nil {
 		return nil, classify(e)

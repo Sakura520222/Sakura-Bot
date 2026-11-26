@@ -17,6 +17,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
@@ -49,6 +50,7 @@ type Store struct {
 	archive      *knowledgearchive.Store
 	distribution *distribution.Store
 	senderBotID  int64
+	media        *mediaassets.Store
 }
 
 func Open(cfg *config.Config, db *database.PlatformDB, dialect database.Dialect) (*Store, error) {
@@ -63,6 +65,10 @@ func Open(cfg *config.Config, db *database.PlatformDB, dialect database.Dialect)
 	if id, ok := tg.BotIDFromToken(cfg.TelegramBotToken()); ok {
 		pool.distribution = distribution.New(db, dialect, nil)
 		pool.senderBotID = id
+		pool.media, err = mediaassets.Open(cfg, db, dialect)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return pool, nil
 }

@@ -75,7 +75,8 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 				items[i].Smart = nil
 			}
 		}
-		data = map[string]any{"items": items, "sender_ready": s.deps.CheckDistribution != nil, "external_source_ready": externalReady}
+		data = map[string]any{"items": items, "sender_ready": s.deps.CheckDistribution != nil,
+			"external_source_ready": externalReady, "external_media_ready": externalReady && s.deps.MediaAssets != nil}
 	case r.Method == "GET":
 		var items []distribution.Mapping
 		items, err = svc.Mappings(r.Context(), c, id)

@@ -24,7 +24,7 @@ func (r *Runtime) prepareSmart(ctx context.Context, b *distribution.Batch) distr
 	if r.smartRewrite == nil {
 		return distribution.Outcome{Status: "blocked", Code: "smart_authorization"}
 	}
-	if b.Publish && b.Items[0].Album != "" && albumHasCaption(*b) {
+	if b.Rule.External == nil && b.Publish && b.Items[0].Album != "" && albumHasCaption(*b) {
 		for _, m := range b.Items {
 			switch m.Desired.Kind {
 			case "photo", "video", "document", "audio":

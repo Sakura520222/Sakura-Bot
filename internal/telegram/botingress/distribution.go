@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/ratelimit"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/go-telegram/bot/models"
@@ -142,8 +143,9 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 	if !m.Deleted && m.Desired.Kind == "" {
 		pre = distribution.Outcome{Status: "blocked", Code: "protected_content"}
 	}
-	if pre.Status == "" && b.Rule.External != nil && !m.Deleted && m.Desired.Kind != "text" {
-		pre = distribution.Outcome{Status: "blocked", Code: "external_media_unavailable"}
+	var assets map[int64]mediaassets.Asset
+	if pre.Status == "" && b.Rule.External != nil && !m.Deleted && (m.Desired.Kind != "text" || len(b.Items) > 1) {
+		assets, pre = r.prepareExternalAssets(work, *b)
 	}
 	smart := b.Rule.Mode == "smart" && !m.Deleted
 	if pre.Status == "" && !smart {
@@ -171,7 +173,11 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 	// limiter or expired preflight may still be recorded on the parent context.
 	var flood time.Duration
 	err = r.distribution.Dispatch(ctx, *b, pre, func(c context.Context, current distribution.Batch) distribution.Outcome {
-		call, stop := context.WithTimeout(c, 8*time.Second)
+		timeout := 8 * time.Second
+		if len(assets) > 0 {
+			timeout = 2 * time.Minute
+		}
+		call, stop := context.WithTimeout(c, timeout)
 		defer stop()
 		if (current.Rule.Mode == "smart" || current.Rule.External != nil) && !current.Items[0].Deleted {
 			if err := r.checkRuleDistribution(call, current.Rule, false); err != nil {
@@ -182,7 +188,12 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 				return out
 			}
 		}
-		out := r.deliver(call, current)
+		var out distribution.Outcome
+		if current.Rule.External != nil && !current.Items[0].Deleted && (current.Items[0].Desired.Kind != "text" || len(current.Items) > 1) {
+			out = r.deliverExternalMedia(call, current, assets)
+		} else {
+			out = r.deliver(call, current)
+		}
 		if out.Code == "telegram_429" {
 			flood = out.Delay
 		}

@@ -20,7 +20,18 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
-const MaxObjectBytes = 16 << 20
+const (
+	MaxObjectBytes          = 16 << 20
+	MaxForwardingMediaBytes = 50 << 20
+	ForwardingMediaModule   = "forwarding-media"
+)
+
+func objectLimit(module string) int {
+	if module == ForwardingMediaModule {
+		return MaxForwardingMediaBytes
+	}
+	return MaxObjectBytes
+}
 
 var ErrObjectTooLarge = errors.New("object exceeds storage size limit")
 
@@ -84,7 +95,7 @@ func (s *S3) Put(ctx context.Context, module, id string, data []byte, mime strin
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > MaxObjectBytes {
+	if len(data) > objectLimit(module) {
 		return nil, ErrObjectTooLarge
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -111,15 +122,15 @@ func (s *S3) Get(ctx context.Context, module, id string) ([]byte, error) {
 		return nil, err
 	}
 	defer obj.Close()
-	data, err := boundedRead(obj)
+	data, err := boundedRead(obj, objectLimit(module))
 	if missingS3(err) {
 		return nil, ErrObjectNotFound
 	}
 	return data, err
 }
-func boundedRead(r io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, MaxObjectBytes+1))
-	if len(data) > MaxObjectBytes {
+func boundedRead(r io.Reader, limit int) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
+	if len(data) > limit {
 		return nil, ErrObjectTooLarge
 	}
 	return data, err

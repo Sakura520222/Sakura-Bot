@@ -13,8 +13,9 @@ import (
 )
 
 type Media struct {
-	File   string `json:"file_id"`
+	File   string `json:"file_id,omitempty"`
 	Unique string `json:"file_unique_id"`
+	Origin string `json:"source_file_unique_id,omitempty"`
 }
 type Content struct {
 	ID           int64                  `json:"message_id"`
@@ -72,6 +73,22 @@ func DecodeUpdate(raw json.RawMessage) (Content, bool) {
 		m = u.Edit
 	}
 	return normalizePost(m, u.Edit != nil)
+}
+
+// DecodeReceipt captures the destination's actual file identity after upload.
+func DecodeReceipt(raw json.RawMessage, target int64) (Content, bool) {
+	var m struct {
+		post
+		Chat struct {
+			ID int64 `json:"id"`
+		} `json:"chat"`
+	}
+	if json.Unmarshal(raw, &m) != nil || m.Chat.ID != target || m.Paid {
+		return Content{}, false
+	}
+	// The sender already has this exact result even if the destination protects it.
+	m.Protected = false
+	return normalizePost(&m.post, false)
 }
 func normalizePost(m *post, edited bool) (Content, bool) {
 	if m == nil || m.ID <= 0 || m.Date <= 0 || len(m.Album) > 96 {
@@ -137,7 +154,11 @@ func (c Content) hash() string {
 	if len(c.Entities) == 0 {
 		c.Entities = nil
 	}
-	raw, _ := json.Marshal([]any{c.Kind, c.Text, c.Entities, c.Media.Unique})
+	mediaID := c.Media.Unique
+	if c.Media.Origin != "" {
+		mediaID = c.Media.Origin
+	}
+	raw, _ := json.Marshal([]any{c.Kind, c.Text, c.Entities, mediaID})
 	h := sha256.Sum256(raw)
 	return hex.EncodeToString(h[:])
 }

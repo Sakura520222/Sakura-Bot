@@ -46,6 +46,7 @@ func (s *Store) eligible() string {
 	jobs := `EXISTS(SELECT 1 FROM userbot_history_jobs j WHERE j.tenant_id=a.tenant_id AND j.account_id=a.id AND j.state='queued')`
 	if s.distribution != nil {
 		jobs += s.forwardingDue()
+		jobs += s.forwardingMediaDue()
 	}
 	return tenantActive + " AND " + ownerEligible + ` AND (a.state='authorizing' AND a.deadline_ms>` + s.clockSQL() +
 		` OR a.state='revoking' OR (a.state='ready' AND ( ` + jobs + ` )))`
@@ -277,6 +278,11 @@ func (s *Store) work(ctx context.Context, l lease, api Transport) error {
 	if s.distribution != nil {
 		if collector, ok := api.(forwardingTransport); ok {
 			if handled, err := s.collectForwarding(ctx, l, acc, collector); handled || err != nil {
+				return err
+			}
+		}
+		if collector, ok := api.(forwardingMediaTransport); ok {
+			if handled, err := s.collectForwardingMedia(ctx, l, acc, collector); handled || err != nil {
 				return err
 			}
 		}

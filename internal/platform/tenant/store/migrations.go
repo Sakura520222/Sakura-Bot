@@ -623,6 +623,7 @@ func P0Migrations() []database.Migration {
 		forwardingTargetReconciliationMigration(),
 		forwardingHistoryReconciliationMigration(),
 		externalDistributionMigration(),
+		forwardingMediaMigration(),
 	}
 }
 

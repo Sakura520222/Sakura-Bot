@@ -45,7 +45,7 @@
             <n-select v-model:value="draft.external_source.userbot_id" :options="collectorOptions" :disabled="!!draft.id" :placeholder="t('dist.external_userbot')" />
           </n-form-item>
           <n-text v-if="!draft.id && !collectors.length" depth="2">{{ t('dist.external_bind') }}</n-text>
-          <n-text depth="2">{{ t('dist.external_text_only') }}</n-text>
+          <n-text v-if="!externalMediaReady" depth="2">{{ t('dist.external_media_storage') }}</n-text>
         </template>
         <n-form-item :label="t('dist.target')"><n-select v-model:value="draft.target_asset" :options="channelOptions.filter(o=>o.value!==draft.source_asset)" :disabled="!!draft.id"/></n-form-item>
         <n-form-item :label="t('dist.mode')"><n-select v-model:value="draft.mode" :options="modeOptions" :disabled="!!draft.id"/></n-form-item>
@@ -71,7 +71,7 @@
       <n-list v-else><n-list-item v-for="m in items" :key="m.id">
         <n-space align="center"><strong>#{{ m.source_message_id }} → {{ m.target_message_id ? '#'+m.target_message_id : '—' }}</strong><n-tag size="small">{{ t('dist.state.'+m.status) }}</n-tag></n-space>
         <n-text v-if="m.reason" depth="3">{{ t('dist.reason.'+m.reason) }}</n-text>
-        <n-button v-if="['blocked','failed'].includes(m.status) && !['protected_content','external_media_unavailable','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid'].includes(m.reason) && selected?.enabled" size="tiny" secondary :disabled="busy" @click="retry(m)">{{ t("webhook.retry") }}</n-button>
+        <n-button v-if="['blocked','failed'].includes(m.status) && !['protected_content','external_media_unsupported','external_media_too_large','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid'].includes(m.reason) && selected?.enabled" size="tiny" secondary :disabled="busy" @click="retry(m)">{{ t("webhook.retry") }}</n-button>
       </n-list-item></n-list>
     </n-modal>
   </div>
@@ -119,6 +119,7 @@ const community = ref("");
 const roles = ref<Record<string, string>>({});
 const channels = ref<ManagedChat[]>([]);
 const externalReady = ref(false);
+const externalMediaReady = ref(false);
 const collectors = ref<HostedBot[]>([]);
 const rules = ref<Rule[]>([]);
 const editing = ref(false);
@@ -231,6 +232,7 @@ async function reload() {
     channels.value = assets.filter(c => c.chat_type === "channel");
     rules.value = res.data.data.items;
     externalReady.value = res.data.data.external_source_ready === true;
+    externalMediaReady.value = res.data.data.external_media_ready === true;
   } catch (e) {
     if (key === sequence) problem(e);
   } finally {
@@ -254,6 +256,7 @@ watch(community, () => {
   viewing.value = false;
   channels.value = [];
   externalReady.value = false;
+  externalMediaReady.value = false;
   rules.value = [];
   void reload();
 });

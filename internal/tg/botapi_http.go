@@ -232,10 +232,13 @@ type botAPIEnvelope struct {
 
 // CallMethodOnce prevents redirect-driven resubmission after a durable send fence.
 func (d *DirectBotAPI) CallMethodOnce(ctx context.Context, token, method string, payload, out any) error {
+	return d.withoutRedirects().CallMethod(ctx, token, method, payload, out)
+}
+
+func (d *DirectBotAPI) withoutRedirects() *DirectBotAPI {
 	client := *d.effectiveClient()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("unexpected Telegram API redirect") }
-	single := DirectBotAPI{baseURL: d.effectiveBaseURL(), timeout: d.effectiveTimeout(), http: &client}
-	return single.CallMethod(ctx, token, method, payload, out)
+	return &DirectBotAPI{baseURL: d.effectiveBaseURL(), timeout: d.effectiveTimeout(), http: &client}
 }
 
 // CallMethod 调用任意 Telegram Bot API 方法，并将 result 字段反序列化到 out（out 为 nil 时忽略返回值）。
@@ -259,16 +262,20 @@ func (d *DirectBotAPI) CallMethod(ctx context.Context, token, method string, pay
 			return fmt.Errorf("encode telegram payload for %s: %w", method, err)
 		}
 	}
+	return d.callHTTP(ctx, token, method, "application/json", bytes.NewReader(reqBody), int64(len(reqBody)), out)
+}
 
+func (d *DirectBotAPI) callHTTP(ctx context.Context, token, method, contentType string, body io.Reader, size int64, out any) error {
 	callCtx, cancel := context.WithTimeout(ctx, d.effectiveTimeout())
 	defer cancel()
 
 	endpoint := fmt.Sprintf("%s/bot%s/%s", d.effectiveBaseURL(), token, method)
-	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
+	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, body)
 	if err != nil {
 		return &NetworkAPIError{BotAPIError: BotAPIError{Description: "Network: invalid request"}}
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.ContentLength = size
+	httpReq.Header.Set("Content-Type", contentType)
 	httpReq.Header.Set("Accept", "application/json")
 
 	resp, err := d.effectiveClient().Do(httpReq)
