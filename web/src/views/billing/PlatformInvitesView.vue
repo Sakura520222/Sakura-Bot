@@ -1,7 +1,15 @@
 <template>
   <section>
     <h2 class="page-title">{{ t("platform.invites.title") }}</h2>
-    <n-card size="small" :title="t('platform.invites.issue')">
+    <n-card v-if="showPolicy" size="small" :title="t('platform.registration.title')">
+      <n-alert v-if="policyError" type="error">{{ policyError }}</n-alert>
+      <n-space align="center" justify="space-between" wrap>
+        <n-text>{{ t("platform.registration.hint") }}</n-text>
+        <n-switch :value="policy?.public_enabled ?? false" :disabled="!policy || saving" :loading="saving"
+          :aria-label="t('platform.registration.title')" @update:value="setPublic" />
+      </n-space>
+    </n-card>
+    <n-card size="small" :class="{ 'mt-md': showPolicy }" :title="t('platform.invites.issue')">
       <n-form inline label-placement="top" @submit.prevent="create">
         <n-form-item :label="t('platform.invites.uses')">
           <n-input-number v-model:value="maxUses" :min="1" :precision="0" />
@@ -43,6 +51,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import api from "@/api/client";
+import { fetchSession } from "@/api/auth";
 import { useI18n } from "@/i18n";
 import { saveError } from "@/composables/autosave";
 
@@ -61,6 +70,41 @@ const error = ref("");
 const loading = ref(false);
 const creating = ref(false);
 const disabling = ref("");
+
+interface RegistrationPolicy { public_enabled: boolean; revision: number }
+const policy = ref<RegistrationPolicy | null>(null);
+const showPolicy = ref(false);
+const policyError = ref("");
+const saving = ref(false);
+
+async function loadPolicy() {
+  try {
+    showPolicy.value = (await fetchSession()).deploy_mode === "saas";
+    if (showPolicy.value) {
+      const { data } = await api.get<{ data: RegistrationPolicy }>("/v1/admin/registration");
+      policy.value = data.data;
+    }
+  } catch (err) {
+    policyError.value = saveError(err) || t("platform.registration.error");
+  }
+}
+
+async function setPublic(enabled: boolean) {
+  if (!policy.value || saving.value) return;
+  saving.value = true;
+  policyError.value = "";
+  try {
+    const { data } = await api.put<{ data: RegistrationPolicy }>("/v1/admin/registration", {
+      public_enabled: enabled, revision: policy.value.revision,
+    });
+    policy.value = data.data;
+  } catch (err) {
+    policyError.value = saveError(err) || t("platform.registration.error");
+    await loadPolicy();
+  } finally {
+    saving.value = false;
+  }
+}
 
 async function reload() {
   loading.value = true;
@@ -102,4 +146,5 @@ async function disable(invite: Invite) {
   }
 }
 onMounted(reload);
+onMounted(loadPolicy);
 </script>

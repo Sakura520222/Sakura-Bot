@@ -5,6 +5,7 @@ package distribution
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -35,24 +36,27 @@ func (s *Store) lockSuffix() string {
 }
 
 type Rule struct {
-	ID         string `json:"id"`
-	Tenant     string `json:"-"`
-	Community  string `json:"community_id"`
-	Source     string `json:"source_asset"`
-	Target     string `json:"target_asset"`
-	Mode       string `json:"mode"`
-	Edits      bool   `json:"sync_edits"`
-	Delete     string `json:"delete_policy"`
-	Enabled    bool   `json:"enabled"`
-	Since      int64  `json:"enabled_since"`
-	Revision   int64  `json:"revision"`
-	SourceChat int64  `json:"source_chat_id"`
-	TargetChat int64  `json:"target_chat_id"`
-	Locale     string `json:"-"`
+	ID         string       `json:"id"`
+	Tenant     string       `json:"-"`
+	Community  string       `json:"community_id"`
+	Source     string       `json:"source_asset"`
+	Target     string       `json:"target_asset"`
+	Mode       string       `json:"mode"`
+	Edits      bool         `json:"sync_edits"`
+	Delete     string       `json:"delete_policy"`
+	Enabled    bool         `json:"enabled"`
+	Since      int64        `json:"enabled_since"`
+	Revision   int64        `json:"revision"`
+	SourceChat int64        `json:"source_chat_id"`
+	TargetChat int64        `json:"target_chat_id"`
+	Locale     string       `json:"-"`
+	Smart      *SmartPolicy `json:"smart,omitempty"`
+	Consent    bool         `json:"-"`
 }
 
 const ruleSelect = `SELECT r.id,r.tenant_id,r.community_id,r.source_asset,r.target_asset,r.mode,r.sync_edits,r.delete_policy,r.enabled,r.enabled_since,r.revision,
- s.telegram_chat_id,t.telegram_chat_id,(SELECT co.locale FROM communities co WHERE co.tenant_id=r.tenant_id AND co.id=r.community_id) FROM forwarding_rules r
+ s.telegram_chat_id,t.telegram_chat_id,(SELECT co.locale FROM communities co WHERE co.tenant_id=r.tenant_id AND co.id=r.community_id),
+ COALESCE((SELECT p.policy_json FROM forward_smart_policies p WHERE p.tenant_id=r.tenant_id AND p.rule_id=r.id),'') FROM forwarding_rules r
  JOIN managed_chats s ON s.id=r.source_asset AND s.tenant_id=r.tenant_id AND s.community_id=r.community_id AND s.enabled=TRUE AND s.chat_type='channel'
  JOIN managed_chats t ON t.id=r.target_asset AND t.tenant_id=r.tenant_id AND t.community_id=r.community_id AND t.enabled=TRUE AND t.chat_type='channel'
  AND EXISTS (SELECT 1 FROM tenants tn WHERE tn.id=r.tenant_id AND tn.status='active') `
@@ -61,7 +65,11 @@ type scanner interface{ Scan(...any) error }
 
 func scanRule(row scanner) (Rule, error) {
 	var r Rule
-	err := row.Scan(&r.ID, &r.Tenant, &r.Community, &r.Source, &r.Target, &r.Mode, &r.Edits, &r.Delete, &r.Enabled, &r.Since, &r.Revision, &r.SourceChat, &r.TargetChat, &r.Locale)
+	var policy string
+	err := row.Scan(&r.ID, &r.Tenant, &r.Community, &r.Source, &r.Target, &r.Mode, &r.Edits, &r.Delete, &r.Enabled, &r.Since, &r.Revision, &r.SourceChat, &r.TargetChat, &r.Locale, &policy)
+	if err == nil && policy != "" {
+		err = json.Unmarshal([]byte(policy), &r.Smart)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrMissing
 	}
@@ -96,7 +104,7 @@ func (s *Store) List(ctx context.Context, c string) ([]Rule, error) {
 	return out, rows.Err()
 }
 func valid(r Rule) bool {
-	return (r.Mode == "copy" || r.Mode == "native") && (r.Delete == "mark" || r.Delete == "delete" || r.Delete == "keep") && r.Source != "" && r.Target != "" && r.Source != r.Target
+	return (r.Mode == "smart" || (r.Mode == "copy" || r.Mode == "native") && r.Smart == nil) && (r.Delete == "mark" || r.Delete == "delete" || r.Delete == "keep") && r.Source != "" && r.Target != "" && r.Source != r.Target
 }
 func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 	tc, err := tenant.RequireContext(ctx)
@@ -160,6 +168,28 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 				if err != nil {
 					return err
 				}
+			}
+		}
+		if r.Mode == "smart" && r.Enabled {
+			if !r.Consent || r.Smart == nil || !r.Smart.valid() {
+				return ErrSmartConsent
+			}
+			policy := *r.Smart
+			policy.Owner = tc.ActorID
+			r.Smart = &policy
+			r.Tenant = tc.TenantID
+			if err = s.smartAuthorized(ctx, tx, r); err != nil {
+				return err
+			}
+			buf, err := json.Marshal(r.Smart)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `DELETE FROM forward_smart_policies WHERE tenant_id=? AND rule_id=?`, tc.TenantID, r.ID); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO forward_smart_policies(tenant_id,rule_id,policy_json) VALUES(?,?,?)`, tc.TenantID, r.ID, string(buf)); err != nil {
+				return err
 			}
 		}
 		r, err = s.locked(ctx, tx, c, r.ID)

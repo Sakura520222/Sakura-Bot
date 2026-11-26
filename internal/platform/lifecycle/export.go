@@ -54,6 +54,8 @@ var exportFields = map[string]string{
 	"tenant_custom_bots": "id bot_id username name enabled created_at", "tenant_api_keys": "id name scopes created_at expires_at revoked_at",
 	"outgoing_webhooks": "id name enabled events created_at", "agent_policies": "id name community_id enabled revision", "agent_runs": "id state created_at",
 	"agent_events": "id action created_at", "agent_drafts": "id community_id title content created_at",
+	"break_glass_tickets":   "id community_id asset_id resource_kind message_id operator_id reason created_at expires_at",
+	"break_glass_decisions": "ticket_id state approved_by resource_revision decided_at",
 }
 var safeConfigFields = map[string]bool{"enabled": true, "locale": true, "language": true, "timezone": true, "model": true, "temperature": true, "interval": true, "max_workers": true, "retention_days": true, "message_filter": true, "summary_type": true, "visibility": true, "mode": true}
 

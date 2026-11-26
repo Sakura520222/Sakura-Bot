@@ -290,8 +290,8 @@ func (r *Runtime) refreshChannels(ctx context.Context) error {
 			continue
 		}
 		target := key
-		if id, err := CanonicalChannelID(key); err == nil {
-			target = "-100" + id
+		if id, err := markedWikiChannel(key); err == nil {
+			target = id
 		}
 		resolveCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		info, err := user.ResolveChannel(resolveCtx, target)

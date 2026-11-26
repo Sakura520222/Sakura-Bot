@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -107,10 +108,10 @@ func (s *Server) handleV1AuthLogoutAll(w http.ResponseWriter, r *http.Request) {
 	writeV1OK(w, http.StatusOK, map[string]any{"logged_out_all": true}, "已全端安全登出")
 }
 
-// handleV1AuthRegister 提供 P1 内测邀请制注册：原子消费邀请码并创建独立隔离租户。
+// handleV1AuthRegister 创建个人租户，并按公开策略或邀请码校验注册资格。
 func (s *Server) handleV1AuthRegister(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.allowIP(w, r, s.authLoginRL, "auth", "请求过于频繁，请稍后重试", time.Now().UTC()) {
+	if !s.allowIP(w, r, s.signupAttemptRL, "signup", "请求过于频繁，请稍后重试", time.Now().UTC()) {
 		return
 	}
 	if s.identitySvc == nil {
@@ -129,22 +130,25 @@ func (s *Server) handleV1AuthRegister(w http.ResponseWriter, r *http.Request) {
 		writeV1Error(w, http.StatusBadRequest, "INVALID_JSON", "无效的注册请求", nil)
 		return
 	}
-	sess, err := s.identitySvc.RegisterWithInvite(
+	sess, err := s.identitySvc.RegisterLocal(
 		r.Context(),
 		body.InviteCode, body.Username, body.DisplayName, body.Password,
 		body.TenantName, body.Locale,
-		s.realClientIP(r), r.UserAgent(),
+		s.realClientIP(r), r.UserAgent(), s.deployMode() == deployModeSaaS,
 	)
 	if err != nil {
 		switch {
 		case errors.Is(err, identity.ErrInvalidInviteCode):
 			writeV1Error(w, http.StatusForbidden, "INVALID_INVITE_CODE", err.Error(), nil)
+		case errors.Is(err, identity.ErrSignupLimited):
+			w.Header().Set("Retry-After", strconv.FormatInt(3600-time.Now().Unix()%3600, 10))
+			writeV1Error(w, http.StatusTooManyRequests, "PUBLIC_SIGNUP_LIMIT", err.Error(), nil)
 		case errors.Is(err, identity.ErrUsernameTaken):
 			writeV1Error(w, http.StatusConflict, "USERNAME_TAKEN", err.Error(), nil)
 		case errors.Is(err, identity.ErrInvalidUsername), errors.Is(err, identity.ErrWeakPassword):
 			writeV1Error(w, http.StatusBadRequest, "INVALID_INPUT", err.Error(), nil)
 		default:
-			writeV1Error(w, http.StatusInternalServerError, "REGISTER_FAILED", "邀请注册失败", nil)
+			writeV1Error(w, http.StatusInternalServerError, "REGISTER_FAILED", "暂时无法完成注册", nil)
 		}
 		return
 	}
@@ -158,7 +162,7 @@ func (s *Server) handleV1AuthRegister(w http.ResponseWriter, r *http.Request) {
 		"roles":             sess.Principal.Roles,
 		"is_platform_owner": sess.Principal.IsPlatformOwner,
 		"csrf_token":        sess.CSRFToken,
-	}, "邀请注册成功")
+	}, "注册成功")
 }
 
 // ────────────────────────────── /api/v1/admin/invites ──────────────────────────────

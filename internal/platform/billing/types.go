@@ -142,28 +142,29 @@ func CalculateCostMicros(u llm.Usage, p ModelPrice) int64 {
 
 // UsageRecord 表示对外暴露的 AI 用量明细（仅暴露 UUIDv7 public_id，绝不暴露自增整型 ID）。
 type UsageRecord struct {
-	ManagedChatID    string          `json:"managed_chat_id,omitempty"`
-	PublicID         string          `json:"id"`
-	TenantID         string          `json:"tenant_id"`
-	CommunityID      string          `json:"community_id,omitempty"`
-	ActorUserID      string          `json:"actor_user_id,omitempty"`
-	FeatureCode      string          `json:"feature_code"`
-	IdempotencyKey   string          `json:"idempotency_key"`
-	BillingMode      string          `json:"billing_mode"`
-	Provider         string          `json:"provider"`
-	Model            string          `json:"model"`
-	UsageSource      llm.UsageSource `json:"usage_source"`
-	InputTokens      int             `json:"input_tokens"`
-	OutputTokens     int             `json:"output_tokens"`
-	CacheReadTokens  int             `json:"cache_read_tokens"`
-	CacheWriteTokens int             `json:"cache_write_tokens"`
-	ReasoningTokens  int             `json:"reasoning_tokens"`
-	ImageTokens      int             `json:"image_tokens"`
-	AudioTokens      int             `json:"audio_tokens"`
-	PriceVersion     string          `json:"price_version"`
-	TotalCostMicros  int64           `json:"total_cost_micros"`
-	SettlementStatus string          `json:"settlement_status"`
-	CreatedAt        time.Time       `json:"created_at"`
+	DistributionRuleID string          `json:"distribution_rule_id,omitempty"`
+	ManagedChatID      string          `json:"managed_chat_id,omitempty"`
+	PublicID           string          `json:"id"`
+	TenantID           string          `json:"tenant_id"`
+	CommunityID        string          `json:"community_id,omitempty"`
+	ActorUserID        string          `json:"actor_user_id,omitempty"`
+	FeatureCode        string          `json:"feature_code"`
+	IdempotencyKey     string          `json:"idempotency_key"`
+	BillingMode        string          `json:"billing_mode"`
+	Provider           string          `json:"provider"`
+	Model              string          `json:"model"`
+	UsageSource        llm.UsageSource `json:"usage_source"`
+	InputTokens        int             `json:"input_tokens"`
+	OutputTokens       int             `json:"output_tokens"`
+	CacheReadTokens    int             `json:"cache_read_tokens"`
+	CacheWriteTokens   int             `json:"cache_write_tokens"`
+	ReasoningTokens    int             `json:"reasoning_tokens"`
+	ImageTokens        int             `json:"image_tokens"`
+	AudioTokens        int             `json:"audio_tokens"`
+	PriceVersion       string          `json:"price_version"`
+	TotalCostMicros    int64           `json:"total_cost_micros"`
+	SettlementStatus   string          `json:"settlement_status"`
+	CreatedAt          time.Time       `json:"created_at"`
 }
 
 // LedgerEntry 表示追加式不可篡改账本流水（仅暴露 UUIDv7 public_id）。

@@ -81,9 +81,62 @@ func telegramMeta(profile TelegramOIDCProfile) string {
 	return string(b)
 }
 
-// Telegram login never grants a public Wiki reader access to the deployment's tenant.
-// New users and historical reader identities need an invitation for their first personal tenant.
+// ResolveTelegramLogin retains the invitation-only identity lookup for existing callers.
 func (s *Service) ResolveTelegramLogin(ctx context.Context, profile TelegramOIDCProfile, invite string) (*Principal, error) {
+	tx, err := s.beginRegistration(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	p, err := s.resolveTelegramLogin(ctx, tx, profile, invite, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// TelegramConsoleSession issues the session atomically with the new personal
+// tenant. Returning and linked identities do not consume registration capacity.
+func (s *Service) TelegramConsoleSession(ctx context.Context, profile TelegramOIDCProfile, invite, clientIP, agent string, allowPublic bool) (*SessionTokens, error) {
+	for attempt := 0; ; attempt++ {
+		tokens, err := s.telegramConsoleSession(ctx, profile, invite, clientIP, agent, allowPublic)
+		// Concurrent callbacks for the same newly verified identity race on
+		// the unique subject. Re-read the committed identity after rollback.
+		if attempt == 0 && (registrationDBError(err, 1062) || registrationDBError(err, 1213)) {
+			continue
+		}
+		return tokens, err
+	}
+}
+
+func (s *Service) telegramConsoleSession(ctx context.Context, profile TelegramOIDCProfile, invite, clientIP, agent string, allowPublic bool) (*SessionTokens, error) {
+	tx, err := s.beginRegistration(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var publicIP *string
+	if allowPublic {
+		publicIP = &clientIP
+	}
+	p, err := s.resolveTelegramLogin(ctx, tx, profile, invite, publicIP)
+	if err != nil {
+		return nil, err
+	}
+	tokens, err := issueSessionWith(ctx, tx, *p, clientIP, agent)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return tokens, nil
+}
+
+func (s *Service) resolveTelegramLogin(ctx context.Context, tx *sql.Tx, profile TelegramOIDCProfile, invite string, publicIP *string) (*Principal, error) {
 	if profile.TelegramID <= 0 || profile.Subject == "" {
 		return nil, ErrInvalidCredentials
 	}
@@ -98,12 +151,8 @@ func (s *Service) ResolveTelegramLogin(ctx context.Context, profile TelegramOIDC
 	if profile.Locale == "" {
 		profile.Locale = "zh-CN"
 	}
-	now := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
-	tx, err := s.platform.Raw().BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+	instant := time.Now().UTC()
+	now := instant.Format("2006-01-02 15:04:05.000000")
 	a, err := s.telegramAccount(ctx, tx, profile)
 	if err != nil {
 		return nil, err
@@ -153,21 +202,23 @@ func (s *Service) ResolveTelegramLogin(ctx context.Context, profile TelegramOIDC
 	if needsMembership {
 		a.TenantID = tenant.DefaultTenantID
 		if !a.IsPlatformOwner {
-			if err := consumeInvite(ctx, tx, strings.TrimSpace(invite), now); err != nil {
+			if err := s.admitRegistration(ctx, tx, invite, publicIP, instant); err != nil {
 				return nil, err
 			}
 			a.TenantID = database.NewUUIDv7Hex()
 			if err := createPersonalTenant(ctx, tx, a.TenantID, "tg-"+subject, display, a.Locale, now); err != nil {
 				return nil, err
 			}
+			if publicIP != nil && strings.TrimSpace(invite) == "" {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO billing_accounts (tenant_id) VALUES (?)`, a.TenantID); err != nil {
+					return nil, err
+				}
+			}
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO tenant_members (tenant_id, user_id, role, status, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?)`, a.TenantID, a.UserID, tenant.RoleTenantOwner, now, now); err != nil {
 			return nil, err
 		}
 		a.Roles = buildRoles(tenant.RoleTenantOwner, a.IsPlatformOwner)
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
 	}
 	return &a.Principal, nil
 }

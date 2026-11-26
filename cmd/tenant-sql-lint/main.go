@@ -29,7 +29,12 @@ import (
 
 // tenantScopedTables 列出受租户隔离约束的核心表（随模块迁入持续扩充）。
 var tenantScopedTables = map[string]struct{}{
-	"assistant_group_grants": {}, "assistant_source_permissions": {}, "assistant_replies": {}, "assistant_request_windows": {}, "telegram_dispatch_turns": {},
+	"channel_backfill_cursors":   {},
+	"channel_backfill_writes":    {},
+	"channel_mapping_public_ids": {},
+	"forward_smart_policies":     {},
+	"forward_smart_versions":     {},
+	"assistant_group_grants":     {}, "assistant_source_permissions": {}, "assistant_replies": {}, "assistant_request_windows": {}, "telegram_dispatch_turns": {},
 	"managed_guard_policies":          {},
 	"managed_guard_cases":             {},
 	"managed_guard_audit":             {},
@@ -87,6 +92,8 @@ var tenantScopedTables = map[string]struct{}{
 	"agent_steps":                     {},
 	"agent_drafts":                    {},
 	"agent_events":                    {},
+	"break_glass_tickets":             {},
+	"break_glass_decisions":           {},
 	"agents":                          {},
 	"workflows":                       {},
 }

@@ -22,6 +22,8 @@ func (s *Server) registerDistribution(mux *http.ServeMux) {
 }
 func (s *Server) distributionError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, distribution.ErrSmartConsent):
+		writeV1Error(w, 409, "SMART_AUTHORIZATION", "需要租户所有者授权、已启用 AI 及有效的模型报价或 BYOK 凭据", nil)
 	case errors.Is(err, distribution.ErrRule):
 		writeV1Error(w, 400, "INVALID_DISTRIBUTION_RULE", "规则参数无效", nil)
 	case errors.Is(err, distribution.ErrCycle):
@@ -67,11 +69,20 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "GET" && id == "":
 		var items []distribution.Rule
 		items, err = svc.List(r.Context(), c)
+		if !tc.HasRole(tenant.RoleTenantOwner) {
+			for i := range items {
+				items[i].Smart = nil
+			}
+		}
 		data = map[string]any{"items": items, "sender_ready": s.deps.CheckDistribution != nil}
 	case r.Method == "GET":
 		var items []distribution.Mapping
 		items, err = svc.Mappings(r.Context(), c, id)
-		data = map[string]any{"items": items}
+		result := map[string]any{"items": items}
+		if err == nil && r.URL.Query().Get("usage") == "true" && s.billingSvc != nil && rbac.Authorize(s.rbacSubject(r), rbac.PermBillingManage, rbac.Resource{TenantID: tc.TenantID}) == nil {
+			result["usage"], err = s.billingSvc.ForwardingUsage(r.Context(), c, id)
+		}
+		data = result
 	case r.Method == "DELETE":
 		var rev int64
 		rev, err = strconv.ParseInt(r.URL.Query().Get("revision"), 10, 64)
@@ -84,22 +95,35 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 		err = svc.Retry(r.Context(), c, id, r.PathValue("mapping_id"))
 	default:
 		var input struct {
-			Source   string `json:"source_asset"`
-			Target   string `json:"target_asset"`
-			Mode     string `json:"mode"`
-			Edits    bool   `json:"sync_edits"`
-			Delete   string `json:"delete_policy"`
-			Enabled  bool   `json:"enabled"`
-			Revision int64  `json:"revision"`
+			Source   string                    `json:"source_asset"`
+			Target   string                    `json:"target_asset"`
+			Mode     string                    `json:"mode"`
+			Edits    bool                      `json:"sync_edits"`
+			Delete   string                    `json:"delete_policy"`
+			Enabled  bool                      `json:"enabled"`
+			Revision int64                     `json:"revision"`
+			Smart    *distribution.SmartPolicy `json:"smart"`
+			Consent  bool                      `json:"consent"`
 		}
 		if readJSONStrict(r, &input, 4096) != nil {
 			err = distribution.ErrRule
 			break
 		}
 		rule := distribution.Rule{ID: id, Source: input.Source, Target: input.Target, Mode: input.Mode, Edits: input.Edits, Delete: input.Delete, Enabled: input.Enabled, Revision: input.Revision}
+		rule.Smart, rule.Consent = input.Smart, input.Consent
+		if rule.Mode == "smart" && rule.Enabled {
+			if rbac.Authorize(s.rbacSubject(r), rbac.PermBillingManage, rbac.Resource{TenantID: tc.TenantID}) != nil {
+				writeV1Error(w, 403, "FORBIDDEN", "启用自动付费改写需要租户所有者授权", nil)
+				return
+			}
+			if !rule.Consent || !s.smartModelReady(rule.Smart) {
+				err = distribution.ErrSmartConsent
+				break
+			}
+		}
 		if rule.Enabled {
 			if s.deps.CheckDistribution == nil {
-				writeV1Error(w, 409, "MAIN_WEBHOOK_REQUIRED", "请配置主 Bot Webhook", nil)
+				writeV1Error(w, 409, "MAIN_WEBHOOK_REQUIRED", "请启用主 Bot 的频道分发服务", nil)
 				return
 			}
 			var chats []int64
@@ -122,7 +146,11 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		data, err = svc.Save(r.Context(), c, rule)
+		saved, saveErr := svc.Save(r.Context(), c, rule)
+		if !tc.HasRole(tenant.RoleTenantOwner) {
+			saved.Smart = nil
+		}
+		data, err = saved, saveErr
 		if id == "" {
 			code = 201
 		}

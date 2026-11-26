@@ -13,6 +13,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/process"
 	"github.com/Sakura520222/Sakura-Bot/internal/scheduler"
 	"github.com/Sakura520222/Sakura-Bot/internal/vectors"
@@ -65,7 +66,11 @@ func (s imageSource) FetchMessageImage(ctx context.Context, channelID string, me
 	if client == nil {
 		return nil, errors.New("Telegram 客户端未连接")
 	}
-	msgs, err := client.GetMessages(ctx, "-100"+channelID, []int{int(messageID)})
+	_, marked, err := tenant.ChannelIDs(channelID)
+	if err != nil {
+		return nil, err
+	}
+	msgs, err := client.GetMessages(ctx, marked, []int{int(messageID)})
 	if err != nil {
 		return nil, err
 	}

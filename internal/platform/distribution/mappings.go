@@ -86,7 +86,7 @@ func (s *Store) Retry(ctx context.Context, c, rule, id string) error {
 		if !r.Enabled {
 			return ErrConflict
 		}
-		row, err := tx.QueryRowContext(ctx, `SELECT source_grouped_id,target_message_id FROM forward_message_mappings WHERE tenant_id=? AND community_id=? AND rule_id=? AND id=? AND sync_status IN ('failed','blocked') AND reason_code NOT IN ('protected_content','album_already_dispatched')`, tid, c, rule, id)
+		row, err := tx.QueryRowContext(ctx, `SELECT source_grouped_id,target_message_id FROM forward_message_mappings WHERE tenant_id=? AND community_id=? AND rule_id=? AND id=? AND sync_status IN ('failed','blocked') AND reason_code NOT IN ('protected_content','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid')`, tid, c, rule, id)
 		if err != nil {
 			return err
 		}
@@ -97,7 +97,7 @@ func (s *Store) Retry(ctx context.Context, c, rule, id string) error {
 		} else if err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',attempts=0,due_at=0,lease_id='' WHERE tenant_id=? AND community_id=? AND rule_id=? AND (id=? OR (?<>'' AND ?=0 AND source_grouped_id=? AND target_message_id=0)) AND sync_status IN ('failed','blocked') AND reason_code NOT IN ('protected_content','album_already_dispatched')`, tid, c, rule, id, album, target, album)
+		res, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',attempts=0,due_at=0,lease_id='' WHERE tenant_id=? AND community_id=? AND rule_id=? AND (id=? OR (?<>'' AND ?=0 AND source_grouped_id=? AND target_message_id=0)) AND sync_status IN ('failed','blocked') AND reason_code NOT IN ('protected_content','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid')`, tid, c, rule, id, album, target, album)
 		if err != nil {
 			return err
 		}
@@ -174,6 +174,28 @@ func (s *Store) Observe(ctx context.Context, chat tenant.ManagedChat, bot, updat
 			if exists && m.TargetID > 0 && !deleted && !c.Protected && !r.Edits {
 				return nil
 			}
+			// Repeated delivery can have a different transport cursor for the
+			// exact same source revision. Keep an in-flight or sent rewrite intact.
+			if exists && r.Mode == "smart" && !deleted && !c.Protected && c.Changed == m.Changed {
+				if m.Desired.Kind != "" && m.Desired.hash() == c.hash() {
+					return nil
+				}
+				if m.Status == "sent" {
+					copy := m
+					copy.Desired = c
+					row, e := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_smart_versions WHERE tenant_id=? AND rule_id=? AND mapping_id=? AND billing_key=? AND state='ready'`, tid, r.ID, m.ID, smartKey(r, copy))
+					if e != nil {
+						return e
+					}
+					var n int
+					if e = row.Scan(&n); e != nil {
+						return e
+					}
+					if n > 0 {
+						return nil
+					}
+				}
+			}
 			state, reason := "pending", ""
 			payload := ""
 			album := c.Album
@@ -207,6 +229,11 @@ func (s *Store) Observe(ctx context.Context, chat tenant.ManagedChat, bot, updat
 				due = m.Due
 			}
 			if exists {
+				if r.Mode == "smart" && (deleted || c.Protected) {
+					if _, err = tx.ExecContext(ctx, `UPDATE forward_smart_versions SET state='withdrawn',output_text='' WHERE tenant_id=? AND rule_id=? AND mapping_id=?`, tid, r.ID, m.ID); err != nil {
+						return err
+					}
+				}
 				_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET source_time=?,source_update=?,source_deleted=?,desired_json=?,source_grouped_id=?,sync_status=?,reason_code=?,due_at=?,attempts=0,updated_at=? WHERE tenant_id=? AND rule_id=? AND id=?`,
 					clock, seq, deleted, payload, album, state, reason, due, now, tid, r.ID, m.ID)
 			} else {
@@ -338,13 +365,17 @@ func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
 				return err
 			}
 		}
+		leaseDuration := time.Minute
+		if r.Mode == "smart" {
+			leaseDuration = 4 * time.Minute
+		}
 		for _, item := range b.Items {
-			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='working',lease_id=?,due_at=? WHERE tenant_id=? AND rule_id=? AND id=?`, b.Lease, now+time.Minute.Milliseconds(), tid, id, item.ID)
+			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='working',lease_id=?,due_at=? WHERE tenant_id=? AND rule_id=? AND id=?`, b.Lease, now+leaseDuration.Milliseconds(), tid, id, item.ID)
 			if err != nil {
 				return err
 			}
 		}
-		if b.Publish && m.Album == "" && r.Mode == "copy" && m.Desired.ReplyTo > 0 {
+		if b.Publish && m.Album == "" && r.Mode != "native" && m.Desired.ReplyTo > 0 {
 			reply, err := getMapping(ctx, tx, r, m.Desired.ReplyTo)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err

@@ -4,7 +4,7 @@
       <h2 class="page-title">{{ t("ops.title") }}</h2>
     </div>
     <n-alert v-if="error" type="error">{{ error }}</n-alert>
-    <n-card size="small" :title="t('ops.instance')">
+    <n-card v-if="session?.is_platform_owner" size="small" :title="t('ops.instance')">
       <template #header-extra
         ><n-button size="small" :loading="loading" @click="load">{{
           t("flows.refresh")
@@ -43,11 +43,15 @@
         new Date(data.queues.sampled_at * 1000).toLocaleString()
       }}</n-text>
     </n-card>
+    <ChannelMappingPanel v-if="session?.can_confirm_channel_mappings" />
   </section>
 </template>
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import api from "@/api/client";
+import { useAuthSession } from "@/api/auth";
+import ChannelMappingPanel from "./ChannelMappingPanel.vue";
+const { session } = useAuthSession();
 import { saveError } from "@/composables/autosave";
 import { useI18n } from "@/i18n";
 interface Snapshot {
@@ -93,5 +97,5 @@ async function load() {
     loading.value = false;
   }
 }
-onMounted(load);
+onMounted(() => { if (session.value?.is_platform_owner) void load(); });
 </script>

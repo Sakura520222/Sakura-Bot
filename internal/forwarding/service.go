@@ -26,6 +26,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 // Repo 抽象转发去重与统计仓储（由 *db.Manager 实现）。
@@ -513,7 +514,7 @@ func (s *Service) resolveSendingClient() mtproto.Messenger {
 func matchForwardingRules(msg *mtproto.IncomingMessage, rules []config.ForwardingRule) []config.ForwardingRule {
 	var matched []config.ForwardingRule
 	chatIDStr := strconv.FormatInt(msg.ChatID, 10)
-	bareIDStr := strings.TrimPrefix(chatIDStr, "-100")
+	bareIDStr, _, _ := tenant.ChannelIDs(chatIDStr)
 	unameLower := strings.ToLower(strings.TrimPrefix(msg.ChatUsername, "@"))
 
 	for _, r := range rules {

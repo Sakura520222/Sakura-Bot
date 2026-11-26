@@ -53,6 +53,7 @@ func (s *Service) Complete(ctx context.Context, vault *BYOKStore, platform llm.A
 const (
 	ChannelSummary  = "channel_summary"
 	ChannelQuestion = "channel_question"
+	SmartForward    = "smart_forward"
 	SharedQuestion  = "shared_question"
 )
 
@@ -63,7 +64,7 @@ func (s *Service) CompleteChannel(ctx context.Context, vault *BYOKStore, platfor
 	if err != nil {
 		return nil, err
 	}
-	if chat.TenantID != tid || !chat.Enabled || chat.ChatType != tenant.ChatTypeChannel || chat.ID == "" || chat.CommunityID == "" || (feature != ChannelSummary && feature != ChannelQuestion) || prepare == nil {
+	if chat.TenantID != tid || !chat.Enabled || chat.ChatType != tenant.ChatTypeChannel || chat.ID == "" || chat.CommunityID == "" || (feature != ChannelSummary && feature != ChannelQuestion && feature != SmartForward) || prepare == nil {
 		return nil, ErrInferenceInput
 	}
 	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: feature, CommunityID: chat.CommunityID, ManagedChatID: chat.ID}, prepare, nil)
@@ -177,7 +178,7 @@ func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.A
 	}
 	go s.renewWhileRunning(callCtx, tc.TenantID, claim.ExposureID, cancel)
 	client := llm.NewClient(llm.AIConfigFunc(func() llm.AIConfig { return cfg }), options...)
-	res, upstreamErr := client.CompleteChat(callCtx, llm.CompleteRequest{ClientRequestID: claim.ExposureID, Messages: messages, Tools: tools})
+	res, upstreamErr := client.CompleteChat(callCtx, llm.CompleteRequest{ClientRequestID: claim.ExposureID, Messages: messages, Tools: tools, SingleAttempt: settle.FeatureCode == SmartForward})
 	cancel()
 	finalCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer finish()

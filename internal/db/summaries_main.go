@@ -20,10 +20,13 @@ import (
 	"math"
 	"strings"
 	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 // SummaryInsert 主 Bot 保存频道总结的参数（对齐 mysql.py:464-518 save_summary）。
 type SummaryInsert struct {
+	TelegramChatID    int64
 	ChannelID         string
 	ChannelName       string
 	SummaryText       string
@@ -96,6 +99,37 @@ const summaryColumnsSQL = `id, channel_id, channel_name, summary_text, message_c
 	summary_message_ids, poll_message_id, button_message_id,
 	keywords, topics, sentiment, entities`
 
+// Legacy bot jobs have a single original tenant. Authenticated callers retain their tenant.
+func summaryTenant(ctx context.Context) string {
+	if tc, ok := tenant.FromContext(ctx); ok {
+		return tc.TenantID
+	}
+	return tenant.DefaultTenantID
+}
+
+func summaryCommunity(ctx context.Context) string {
+	if tc, ok := tenant.FromContext(ctx); ok && tc.CommunityID != "" {
+		return tc.CommunityID
+	}
+	return tenant.DefaultCommunityID
+}
+
+func summaryFilter(ctx context.Context, channel string) (string, []any) {
+	if channel != "" {
+		if id, ok := tenant.ParseTelegramChatID(channel); ok {
+			return "tenant_id = ? AND (channel_id = ? OR telegram_chat_id = ?)", []any{summaryTenant(ctx), channel, id}
+		}
+		if alias := tenant.ExtractUsernameAlias(channel); alias != "" {
+			return `tenant_id = ? AND (channel_id = ? OR telegram_chat_id = (
+				SELECT MIN(telegram_chat_id) FROM channel_id_migration_map
+				WHERE tenant_id=? AND username_alias=? HAVING COUNT(DISTINCT telegram_chat_id)=1
+				AND SUM(status NOT IN ('linked','identified'))=0))`, []any{summaryTenant(ctx), channel, summaryTenant(ctx), alias}
+		}
+		return "tenant_id = ? AND channel_id = ?", []any{summaryTenant(ctx), channel}
+	}
+	return "tenant_id = ?", []any{summaryTenant(ctx)}
+}
+
 // SaveSummary 保存总结记录并返回自增 ID（mysql.py:464-518）。
 func (m *Manager) SaveSummary(ctx context.Context, in SummaryInsert) (int64, error) {
 	aiModel := in.AIModel
@@ -128,19 +162,41 @@ func (m *Manager) SaveSummary(ctx context.Context, in SummaryInsert) (int64, err
 		btnArg = *in.ButtonMessageID
 	}
 
+	tenantID := summaryTenant(ctx)
+	communityID := summaryCommunity(ctx)
+	var chat any
+	if in.TelegramChatID != 0 {
+		canonical, err := tenant.ToCanonicalChannelID(in.TelegramChatID)
+		if err != nil {
+			return 0, err
+		}
+		chat = canonical
+	} else if id, ok := tenant.ParseTelegramChatID(in.ChannelID); ok {
+		chat = id
+	}
 	res, err := m.DB.ExecContext(ctx, `
 		INSERT INTO summaries (
 			channel_id, channel_name, summary_text, message_count,
 			start_time, end_time, ai_model, summary_type,
-			summary_message_ids, poll_message_id, button_message_id
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			summary_message_ids, poll_message_id, button_message_id,
+            tenant_id,community_id,telegram_chat_id,managed_chat_id
+        ) SELECT ?,?,?,?,?,?,?,?,?,?,?,c.tenant_id,COALESCE(mc.community_id,c.id),?,mc.id
+            FROM communities c LEFT JOIN managed_chats mc ON mc.tenant_id=c.tenant_id AND mc.telegram_chat_id=? AND mc.enabled=TRUE
+            WHERE c.tenant_id=? AND c.id=?
 	`, in.ChannelID, nullableString(in.ChannelName), in.SummaryText, in.MessageCount,
-		startArg, endArg, aiModel, summaryType, msgIDsArg, pollArg, btnArg)
+		startArg, endArg, aiModel, summaryType, msgIDsArg, pollArg, btnArg, chat, chat, tenantID, communityID)
 	if err != nil {
 		slog.Error(fmt.Sprintf("保存总结记录失败: %T: %s", err, err))
 		return 0, err
 	}
 
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected != 1 {
+		return 0, tenant.ErrCrossTenantAccess
+	}
 	summaryID, err := res.LastInsertId()
 	if err != nil {
 		slog.Error(fmt.Sprintf("保存总结记录失败: %T: %s", err, err))
@@ -152,14 +208,8 @@ func (m *Manager) SaveSummary(ctx context.Context, in SummaryInsert) (int64, err
 
 // CountSummaries 统计符合条件的历史总结总数（mysql.py:573-618）。
 func (m *Manager) CountSummaries(ctx context.Context, channelID string, startDate, endDate *time.Time) (int, error) {
-	var (
-		conditions []string
-		params     []any
-	)
-	if channelID != "" {
-		conditions = append(conditions, "channel_id = ?")
-		params = append(params, channelID)
-	}
+	where, params := summaryFilter(ctx, channelID)
+	conditions := []string{where}
 	if startDate != nil {
 		conditions = append(conditions, "created_at >= ?")
 		params = append(params, MysqlDatetime(startDate.UTC()))
@@ -168,10 +218,7 @@ func (m *Manager) CountSummaries(ctx context.Context, channelID string, startDat
 		conditions = append(conditions, "created_at <= ?")
 		params = append(params, MysqlDatetime(endDate.UTC()))
 	}
-	whereClause := "1=1"
-	if len(conditions) > 0 {
-		whereClause = strings.Join(conditions, " AND ")
-	}
+	whereClause := strings.Join(conditions, " AND ")
 
 	var count sql.NullInt64
 	if err := m.DB.QueryRowContext(ctx,
@@ -195,12 +242,7 @@ func (m *Manager) ListSummaries(ctx context.Context, channelID string, limit, of
 		return nil, 0, err
 	}
 
-	whereClause := "1=1"
-	var params []any
-	if channelID != "" {
-		whereClause = "channel_id = ?"
-		params = append(params, channelID)
-	}
+	whereClause, params := summaryFilter(ctx, channelID)
 	params = append(params, limit, offset)
 
 	rows, err := m.DB.QueryContext(ctx,
@@ -225,22 +267,13 @@ func (m *Manager) GetSummariesSince(ctx context.Context, channelID string, since
 	if limit <= 0 {
 		limit = 10
 	}
-	var (
-		conditions []string
-		params     []any
-	)
-	if channelID != "" {
-		conditions = append(conditions, "channel_id = ?")
-		params = append(params, channelID)
-	}
+	where, params := summaryFilter(ctx, channelID)
+	conditions := []string{where}
 	if !since.IsZero() {
 		conditions = append(conditions, "created_at >= ?")
 		params = append(params, MysqlDatetime(since.UTC()))
 	}
-	whereClause := "1=1"
-	if len(conditions) > 0 {
-		whereClause = strings.Join(conditions, " AND ")
-	}
+	whereClause := strings.Join(conditions, " AND ")
 	params = append(params, limit)
 
 	rows, err := m.DB.QueryContext(ctx,
@@ -258,7 +291,7 @@ func (m *Manager) GetSummariesSince(ctx context.Context, channelID string, since
 // GetSummaryByID 按 ID 获取单条总结记录（mysql.py:636-659；不存在返回 nil, nil）。
 func (m *Manager) GetSummaryByID(ctx context.Context, summaryID int64) (*SummaryRecord, error) {
 	rows, err := m.DB.QueryContext(ctx,
-		"SELECT "+summaryColumnsSQL+" FROM summaries WHERE id = ? LIMIT 1", summaryID)
+		"SELECT "+summaryColumnsSQL+" FROM summaries WHERE tenant_id = ? AND id = ? LIMIT 1", summaryTenant(ctx), summaryID)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +310,7 @@ func (m *Manager) GetSummaryByID(ctx context.Context, summaryID int64) (*Summary
 // DeleteOldSummaries 删除超过 days 天的旧总结记录（mysql.py:661-685）。
 func (m *Manager) DeleteOldSummaries(ctx context.Context, days int) (int64, error) {
 	cutoff := MysqlDatetime(NowUTC().Add(-time.Duration(days) * 24 * time.Hour))
-	res, err := m.DB.ExecContext(ctx, "DELETE FROM summaries WHERE created_at < ?", cutoff)
+	res, err := m.DB.ExecContext(ctx, "DELETE FROM summaries WHERE tenant_id=? AND created_at < ?", summaryTenant(ctx), cutoff)
 	if err != nil {
 		slog.Error(fmt.Sprintf("删除旧总结记录失败: %T: %s", err, err))
 		return 0, err
@@ -292,14 +325,8 @@ func (m *Manager) DeleteOldSummaries(ctx context.Context, days int) (int64, erro
 
 // GetSummaryStats 获取总结统计信息（对齐 mysql.py:686-795 get_statistics；days>0 时附带该窗口条数）。
 func (m *Manager) GetSummaryStats(ctx context.Context, channelID string, days int) (*SummaryStats, error) {
-	var (
-		whereCond string
-		params    []any
-	)
-	if channelID != "" {
-		whereCond = "WHERE channel_id = ?"
-		params = append(params, channelID)
-	}
+	filter, params := summaryFilter(ctx, channelID)
+	whereCond := " WHERE " + filter
 
 	var totalCount int64
 	if err := m.DB.QueryRowContext(ctx,
@@ -389,16 +416,8 @@ func (m *Manager) GetSummaryStats(ctx context.Context, channelID string, days in
 func (m *Manager) countSummariesSince(ctx context.Context, channelID string, since time.Time) (int64, error) {
 	cutoff := MysqlDatetime(since.UTC())
 	var cnt sql.NullInt64
-	if channelID != "" {
-		if err := m.DB.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM summaries WHERE channel_id = ? AND created_at >= ?",
-			channelID, cutoff).Scan(&cnt); err != nil {
-			return 0, err
-		}
-		return cnt.Int64, nil
-	}
-	if err := m.DB.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM summaries WHERE created_at >= ?", cutoff).Scan(&cnt); err != nil {
+	filter, args := summaryFilter(ctx, channelID)
+	if err := m.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM summaries WHERE "+filter+" AND created_at >= ?", append(args, cutoff)...).Scan(&cnt); err != nil {
 		return 0, err
 	}
 	return cnt.Int64, nil
@@ -441,11 +460,11 @@ func (m *Manager) GetChannelRankingLimit(ctx context.Context, limit int) ([]Chan
 			COALESCE(channel_name, '') AS channel_name,
 			COUNT(*) AS summary_count,
 			COALESCE(SUM(message_count), 0) AS total_messages
-		FROM summaries
+		FROM summaries WHERE tenant_id=?
 		GROUP BY channel_id, channel_name
 		ORDER BY summary_count DESC
 		LIMIT ?
-	`, limit)
+	`, summaryTenant(ctx), limit)
 	if err != nil {
 		slog.Error(fmt.Sprintf("获取频道排行失败: %T: %s", err, err))
 		return nil, err
@@ -502,8 +521,8 @@ func (m *Manager) UpdateSummaryMetadata(ctx context.Context, summaryID int64, ke
 	_, err := m.DB.ExecContext(ctx, `
 		UPDATE summaries
 		SET keywords = ?, topics = ?, sentiment = ?, entities = ?
-		WHERE id = ?
-	`, kwArg, topArg, sentArg, entArg, summaryID)
+		WHERE tenant_id=? AND id = ?
+	`, kwArg, topArg, sentArg, entArg, summaryTenant(ctx), summaryID)
 	return err
 }
 
@@ -524,8 +543,8 @@ func (m *Manager) GetChannelProfile(ctx context.Context, channelID string) (*Cha
 		SELECT channel_id, channel_name, style, topics, keywords_freq,
 		       tone, avg_message_length, total_summaries, last_updated
 		FROM channel_profiles
-		WHERE channel_id = ?
-	`, channelID).Scan(&p.ChannelID, &name, &style, &topics, &kwFreq, &tone, &avgLen, &total, &updated)
+		WHERE tenant_id=? AND channel_id = ?
+	`, summaryTenant(ctx), channelID).Scan(&p.ChannelID, &name, &style, &topics, &kwFreq, &tone, &avgLen, &total, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -567,8 +586,8 @@ func (m *Manager) UpdateChannelProfile(ctx context.Context, channelID, channelNa
 	if err := m.DB.QueryRowContext(ctx, `
 		SELECT COUNT(*) AS count, AVG(message_count) AS avg_len
 		FROM summaries
-		WHERE channel_id = ?
-	`, channelID).Scan(&totalSummaries, &avgMsgLen); err != nil {
+		WHERE tenant_id=? AND channel_id = ?
+	`, summaryTenant(ctx), channelID).Scan(&totalSummaries, &avgMsgLen); err != nil {
 		return err
 	}
 
@@ -615,16 +634,18 @@ func (m *Manager) UpdateChannelProfile(ctx context.Context, channelID, channelNa
 			SET channel_name = ?, style = ?, topics = ?,
 			    keywords_freq = ?, tone = ?, avg_message_length = ?,
 			    total_summaries = ?, last_updated = ?
-			WHERE channel_id = ?
-		`, channelName, style, topicsArg, kwArg, tone, avgMsgLen.Float64, totalSummaries.Int64, now, channelID)
+			WHERE tenant_id=? AND channel_id = ?
+		`, channelName, style, topicsArg, kwArg, tone, avgMsgLen.Float64, totalSummaries.Int64, now, summaryTenant(ctx), channelID)
 		return err
 	}
 	_, err = m.DB.ExecContext(ctx, `
 		INSERT INTO channel_profiles (
 			channel_id, channel_name, style, topics, keywords_freq,
-			tone, avg_message_length, total_summaries, last_updated
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, channelID, channelName, style, topicsArg, kwArg, tone, avgMsgLen.Float64, totalSummaries.Int64, now)
+			tone, avg_message_length, total_summaries, last_updated,tenant_id,community_id,telegram_chat_id,managed_chat_id
+		) SELECT ?,?,?,?,?,?,?,?,?,c.tenant_id,COALESCE(s.community_id,c.id),s.telegram_chat_id,s.managed_chat_id
+        FROM communities c LEFT JOIN summaries s ON s.tenant_id=c.tenant_id AND s.channel_id=?
+        WHERE c.tenant_id=? AND c.id=? ORDER BY s.id DESC LIMIT 1
+	`, channelID, channelName, style, topicsArg, kwArg, tone, avgMsgLen.Float64, totalSummaries.Int64, now, channelID, summaryTenant(ctx), summaryCommunity(ctx))
 	return err
 }
 

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/contracts"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 // These predicates deliberately match core/wiki/schema.py. No stored publication is
@@ -157,6 +158,11 @@ func normalizeWikiChannel(value string) string {
 		value = strings.TrimPrefix(value, prefix)
 	}
 	value = strings.TrimSuffix(value, "/")
+	if raw, _, err := tenant.ChannelIDs(value); err == nil {
+		return raw
+	}
+	// Old Wiki search URLs used literal "-100" plus a short database key.
+	// This compatibility alias is used for local lookups only.
 	return strings.TrimPrefix(value, "-100")
 }
 

@@ -14,7 +14,8 @@ import (
 	"time"
 )
 
-func (r *Runtime) Distribution() *distribution.Store { return r.distribution }
+func (r *Runtime) Distribution() *distribution.Store                 { return r.distribution }
+func (r *Runtime) UseSmartDistribution(rewrite distribution.Rewrite) { r.smartRewrite = rewrite }
 
 func channelAdmin(m *models.ChatMember, bot int64, post bool) bool {
 	if m == nil {
@@ -89,23 +90,21 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 	if !m.Deleted && m.Desired.Kind == "" {
 		pre = distribution.Outcome{Status: "blocked", Code: "protected_content"}
 	}
+	smart := b.Rule.Mode == "smart" && !m.Deleted
+	if pre.Status == "" && !smart {
+		pre = r.reserveDistribution(work, *b)
+	}
 	if pre.Status == "" {
-		wait, err := r.reserveSend(work, b.Rule.Tenant, b.Rule.TargetChat, ratelimit.PriorityBackground, len(b.Items))
-		switch {
-		case err != nil:
-			pre = distribution.Outcome{Status: "pending", Delay: time.Second, CountFailure: true, Code: "limiter_unavailable"}
-		case wait > 0:
-			pre = distribution.Outcome{Status: "pending", Delay: wait, Code: "rate_limit"}
-		default:
-			if err = r.checkDistribution(work, b.Rule.SourceChat, b.Rule.TargetChat, m.Deleted && b.Rule.Delete == "delete"); err != nil {
-				pre = distError(err, false, m.Attempts)
-				if errors.Is(err, ErrProtectedChannel) {
-					pre = distribution.Outcome{Status: "blocked", Code: "protected_content"}
-				}
-				if errors.Is(err, ErrDistributionRights) {
-					pre = distribution.Outcome{Status: "blocked", Code: "bot_rights"}
-				}
-			}
+		if err := r.checkDistribution(work, b.Rule.SourceChat, b.Rule.TargetChat, m.Deleted && b.Rule.Delete == "delete"); err != nil {
+			pre = distributionRightsOutcome(err, m.Attempts)
+		}
+	}
+	if pre.Status == "" && smart {
+		pre = r.prepareSmart(ctx, b)
+		if pre.Status == "" {
+			sendCtx, stop := context.WithTimeout(ctx, 8*time.Second)
+			pre = r.reserveDistribution(sendCtx, *b)
+			stop()
 		}
 	}
 	if pre.Code == "telegram_429" {
@@ -119,6 +118,15 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 	err = r.distribution.Dispatch(ctx, *b, pre, func(c context.Context, current distribution.Batch) distribution.Outcome {
 		call, stop := context.WithTimeout(c, 8*time.Second)
 		defer stop()
+		if current.Rule.Mode == "smart" && !current.Items[0].Deleted {
+			if err := r.checkDistribution(call, current.Rule.SourceChat, current.Rule.TargetChat, false); err != nil {
+				out := distributionRightsOutcome(err, m.Attempts)
+				if out.Code == "telegram_429" {
+					flood = out.Delay
+				}
+				return out
+			}
+		}
 		out := r.deliver(call, current)
 		if out.Code == "telegram_429" {
 			flood = out.Delay
@@ -130,6 +138,17 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 	}
 	return true, err
 }
+func (r *Runtime) reserveDistribution(ctx context.Context, b distribution.Batch) distribution.Outcome {
+	wait, err := r.reserveSend(ctx, b.Rule.Tenant, b.Rule.TargetChat, ratelimit.PriorityBackground, len(b.Items))
+	if err != nil {
+		return distribution.Outcome{Status: "pending", Delay: time.Second, CountFailure: true, Code: "limiter_unavailable"}
+	}
+	if wait > 0 {
+		return distribution.Outcome{Status: "pending", Delay: wait, Code: "rate_limit"}
+	}
+	return distribution.Outcome{}
+}
+
 func distError(err error, unsafeSend bool, attempts int) distribution.Outcome {
 	var flood *tg.RetryAfterError
 	if errors.As(err, &flood) {
@@ -149,6 +168,9 @@ func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distributio
 	m := b.Items[0]
 	rule := b.Rule
 	if b.Publish {
+		if rule.Mode == "smart" {
+			return r.publishSmart(ctx, b)
+		}
 		method := "copyMessage"
 		if rule.Mode == "native" {
 			method = "forwardMessage"
@@ -165,7 +187,7 @@ func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distributio
 			var result []struct {
 				ID int64 `json:"message_id"`
 			}
-			if err := r.api.CallMethod(ctx, r.token, method, args, &result); err != nil {
+			if err := r.api.CallMethodOnce(ctx, r.token, method, args, &result); err != nil {
 				return distError(err, true, m.Attempts)
 			}
 			for _, x := range result {
@@ -179,7 +201,7 @@ func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distributio
 			var res struct {
 				ID int64 `json:"message_id"`
 			}
-			if err := r.api.CallMethod(ctx, r.token, method, args, &res); err != nil {
+			if err := r.api.CallMethodOnce(ctx, r.token, method, args, &res); err != nil {
 				return distError(err, true, m.Attempts)
 			}
 			ids = []int64{res.ID}
@@ -227,7 +249,7 @@ func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distributio
 		}
 	}
 	var response json.RawMessage
-	if err := r.api.CallMethod(ctx, r.token, method, args, &response); err != nil {
+	if err := r.api.CallMethodOnce(ctx, r.token, method, args, &response); err != nil {
 		var api *tg.BadRequestError
 		if errors.As(err, &api) {
 			desc := strings.ToLower(api.Description)

@@ -187,22 +187,28 @@ func (s *Service) DisableInviteCode(ctx context.Context, code string) error {
 	return nil
 }
 
-// RegisterWithInvite 使用有效内测邀请码注册独立新租户与租户所有者账户（原子消费额度 + 独立 Tenant/Community 隔离）。
-func (s *Service) RegisterWithInvite(
-	ctx context.Context,
-	inviteCode string,
-	username string,
-	displayName string,
-	password string,
-	tenantName string,
-	locale string,
-	clientIP string,
-	userAgent string,
-) (*SessionTokens, error) {
+// RegisterWithInvite retains the invitation-only contract for existing callers.
+func (s *Service) RegisterWithInvite(ctx context.Context, inviteCode, username, displayName, password, tenantName, locale, clientIP, userAgent string) (*SessionTokens, error) {
+	return s.RegisterLocal(ctx, inviteCode, username, displayName, password, tenantName, locale, clientIP, userAgent, false)
+}
+
+func (s *Service) RegisterLocal(ctx context.Context, inviteCode, username, displayName, password, tenantName, locale, clientIP, userAgent string, allowPublic bool) (*SessionTokens, error) {
 	inviteCode = strings.TrimSpace(inviteCode)
 	username = strings.ToLower(strings.TrimSpace(username))
+	var publicIP *string
 	if inviteCode == "" {
-		return nil, ErrInvalidInviteCode
+		if !allowPublic {
+			return nil, ErrInvalidInviteCode
+		}
+		// Skip the password hash when closed. Admission checks again under lock.
+		policy, err := s.RegistrationPolicy(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !policy.Public {
+			return nil, ErrInvalidInviteCode
+		}
+		publicIP = &clientIP
 	}
 	if !validUsernameRE.MatchString(username) {
 		return nil, ErrInvalidUsername
@@ -224,7 +230,7 @@ func (s *Service) RegisterWithInvite(
 		locale = "zh-CN"
 	}
 
-	tx, err := s.platform.Raw().BeginTx(ctx, nil)
+	tx, err := s.beginRegistration(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +239,7 @@ func (s *Service) RegisterWithInvite(
 	now := time.Now().UTC()
 	nowStr := now.Format("2006-01-02 15:04:05.000000")
 
-	if err := consumeInvite(ctx, tx, inviteCode, nowStr); err != nil {
+	if err := s.admitRegistration(ctx, tx, inviteCode, publicIP, now); err != nil {
 		return nil, err
 	}
 
@@ -258,6 +264,9 @@ func (s *Service) RegisterWithInvite(
 		 VALUES (?, ?, ?, 'active', ?, 'UTC', FALSE, ?, ?)`,
 		userID, username, displayName, locale, nowStr, nowStr,
 	); err != nil {
+		if registrationDBError(err, 1062) {
+			return nil, ErrUsernameTaken
+		}
 		return nil, fmt.Errorf("创建平台用户失败: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -275,10 +284,11 @@ func (s *Service) RegisterWithInvite(
 		return nil, fmt.Errorf("绑定租户所有者失败: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return nil, err
+	if publicIP != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO billing_accounts (tenant_id) VALUES (?)`, tenantID); err != nil {
+			return nil, err
+		}
 	}
-
 	principal := Principal{
 		UserID:          userID,
 		Username:        username,
@@ -288,7 +298,14 @@ func (s *Service) RegisterWithInvite(
 		IsPlatformOwner: false,
 		Locale:          locale,
 	}
-	return s.issueSession(ctx, principal, clientIP, userAgent)
+	sess, err := issueSessionWith(ctx, tx, principal, clientIP, userAgent)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return sess, nil
 }
 
 func consumeInvite(ctx context.Context, tx *sql.Tx, code, now string) error {

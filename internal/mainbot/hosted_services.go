@@ -102,6 +102,7 @@ func (a hostedAccounts) start(ctx context.Context, g *errgroup.Group, deps webap
 		g.Go(func() error { return deps.TenantLifecycle.Run(ctx, deps.Logger) })
 	}
 	if r := a.main; r != nil {
+		r.UseSmartDistribution(server.RewriteDistribution)
 		g.Go(func() error { return r.Run(ctx) })
 		g.Go(func() error { return r.RunDistribution(ctx) })
 	}

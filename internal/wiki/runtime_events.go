@@ -248,7 +248,11 @@ func (r *Runtime) applyEvent(ctx context.Context, event OutboxEvent, msg *mtprot
 			if user == nil || !user.IsConnected() {
 				return errWikiUserBotOffline
 			}
-			found, err := user.GetMessages(ctx, "-100"+ch.ID, []int{int(event.MessageID)})
+			marked, err := markedWikiChannel(ch.ID)
+			if err != nil {
+				return err
+			}
+			found, err := user.GetMessages(ctx, marked, []int{int(event.MessageID)})
 			if err != nil {
 				return err
 			}

@@ -155,18 +155,17 @@ func (s *Server) finishConsoleOIDC(w http.ResponseWriter, r *http.Request, cfg w
 		}
 		return
 	}
-	principal, err := s.identitySvc.ResolveTelegramLogin(ctx, p, intent.InviteCode)
+	sess, err := s.identitySvc.TelegramConsoleSession(ctx, p, intent.InviteCode, s.realClientIP(r), r.UserAgent(), s.deployMode() == deployModeSaaS)
+	if errors.Is(err, identity.ErrSignupLimited) {
+		fail("limited")
+		return
+	}
 	if errors.Is(err, identity.ErrInvalidInviteCode) {
 		fail("invite")
 		return
 	}
 	if err != nil {
 		fail("unavailable")
-		return
-	}
-	sess, err := s.identitySvc.IssueSessionForPrincipal(ctx, *principal, s.realClientIP(r), r.UserAgent())
-	if err != nil {
-		fail("failed")
 		return
 	}
 	s.setSessionCookie(w, r, sess.AccessToken, int(identity.AccessTokenTTL.Seconds()))

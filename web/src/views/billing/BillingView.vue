@@ -241,7 +241,7 @@ const redeemForm = reactive({
 
 const usageColumns: DataTableColumns<UsageRecordItem> = [
   { title: "功能", key: "feature_code", render: row => row.feature_code === "channel_summary" ? t("channelAi.summary") :
-    row.feature_code === "channel_question" ? t("channelAi.question") : row.feature_code },
+    row.feature_code === "channel_question" ? t("channelAi.question") : row.feature_code === "smart_forward" ? t("dist.smart")+" · "+row.distribution_rule_id : row.feature_code },
   { title: () => t("channelAi.asset"), key: "managed_chat_id", ellipsis: {tooltip:true}, render: row => row.managed_chat_id || "—" },
   { title: "模型", key: "model" },
   {

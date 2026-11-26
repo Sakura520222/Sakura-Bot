@@ -601,6 +601,10 @@ func P0Migrations() []database.Migration {
 		hostedAssistantMigration(),
 		runtimeHistoryMigration(),
 		inPlaceIngressMigration(),
+		publicRegistrationMigration(),
+		smartDistributionMigration(),
+		breakGlassMigration(),
+		channelBackfillMigration(),
 	}
 }
 

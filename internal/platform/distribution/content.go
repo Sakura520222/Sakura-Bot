@@ -17,17 +17,19 @@ type Media struct {
 	Unique string `json:"file_unique_id"`
 }
 type Content struct {
-	ID        int64                  `json:"message_id"`
-	Published int64                  `json:"date"`
-	Changed   int64                  `json:"changed"`
-	Text      string                 `json:"text"`
-	Entities  []models.MessageEntity `json:"entities,omitempty"`
-	Kind      string                 `json:"kind"`
-	Media     Media                  `json:"media,omitempty"`
-	Album     string                 `json:"album,omitempty"`
-	ReplyTo   int64                  `json:"reply_to,omitempty"`
-	Protected bool                   `json:"protected,omitempty"`
-	Edited    bool                   `json:"edited,omitempty"`
+	ID           int64                  `json:"message_id"`
+	Published    int64                  `json:"date"`
+	Changed      int64                  `json:"changed"`
+	Text         string                 `json:"text"`
+	Entities     []models.MessageEntity `json:"entities,omitempty"`
+	Kind         string                 `json:"kind"`
+	Media        Media                  `json:"media,omitempty"`
+	Album        string                 `json:"album,omitempty"`
+	ReplyTo      int64                  `json:"reply_to,omitempty"`
+	Spoiler      bool                   `json:"has_media_spoiler,omitempty"`
+	CaptionAbove bool                   `json:"show_caption_above_media,omitempty"`
+	Protected    bool                   `json:"protected,omitempty"`
+	Edited       bool                   `json:"edited,omitempty"`
 }
 type post struct {
 	ID              int64                  `json:"message_id"`
@@ -39,6 +41,8 @@ type post struct {
 	CaptionEntities []models.MessageEntity `json:"caption_entities"`
 	Protected       bool                   `json:"has_protected_content"`
 	Paid            bool                   `json:"is_paid_post"`
+	Spoiler         bool                   `json:"has_media_spoiler"`
+	CaptionAbove    bool                   `json:"show_caption_above_media"`
 	Album           string                 `json:"media_group_id"`
 	Reply           *struct {
 		ID int64 `json:"message_id"`
@@ -72,7 +76,7 @@ func normalizePost(m *post, edited bool) (Content, bool) {
 	if m == nil || m.ID <= 0 || m.Date <= 0 || len(m.Album) > 96 {
 		return Content{}, false
 	}
-	c := Content{ID: m.ID, Published: m.Date, Changed: m.Date, Edited: edited, Album: m.Album, Protected: m.Protected || m.Paid}
+	c := Content{ID: m.ID, Published: m.Date, Changed: m.Date, Edited: edited, Album: m.Album, Protected: m.Protected || m.Paid, Spoiler: m.Spoiler, CaptionAbove: m.CaptionAbove}
 	if c.Edited {
 		if m.EditDate < m.Date {
 			return Content{}, false
@@ -129,6 +133,9 @@ func normalizePost(m *post, edited bool) (Content, bool) {
 }
 
 func (c Content) hash() string {
+	if len(c.Entities) == 0 {
+		c.Entities = nil
+	}
 	raw, _ := json.Marshal([]any{c.Kind, c.Text, c.Entities, c.Media.Unique})
 	h := sha256.Sum256(raw)
 	return hex.EncodeToString(h[:])

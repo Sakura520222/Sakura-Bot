@@ -27,6 +27,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 // PipelineMaxImageBytes 是频道图片归档上限（20 MiB，对齐 image_pipeline.py:MAX_BYTES）。
@@ -103,7 +104,10 @@ type WikiImageHook interface {
 // ChannelKey 剥离 Bot API 的 -100 前缀，统一为无前缀频道数字串（对齐 image_pipeline.py:channel_key）。
 func ChannelKey(v string) string {
 	v = strings.TrimSpace(v)
-	return strings.TrimPrefix(v, "-100")
+	if raw, _, err := tenant.ChannelIDs(v); err == nil {
+		return raw
+	}
+	return v
 }
 
 // CombinedText 拼接消息原说明文字与识别出的 OCR/描述（对齐 image_pipeline.py:combined_text）。

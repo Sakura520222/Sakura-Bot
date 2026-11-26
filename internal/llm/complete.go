@@ -43,6 +43,8 @@ type ResponseFormat struct {
 // Temperature 与 MaxTokens 使用指针：nil 时在请求 JSON 中完全省略字段，
 // 显式传 0（如 Float64(0)）时原样编码为 0，对齐 summary_pipeline.py 与 JSON 分类器调用语义。
 type CompleteRequest struct {
+	// SingleAttempt disables compatibility resubmission for durable autonomous jobs.
+	SingleAttempt   bool            `json:"-"`
 	ClientRequestID string          `json:"-"`
 	Model           string          `json:"model,omitempty"`
 	Messages        []Message       `json:"messages"`
@@ -132,7 +134,7 @@ func (c *Client) CompleteChat(ctx context.Context, req CompleteRequest) (*Comple
 	}
 	stream, err := c.openChatStream(ctx, req, true, maxCompleteBodyBytes)
 	var apiErr *APIError
-	if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusBadRequest || apiErr.StatusCode == http.StatusUnprocessableEntity) {
+	if !req.SingleAttempt && errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusBadRequest || apiErr.StatusCode == http.StatusUnprocessableEntity) {
 		body := strings.ToLower(apiErr.Body)
 		if strings.Contains(body, "stream_options") || strings.Contains(body, "include_usage") {
 			stream, err = c.openChatStream(ctx, req, false, maxCompleteBodyBytes)

@@ -50,6 +50,8 @@ func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.Chat
 	t.Cleanup(func() { _ = raw.Close() })
 
 	for _, ddl := range []string{
+		`CREATE TABLE platform_registration_policy (id INTEGER PRIMARY KEY, public_enabled BOOLEAN, revision INTEGER)`,
+		`INSERT INTO platform_registration_policy VALUES (1, FALSE, 1)`,
 		`CREATE TABLE tenants (
 			id TEXT PRIMARY KEY, slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
 			status TEXT NOT NULL, default_locale TEXT NOT NULL, timezone TEXT NOT NULL,

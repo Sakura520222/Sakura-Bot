@@ -67,6 +67,7 @@ export interface BillingOverview {
 export interface UsageRecordItem {
   community_id?: string;
   managed_chat_id?: string;
+  distribution_rule_id?: string;
   id: string;
   feature_code: string;
   billing_mode: string;
@@ -206,6 +207,9 @@ export async function deleteBYOKCredential(id: string): Promise<void> {
 }
 
 export interface PlatformModelPrice {
+  cache_read_micros_per_1m?: number;
+  cache_write_micros_per_1m?: number;
+  reasoning_micros_per_1m?: number;
   model: string;
   price_version: string;
   input_micros_per_1m: number;

@@ -26,6 +26,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/agentruntime"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/automation"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/breakglass"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/edgerelay"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
@@ -49,6 +50,7 @@ import (
 
 // Deps contains the services owned by the main Bot process.
 type Deps struct {
+	BreakGlass               *breakglass.Store
 	Cache                    *sharedcache.Store
 	HostedAssistant          *botingress.Runtime
 	RateGate                 sharedcache.Gate
@@ -109,27 +111,28 @@ type Deps struct {
 }
 
 type Server struct {
-	ops            operationsStats
-	edgeRL         *IPRateLimiter
-	mediaIO        chan struct{}
-	deps           Deps
-	logger         *slog.Logger
-	wikiLoginRL    *IPRateLimiter
-	wikiPublicRL   *IPRateLimiter
-	authLoginRL    *IPRateLimiter
-	trustedProxies *TrustedProxySet
-	allowedOrigins map[string]struct{}
-	identitySvc    *identity.Service
-	tenantRepo     *tenantstore.Repository
-	onboardingSvc  *tenantstore.OnboardingService
-	webhookHandler *botapi.WebhookHandler
-	billingSvc     *billing.Service
-	paymentRouter  *billing.PaymentRouter
-	byokStore      *billing.BYOKStore
-	handler        http.Handler
-	startedAt      time.Time
-	summaryJobs    *summaryJobs
-	privateIndex   *privateKnowledge
+	ops             operationsStats
+	edgeRL          *IPRateLimiter
+	mediaIO         chan struct{}
+	deps            Deps
+	logger          *slog.Logger
+	wikiLoginRL     *IPRateLimiter
+	wikiPublicRL    *IPRateLimiter
+	authLoginRL     *IPRateLimiter
+	signupAttemptRL *IPRateLimiter
+	trustedProxies  *TrustedProxySet
+	allowedOrigins  map[string]struct{}
+	identitySvc     *identity.Service
+	tenantRepo      *tenantstore.Repository
+	onboardingSvc   *tenantstore.OnboardingService
+	webhookHandler  *botapi.WebhookHandler
+	billingSvc      *billing.Service
+	paymentRouter   *billing.PaymentRouter
+	byokStore       *billing.BYOKStore
+	handler         http.Handler
+	startedAt       time.Time
+	summaryJobs     *summaryJobs
+	privateIndex    *privateKnowledge
 }
 
 // New builds the handler for both the API and the Vue application.
@@ -165,6 +168,9 @@ func New(deps Deps) *Server {
 		deployMode = netpolicy.DeployModeSaaS
 	}
 	if deps.DB != nil && deps.DB.DB != nil {
+		if deps.BreakGlass == nil && deps.Config != nil && deps.Config.IsSaaSMode() {
+			deps.BreakGlass = breakglass.New(deps.DB.PlatformDB(), database.DialectMySQL, nil)
+		}
 		if deps.ControlPlane && deps.Distribution == nil {
 			deps.Distribution = distribution.New(deps.DB.PlatformDB(), database.DialectMySQL, billing.NewService(deps.DB.PlatformDB(), database.DialectMySQL).AdmitForwardingRule)
 		}
@@ -207,21 +213,22 @@ func New(deps Deps) *Server {
 		}, nil)
 	}
 	s := &Server{edgeRL: NewIPRateLimiter(360, time.Minute, 4096), mediaIO: make(chan struct{}, 4),
-		deps:           deps,
-		logger:         deps.Logger,
-		startedAt:      deps.StartedAt,
-		wikiLoginRL:    NewIPRateLimiter(60, time.Minute, 4096),
-		wikiPublicRL:   NewIPRateLimiter(120, time.Minute, 4096),
-		authLoginRL:    NewIPRateLimiter(30, time.Minute, 4096),
-		trustedProxies: ParseTrustedProxies(rawProxies),
-		allowedOrigins: parseAllowedOrigins(rawOrigins),
-		identitySvc:    idSvc,
-		tenantRepo:     tenantRepo,
-		onboardingSvc:  onboardingSvc,
-		webhookHandler: whHandler,
-		billingSvc:     billingSvc,
-		paymentRouter:  paymentRouter,
-		byokStore:      byokStore,
+		deps:            deps,
+		logger:          deps.Logger,
+		startedAt:       deps.StartedAt,
+		wikiLoginRL:     NewIPRateLimiter(60, time.Minute, 4096),
+		wikiPublicRL:    NewIPRateLimiter(120, time.Minute, 4096),
+		authLoginRL:     NewIPRateLimiter(30, time.Minute, 4096),
+		signupAttemptRL: NewIPRateLimiter(8, time.Minute, 4096),
+		trustedProxies:  ParseTrustedProxies(rawProxies),
+		allowedOrigins:  parseAllowedOrigins(rawOrigins),
+		identitySvc:     idSvc,
+		tenantRepo:      tenantRepo,
+		onboardingSvc:   onboardingSvc,
+		webhookHandler:  whHandler,
+		billingSvc:      billingSvc,
+		paymentRouter:   paymentRouter,
+		byokStore:       byokStore,
 	}
 	if deps.Context != nil && deps.SummaryService != nil {
 		s.summaryJobs = newSummaryJobs(deps.Context, deps.Logger, deps.SummaryService.GenerateChannelSummary)

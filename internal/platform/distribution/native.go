@@ -9,6 +9,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/go-telegram/bot/models"
+	"github.com/gotd/td/tg"
 )
 
 func (s *Store) WantsNativeEvent(ctx context.Context, ch tenant.ManagedChat, msgID int64, edited bool) (bool, error) {
@@ -28,6 +29,15 @@ func FromMTProto(msg *mtproto.IncomingMessage, edited bool) (Content, bool) {
 		return Content{}, false
 	}
 	m := post{ID: int64(msg.ID), Date: msg.Date.Unix(), Protected: msg.ProtectedContent}
+	if raw, ok := msg.Raw.(*tg.Message); ok && raw != nil {
+		m.CaptionAbove = raw.InvertMedia
+		switch v := raw.Media.(type) {
+		case *tg.MessageMediaPhoto:
+			m.Spoiler = v.Spoiler
+		case *tg.MessageMediaDocument:
+			m.Spoiler = v.Spoiler
+		}
+	}
 	if edited {
 		if msg.EditDate == nil {
 			return Content{}, false

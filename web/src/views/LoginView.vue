@@ -3,7 +3,7 @@
     <main class="login-card">
       <header class="login-heading">
         <div class="login-brand"><span class="login-logo" aria-hidden="true">🌸</span><span>Sakura-Bot</span></div>
-        <h1 class="login-title">{{ linkMode ? t("auth.telegram.link") : "登录控制台" }}</h1>
+        <h1 class="login-title">{{ linkMode ? t("auth.telegram.link") : registering && activeTab === "password" ? registerLabel : "登录控制台" }}</h1>
         <n-alert v-if="sessionChecked && !isHTTPS" type="warning" :bordered="false" class="http-banner">
           当前通过非 HTTPS 访问，已启用自部署 HTTP 兼容模式；公网环境请配置 HTTPS 反代。
         </n-alert>
@@ -34,8 +34,9 @@
         <n-tabs v-else v-model:value="activeTab" type="segment" animated>
           <n-tab-pane v-if="telegramReady" name="telegram" tab="Telegram">
             <div class="login-form mt-sm">
-              <n-form-item :label="t('auth.telegram.invite')">
-                <n-input v-model:value="inviteCode" :maxlength="64" :placeholder="t('auth.telegram.invite_hint')" size="large" @keyup.enter="handleTelegram(false)" />
+              <p v-if="publicRegistration" class="login-hint">{{ t("auth.registration.telegram_hint") }}</p>
+              <n-form-item :label="inviteLabel">
+                <n-input v-model:value="inviteCode" :maxlength="64" :placeholder="publicRegistration ? undefined : t('auth.telegram.invite_hint')" size="large" @keyup.enter="handleTelegram(false)" />
               </n-form-item>
               <n-button block type="primary" size="large" :loading="loading" @click="handleTelegram(false)">
                 {{ t("auth.telegram.sign_in") }}
@@ -91,18 +92,18 @@
                   show-password-on="click"
                   placeholder="请输入密码"
                   size="large"
-                  :input-props="{ autocomplete: 'current-password' }"
+                  :input-props="{ autocomplete: registering ? 'new-password' : 'current-password' }"
                   @keyup.enter="handlePasswordLogin"
                 />
               </n-form-item>
-              <n-form-item v-if="registering" :label="t('auth.telegram.invite')">
+              <n-form-item v-if="registering" :label="inviteLabel">
                 <n-input v-model:value="inviteCode" :maxlength="64" size="large" @keyup.enter="handlePasswordLogin" />
               </n-form-item>
               <n-button type="primary" block size="large" :loading="loading" @click="handlePasswordLogin">
-                {{ registering ? t("auth.telegram.register") : "登录" }}
+                {{ registering ? registerLabel : "登录" }}
               </n-button>
               <n-button quaternary block @click="registering = !registering">
-                {{ registering ? t("auth.telegram.existing") : t("auth.telegram.register") }}
+                {{ registering ? t("auth.telegram.existing") : registerLabel }}
               </n-button>
             </n-form>
           </n-tab-pane>
@@ -148,7 +149,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, watch, onMounted } from "vue";
+import { computed, ref, reactive, watch, onMounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMessage, type FormInst, type FormRules, type InputInst } from "naive-ui";
 import { fetchSession, loginV1, refreshSessionV1, setupLocalAdmin, startTelegramAuth, registerWithInviteV1 } from "@/api/auth";
@@ -184,6 +185,9 @@ const linkMode = ref(false);
 const linkPassword = ref("");
 const inviteCode = ref("");
 const registering = ref(false);
+const publicRegistration = ref(false);
+const inviteLabel = computed(() => t(publicRegistration.value ? "auth.registration.optional_invite" : "auth.telegram.invite"));
+const registerLabel = computed(() => t(publicRegistration.value ? "auth.registration.create" : "auth.telegram.register"));
 const errorMessage = ref("");
 
 const formRef = ref<FormInst | null>(null);
@@ -335,11 +339,12 @@ onMounted(async () => {
     sessionChecked.value = true;
     isHTTPS.value = s.https;
     telegramReady.value = !!s.telegram_oidc_ready;
+    publicRegistration.value = !!s.public_registration;
     if (route.query.telegram_linked === "1" && s.authenticated) {
       message.success(t("auth.telegram.linked"));
     }
     const reason = route.query.telegram_error;
-    if (typeof reason === "string" && ["invite", "conflict", "expired", "cancelled", "unavailable", "failed"].includes(reason)) {
+    if (typeof reason === "string" && ["invite", "conflict", "expired", "cancelled", "unavailable", "failed", "limited"].includes(reason)) {
       errorMessage.value = t("auth.telegram.error_" + reason);
     }
     if (s.authenticated && s.telegram_link_available && route.query.link_telegram === "1") {

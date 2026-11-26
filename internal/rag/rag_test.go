@@ -60,7 +60,7 @@ func TestRealtimeRAGUpsertEditStaleSkipAndDelete(t *testing.T) {
 	// 同一条消息连续编辑两次，只有最新一代应被写入向量库。
 	h.HandleIncomingMessage(context.Background(), &mtproto.IncomingMessage{
 		ID:           15,
-		ChatID:       -100333,
+		ChatID:       mtproto.ChannelMarkedID(333),
 		ChatTitle:    "RAG测试频道",
 		ChatUsername: "rag_ch",
 		IsBroadcast:  true,
@@ -70,7 +70,7 @@ func TestRealtimeRAGUpsertEditStaleSkipAndDelete(t *testing.T) {
 	editNow := time.Now().UTC()
 	h.HandleIncomingMessage(context.Background(), &mtproto.IncomingMessage{
 		ID:           15,
-		ChatID:       -100333,
+		ChatID:       mtproto.ChannelMarkedID(333),
 		ChatTitle:    "RAG测试频道",
 		ChatUsername: "rag_ch",
 		IsBroadcast:  true,

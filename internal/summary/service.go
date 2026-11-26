@@ -26,6 +26,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/vectors"
 )
 
@@ -162,6 +163,10 @@ func (s *Service) FetchChannelMessages(
 	startTimes map[string]time.Time,
 	excludeByChannel map[string]map[int]bool,
 ) (map[string][]string, map[string]string, error) {
+	return s.fetchChannelMessages(ctx, channels, startTimes, excludeByChannel, nil)
+}
+
+func (s *Service) fetchChannelMessages(ctx context.Context, channels []string, startTimes map[string]time.Time, excludeByChannel map[string]map[int]bool, observed map[string]int64) (map[string][]string, map[string]string, error) {
 	histClient := s.resolveHistoryClient()
 	if histClient == nil {
 		return nil, nil, fmt.Errorf("历史消息抓取客户端未就绪（请检查 UserBot 会话）")
@@ -210,6 +215,13 @@ func (s *Service) FetchChannelMessages(
 			return nil, nil, fmt.Errorf("抓取频道 %s 消息失败: %w", ch, fetchErr)
 		}
 
+		if observed != nil && chInfo != nil {
+			if chInfo.MarkedID < 0 {
+				observed[ch] = chInfo.MarkedID
+			} else if chInfo.ID > 0 {
+				observed[ch] = mtproto.ChannelMarkedID(chInfo.ID)
+			}
+		}
 		if chInfo != nil && chInfo.Title != "" {
 			titles[ch] = chInfo.Title
 		}
@@ -355,7 +367,8 @@ func (s *Service) GenerateChannelSummary(
 		excludeMap[normChannel] = prevState.AllExcludedIDs()
 	}
 
-	msgsByCh, titlesByCh, err := s.FetchChannelMessages(ctx, []string{normChannel}, startTimes, excludeMap)
+	observed := make(map[string]int64, 1)
+	msgsByCh, titlesByCh, err := s.fetchChannelMessages(ctx, []string{normChannel}, startTimes, excludeMap, observed)
 	if err != nil {
 		return GenerateResult{Success: false, ChannelID: normChannel, Error: err.Error()}
 	}
@@ -469,6 +482,7 @@ func (s *Service) GenerateChannelSummary(
 			btnPtr = &bid
 		}
 		sid, dbErr := s.deps.DB.SaveSummary(ctx, db.SummaryInsert{
+			TelegramChatID:    observed[normChannel],
 			ChannelID:         normChannel,
 			ChannelName:       channelName,
 			SummaryText:       reportText,
@@ -595,8 +609,8 @@ func channelSlug(ch string, info *mtproto.ChannelInfo) string {
 	}
 	parts := strings.Split(strings.TrimRight(ch, "/"), "/")
 	last := strings.TrimPrefix(parts[len(parts)-1], "@")
-	if strings.HasPrefix(last, "-100") {
-		return "c/" + strings.TrimPrefix(last, "-100")
+	if raw, _, err := tenant.ChannelIDs(last); err == nil {
+		return "c/" + raw
 	}
 	return last
 }

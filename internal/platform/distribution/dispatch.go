@@ -87,8 +87,22 @@ func (s *Store) Dispatch(ctx context.Context, b Batch, pre Outcome, deliver Deli
 			return err
 		}
 		o := pre
+		if b.Rule.Mode == "smart" && !b.Items[0].Deleted && o.Status == "" {
+			if err := s.smartAuthorized(ctx, tx, b.Rule); errors.Is(err, ErrSmartConsent) {
+				o = Outcome{Status: "blocked", Code: "smart_authorization"}
+			} else if err != nil {
+				return err
+			}
+		}
 		if o.Status == "" {
 			o = deliver(ctx, b)
+		}
+		if o.Code == "protected_content" && b.Rule.Mode == "smart" {
+			for _, m := range b.Items {
+				if _, err = tx.ExecContext(ctx, `UPDATE forward_smart_versions SET state='withdrawn',output_text='' WHERE tenant_id=? AND rule_id=? AND mapping_id=?`, b.Rule.Tenant, b.Rule.ID, m.ID); err != nil {
+					return err
+				}
+			}
 		}
 		if o.Status == "sent" && b.Publish {
 			seen := map[int64]bool{}

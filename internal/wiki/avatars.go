@@ -153,8 +153,8 @@ func (a *AvatarService) Refresh(ctx context.Context, channelID string) ([]byte, 
 	}
 
 	target := any(channelID)
-	if cid, cErr := CanonicalChannelID(channelID); cErr == nil {
-		target = "-100" + cid
+	if cid, cErr := markedWikiChannel(channelID); cErr == nil {
+		target = cid
 	}
 
 	// 先检查当前频道实体 photo_id，若未变且本地文件完好则直接零流量复用

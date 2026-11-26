@@ -4,15 +4,58 @@
 package webapi
 
 import (
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
 )
+
+func TestRegistrationRollsBackWhenSessionCannotBeIssued(t *testing.T) {
+	var db *sql.DB
+	s := openP1WrapupServer(t, "SAKURA_DEPLOY_MODE=saas\n", nil, nil, func(raw *sql.DB) {
+		db = raw
+		for _, q := range []string{
+			`UPDATE platform_registration_policy SET public_enabled=TRUE WHERE id=1`,
+			`CREATE TABLE platform_registration_counts(window_hour INTEGER,subject_key TEXT,used INTEGER, PRIMARY KEY(window_hour,subject_key))`,
+			`CREATE TABLE billing_accounts(tenant_id TEXT PRIMARY KEY)`,
+			`CREATE TRIGGER unavailable_sessions BEFORE INSERT ON auth_sessions BEGIN SELECT RAISE(ABORT,'offline'); END`,
+		} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	ctx := t.Context()
+	if _, err := s.identitySvc.CreateInviteCode(ctx, "", "ROLLBACK", 1, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{"", "ROLLBACK"} {
+		if _, err := s.identitySvc.RegisterLocal(ctx, code, "rollback_signup", "", "Strong!123456", "", "", "192.0.2.1", "", true); err == nil {
+			t.Fatal("session write unexpectedly succeeded")
+		}
+	}
+	if _, err := s.identitySvc.TelegramConsoleSession(ctx, identity.TelegramOIDCProfile{TelegramID: 937462, Subject: "fixture"}, "", "192.0.2.1", "", true); err == nil {
+		t.Fatal("Telegram session write unexpectedly succeeded")
+	}
+	for _, q := range []string{
+		`SELECT COUNT(*) FROM platform_registration_counts`,
+		`SELECT COUNT(*) FROM billing_accounts`,
+		`SELECT COUNT(*) FROM platform_users WHERE username IN ('rollback_signup','telegram.937462')`,
+		`SELECT COUNT(*) FROM tenants WHERE name IN ('rollback_signup','Telegram 937462')`,
+		`SELECT used_count FROM invite_codes WHERE code='ROLLBACK'`,
+	} {
+		var count int
+		if err := db.QueryRow(q).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("registration rollback: %d, %v (%s)", count, err, q)
+		}
+	}
+}
 
 func TestConsoleOIDCVerifiedProfileIssuesScopedCookies(t *testing.T) {
 	s := openP1WrapupServer(t, "SAKURA_DEPLOY_MODE=saas\n", nil, nil)

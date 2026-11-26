@@ -27,6 +27,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 const (
@@ -479,12 +481,13 @@ func NewID() string {
 
 // CanonicalChannelID 将频道数字 ID（含可选 -100 前缀）规范化为无前缀正整数字符串（对齐 canonical_id）。
 func CanonicalChannelID(value string) (string, error) {
-	s := strings.TrimSpace(value)
-	s = strings.TrimPrefix(s, "-100")
-	if !reCanonicalChannel.MatchString(s) {
-		return "", errors.New("Wiki channel identity must be a Telegram channel ID")
-	}
-	return s, nil
+	raw, _, err := tenant.ChannelIDs(value)
+	return raw, err
+}
+
+func markedWikiChannel(value string) (string, error) {
+	_, marked, err := tenant.ChannelIDs(value)
+	return marked, err
 }
 
 // AliasKey 将频道链接、@handle 或数字 ID 规范化为 wiki_channel_aliases 查询键（对齐 alias_key）。

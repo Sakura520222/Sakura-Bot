@@ -10,11 +10,15 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/mainbot"
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/channelidentity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
@@ -27,6 +31,7 @@ func main() {
 func run() int {
 	showVersion := flag.Bool("version", false, "显示版本")
 	adoptMedia := flag.Bool("adopt-local-media", false, "验证并迁移原租户本地媒体到已配置的 S3 桶")
+	backfill := flag.Bool("backfill-channel-ids", false, "分批补齐原租户历史记录的 Telegram 频道标识")
 	controlPlane := flag.Bool("control-plane", false, "启动托管控制台/API 服务")
 	setupOwner := flag.String("bootstrap-owner", "", "从服务器初始化本地平台所有者，值为用户名")
 	ownerPasswordFile := flag.String("owner-password-file", "", "本地所有者密码文件，仅用于 --bootstrap-owner")
@@ -46,7 +51,7 @@ func run() int {
 		return 0
 	}
 	modes := 0
-	for _, enabled := range []bool{*adoptMedia, *restoreConfig != 0, *exportState != "", *importConfig, *exportConfig != "", *controlPlane, *setupOwner != "", *migratePlatform, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors} {
+	for _, enabled := range []bool{*backfill, *adoptMedia, *restoreConfig != 0, *exportState != "", *importConfig, *exportConfig != "", *controlPlane, *setupOwner != "", *migratePlatform, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors} {
 		if enabled {
 			modes++
 		}
@@ -58,6 +63,30 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *backfill {
+		cfg := config.Default()
+		manager := db.NewMain(cfg)
+		if err := manager.OpenMain(ctx); err != nil {
+			slog.Error("连接频道数据库失败", "error", err)
+			return 1
+		}
+		defer manager.Close()
+		detach, err := runtimeconfig.Attach(ctx, cfg, manager.PlatformDB(), database.DialectMySQL, nil)
+		if err != nil {
+			slog.Error("读取原租户运行配置失败", "error", err)
+			return 1
+		}
+		defer detach()
+		_, _, _, botPeers := mtproto.NormalizeSessionPaths(filepath.Join(cfg.DataDirectory(), "sessions", "bot_session"))
+		_, _, _, userPeers := mtproto.NormalizeSessionPaths(cfg.UserBotSessionPath())
+		result, err := channelidentity.Backfill(ctx, manager.DB, cfg.Channels(), []string{botPeers, userPeers})
+		if err != nil {
+			slog.Error("频道标识回填中断", "result", result, "error", err)
+			return 1
+		}
+		slog.Info("频道标识回填完成", "result", result)
+		return 0
+	}
 	if *adoptMedia {
 		cfg := config.Default()
 		manager := db.NewMain(cfg)

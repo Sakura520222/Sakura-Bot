@@ -163,6 +163,12 @@ export const appRoutes: RouteRecordRaw[] = [
         meta: { requiresPlatformOwner: true, adminArea: true },
       },
       {
+        path: "admin/break-glass",
+        name: "BreakGlass",
+        component: () => import("../views/admin/BreakGlassView.vue"),
+        meta: { requiresSupportOperator: true, adminArea: true },
+      },
+      {
         path: "admin/telegram",
         name: "AdminTelegram",
         component: () => import("../views/admin/TelegramWebhookView.vue"),

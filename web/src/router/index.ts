@@ -25,9 +25,10 @@ router.beforeEach(async (to) => {
         ? { name: "Login", query: { wiki_proposal: proposal } }
         : "/login";
     }
-    if (to.meta.requiresPlatformOwner && !session.is_platform_owner) {
+    if (to.meta.requiresPlatformOwner && !session.is_platform_owner && !(to.name === "AdminOperations" && session.can_confirm_channel_mappings)) {
       return "/";
     }
+    if (to.meta.requiresSupportOperator && !session.break_glass_operator) return "/communities";
     if (session.legacy_admin_access === false && !isTenantPage(to.path)) return "/communities";
     return true;
   } catch {

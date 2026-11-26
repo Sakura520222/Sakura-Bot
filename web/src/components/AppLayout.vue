@@ -250,15 +250,21 @@ const allGroups = computed<MenuGroupDef[]>(() => [
         ? [{ key: "/userbot", label: t("platform.nav.telegram_accounts"), icon: UserOutlined }] : []),
       ...(session.value?.csrf_token ? [{ key: "/team", label: t("team.title"), icon: UserOutlined }] : []),
       ...(session.value?.csrf_token ? [{ key: "/integrations", label: t("integrations.title"), icon: BuildOutlined }] : []),
+      ...(session.value?.can_confirm_channel_mappings && !session.value?.is_platform_owner ? [{ key: "/admin/operations", label: t("ops.title"), icon: BuildOutlined }] : []),
       { key: "/billing", label: t("platform.nav.billing"), icon: BarChartOutlined },
     ],
   },
+  ...(session.value?.break_glass_operator && !session.value.is_platform_owner ? [{
+    key: "group-support", label: t("support.operations"),
+    items: [{key:"/admin/break-glass",label:t("support.title"),icon:BuildOutlined}],
+  }] : []),
   ...(session.value?.is_platform_owner !== false
     ? [
         {
           key: "group-platform-admin",
           label: "平台运维 (/admin)",
           items: [
+            ...(session.value?.break_glass_operator ? [{key:"/admin/break-glass",label:t("support.title"),icon:BuildOutlined}] : []),
             { key: "/admin/runtime", label: t("platform.nav.admin_runtime"), icon: BuildOutlined },
             { key: "/admin/telegram", label: t("webhook.title"), icon: BuildOutlined },
             { key: "/admin/operations", label: t("ops.title"), icon: BuildOutlined },

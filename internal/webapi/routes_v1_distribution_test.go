@@ -24,6 +24,7 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 	raw.SetMaxOpenConns(1)
 	_, err = raw.Exec(`CREATE TABLE tenants(id TEXT,status TEXT);INSERT INTO tenants VALUES('a','active'),('b','active');
  CREATE TABLE communities(id TEXT,tenant_id TEXT,locale TEXT);INSERT INTO communities VALUES('c','a','en-US'),('other','b','en-US');
+ CREATE TABLE forward_smart_policies(rule_id TEXT PRIMARY KEY,tenant_id TEXT,policy_json TEXT);
  CREATE TABLE managed_chats(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,telegram_chat_id INTEGER,chat_type TEXT,title TEXT,username TEXT,enabled INTEGER);
  INSERT INTO managed_chats VALUES('src','a','c',-1001,'channel','source','',TRUE),('dst','a','c',-1002,'channel','target','',TRUE),('foreign','b','other',-1003,'channel','foreign','',TRUE);
  CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT,target_asset TEXT,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT);`)

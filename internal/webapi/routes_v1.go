@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/channelidentity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
@@ -82,6 +83,7 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	s.registerV1KnowledgeRoutes(mux)
 	s.registerManagedGuard(mux)
 	s.registerDistribution(mux)
+	s.registerBreakGlass(mux)
 	s.registerAssistantGrants(mux)
 	s.registerLifecycle(mux)
 	mux.HandleFunc("GET /api/v1/admin/telegram/webhooks/{account_id}", s.handleWebhookQueue)
@@ -94,8 +96,13 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	s.registerCustomBotRoutes(mux)
 	s.registerHostedUserBots(mux)
 	s.registerEdge(mux)
+	mux.HandleFunc("GET /api/v1/admin/channel-mappings", s.handleChannelMappings)
+	mux.HandleFunc("GET /api/v1/admin/channel-mappings/assets", s.handleChannelMappings)
+	mux.HandleFunc("PUT /api/v1/admin/channel-mappings/{id}", s.handleChannelMappings)
 	mux.HandleFunc("GET /api/v1/admin/operations", s.handleOperations)
 	mux.HandleFunc("GET /api/v1/admin/overview", s.handleV1AdminOverview)
+	mux.HandleFunc("GET /api/v1/admin/registration", s.handleRegistrationPolicy)
+	mux.HandleFunc("PUT /api/v1/admin/registration", s.handleRegistrationPolicy)
 	mux.HandleFunc("GET /api/v1/admin/invites", s.handleV1AdminListInvites)
 	mux.HandleFunc("POST /api/v1/admin/invites", s.handleV1AdminCreateInvite)
 	mux.HandleFunc("DELETE /api/v1/admin/invites/{code}", s.handleV1AdminDisableInvite)
@@ -293,6 +300,11 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 		"needs_local_setup":   selfHosted && localAuthReady && !hasLocalAdmin,
 		"legacy_token_auth":   !s.deps.ControlPlane && s.botToken() != "",
 	}
+	if !ok && !selfHosted && s.identitySvc != nil {
+		if p, err := s.identitySvc.RegistrationPolicy(r.Context()); err == nil {
+			data["public_registration"] = p.Public
+		}
+	}
 	if ok {
 		data["user_id"] = u.UserID
 		data["username"] = u.Username
@@ -302,7 +314,12 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 		data["roles"] = tc.Roles
 		data["is_platform_owner"] = u.IsPlatformOwner
 		data["legacy_admin_access"] = s.canAccessLegacyAdminAPI(u, tc)
+		data["can_confirm_channel_mappings"] = s.deps.DB != nil && s.deps.DB.DB != nil && channelidentity.CanConfirm(tc)
 		data["csrf_token"] = u.CSRFToken
+		if s.deps.BreakGlass != nil && u.CSRFToken != "" && extractSessionCookie(r) != "" {
+			data["break_glass_available"] = true
+			data["break_glass_operator"], _ = s.deps.BreakGlass.Operator(r.Context(), supportActor(r, u, tc))
+		}
 		if s.deps.TenantLifecycle != nil {
 			data["tenant_lifecycle_available"] = true
 			frozen, _ := s.deps.TenantLifecycle.Frozen(r.Context(), tc.TenantID)

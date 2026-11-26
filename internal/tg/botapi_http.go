@@ -230,6 +230,14 @@ type botAPIEnvelope struct {
 	} `json:"parameters"`
 }
 
+// CallMethodOnce prevents redirect-driven resubmission after a durable send fence.
+func (d *DirectBotAPI) CallMethodOnce(ctx context.Context, token, method string, payload, out any) error {
+	client := *d.effectiveClient()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("unexpected Telegram API redirect") }
+	single := DirectBotAPI{baseURL: d.effectiveBaseURL(), timeout: d.effectiveTimeout(), http: &client}
+	return single.CallMethod(ctx, token, method, payload, out)
+}
+
 // CallMethod 调用任意 Telegram Bot API 方法，并将 result 字段反序列化到 out（out 为 nil 时忽略返回值）。
 func (d *DirectBotAPI) CallMethod(ctx context.Context, token, method string, payload any, out any) error {
 	token = strings.TrimSpace(token)

@@ -34,6 +34,7 @@ import (
 type Runtime struct {
 	redisClient                       *redis.Client
 	assistantEngine                   AssistantEngine
+	smartRewrite                      distribution.Rewrite
 	pollingAssistant                  bool
 	agents                            agentApprovalService
 	distribution                      *distribution.Store

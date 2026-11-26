@@ -769,7 +769,10 @@ func (c *Collector) FetchHistory(ctx context.Context, job *JobRecord, channel *C
 		return errors.New("Wiki UserBot is offline")
 	}
 
-	markedRef := "-100" + channel.ID
+	markedRef, refErr := markedWikiChannel(channel.ID)
+	if refErr != nil {
+		return refErr
+	}
 	if chInfo, err := cli.ResolveChannel(ctx, markedRef); err == nil && chInfo != nil {
 		updated, regErr := c.store.RegisterChannel(ctx, ChannelEntity{
 			ID:              chInfo.ID,
@@ -890,7 +893,10 @@ func (c *Collector) Reconcile(ctx context.Context, job *JobRecord, channel *Chan
 		return err
 	}
 
-	markedRef := "-100" + channel.ID
+	markedRef, refErr := markedWikiChannel(channel.ID)
+	if refErr != nil {
+		return refErr
+	}
 	for {
 		job.Mu.Lock()
 		recAfter = mapInt64(job.Cursor, "reconcile_id")
@@ -1009,7 +1015,10 @@ func (c *Collector) RepairExclusions(ctx context.Context, channel *ChannelRecord
 		if cli == nil || !cli.IsConnected() {
 			return nil, errors.New("UserBot 未连接，旧排除记录暂未修改")
 		}
-		markedRef := "-100" + channel.ID
+		markedRef, refErr := markedWikiChannel(channel.ID)
+		if refErr != nil {
+			return nil, refErr
+		}
 		for start := 0; start < len(inspect); start += 100 {
 			batch := inspect[start:min(len(inspect), start+100)]
 			intIDs := make([]int, len(batch))

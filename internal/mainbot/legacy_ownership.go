@@ -59,37 +59,10 @@ func newLegacyOwnership(cfg *config.Config, repo *tenantstore.Repository, db *sq
 }
 
 func legacyRef(ref string) (int64, string) {
-	raw := strings.TrimSpace(ref)
-	low := strings.ToLower(raw)
-	for _, p := range []string{"https://t.me/", "http://t.me/", "t.me/", "https://telegram.me/", "http://telegram.me/", "telegram.me/"} {
-		if strings.HasPrefix(low, p) {
-			raw = raw[len(p):]
-			break
-		}
+	if id, ok := tenant.ParseTelegramChatID(ref); ok {
+		return id, ""
 	}
-	raw = strings.Trim(raw, "/")
-	if strings.HasPrefix(raw, "c/") {
-		raw = raw[2:]
-	}
-	if i := strings.IndexByte(raw, '/'); i >= 0 {
-		raw = raw[:i]
-	}
-	if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n != 0 {
-		if n > 0 {
-			n = mtproto.ChannelMarkedID(n)
-		}
-		return n, ""
-	}
-	alias := tenant.ExtractUsernameAlias(ref)
-	if alias == "" || len(alias) > 32 {
-		return 0, ""
-	}
-	for _, c := range alias {
-		if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '_' {
-			return 0, ""
-		}
-	}
-	return 0, alias
+	return 0, tenant.ExtractUsernameAlias(ref)
 }
 func (g *legacyOwnership) refresh(cfg *config.Config) {
 	if g == nil {

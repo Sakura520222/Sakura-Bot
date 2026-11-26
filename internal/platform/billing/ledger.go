@@ -13,6 +13,7 @@ package billing
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -757,12 +758,43 @@ func (s *Service) ListUsageRecords(ctx context.Context, limit int) ([]UsageRecor
 			return nil, err
 		}
 		r.UsageSource = llm.UsageSource(src)
+		if r.FeatureCode == SmartForward {
+			key := strings.TrimPrefix(r.IdempotencyKey, "completion:forward:")
+			if rule, _, ok := strings.Cut(key, ":"); ok && len(rule) == 32 {
+				r.DistributionRuleID = rule
+			}
+		}
 		if t, ok := parseDBTime(createdRaw); ok {
 			r.CreatedAt = t
 		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+type ForwardingUsage struct {
+	Calls  int64 `json:"calls"`
+	Input  int64 `json:"input_tokens"`
+	Output int64 `json:"output_tokens"`
+	Cost   int64 `json:"cost_micros"`
+}
+
+func (s *Service) ForwardingUsage(ctx context.Context, community, rule string) (ForwardingUsage, error) {
+	var v ForwardingUsage
+	tid, err := tenant.RequireTenantID(ctx)
+	if err != nil {
+		return v, err
+	}
+	if raw, e := hex.DecodeString(rule); e != nil || len(raw) != 16 || community == "" {
+		return v, ErrInferenceInput
+	}
+	row, err := s.scoped.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0),COALESCE(SUM(total_cost_micros),0) FROM ai_usage_records
+		WHERE tenant_id=? AND community_id=? AND feature_code=? AND idempotency_key LIKE ?`, tid, community, SmartForward, "completion:forward:"+rule+":%")
+	if err != nil {
+		return v, err
+	}
+	err = row.Scan(&v.Calls, &v.Input, &v.Output, &v.Cost)
+	return v, err
 }
 
 // ListLedgerEntries 返回当前租户最近 N 条追加式账本流水（仅暴露 public_id）。
