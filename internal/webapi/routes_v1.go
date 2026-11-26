@@ -57,6 +57,7 @@ func writeV1Error(w http.ResponseWriter, status int, code, message string, param
 }
 
 func (s *Server) registerV1Routes(mux *http.ServeMux) {
+	s.registerWikiSpaceRoutes(mux)
 	// 健康探针（RFC §15.3：区分 liveness 与 readiness）
 	mux.HandleFunc("GET /api/health/live", s.handleHealthLive)
 	mux.HandleFunc("GET /api/health/ready", s.handleHealthReady)
@@ -313,6 +314,7 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 		data["community_id"] = tc.CommunityID
 		data["roles"] = tc.Roles
 		data["is_platform_owner"] = u.IsPlatformOwner
+		data["wiki_spaces_available"] = s.deps.WikiSpaces != nil && u.CSRFToken != ""
 		data["legacy_admin_access"] = s.canAccessLegacyAdminAPI(u, tc)
 		data["can_confirm_channel_mappings"] = s.deps.DB != nil && s.deps.DB.DB != nil && channelidentity.CanConfirm(tc)
 		data["csrf_token"] = u.CSRFToken

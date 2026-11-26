@@ -34,8 +34,16 @@ var exportFields = map[string]string{
 	"tenant_members":         "user_id role status created_at", "team_community_grants": "user_id community_id role",
 	"tenant_configs": "namespace version payload updated_at", "summary_watermarks": "channel_id watermark updated_at",
 	"summaries":   "id channel_id channel_name summary summary_text content message_count start_time end_time created_at ai_model summary_type keywords topics",
-	"wiki_spaces": "id community_id name visibility", "wiki_pages": "id channel_id title slug kind topic updated_at",
-	"wiki_page_revisions": "id channel_id page_id title content markdown search_text approved rejected created_at", "wiki_revisions": "id page_id content markdown created_at",
+	"wiki_spaces": "id community_id slug name enabled deleted version current_publication public_current", "wiki_pages": "id channel_id title slug kind topic updated_at",
+	"wiki_publication_policies": "community_id space_id asset_id version enabled public_allowed authorized_by",
+	"wiki_space_readers":        "community_id space_id user_id",
+	"wiki_space_slugs":          "community_id space_id slug retired",
+	"wiki_space_domains":        "community_id space_id hostname verified_at",
+	"wiki_space_revisions":      "id community_id space_id slug title markdown links_json state author_id reviewer_id created_ms",
+	"wiki_space_evidence":       "community_id space_id revision_id ordinal asset_id message_id source_revision grant_version source_epoch excerpt",
+	"wiki_space_publications":   "id community_id space_id previous_id action created_ms actor_id",
+	"wiki_space_manifest":       "community_id space_id publication_id slug revision_id",
+	"wiki_page_revisions":       "id channel_id page_id title content markdown search_text approved rejected created_at", "wiki_revisions": "id page_id content markdown created_at",
 	"system_audit_logs":          "id action actor success duration_ms created_at",
 	"tenant_userbots":            "id owner_id telegram_user_id state generation consented_ms",
 	"private_knowledge_archives": "community_id managed_chat_id enabled enabled_since revision", "private_knowledge_sources": "community_id managed_chat_id telegram_message_id published_at deleted content revision",
@@ -56,6 +64,7 @@ var exportFields = map[string]string{
 	"agent_events": "id action created_at", "agent_drafts": "id community_id title content created_at",
 	"break_glass_tickets":   "id community_id asset_id resource_kind message_id operator_id reason created_at expires_at",
 	"break_glass_decisions": "ticket_id state approved_by resource_revision decided_at",
+	"wiki_space_builds":     "id community_id space_id slug title state reason revision_id created_at updated_at",
 }
 var safeConfigFields = map[string]bool{"enabled": true, "locale": true, "language": true, "timezone": true, "model": true, "temperature": true, "interval": true, "max_workers": true, "retention_days": true, "message_filter": true, "summary_type": true, "visibility": true, "mode": true}
 

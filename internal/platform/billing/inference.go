@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -90,7 +91,7 @@ func (s *Service) CompleteAgent(ctx context.Context, vault *BYOKStore, platform 
 	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: "agent_step", CommunityID: cid, ManagedChatID: asset}, prepare, tools)
 }
 
-func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, idem string, settle SettleRequest, prepare func(context.Context) ([]llm.Message, error), tools json.RawMessage) (*Completion, error) {
+func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, idem string, settle SettleRequest, prepare func(context.Context) ([]llm.Message, error), tools json.RawMessage, checkpoint ...ResultCheckpoint) (*Completion, error) {
 	tc, err := tenant.RequireContext(ctx)
 	if err != nil {
 		return nil, err
@@ -98,7 +99,9 @@ func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.A
 	if strings.TrimSpace(req.Prompt) == "" || len(idem) == 0 || len(idem) > 112 {
 		return nil, ErrInferenceInput
 	}
-	idem = "completion:" + idem
+	if len(checkpoint) == 0 {
+		idem = "completion:" + idem
+	}
 	credential := strings.TrimSpace(req.CredentialID)
 	model := strings.TrimSpace(req.Model)
 	if (credential != "" && model == "") || len(model) > 128 || len(credential) > 32 {
@@ -178,7 +181,7 @@ func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.A
 	}
 	go s.renewWhileRunning(callCtx, tc.TenantID, claim.ExposureID, cancel)
 	client := llm.NewClient(llm.AIConfigFunc(func() llm.AIConfig { return cfg }), options...)
-	res, upstreamErr := client.CompleteChat(callCtx, llm.CompleteRequest{ClientRequestID: claim.ExposureID, Messages: messages, Tools: tools, SingleAttempt: settle.FeatureCode == SmartForward})
+	res, upstreamErr := client.CompleteChat(callCtx, llm.CompleteRequest{ClientRequestID: claim.ExposureID, Messages: messages, Tools: tools, SingleAttempt: settle.FeatureCode == SmartForward || len(checkpoint) > 0})
 	cancel()
 	finalCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer finish()
@@ -202,7 +205,11 @@ func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.A
 		state = "review"
 		measured = nil
 	}
-	if err := s.stageOutcome(finalCtx, tc.TenantID, claim.ExposureID, state, measured); err != nil {
+	var receipt func(*database.TenantTx) error
+	if len(checkpoint) > 0 && upstreamErr == nil && state == "ready" {
+		receipt = func(tx *database.TenantTx) error { return checkpoint[0](finalCtx, tx, claim.ExposureID, res.Content) }
+	}
+	if err := s.stageOutcome(finalCtx, tc.TenantID, claim.ExposureID, state, measured, receipt); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInferenceAccounting, err)
 	}
 	if state == "review" {

@@ -98,6 +98,8 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 }
 
 func (a hostedAccounts) start(ctx context.Context, g *errgroup.Group, deps webapi.Deps, server *webapi.Server) {
+	g.Go(func() error { return server.RunWikiBuilds(ctx) })
+	g.Go(func() error { return server.RunWikiDomainChecks(ctx) })
 	if deps.TenantLifecycle != nil {
 		g.Go(func() error { return deps.TenantLifecycle.Run(ctx, deps.Logger) })
 	}

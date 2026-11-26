@@ -3,6 +3,10 @@ import { wikiRoutes } from "./wiki-routes.ts";
 
 export const appRoutes: RouteRecordRaw[] = [
   wikiRoutes,
+  {path:"/w-auth",name:"WikiDomainAuthorize",component:()=>import("../views/wiki/WikiDomainAuthorize.vue"),meta:{public:true}},
+  {path:"/_wiki/receive",name:"WikiDomainReceive",component:()=>import("../views/wiki/WikiDomainReceive.vue"),meta:{public:true}},
+  { path: "/w/:spaceSlug", name: "PublicSpace", component: () => import("../views/wiki/PublicSpaceView.vue"), meta: { public: true } },
+  { path: "/w/:spaceSlug/pages/:pageSlug", name: "PublicSpaceArticle", component: () => import("../views/wiki/PublicSpaceView.vue"), meta: { public: true } },
   {
     path: "/login",
     name: "Login",
@@ -24,6 +28,8 @@ export const appRoutes: RouteRecordRaw[] = [
         name: "Stats",
         component: () => import("../views/StatsView.vue"),
       },
+
+      { path: "knowledge/spaces", name: "WikiSpaces", component: () => import("../views/wiki/SpaceWorkbench.vue") },
 
       // 二、社区资产（Communities & Chats：统一收敛原 Channels + BotChats）
       {

@@ -59,7 +59,7 @@ func IsPublicWikiReadRequest(method, path string) bool {
 	if method != http.MethodGet && method != http.MethodHead {
 		return false
 	}
-	return publicWikiRouteRE.MatchString(path) || wikiPreviewRE.MatchString(path)
+	return publicWikiRouteRE.MatchString(path) || wikiPreviewRE.MatchString(path) || isPublicWikiSpacePath(path)
 }
 
 // IsWikiFirstPartyCookieRequest 判断请求是否属于第一方 Cookie 保护的 Wiki 账户/助手/社区路径。
@@ -245,7 +245,7 @@ func (s *Server) wrapMiddlewares(router http.Handler) http.Handler {
 	// 401 才能触发续期或跳转登录（否则浏览器会把它当成不可读的 CORS 网络错误）。
 	withAuth := s.authMiddleware(router)
 	withCORS := s.corsMiddleware(withAuth)
-	return s.accessLogMiddleware(withCORS)
+	return s.accessLogMiddleware(s.wikiDomainMiddleware(withCORS))
 }
 
 func (s *Server) accessLogMiddleware(next http.Handler) http.Handler {

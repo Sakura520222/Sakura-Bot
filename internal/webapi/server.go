@@ -38,6 +38,8 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/wikibuild"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/wikispaces"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
 	"github.com/Sakura520222/Sakura-Bot/internal/scheduler"
 	"github.com/Sakura520222/Sakura-Bot/internal/summary"
@@ -50,6 +52,9 @@ import (
 
 // Deps contains the services owned by the main Bot process.
 type Deps struct {
+	WikiDomainLookup         func(context.Context, string) ([]string, error)
+	WikiSpaces               *wikispaces.Store
+	WikiBuilds               *wikibuild.Service
 	BreakGlass               *breakglass.Store
 	Cache                    *sharedcache.Store
 	HostedAssistant          *botingress.Runtime
@@ -186,11 +191,17 @@ func New(deps Deps) *Server {
 		if billingSvc == nil {
 			billingSvc = billing.NewService(deps.DB.PlatformDB(), database.DialectMySQL)
 		}
+		if deps.WikiSpaces == nil {
+			deps.WikiSpaces = wikispaces.New(deps.DB.PlatformDB(), database.DialectMySQL, billingSvc)
+		}
 		if byokStore == nil {
 			if kr := resolveBYOKKeyRing(deps.Config, deployMode); kr != nil {
 				byokStore = billing.NewBYOKStore(deps.DB.ScopedDB(), kr, deployMode)
 			}
 		}
+	}
+	if deps.WikiBuilds == nil && deps.DB != nil && deps.DB.DB != nil && deps.WikiSpaces != nil && billingSvc != nil && deployMode == netpolicy.DeployModeSaaS {
+		deps.WikiBuilds = wikibuild.New(deps.DB.PlatformDB(), deps.WikiSpaces, billingSvc, byokStore, wikiBuildModels(deps.Config))
 	}
 	if deployMode == netpolicy.DeployModeSaaS && onboardingSvc != nil {
 		onboardingSvc = onboardingSvc.WithManagedChatAdmission(billingSvc.AdmitManagedChat)

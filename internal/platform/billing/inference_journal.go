@@ -86,7 +86,7 @@ func changedCall(res sql.Result, err error) error {
 }
 
 // stageOutcome persists only accounting metadata. Prompt, model output and credentials never enter the journal.
-func (s *Service) stageOutcome(ctx context.Context, tenantID, id, state string, u *llm.Usage) error {
+func (s *Service) stageOutcome(ctx context.Context, tenantID, id, state string, u *llm.Usage, receipt ...func(*database.TenantTx) error) error {
 	var usage any
 	if u != nil {
 		raw, err := json.Marshal(u)
@@ -99,8 +99,18 @@ func (s *Service) stageOutcome(ctx context.Context, tenantID, id, state string, 
 	// A late provider result may rescue an orphan before a human takes a decision.
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		err = changedCall(s.scoped.ExecContext(ctx, `UPDATE billing_inference_calls SET state=?,usage_json=?,retry_at=?,updated_at=?
-			WHERE tenant_id=? AND id=? AND state IN ('sending','review') AND decision=''`, state, usage, now, now, tenantID, id))
+		const stageSQL = `UPDATE billing_inference_calls SET state=?,usage_json=?,retry_at=?,updated_at=?
+			WHERE tenant_id=? AND id=? AND state IN ('sending','review') AND decision=''`
+		if len(receipt) > 0 && receipt[0] != nil {
+			err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+				if e := changedCall(tx.ExecContext(ctx, stageSQL, state, usage, now, now, tenantID, id)); e != nil {
+					return e
+				}
+				return receipt[0](tx)
+			})
+		} else {
+			err = changedCall(s.scoped.ExecContext(ctx, stageSQL, state, usage, now, now, tenantID, id))
+		}
 		if err == nil || ctx.Err() != nil {
 			return err
 		}

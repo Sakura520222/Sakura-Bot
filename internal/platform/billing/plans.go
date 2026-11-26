@@ -348,6 +348,11 @@ func (s *Service) CheckResourceEntitlement(ctx context.Context, metric string, t
 			return ErrEntitlementExceeded
 		}
 		return nil
+	case "custom_domain":
+		if effective.CustomDomain {
+			return nil
+		}
+		return ErrEntitlementExceeded
 	case "edge_relay":
 		if !effective.EdgeRelay {
 			if sub.Status == SubStatusDowngradedReadOnly {
@@ -377,6 +382,14 @@ func (s *Service) AdmitManagedChat(ctx context.Context, tx *database.TenantTx) e
 
 func (s *Service) AdmitForwardingRule(ctx context.Context, tx *database.TenantTx) error {
 	return s.admitResource(ctx, tx.QueryRowContext, "forwarding_rules")
+}
+
+func (s *Service) AdmitWikiSpace(ctx context.Context, tx *database.TenantTx) error {
+	return s.admitResource(ctx, tx.QueryRowContext, "wiki_spaces")
+}
+
+func (s *Service) AdmitWikiDomain(ctx context.Context, tx *database.TenantTx) error {
+	return s.admitResource(ctx, tx.QueryRowContext, "custom_domain")
 }
 
 func (s *Service) AdmitWorkflow(ctx context.Context, tx *database.TenantTx) error {
@@ -459,6 +472,12 @@ func (s *Service) admitResource(ctx context.Context, queryRow func(context.Conte
 		}
 		return ErrEntitlementExceeded
 	}
+	if metric == "custom_domain" {
+		if ent.CustomDomain {
+			return nil
+		}
+		return ErrEntitlementExceeded
+	}
 	if metric == "storage" {
 		if len(requested) != 1 {
 			return ErrEntitlementExceeded
@@ -484,6 +503,8 @@ func (s *Service) admitResource(ctx context.Context, queryRow func(context.Conte
 	switch metric {
 	case "workflows":
 		countSQL, limit = `SELECT COUNT(*) FROM workflows WHERE tenant_id=? AND archived=FALSE`, ent.MaxWorkflows
+	case "wiki_spaces":
+		countSQL, limit = `SELECT COUNT(*) FROM wiki_spaces WHERE tenant_id=? AND deleted=FALSE`, ent.MaxWikiSpaces
 	case "userbots":
 		countSQL, limit = `SELECT COUNT(*) FROM tenant_userbots WHERE tenant_id=? AND state IN ('authorizing','ready','revoking')`, ent.MaxUserBots
 	case "managed_chats":

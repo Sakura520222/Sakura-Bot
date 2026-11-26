@@ -29,6 +29,16 @@ import (
 
 // tenantScopedTables 列出受租户隔离约束的核心表（随模块迁入持续扩充）。
 var tenantScopedTables = map[string]struct{}{
+	"wiki_spaces":                {},
+	"wiki_publication_policies":  {},
+	"wiki_space_readers":         {},
+	"wiki_space_revisions":       {},
+	"wiki_space_evidence":        {},
+	"wiki_space_publications":    {},
+	"wiki_space_domains":         {},
+	"wiki_space_domain_requests": {},
+	"wiki_domain_tickets":        {},
+	"wiki_domain_sessions":       {},
 	"channel_backfill_cursors":   {},
 	"channel_backfill_writes":    {},
 	"channel_mapping_public_ids": {},
@@ -94,6 +104,8 @@ var tenantScopedTables = map[string]struct{}{
 	"agent_events":                    {},
 	"break_glass_tickets":             {},
 	"break_glass_decisions":           {},
+	"wiki_space_builds":               {},
+	"wiki_space_build_outputs":        {},
 	"agents":                          {},
 	"workflows":                       {},
 }

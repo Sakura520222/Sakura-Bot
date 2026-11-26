@@ -239,6 +239,7 @@ const allGroups = computed<MenuGroupDef[]>(() => [
       ...(session.value?.roles?.some(r=>r==="tenant_owner"||r==="tenant_admin") ? [{key:"/ai/shared",label:t("shared.ask"),icon:AutoAwesomeOutlined}] : []),
       { key: "/ai/assistant", label: t("platform.nav.ai_assistant"), icon: AutoAwesomeOutlined },
       { key: "/vector-store", label: t("platform.nav.vector_store"), icon: DatabaseOutlined },
+      ...(session.value?.wiki_spaces_available ? [{key:"/knowledge/spaces",label:t("spaces.title"),icon:DatabaseOutlined}] : []),
       { key: "/wiki/admin", label: t("platform.nav.wiki_admin"), icon: AutoAwesomeOutlined },
     ],
   },

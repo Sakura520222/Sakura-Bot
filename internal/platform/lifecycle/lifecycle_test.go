@@ -21,8 +21,11 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/storage"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/wikispaces"
 	"github.com/go-sql-driver/mysql"
 	_ "modernc.org/sqlite"
 )
@@ -116,6 +119,39 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	}
 	a, tid, cid := mk("export-a")
 	b, bid, bcommunity := mk("export-b")
+	if dialect == database.DialectMySQL {
+		spaces := wikispaces.New(base, dialect, billing.NewService(base, dialect))
+		archive := knowledgearchive.NewStore(base.Scoped(), dialect)
+		for i, site := range []struct {
+			ctx             context.Context
+			community, slug string
+		}{{a, cid, "archived-wiki-a"}, {b, bcommunity, "archived-wiki-b"}} {
+			sp, e := spaces.Create(site.ctx, site.community, site.slug, "Editorial")
+			if e != nil {
+				t.Fatal(e)
+			}
+			asset, e := repo.BindManagedChat(site.ctx, site.community, -1004234512340-int64(i), tenant.ChatTypeChannel, "Source", "")
+			if e != nil {
+				t.Fatal(e)
+			}
+			if _, e = archive.SetEnabled(site.ctx, *asset, true); e != nil {
+				t.Fatal(e)
+			}
+			if e = archive.Apply(site.ctx, *asset, 1, []knowledgearchive.Mutation{{ProtectionKnown: true, MessageID: 1, PublishedAt: time.Now().Unix() + 1, Text: "evidence"}}); e != nil {
+				t.Fatal(e)
+			}
+			if _, e = spaces.SetGrant(site.ctx, site.community, sp.ID, asset.ID, 0, true); e != nil {
+				t.Fatal(e)
+			}
+			refs, e := spaces.Sources(site.ctx, site.community, sp.ID, asset.ID, 1)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if _, e = spaces.Draft(site.ctx, site.community, sp.ID, wikispaces.DraftInput{Slug: "article", Title: "News", Markdown: site.slug + " private draft", Key: "draft", Evidence: refs}); e != nil {
+				t.Fatal(e)
+			}
+		}
+	}
 	var obj storage.ObjectStorage
 	local, err := storage.NewLocalFSStorage(t.TempDir())
 	if err != nil {
@@ -256,6 +292,7 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 		t.Fatal(err)
 	}
 	media := false
+	wikiDraft := false
 	for _, f := range z.File {
 		r, err := f.Open()
 		if err != nil {
@@ -268,12 +305,18 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 		}
 		if f.Name == "media/"+foo {
 			media = bytes.Equal(body, blob)
-		} else if strings.Contains(string(body), "sentinel-SECRET") || strings.Contains(string(body), bid) {
+		} else if strings.Contains(string(body), "sentinel-SECRET") || strings.Contains(string(body), bid) || strings.Contains(string(body), "archived-wiki-b private draft") {
 			t.Fatal("export disclosed privileged or foreign data")
+		}
+		if f.Name == "data/wiki_space_revisions.ndjson" {
+			wikiDraft = strings.Contains(string(body), "archived-wiki-a private draft")
 		}
 	}
 	if !media {
 		t.Fatal("missing private media")
+	}
+	if dialect == database.DialectMySQL && !wikiDraft {
+		t.Fatal("missing tenant Wiki draft")
 	}
 	clock = clock.Add(11 * time.Minute)
 	if _, err = svc.Download(a, id, ticket); !errors.Is(err, ErrMissing) {
@@ -350,6 +393,19 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 		t.Fatal("foreign vector lost", err)
 	}
 	var keep int
+	if dialect == database.DialectMySQL {
+		for _, table := range []string{"wiki_spaces", "wiki_space_slugs", "wiki_publication_policies", "wiki_space_revisions", "wiki_space_evidence"} {
+			for _, v := range []struct {
+				tid  string
+				want int
+			}{{tid, 0}, {bid, 1}} {
+				var n int
+				if e := db.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE tenant_id=?", v.tid).Scan(&n); e != nil || n != v.want {
+					t.Fatalf("Wiki erasure %s: %d %v", table, n, e)
+				}
+			}
+		}
+	}
 	if err = db.QueryRow("SELECT COUNT(*) FROM future_scoped_fixture WHERE tenant_id=?", bid).Scan(&keep); err != nil || keep != 1 {
 		t.Fatal("foreign data lost")
 	}

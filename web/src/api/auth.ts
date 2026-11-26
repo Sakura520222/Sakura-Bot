@@ -24,6 +24,7 @@ export interface AuthSessionData {
   legacy_token_auth: boolean;
   public_registration?: boolean;
   can_confirm_channel_mappings?: boolean;
+  wiki_spaces_available?: boolean;
   telegram_oidc_ready?: boolean;
   telegram_link_available?: boolean;
 }

@@ -605,6 +605,9 @@ func P0Migrations() []database.Migration {
 		smartDistributionMigration(),
 		breakGlassMigration(),
 		channelBackfillMigration(),
+		wikiSpacesMigration(),
+		wikiBuildMigration(),
+		wikiDomainMigration(),
 	}
 }
 

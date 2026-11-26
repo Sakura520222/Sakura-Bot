@@ -340,10 +340,13 @@ func applyMutation(ctx context.Context, tx *database.TenantTx, chat tenant.Manag
 		err = saveClock(ctx, tx, chat, change, updateID, clockExists)
 	}
 	if err == nil && change.ProtectionKnown {
-		_, err = tx.ExecContext(ctx, `DELETE FROM assistant_source_permissions WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_message_id=?`, chat.TenantID, chat.CommunityID, chat.ID, change.MessageID)
-		if err == nil && !change.Protected && !change.Deleted && change.Text != "" {
+		allowed := !change.Protected && !change.Deleted && change.Text != ""
+		// A replay of the same verified version must not revoke its Wiki evidence epoch.
+		_, err = tx.ExecContext(ctx, `DELETE FROM assistant_source_permissions WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_message_id=?
+			AND (?=FALSE OR revision<>(SELECT s.revision FROM private_knowledge_sources s WHERE s.tenant_id=? AND s.community_id=? AND s.managed_chat_id=? AND s.telegram_message_id=?))`, chat.TenantID, chat.CommunityID, chat.ID, change.MessageID, allowed, chat.TenantID, chat.CommunityID, chat.ID, change.MessageID)
+		if err == nil && allowed {
 			_, err = tx.ExecContext(ctx, `INSERT INTO assistant_source_permissions(tenant_id,community_id,managed_chat_id,telegram_message_id,revision)
-			 SELECT tenant_id,community_id,managed_chat_id,telegram_message_id,revision FROM private_knowledge_sources WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_message_id=?`, chat.TenantID, chat.CommunityID, chat.ID, change.MessageID)
+			 SELECT s.tenant_id,s.community_id,s.managed_chat_id,s.telegram_message_id,s.revision FROM private_knowledge_sources s WHERE s.tenant_id=? AND s.community_id=? AND s.managed_chat_id=? AND s.telegram_message_id=? AND NOT EXISTS(SELECT 1 FROM assistant_source_permissions p WHERE p.tenant_id=s.tenant_id AND p.community_id=s.community_id AND p.managed_chat_id=s.managed_chat_id AND p.telegram_message_id=s.telegram_message_id)`, chat.TenantID, chat.CommunityID, chat.ID, change.MessageID)
 		}
 	}
 	return !unchanged && err == nil, err
