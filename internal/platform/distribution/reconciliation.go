@@ -20,16 +20,26 @@ const (
 	ReconciliationProtected   = "protected"
 )
 
+type ReconciliationSide string
+
+const (
+	ReconcileEither ReconciliationSide = ""
+	ReconcileSource ReconciliationSide = "source"
+	ReconcileTarget ReconciliationSide = "target"
+)
+
 type ReconciliationStatus struct {
 	State     string `json:"state"`
 	CheckedAt int64  `json:"checked_at"`
 }
 
 type ReconciliationWork struct {
-	Rule  Rule
-	BotID int64
-	PTS   int64
-	lease string
+	Rule      Rule
+	BotID     int64
+	PTS       int64
+	Side      ReconciliationSide
+	lease     string
+	claimedAt int64
 }
 
 type ReconciliationChange struct {
@@ -47,16 +57,24 @@ type ReconciliationResult struct {
 
 // The platform scan routes IDs only. The tenant transaction rechecks the live
 // bindings and takes the same rule lock used by saves and distribution claims.
-func (s *Store) ClaimReconciliation(ctx context.Context, botID int64) (*ReconciliationWork, error) {
+func (s *Store) ClaimReconciliation(ctx context.Context, botID int64, selected ReconciliationSide) (*ReconciliationWork, error) {
 	now := s.now().UnixMilli()
 	var tid, community, id string
-	err := s.db.Raw().QueryRowContext(ctx, `SELECT r.tenant_id,r.community_id,r.id FROM forwarding_rules r
+	var side ReconciliationSide
+	err := s.db.Raw().QueryRowContext(ctx, `SELECT r.tenant_id,r.community_id,r.id,side_list.side FROM forwarding_rules r
  JOIN tenants tn ON tn.id=r.tenant_id AND tn.status='active'
  JOIN managed_chats src ON src.id=r.source_asset AND src.tenant_id=r.tenant_id AND src.community_id=r.community_id AND src.enabled=TRUE AND src.chat_type='channel'
  JOIN managed_chats dst ON dst.id=r.target_asset AND dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.enabled=TRUE AND dst.chat_type='channel'
- LEFT JOIN forward_reconciliation f ON f.rule_id=r.id AND f.tenant_id=r.tenant_id AND f.community_id=r.community_id
- WHERE r.enabled=TRUE AND (f.rule_id IS NULL OR f.bot_id<>? OR (f.due_at<=? AND f.lease_until<=?))
- ORDER BY COALESCE(f.due_at,r.enabled_since*1000),r.id LIMIT 1`, botID, now, now).Scan(&tid, &community, &id)
+ CROSS JOIN (SELECT 'source' AS side UNION ALL SELECT 'target') side_list
+ LEFT JOIN forward_reconciliation f ON f.rule_id=r.id AND f.tenant_id=r.tenant_id AND f.community_id=r.community_id AND f.side=side_list.side
+ WHERE r.enabled=TRUE AND (?='' OR side_list.side=?)
+ AND (f.rule_id IS NULL OR f.bot_id<>? OR (f.due_at<=? AND f.lease_until<=?))
+ AND (side_list.side='source' OR EXISTS (
+   SELECT 1 FROM forward_message_mappings m WHERE m.tenant_id=r.tenant_id AND m.community_id=r.community_id AND m.rule_id=r.id
+     AND m.bot_id=? AND m.target_chat_id=dst.telegram_chat_id AND m.target_message_id>0 AND m.applied_hash<>''
+     AND m.sync_status IN ('sent','pending','working','failed','blocked')))
+ ORDER BY COALESCE(f.due_at,r.enabled_since*1000),r.id,side_list.side LIMIT 1`,
+		selected, selected, botID, now, now, botID).Scan(&tid, &community, &id, &side)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -74,18 +92,18 @@ func (s *Store) ClaimReconciliation(ctx context.Context, botID int64) (*Reconcil
 			return err
 		}
 		row, err := tx.QueryRowContext(ctx, `SELECT bot_id,pts,due_at,lease_until FROM forward_reconciliation
- WHERE tenant_id=? AND community_id=? AND rule_id=?`+s.lockSuffix(), tid, community, id)
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND side=?`+s.lockSuffix(), tid, community, id, side)
 		if err != nil {
 			return err
 		}
 		var owner, pts, due, until int64
 		switch err = row.Scan(&owner, &pts, &due, &until); {
 		case errors.Is(err, sql.ErrNoRows):
-			_, err = tx.ExecContext(ctx, `INSERT INTO forward_reconciliation(rule_id,tenant_id,community_id,bot_id)
- VALUES(?,?,?,?)`, id, tid, community, botID)
+			_, err = tx.ExecContext(ctx, `INSERT INTO forward_reconciliation(rule_id,tenant_id,community_id,bot_id,side)
+ VALUES(?,?,?,?,?)`, id, tid, community, botID, side)
 		case err == nil && owner != botID:
 			_, err = tx.ExecContext(ctx, `UPDATE forward_reconciliation SET bot_id=?,pts=0,status='',checked_at=0,due_at=0,earliest_at=0,lease_id='',lease_until=0
- WHERE tenant_id=? AND community_id=? AND rule_id=?`, botID, tid, community, id)
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND side=?`, botID, tid, community, id, side)
 			pts = 0
 		case err == nil && (due > now || until > now):
 			return nil
@@ -95,9 +113,9 @@ func (s *Store) ClaimReconciliation(ctx context.Context, botID int64) (*Reconcil
 		}
 		lease := database.NewUUIDv7Hex()
 		_, err = tx.ExecContext(ctx, `UPDATE forward_reconciliation SET lease_id=?,lease_until=?
- WHERE tenant_id=? AND community_id=? AND rule_id=? AND bot_id=?`, lease, now+time.Minute.Milliseconds(), tid, community, id, botID)
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND bot_id=? AND side=?`, lease, now+time.Minute.Milliseconds(), tid, community, id, botID, side)
 		if err == nil {
-			work = &ReconciliationWork{Rule: rule, BotID: botID, PTS: pts, lease: lease}
+			work = &ReconciliationWork{Rule: rule, BotID: botID, PTS: pts, Side: side, lease: lease, claimedAt: now}
 		}
 		return err
 	})
@@ -119,8 +137,8 @@ func (s *Store) FinishReconciliation(ctx context.Context, work ReconciliationWor
 		}
 		now := s.now().UnixMilli()
 		row, err := tx.QueryRowContext(ctx, `SELECT pts,status FROM forward_reconciliation
- WHERE tenant_id=? AND community_id=? AND rule_id=? AND bot_id=? AND lease_id=? AND lease_until>?`+s.lockSuffix(),
-			rule.Tenant, rule.Community, rule.ID, work.BotID, work.lease, now)
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND bot_id=? AND side=? AND lease_id=? AND lease_until>?`+s.lockSuffix(),
+			rule.Tenant, rule.Community, rule.ID, work.BotID, work.Side, work.lease, now)
 		if err != nil {
 			return err
 		}
@@ -133,7 +151,7 @@ func (s *Store) FinishReconciliation(ctx context.Context, work ReconciliationWor
 		}
 		if current.Revision != rule.Revision || current.SourceChat != rule.SourceChat || current.TargetChat != rule.TargetChat {
 			_, err = tx.ExecContext(ctx, `UPDATE forward_reconciliation SET lease_id='',lease_until=0
- WHERE tenant_id=? AND community_id=? AND rule_id=?`, rule.Tenant, rule.Community, rule.ID)
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND side=?`, rule.Tenant, rule.Community, rule.ID, work.Side)
 			return err
 		}
 		nextState, nextPTS := result.State, pts
@@ -142,15 +160,29 @@ func (s *Store) FinishReconciliation(ctx context.Context, work ReconciliationWor
 			if result.PTS < pts || result.PTS <= 0 || result.PTS == pts && (nextState == ReconciliationPaging || len(result.Changes) > 0) {
 				return ErrConflict
 			}
+			retryTargetPage := false
 			for _, change := range result.Changes {
 				if change.Content.ID <= 0 || !change.Deleted && change.Content.SourcePTS < result.PTS {
 					return ErrConflict
 				}
-				if err := s.observeSource(ctx, tx, current, work.BotID, 0, change.Content, change.Deleted); err != nil {
+				if work.Side == ReconcileTarget {
+					stale, err := s.observeTarget(ctx, tx, current.Tenant, current.Community, current.ID, current.TargetChat, work.BotID, change, work.claimedAt)
+					if err != nil {
+						return err
+					}
+					retryTargetPage = retryTargetPage || stale
+				} else if err := s.observeSource(ctx, tx, current, work.BotID, 0, change.Content, change.Deleted); err != nil {
 					return err
 				}
 			}
-			nextPTS = result.PTS
+			if retryTargetPage {
+				// A delivery finished after the page was claimed. Read again
+				// before comparing it with a potentially older target snapshot.
+				nextState = ReconciliationUnavailable
+				result.Delay = max(time.Second, result.Earliest)
+			} else {
+				nextPTS = result.PTS
+			}
 		case ReconciliationUnavailable, ReconciliationProtected:
 			if state == ReconciliationPaging {
 				nextState = ReconciliationPaging
@@ -161,8 +193,8 @@ func (s *Store) FinishReconciliation(ctx context.Context, work ReconciliationWor
 			return ErrConflict
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE forward_reconciliation SET pts=?,status=?,checked_at=?,due_at=?,earliest_at=?,lease_id='',lease_until=0
- WHERE tenant_id=? AND community_id=? AND rule_id=?`,
-			nextPTS, nextState, now, now+result.Delay.Milliseconds(), now+result.Earliest.Milliseconds(), rule.Tenant, rule.Community, rule.ID)
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND side=?`,
+			nextPTS, nextState, now, now+result.Delay.Milliseconds(), now+result.Earliest.Milliseconds(), rule.Tenant, rule.Community, rule.ID, work.Side)
 		return err
 	})
 }
@@ -182,49 +214,81 @@ func (s *Store) ScheduleReconciliation(ctx context.Context, community, id string
 		if !rule.Enabled {
 			return ErrConflict
 		}
-		row, err := tx.QueryRowContext(ctx, `SELECT due_at,checked_at,earliest_at,lease_until FROM forward_reconciliation
+		rows, err := tx.QueryContext(ctx, `SELECT side,due_at,checked_at,earliest_at,lease_until FROM forward_reconciliation
  WHERE tenant_id=? AND community_id=? AND rule_id=?`+s.lockSuffix(), tid, community, id)
 		if err != nil {
 			return err
 		}
-		var due, checked, earliest, leaseUntil int64
-		if err = row.Scan(&due, &checked, &earliest, &leaseUntil); errors.Is(err, sql.ErrNoRows) {
-			return ErrMissing
-		} else if err != nil {
+		defer rows.Close()
+		dueBySide := make(map[ReconciliationSide]int64, 2)
+		now := s.now().UnixMilli()
+		found := false
+		for rows.Next() {
+			var side ReconciliationSide
+			var due, checked, earliest, leaseUntil int64
+			if err = rows.Scan(&side, &due, &checked, &earliest, &leaseUntil); err != nil {
+				return err
+			}
+			found = true
+			next := max(now, earliest, checked+time.Minute.Milliseconds())
+			if due > next && leaseUntil <= now {
+				dueBySide[side] = next
+			}
+		}
+		if err = rows.Err(); err != nil {
 			return err
 		}
-		next := max(s.now().UnixMilli(), earliest, checked+time.Minute.Milliseconds())
-		if due <= next || leaseUntil > s.now().UnixMilli() {
-			return nil
+		if err = rows.Close(); err != nil {
+			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE forward_reconciliation SET due_at=?
- WHERE tenant_id=? AND community_id=? AND rule_id=?`, next, tid, community, id)
-		return err
+		if !found {
+			return ErrMissing
+		}
+		for side, next := range dueBySide {
+			if _, err = tx.ExecContext(ctx, `UPDATE forward_reconciliation SET due_at=?
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND side=?`, next, tid, community, id, side); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
 func (s *Store) loadReconciliation(ctx context.Context, tid, community string, rules []Rule) error {
-	rows, err := s.scoped.QueryContext(ctx, `SELECT rule_id,status,checked_at FROM forward_reconciliation
+	rows, err := s.scoped.QueryContext(ctx, `SELECT rule_id,side,status,checked_at FROM forward_reconciliation
  WHERE tenant_id=? AND community_id=?`, tid, community)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	statuses := make(map[string]ReconciliationStatus, len(rules))
+	source := make(map[string]ReconciliationStatus, len(rules))
+	target := make(map[string]ReconciliationStatus, len(rules))
 	for rows.Next() {
 		var id string
+		var side ReconciliationSide
 		var status ReconciliationStatus
-		if err := rows.Scan(&id, &status.State, &status.CheckedAt); err != nil {
+		if err := rows.Scan(&id, &side, &status.State, &status.CheckedAt); err != nil {
 			return err
 		}
-		statuses[id] = status
+		if side == ReconcileSource {
+			source[id] = status
+		} else if side == ReconcileTarget {
+			target[id] = status
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	for i := range rules {
-		if status, ok := statuses[rules[i].ID]; ok && rules[i].Enabled && status.State != "" {
-			rules[i].Reconciliation = &status
+		rule := &rules[i]
+		if !rule.Enabled {
+			continue
+		}
+		if status := source[rule.ID]; status.State != "" {
+			rule.Reconciliation = &status
+		}
+		if status := target[rule.ID]; status.State != "" {
+			rule.TargetReconciliation = &status
 		}
 	}
 	return nil
@@ -232,7 +296,7 @@ func (s *Store) loadReconciliation(ctx context.Context, tid, community string, r
 
 func (s *Store) reconciliationPaging(ctx context.Context, tx *database.TenantTx, rule Rule, botID int64) (bool, error) {
 	row, err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM forward_reconciliation
- WHERE tenant_id=? AND community_id=? AND rule_id=? AND bot_id=? AND status=?)`,
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND bot_id=? AND side='source' AND status=?)`,
 		rule.Tenant, rule.Community, rule.ID, botID, ReconciliationPaging)
 	if err != nil {
 		return false, err

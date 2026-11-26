@@ -13,6 +13,41 @@ import (
 	"github.com/gotd/td/tg"
 )
 
+func TestFetchChannelMessageRequiresAnExactSnapshot(t *testing.T) {
+	const channelID int64 = 1234567890
+	chat := ChannelMarkedID(channelID)
+	channel := &tg.Channel{ID: channelID, Broadcast: true, Title: "Fixture", Photo: &tg.ChatPhotoEmpty{}}
+	channel.SetAccessHash(123)
+	peer := &tg.PeerChannel{ChannelID: channelID}
+	items := []tg.MessageClass{&tg.Message{ID: 4, PeerID: peer, Date: 1770000000, Message: "current", Post: true}}
+	rpc := NewClientFromInvoker(mockInvokerFunc(func(_ context.Context, input bin.Encoder, out bin.Decoder) error {
+		req, ok := input.(*tg.ChannelsGetMessagesRequest)
+		if !ok || req.Channel.(*tg.InputChannel).ChannelID != channelID ||
+			len(req.ID) != 1 || req.ID[0].(*tg.InputMessageID).ID != 4 {
+			t.Fatalf("unexpected target message request: %+v", input)
+		}
+		return encodeReply(out, &tg.MessagesChannelMessages{Pts: 100, Messages: items, Chats: []tg.ChatClass{channel}})
+	}), WithSelf(81, "bot"))
+	rpc.Peers().ApplyUsersChats(nil, []tg.ChatClass{channel})
+
+	message, err := rpc.FetchChannelMessage(t.Context(), chat, "", 4)
+	if err != nil || message == nil || message.ChatID != chat || message.Text != "current" {
+		t.Fatalf("target message: %+v %v", message, err)
+	}
+	items = []tg.MessageClass{&tg.MessageEmpty{ID: 4}}
+	if message, err = rpc.FetchChannelMessage(t.Context(), chat, "", 4); err != nil || message != nil {
+		t.Fatalf("explicitly empty target: %+v %v", message, err)
+	}
+	items = nil
+	if _, err = rpc.FetchChannelMessage(t.Context(), chat, "", 4); err == nil {
+		t.Fatal("accepted an incomplete response as a deletion")
+	}
+	items = []tg.MessageClass{&tg.Message{ID: 4, PeerID: &tg.PeerChannel{ChannelID: channelID + 1}, Date: 1770000000, Post: true}}
+	if _, err = rpc.FetchChannelMessage(t.Context(), chat, "", 4); err == nil {
+		t.Fatal("accepted another channel's message")
+	}
+}
+
 func TestFetchChannelChangesReadsCurrentSnapshot(t *testing.T) {
 	const id int64 = 1234567890
 	chat := ChannelMarkedID(id)

@@ -36,23 +36,24 @@ func (s *Store) lockSuffix() string {
 }
 
 type Rule struct {
-	ID             string                `json:"id"`
-	Tenant         string                `json:"-"`
-	Community      string                `json:"community_id"`
-	Source         string                `json:"source_asset"`
-	Target         string                `json:"target_asset"`
-	Mode           string                `json:"mode"`
-	Edits          bool                  `json:"sync_edits"`
-	Delete         string                `json:"delete_policy"`
-	Enabled        bool                  `json:"enabled"`
-	Since          int64                 `json:"enabled_since"`
-	Revision       int64                 `json:"revision"`
-	SourceChat     int64                 `json:"source_chat_id"`
-	TargetChat     int64                 `json:"target_chat_id"`
-	Locale         string                `json:"-"`
-	Smart          *SmartPolicy          `json:"smart,omitempty"`
-	Reconciliation *ReconciliationStatus `json:"reconciliation,omitempty"`
-	Consent        bool                  `json:"-"`
+	ID                   string                `json:"id"`
+	Tenant               string                `json:"-"`
+	Community            string                `json:"community_id"`
+	Source               string                `json:"source_asset"`
+	Target               string                `json:"target_asset"`
+	Mode                 string                `json:"mode"`
+	Edits                bool                  `json:"sync_edits"`
+	Delete               string                `json:"delete_policy"`
+	Enabled              bool                  `json:"enabled"`
+	Since                int64                 `json:"enabled_since"`
+	Revision             int64                 `json:"revision"`
+	SourceChat           int64                 `json:"source_chat_id"`
+	TargetChat           int64                 `json:"target_chat_id"`
+	Locale               string                `json:"-"`
+	Smart                *SmartPolicy          `json:"smart,omitempty"`
+	Reconciliation       *ReconciliationStatus `json:"reconciliation,omitempty"`
+	TargetReconciliation *ReconciliationStatus `json:"target_reconciliation,omitempty"`
+	Consent              bool                  `json:"-"`
 }
 
 const ruleSelect = `SELECT r.id,r.tenant_id,r.community_id,r.source_asset,r.target_asset,r.mode,r.sync_edits,r.delete_policy,r.enabled,r.enabled_since,r.revision,

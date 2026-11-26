@@ -41,6 +41,7 @@ type Runtime struct {
 	redisClient                       *redis.Client
 	assistantEngine                   AssistantEngine
 	smartRewrite                      distribution.Rewrite
+	targetReader                      channelMessageReader
 	pollingAssistant                  bool
 	qaWebhookKeys                     *crypto.KeyRing
 	qaLegacy                          LegacyQADispatch

@@ -74,6 +74,25 @@ func FromMTProto(msg *mtproto.IncomingMessage, edited bool) (Content, bool) {
 		}
 		entities = append(entities, item)
 	}
+	if raw, ok := msg.Raw.(*tg.Message); ok && raw != nil {
+		for _, entity := range raw.Entities {
+			switch e := entity.(type) {
+			case *tg.MessageEntityCustomEmoji:
+				if e != nil {
+					entities = append(entities, models.MessageEntity{Type: "custom_emoji", Offset: e.Offset, Length: e.Length,
+						CustomEmojiID: strconv.FormatInt(e.DocumentID, 10)})
+				}
+			case *tg.MessageEntityBlockquote:
+				if e != nil && e.Collapsed {
+					for i := range entities {
+						if entities[i].Type == "blockquote" && entities[i].Offset == e.Offset && entities[i].Length == e.Length {
+							entities[i].Type = "expandable_blockquote"
+						}
+					}
+				}
+			}
+		}
+	}
 	if msg.Media == nil || msg.Media.Kind == "webpage" {
 		m.Text, m.Entities = msg.Text, entities
 	} else {

@@ -18,9 +18,13 @@
               :title="new Date(r.reconciliation.checked_at).toLocaleString()">
               {{ t('dist.reconcile.' + r.reconciliation.state) }}
             </n-tag>
+            <n-tag v-if="r.target_reconciliation" size="small" :type="r.target_reconciliation.state === 'current' ? 'success' : 'warning'"
+              :title="new Date(r.target_reconciliation.checked_at).toLocaleString()">
+              {{ t('dist.reconcile.target.' + r.target_reconciliation.state) }}
+            </n-tag>
             <n-button size="small" quaternary @click="open(r)">{{ t("dist.edit") }}</n-button>
             <n-button size="small" quaternary @click="history(r)">{{ t("dist.deliveries") }}</n-button>
-            <n-button v-if="r.enabled && r.reconciliation" size="small" quaternary :disabled="busy" @click="scheduleReconciliation(r)">
+            <n-button v-if="r.enabled && (r.reconciliation || r.target_reconciliation)" size="small" quaternary :disabled="busy" @click="scheduleReconciliation(r)">
               {{ t("dist.reconcile.schedule") }}
             </n-button>
             <n-popconfirm v-if="mayDelete" @positive-click="remove(r)"><template #trigger><n-button size="small" quaternary type="error" :disabled="busy">{{ t("dist.remove") }}</n-button></template>{{ t("dist.remove_hint") }}</n-popconfirm>
@@ -81,6 +85,7 @@ interface Rule {
   enabled: boolean;
   smart?:SmartPolicy;
   reconciliation?: { state: string; checked_at: number };
+  target_reconciliation?: { state: string; checked_at: number };
 }
 
 interface Mapping {

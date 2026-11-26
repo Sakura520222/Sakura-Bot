@@ -159,8 +159,13 @@ func (s *Store) Dispatch(ctx context.Context, b Batch, pre Outcome, deliver Deli
 			if m.Deleted && (state == "marked" || state == "removed" || state == "retained") {
 				raw = ""
 			}
-			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET target_message_id=?,sync_status=?,reason_code=?,attempts=?,due_at=?,updated_at=?,lease_id='',applied_json=?,applied_hash=?,desired_json=CASE WHEN ? THEN '' ELSE desired_json END WHERE tenant_id=? AND rule_id=? AND id=? AND lease_id=?`,
-				target, state, reason, attempts, s.now().Add(o.Delay).UnixMilli(), s.now().UnixMilli(), raw, hash, clearDesired, b.Rule.Tenant, b.Rule.ID, m.ID, b.Lease)
+			now := s.now()
+			appliedAt := m.AppliedAt
+			if state == "sent" || state == "marked" || state == "removed" {
+				appliedAt = now.UnixMilli()
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET target_message_id=?,sync_status=?,reason_code=?,attempts=?,due_at=?,updated_at=?,lease_id='',applied_json=?,applied_hash=?,target_applied_at=?,desired_json=CASE WHEN ? THEN '' ELSE desired_json END WHERE tenant_id=? AND rule_id=? AND id=? AND lease_id=?`,
+				target, state, reason, attempts, now.Add(o.Delay).UnixMilli(), now.UnixMilli(), raw, hash, appliedAt, clearDesired, b.Rule.Tenant, b.Rule.ID, m.ID, b.Lease)
 			if err != nil {
 				return err
 			}

@@ -620,6 +620,7 @@ func P0Migrations() []database.Migration {
 		mainWebhookHandoverMigration(),
 		wikiSpaceGraphMigration(),
 		forwardingReconciliationMigration(),
+		forwardingTargetReconciliationMigration(),
 	}
 }
 

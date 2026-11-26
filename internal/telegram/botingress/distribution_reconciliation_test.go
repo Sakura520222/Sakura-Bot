@@ -27,14 +27,24 @@ import (
 
 type sourceChangesFixture struct {
 	requested []int64
+	channels  []int64
 	delta     mtproto.ChannelChanges
 }
 
 func (*sourceChangesFixture) SelfID() int64     { return 81 }
 func (*sourceChangesFixture) IsConnected() bool { return true }
-func (f *sourceChangesFixture) FetchChannelChanges(_ context.Context, _ int64, _ string, pts int64) (mtproto.ChannelChanges, error) {
+func (f *sourceChangesFixture) FetchChannelChanges(_ context.Context, chat int64, _ string, pts int64) (mtproto.ChannelChanges, error) {
 	f.requested = append(f.requested, pts)
+	f.channels = append(f.channels, chat)
 	return f.delta, nil
+}
+
+type targetMessageFixture func(int64, int64) (*mtproto.IncomingMessage, error)
+
+func (targetMessageFixture) SelfID() int64     { return 81 }
+func (targetMessageFixture) IsConnected() bool { return true }
+func (f targetMessageFixture) FetchChannelMessage(_ context.Context, chat int64, _ string, message int64) (*mtproto.IncomingMessage, error) {
+	return f(chat, message)
 }
 
 func TestSQLiteChannelReconciliation(t *testing.T) {
@@ -136,19 +146,19 @@ func exerciseReconciliation(t *testing.T, db *sql.DB, dialect database.Dialect) 
 		}
 	}
 	due := func() {
-		do("UPDATE forward_reconciliation SET due_at=0 WHERE tenant_id=? AND rule_id=?", tenantRow.ID, rule.ID)
+		do("UPDATE forward_reconciliation SET due_at=0 WHERE tenant_id=? AND rule_id=? AND side='source'", tenantRow.ID, rule.ID)
 	}
 	position := func(want int, status string) {
 		t.Helper()
 		var pts int
 		var state string
-		if err := db.QueryRow("SELECT pts,status FROM forward_reconciliation WHERE tenant_id=? AND rule_id=?", tenantRow.ID, rule.ID).Scan(&pts, &state); err != nil || pts != want || state != status {
+		if err := db.QueryRow("SELECT pts,status FROM forward_reconciliation WHERE tenant_id=? AND rule_id=? AND side='source'", tenantRow.ID, rule.ID).Scan(&pts, &state); err != nil || pts != want || state != status {
 			t.Fatalf("checkpoint = %d %s, error %v; want %d %s", pts, state, err, want, status)
 		}
 	}
 	next := func(pts int64) distribution.ReconciliationWork {
 		t.Helper()
-		w, err := store.ClaimReconciliation(t.Context(), 81)
+		w, err := store.ClaimReconciliation(t.Context(), 81, distribution.ReconcileSource)
 		if err != nil || w == nil || w.PTS != pts {
 			t.Fatalf("invalid claim at %d: %+v %v", pts, w, err)
 		}
@@ -159,7 +169,7 @@ func exerciseReconciliation(t *testing.T, db *sql.DB, dialect database.Dialect) 
 		t.Helper()
 		due()
 		read.delta = delta
-		if _, err := r.reconcileDistribution(t.Context(), read); err != nil {
+		if _, err := r.reconcileDistribution(t.Context(), read, distribution.ReconcileSource); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -172,7 +182,7 @@ func exerciseReconciliation(t *testing.T, db *sql.DB, dialect database.Dialect) 
 		t.Fatal(err)
 	}
 	var scheduled, earliest int64
-	if err := db.QueryRow("SELECT due_at,earliest_at FROM forward_reconciliation WHERE tenant_id=? AND rule_id=?", tenantRow.ID, rule.ID).Scan(&scheduled, &earliest); err != nil || scheduled != earliest {
+	if err := db.QueryRow("SELECT due_at,earliest_at FROM forward_reconciliation WHERE tenant_id=? AND rule_id=? AND side='source'", tenantRow.ID, rule.ID).Scan(&scheduled, &earliest); err != nil || scheduled != earliest {
 		t.Fatalf("manual check ignored the Telegram wait: %d %d %v", scheduled, earliest, err)
 	}
 	other := tenant.WithContext(t.Context(), tenant.Context{TenantID: "other", ActorID: "another"})
@@ -181,7 +191,7 @@ func exerciseReconciliation(t *testing.T, db *sql.DB, dialect database.Dialect) 
 	}
 	due()
 	w := next(100)
-	if again, err := store.ClaimReconciliation(t.Context(), 81); err != nil || again != nil {
+	if again, err := store.ClaimReconciliation(t.Context(), 81, distribution.ReconcileSource); err != nil || again != nil {
 		t.Fatalf("lease admitted a second reader: %+v %v", again, err)
 	}
 	published := rule.Since + 1
@@ -289,4 +299,123 @@ func exerciseReconciliation(t *testing.T, db *sql.DB, dialect database.Dialect) 
 		t.Fatal(err)
 	}
 	position(0, "")
+
+	protected.Store(false)
+	targetStep := func(delta mtproto.ChannelChanges) {
+		t.Helper()
+		do("UPDATE forward_reconciliation SET due_at=0 WHERE tenant_id=? AND rule_id=? AND side='target'", tenantRow.ID, rule.ID)
+		read.delta = delta
+		if _, err := r.reconcileDistribution(t.Context(), read, distribution.ReconcileTarget); err != nil {
+			t.Fatal(err)
+		}
+		if last := read.channels[len(read.channels)-1]; last != dst {
+			t.Fatalf("target reconciliation read %d", last)
+		}
+	}
+	targetPosition := func(want int64, status string) {
+		t.Helper()
+		var pts int64
+		var state string
+		if err := db.QueryRow("SELECT pts,status FROM forward_reconciliation WHERE tenant_id=? AND rule_id=? AND side='target'", tenantRow.ID, rule.ID).Scan(&pts, &state); err != nil || pts != want || state != status {
+			t.Fatalf("target checkpoint = %d %s, error %v; want %d %s", pts, state, err, want, status)
+		}
+	}
+	checkMapping := func(srcID int64, status, reason string) {
+		t.Helper()
+		rows, err := store.Mappings(ctx, community.ID, rule.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range rows {
+			if m.SourceID == srcID {
+				if m.Status != status || m.Reason != reason {
+					t.Fatalf("mapping %d status = %s %s; want %s %s", srcID, m.Status, m.Reason, status, reason)
+				}
+				return
+			}
+		}
+		t.Fatalf("missing source mapping %d", srcID)
+	}
+	targetStep(mtproto.ChannelChanges{PTS: 200, Final: true})
+	targetStep(mtproto.ChannelChanges{PTS: 201, Final: true, Deleted: []int{1030}})
+	targetPosition(201, distribution.ReconciliationCurrent)
+	checkMapping(30, "conflict", distribution.TargetRemoved)
+	targetStep(mtproto.ChannelChanges{HistoryGap: true})
+	targetPosition(201, distribution.ReconciliationGap)
+	position(0, "")
+
+	observePost := func(id, update int64, text string) {
+		t.Helper()
+		if err := store.Observe(ctx, *source, 81, update, distribution.Content{
+			ID: id, Published: published, Changed: published + update, Text: text, Kind: "text",
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+		process()
+	}
+	observed := &mtproto.IncomingMessage{ChatID: dst, IsBroadcast: true, Date: time.Unix(published, 0)}
+	var readError error
+	r.UseDistributionTargetReader(targetMessageFixture(func(chat, message int64) (*mtproto.IncomingMessage, error) {
+		if chat != dst {
+			t.Errorf("target guard read %d", chat)
+		}
+		if observed != nil && int64(observed.ID) != message {
+			t.Errorf("target guard read message %d instead of %d", message, observed.ID)
+		}
+		return observed, readError
+	}))
+	observePost(42, 700, "initial")
+	observed.ID, observed.Text = 1042, "operator edit"
+	observePost(42, 701, "new source")
+	checkMapping(42, "conflict", distribution.TargetChanged)
+	if len(edits) != 0 {
+		t.Fatal("overwrote the offline operator edit")
+	}
+
+	observePost(43, 710, "post to keep unmapped after a manual delete")
+	observed = nil
+	if err := store.EnqueueDeleted(ctx, *source, 81, []int64{43}); err != nil {
+		t.Fatal(err)
+	}
+	process()
+	checkMapping(43, "conflict", distribution.TargetRemoved)
+	if deletes.Load() != 1 {
+		t.Fatal("issued another delete for a manually removed target")
+	}
+
+	observePost(44, 720, "before our edit")
+	observed = &mtproto.IncomingMessage{ChatID: dst, ID: 1044, IsBroadcast: true, Date: time.Unix(published, 0), Text: "before our edit"}
+	readError = errors.New("synthetic transient read failure")
+	observePost(44, 721, "after our edit")
+	checkMapping(44, "pending", "target_unavailable")
+	if len(edits) != 0 {
+		t.Fatal("issued a write while the target was unavailable")
+	}
+	readError = nil
+	do("UPDATE forward_reconciliation SET due_at=0 WHERE tenant_id=? AND rule_id=? AND side='target'", tenantRow.ID, rule.ID)
+	targetWork, err := store.ClaimReconciliation(t.Context(), 81, distribution.ReconcileTarget)
+	if err != nil || targetWork == nil || targetWork.PTS != 201 {
+		t.Fatalf("claim target page before successful edit: %+v %v", targetWork, err)
+	}
+	process()
+	if len(edits) != 1 || <-edits != "after our edit" {
+		t.Fatal("did not write the verified unchanged target")
+	}
+	if err := store.FinishReconciliation(ctx, *targetWork, distribution.ReconciliationResult{
+		State: distribution.ReconciliationCurrent, PTS: 202, Changes: []distribution.ReconciliationChange{{
+			Content: distribution.Content{ID: 1044, Text: "before our edit", Kind: "text", SourcePTS: 202},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkMapping(44, "sent", "")
+	targetPosition(201, distribution.ReconciliationUnavailable)
+	observed.Text = "after our edit"
+	targetStep(mtproto.ChannelChanges{PTS: 202, SnapshotPTS: 202, Final: true, Messages: []*mtproto.IncomingMessage{observed}})
+	targetPosition(202, distribution.ReconciliationCurrent)
+
+	if err := store.EnqueueDeleted(ctx, *target, 81, []int64{1044}); err != nil {
+		t.Fatal(err)
+	}
+	checkMapping(44, "conflict", distribution.TargetRemoved)
 }

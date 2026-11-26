@@ -31,14 +31,15 @@ type Mapping struct {
 	Desired     Content `json:"-"`
 	Applied     Content `json:"-"`
 	AppliedHash string  `json:"-"`
+	AppliedAt   int64   `json:"-"`
 }
 
-const mapFields = "id,rule_id,source_message_id,target_message_id,sync_status,reason_code,attempts,source_grouped_id,source_time,source_update,source_pts,source_deleted,bot_id,due_at,lease_id,desired_json,applied_json,applied_hash"
+const mapFields = "id,rule_id,source_message_id,target_message_id,sync_status,reason_code,attempts,source_grouped_id,source_time,source_update,source_pts,source_deleted,bot_id,due_at,lease_id,desired_json,applied_json,applied_hash,target_applied_at"
 
 func scanMap(row scanner) (Mapping, error) {
 	var m Mapping
 	var d, a string
-	err := row.Scan(&m.ID, &m.RuleID, &m.SourceID, &m.TargetID, &m.Status, &m.Reason, &m.Attempts, &m.Album, &m.Changed, &m.Update, &m.SourcePTS, &m.Deleted, &m.Bot, &m.Due, &m.Lease, &d, &a, &m.AppliedHash)
+	err := row.Scan(&m.ID, &m.RuleID, &m.SourceID, &m.TargetID, &m.Status, &m.Reason, &m.Attempts, &m.Album, &m.Changed, &m.Update, &m.SourcePTS, &m.Deleted, &m.Bot, &m.Due, &m.Lease, &d, &a, &m.AppliedHash, &m.AppliedAt)
 	if err == nil && d != "" {
 		err = json.Unmarshal([]byte(d), &m.Desired)
 	}
@@ -120,13 +121,12 @@ func (s *Store) Observe(ctx context.Context, chat tenant.ManagedChat, bot, updat
 	if !chat.Enabled || chat.ChatType != tenant.ChatTypeChannel || bot <= 0 || c.ID <= 0 {
 		return nil
 	}
-	if !deleted && c.Edited && !c.Protected {
-		// Stop future automatic changes to a target edited by its administrators.
-		// condition is re-evaluated after a concurrent sender releases the row.
-		_, err = s.scoped.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='conflict',reason_code='target_changed',lease_id=''
-        WHERE tenant_id=? AND community_id=? AND target_chat_id=? AND target_message_id=? AND bot_id=? AND applied_hash<>'' AND applied_hash<>?
-          AND sync_status IN ('sent','pending','working','failed','blocked')`, tid, chat.CommunityID, chat.TelegramChatID, c.ID, bot, c.hash())
-		if err != nil {
+	if deleted || c.Edited && !c.Protected {
+		if err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+			_, err := s.observeTarget(ctx, tx, tid, chat.CommunityID, "", chat.TelegramChatID, bot,
+				ReconciliationChange{Content: c, Deleted: deleted}, 0)
+			return err
+		}); err != nil {
 			return err
 		}
 	}
@@ -316,7 +316,7 @@ func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
       JOIN managed_chats dst ON dst.id=r.target_asset AND dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.enabled=TRUE AND dst.chat_type='channel'
       WHERE m.bot_id=? AND (r.enabled=TRUE OR m.sync_status='sending') AND m.sync_status IN ('pending','working','sending') AND m.due_at<=?
       AND (m.sync_status='sending' OR m.target_message_id>0 OR m.source_deleted=TRUE OR NOT EXISTS (
-       SELECT 1 FROM forward_reconciliation f WHERE f.tenant_id=m.tenant_id AND f.rule_id=m.rule_id AND f.bot_id=m.bot_id AND f.status='catching_up'))
+       SELECT 1 FROM forward_reconciliation f WHERE f.tenant_id=m.tenant_id AND f.rule_id=m.rule_id AND f.bot_id=m.bot_id AND f.side='source' AND f.status='catching_up'))
       AND NOT EXISTS (SELECT 1 FROM forward_message_mappings prev WHERE prev.tenant_id=m.tenant_id AND prev.rule_id=m.rule_id AND prev.bot_id=m.bot_id
        AND prev.source_message_id<m.source_message_id AND prev.sync_status IN ('pending','working','sending')
        AND (m.source_grouped_id='' OR prev.source_grouped_id<>m.source_grouped_id))

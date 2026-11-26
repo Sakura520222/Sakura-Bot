@@ -29,16 +29,9 @@ func (c *Client) FetchChannelChanges(ctx context.Context, chatID int64, username
 	if api == nil || pts < 0 || pts > math.MaxInt32 {
 		return ChannelChanges{}, errors.New("invalid Telegram channel state")
 	}
-	peer, err := c.Peers().ResolveInputChannel(ctx, api, chatID)
-	if err != nil && username != "" {
-		peer, err = c.Peers().ResolveInputChannel(ctx, api, username)
-	}
+	input, err := c.channelInput(ctx, api, chatID, username)
 	if err != nil {
 		return ChannelChanges{}, err
-	}
-	input, ok := peer.(*tg.InputChannel)
-	if !ok || input == nil || input.ChannelID <= 0 || ChannelMarkedID(input.ChannelID) != chatID {
-		return ChannelChanges{}, errors.New("Telegram channel identity changed")
 	}
 	if pts == 0 {
 		res, err := api.ChannelsGetFullChannel(ctx, input)
@@ -76,6 +69,56 @@ func (c *Client) FetchChannelChanges(ctx context.Context, chatID int64, username
 	default:
 		return ChannelChanges{}, errors.New("unexpected Telegram channel difference")
 	}
+}
+
+func (c *Client) channelInput(ctx context.Context, api *tg.Client, chatID int64, username string) (*tg.InputChannel, error) {
+	peer, err := c.Peers().ResolveInputChannel(ctx, api, chatID)
+	if err != nil && username != "" {
+		peer, err = c.Peers().ResolveInputChannel(ctx, api, username)
+	}
+	if err != nil {
+		return nil, err
+	}
+	input, ok := peer.(*tg.InputChannel)
+	if !ok || input == nil || input.ChannelID <= 0 || ChannelMarkedID(input.ChannelID) != chatID {
+		return nil, errors.New("Telegram channel identity changed")
+	}
+	return input, nil
+}
+
+// FetchChannelMessage uses the same authenticated peer as the difference reader.
+// A nil message with no error requires an explicit empty result for this ID.
+func (c *Client) FetchChannelMessage(ctx context.Context, chatID int64, username string, messageID int64) (*IncomingMessage, error) {
+	api := c.API()
+	if api == nil || messageID <= 0 || messageID > math.MaxInt32 {
+		return nil, errors.New("invalid Telegram channel message")
+	}
+	input, err := c.channelInput(ctx, api, chatID, username)
+	if err != nil {
+		return nil, err
+	}
+	res, err := api.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
+		Channel: input, ID: []tg.InputMessageClass{&tg.InputMessageID{ID: int(messageID)}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	snapshot, ok := res.(*tg.MessagesChannelMessages)
+	if !ok || snapshot.Pts <= 0 || len(snapshot.Messages) != 1 {
+		return nil, errors.New("Telegram did not confirm the target channel message")
+	}
+	switch m := snapshot.Messages[0].(type) {
+	case *tg.Message:
+		if m != nil && int64(m.ID) == messageID && PeerMarkedID(m.PeerID) == chatID {
+			c.Peers().ApplyUsersChats(snapshot.Users, snapshot.Chats)
+			return convertTGMessage(m, tg.EntitiesFrom(snapshot.Users, snapshot.Chats), c.Peers(), c.SelfID()), nil
+		}
+	case *tg.MessageEmpty:
+		if m != nil && int64(m.ID) == messageID && (m.PeerID == nil || PeerMarkedID(m.PeerID) == chatID) {
+			return nil, nil
+		}
+	}
+	return nil, errors.New("Telegram returned an unrelated target channel message")
 }
 
 func telegramChannelDelay(seconds int) time.Duration {

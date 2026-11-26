@@ -512,6 +512,7 @@ func runBot(
 				bindNative(events, botOpts.Dispatcher, bot, accounts.main, func(chat int64) bool { return guardService.Group(chat).Enabled }, logger)
 			}
 			if accounts.main != nil {
+				accounts.main.UseDistributionTargetReader(bot)
 				group.Go(func() error { return accounts.main.RunDistributionReconciliation(runCtx, bot) })
 			}
 		}

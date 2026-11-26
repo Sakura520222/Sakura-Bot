@@ -241,15 +241,29 @@ func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distributio
 			method = "editMessageText"
 			args["text"] = c.Text
 			args["entities"] = c.Entities
-		case c.Kind != "text" && c.Kind == m.Applied.Kind && c.Media.Unique == m.Applied.Media.Unique && c.Media.File != "" && c.Kind != "sticker" && c.Kind != "video_note":
+		case c.Kind != "text" && c.Kind == m.Applied.Kind && c.Media.Unique == m.Applied.Media.Unique && c.Media.File != "" &&
+			c.Spoiler == m.Applied.Spoiler && c.Kind != "sticker" && c.Kind != "video_note":
 			method = "editMessageCaption"
 			args["caption"] = c.Text
 			args["caption_entities"] = c.Entities
+			if c.SupportsCaptionPresentation() {
+				args["show_caption_above_media"] = c.CaptionAbove
+			}
 		case !m.Deleted && m.Applied.Kind != "text" && c.Media.File != "" && (c.Kind == "photo" || c.Kind == "video" || c.Kind == "document" || c.Kind == "audio" || c.Kind == "animation"):
 			method = "editMessageMedia"
-			args["media"] = map[string]any{"type": c.Kind, "media": c.Media.File, "caption": c.Text, "caption_entities": c.Entities}
+			media := map[string]any{"type": c.Kind, "media": c.Media.File, "caption": c.Text, "caption_entities": c.Entities}
+			if c.SupportsCaptionPresentation() {
+				media["has_spoiler"] = c.Spoiler
+				media["show_caption_above_media"] = c.CaptionAbove
+			}
+			args["media"] = media
 		default:
 			return distribution.Outcome{Status: "blocked", Code: "unsupported_edit"}
+		}
+	}
+	if r.targetReader != nil {
+		if outcome := r.verifyDistributionTarget(ctx, rule, m, c, status); outcome.Status != "" {
+			return outcome
 		}
 	}
 	var response json.RawMessage

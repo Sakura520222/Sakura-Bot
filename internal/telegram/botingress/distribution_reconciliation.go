@@ -31,7 +31,7 @@ func (r *Runtime) RunDistributionReconciliation(ctx context.Context, reader chan
 			return nil
 		case <-timer.C:
 		}
-		delay, err := r.reconcileDistribution(ctx, reader)
+		delay, err := r.reconcileDistribution(ctx, reader, distribution.ReconcileEither)
 		if err != nil && ctx.Err() == nil {
 			r.logger.Warn("保存频道分发增量核对结果失败")
 		}
@@ -39,20 +39,35 @@ func (r *Runtime) RunDistributionReconciliation(ctx context.Context, reader chan
 	}
 }
 
-func (r *Runtime) reconcileDistribution(ctx context.Context, reader channelChangesReader) (time.Duration, error) {
+func (r *Runtime) reconcileDistribution(ctx context.Context, reader channelChangesReader, side distribution.ReconciliationSide) (time.Duration, error) {
 	const idle = 10 * time.Second
 	if r.botID <= 0 || !reader.IsConnected() || reader.SelfID() != r.botID {
 		return idle, nil
 	}
-	claim, err := r.distribution.ClaimReconciliation(ctx, r.botID)
+	claim, err := r.distribution.ClaimReconciliation(ctx, r.botID, side)
 	if err != nil || claim == nil {
 		return idle, err
 	}
 	work, cancel := context.WithTimeout(ctx, 25*time.Second)
-	name, err := r.checkDistributionAccess(work, claim.Rule.SourceChat, claim.Rule.TargetChat, false)
+	channel := claim.Rule.SourceChat
+	var name string
+	if claim.Side == distribution.ReconcileTarget {
+		channel = claim.Rule.TargetChat
+		member, memberErr := r.api.GetChatMember(work, r.token, channel, r.botID)
+		switch {
+		case memberErr != nil:
+			err = memberErr
+		case !channelAdmin(member, r.botID, false):
+			err = ErrDistributionRights
+		default:
+			name, err = r.targetChannelName(work, channel)
+		}
+	} else {
+		name, err = r.checkDistributionAccess(work, channel, claim.Rule.TargetChat, false)
+	}
 	var delta mtproto.ChannelChanges
 	if err == nil {
-		delta, err = reader.FetchChannelChanges(work, claim.Rule.SourceChat, name, claim.PTS)
+		delta, err = reader.FetchChannelChanges(work, channel, name, claim.PTS)
 	}
 	cancel()
 	result := distribution.ReconciliationResult{
