@@ -27,13 +27,33 @@ type ReviewPrice struct {
 	CreatedAt string `json:"created_at"`
 }
 
+// The operator supplies a global accounting reference. Always derive the
+// tenant from storage before reading or settling the call.
+func (s *Service) inferenceTenant(ctx context.Context, id string) (string, error) {
+	var tid string
+	err := s.platform.Raw().QueryRowContext(ctx, `SELECT tenant_id FROM billing_inference_calls WHERE id=?`, id).Scan(&tid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrCallNotFound
+	}
+	return tid, err
+}
+
 // ReviewPrices supplies the price that was in force when an old call was
 // accepted. New calls already carry their price snapshot.
 func (s *Service) ReviewPrices(ctx context.Context, id string) ([]ReviewPrice, error) {
+	tid, err := s.inferenceTenant(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid})
 	var state, mode, model, acceptedAt string
 	var snapshotMissing bool
-	err := s.platform.Raw().QueryRowContext(ctx, `SELECT state,billing_mode,model,price_json IS NULL,CAST(created_at AS CHAR)
-		FROM billing_inference_calls WHERE id=?`, id).Scan(&state, &mode, &model, &snapshotMissing, &acceptedAt)
+	row, err := s.scoped.QueryRowContext(ctx, `SELECT state,billing_mode,model,price_json IS NULL,CAST(created_at AS CHAR)
+		FROM billing_inference_calls WHERE tenant_id=? AND id=?`, tid, id)
+	if err != nil {
+		return nil, err
+	}
+	err = row.Scan(&state, &mode, &model, &snapshotMissing, &acceptedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrCallNotFound
 	}
@@ -121,12 +141,8 @@ func (s *Service) ResolveInference(ctx context.Context, id, reviewer string, d R
 		(d.Action == "settle") != (d.Usage != nil) || (d.Action == "waive" && d.PriceVersion != "") {
 		return ErrEvidence
 	}
-	// Only the global financial reference is accepted from the platform console. Derive the tenant from storage.
-	var tid string
-	if err := s.platform.Raw().QueryRowContext(ctx, `SELECT tenant_id FROM billing_inference_calls WHERE id=?`, id).Scan(&tid); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrCallNotFound
-		}
+	tid, err := s.inferenceTenant(ctx, id)
+	if err != nil {
 		return err
 	}
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid})
