@@ -284,7 +284,7 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	hasLocalAdmin := false
 	localAuthReady := false
-	selfHosted := s.deployMode() != deployModeSaaS
+	selfHosted := !s.deps.ControlPlane && s.deployMode() != deployModeSaaS
 	if s.identitySvc != nil {
 		if exists, err := s.identitySvc.HasLocalAdmin(r.Context()); err == nil {
 			localAuthReady = true
@@ -293,14 +293,15 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 	}
 	u, tc, ok, _ := s.resolveRequestAuth(r, now)
 	data := map[string]any{
-		"authenticated":       ok,
-		"https":               s.isRequestHTTPS(r),
-		"deploy_mode":         s.deployMode(),
-		"telegram_oidc_ready": s.consoleOIDCReady(r),
-		"dev_mode":            s.devMode(),
-		"local_auth_ready":    localAuthReady,
-		"needs_local_setup":   selfHosted && localAuthReady && !hasLocalAdmin,
-		"legacy_token_auth":   !s.deps.ControlPlane && s.botToken() != "",
+		"authenticated":         ok,
+		"https":                 s.isRequestHTTPS(r),
+		"deploy_mode":           s.deployMode(),
+		"telegram_oidc_ready":   s.consoleOIDCReady(r),
+		"dev_mode":              s.devMode(),
+		"local_auth_ready":      localAuthReady,
+		"needs_local_setup":     selfHosted && localAuthReady && !hasLocalAdmin,
+		"local_setup_available": selfHosted && localAuthReady && !hasLocalAdmin && s.localSetupToken() != "",
+		"legacy_token_auth":     !s.deps.ControlPlane && s.botToken() != "",
 	}
 	if !ok && !selfHosted && s.identitySvc != nil {
 		if p, err := s.identitySvc.RegistrationPolicy(r.Context()); err == nil {
@@ -337,13 +338,30 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 	writeV1OK(w, http.StatusOK, data, "")
 }
 
+func (s *Server) localSetupToken() string {
+	if s.deps.Config == nil || s.deps.Config.Env == nil {
+		return ""
+	}
+	// The operator provisions this separately from the Bot and account passwords.
+	token := strings.TrimSpace(s.deps.Config.Env.Get("WEBUI_SETUP_TOKEN"))
+	if len(token) < 32 {
+		return ""
+	}
+	return token
+}
+
 func (s *Server) handleV1AuthSetup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	// 首次引导创建的是平台超级管理员（is_platform_owner）。自部署实例只有部署者能访问，先到先得是预期行为；
-	// 但 SaaS 实例上该接口对全网开放，而托管模式下通常永远不会创建本地管理员，
-	// 一旦放行就等于任何人都能自助注册成平台所有者。
-	if s.deployMode() == deployModeSaaS {
+	if s.deps.ControlPlane || s.deployMode() == deployModeSaaS {
 		writeV1Error(w, http.StatusForbidden, "LOCAL_SETUP_DISABLED", "SaaS 托管模式已禁用本地管理员自助初始化", nil)
+		return
+	}
+	token := s.localSetupToken()
+	if token == "" {
+		writeV1Error(w, http.StatusForbidden, "LOCAL_SETUP_NOT_CONFIGURED", "请通过服务器配置授权首次管理员初始化", nil)
+		return
+	}
+	if !s.allowIP(w, r, s.authLoginRL, "auth", "初始化尝试过于频繁，请稍后重试", time.Now().UTC()) {
 		return
 	}
 	if s.identitySvc == nil {
@@ -354,9 +372,14 @@ func (s *Server) handleV1AuthSetup(w http.ResponseWriter, r *http.Request) {
 		Username    string `json:"username"`
 		DisplayName string `json:"display_name"`
 		Password    string `json:"password"`
+		SetupToken  string `json:"setup_token"`
 	}
 	if err := readJSONBody(r, &body, 32*1024); err != nil {
 		writeV1Error(w, http.StatusBadRequest, "INVALID_JSON", "无效的请求格式", nil)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(body.SetupToken), []byte(token)) != 1 {
+		writeV1Error(w, http.StatusForbidden, "SETUP_TOKEN_INVALID", "初始化口令无效", nil)
 		return
 	}
 	if _, err := s.identitySvc.SetupLocalAdmin(r.Context(), body.Username, body.DisplayName, body.Password); err != nil {

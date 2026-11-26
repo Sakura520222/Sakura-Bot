@@ -18,6 +18,7 @@ export interface AuthSessionData {
   dev_mode: boolean;
   local_auth_ready: boolean;
   needs_local_setup: boolean;
+  local_setup_available?: boolean;
   tenant_closing?: boolean;
   tenant_lifecycle_available?: boolean;
   break_glass_available?: boolean;
@@ -78,6 +79,7 @@ export async function setupLocalAdmin(payload: {
   username: string;
   display_name?: string;
   password: string;
+  setup_token: string;
 }): Promise<V1Envelope<Record<string, unknown>>> {
   const res = await apiClient.post<V1Envelope<Record<string, unknown>>>("/v1/auth/setup", payload);
   localStorage.removeItem("sakura_bot_token");

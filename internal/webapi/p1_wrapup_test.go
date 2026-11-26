@@ -204,10 +204,10 @@ func TestP1InviteFlowMultiTenantAntiHijackAndRefresh(t *testing.T) {
 		}
 		return tenantstore.VerifiedChat{Type: tenant.ChatTypeChannel, Title: "Verified Channel"}, nil
 	})
-	srv := openP1WrapupServer(t, "", verifier, nil)
+	srv := openP1WrapupServer(t, "WEBUI_SETUP_TOKEN="+testSetupToken+"\n", verifier, nil)
 
 	// 1. 平台所有者初始化本地管理员并获得 Access + Refresh Cookie。
-	setupBody := `{"username":"owner","display_name":"Owner","password":"OwnerStrong!2026"}`
+	setupBody := `{"username":"owner","display_name":"Owner","password":"OwnerStrong!2026","setup_token":"` + testSetupToken + `"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/setup", bytes.NewBufferString(setupBody))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()

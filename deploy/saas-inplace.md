@@ -12,6 +12,8 @@
 
 托管模式通过健康检查和日志报告启动状态。需要向原 Telegram 管理员发送启动通知时，可显式设置 `SAKURA_NOTIFY_STARTUP=true`。自部署默认继续发送原通知。
 
+首次平台所有者由部署者在服务器用 `sakura-main --bootstrap-owner` 建立。自部署如需在 WebUI 创建首个管理员，先在服务端配置至少 32 字符的随机 `WEBUI_SETUP_TOKEN`。已有管理员仍使用原密码登录。
+
 ### 使用原 Bot 账号接收 Webhook
 
 原项目可以通过 `SAKURA_ORIGINAL_PROCESS_GROUP=true`、`SAKURA_WORKER_MODE=external` 启动原 WebUI、平台工作器和 QA。三者由原服务统一启动和停止，外部继续通过原 WebUI 端口访问。

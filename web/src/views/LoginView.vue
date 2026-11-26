@@ -46,7 +46,7 @@
           <!-- Tab 1: 本地管理员密码 / 首次初始化 -->
           <n-tab-pane v-if="localAuthReady" name="password" :tab="needsLocalSetup ? '首次设置管理员' : '账号密码'">
             <n-form
-              v-if="needsLocalSetup"
+              v-if="needsLocalSetup && localSetupAvailable"
               ref="setupFormRef"
               :model="setupForm"
               :rules="setupRules"
@@ -54,7 +54,7 @@
               class="login-form mt-sm"
             >
               <n-alert type="info" :bordered="false" class="login-alert">
-                首次使用 3.0 控制台，可创建本地管理员账户（Argon2id 哈希存储），或切至「管理 Token」继续使用旧方式。
+                {{ t("auth.setup.instruction") }}
               </n-alert>
               <n-form-item label="管理员用户名" path="username">
                 <n-input v-model:value="setupForm.username" placeholder="如 admin（3-32 位字母/数字/_/-）" size="large" />
@@ -66,6 +66,14 @@
                   show-password-on="click"
                   placeholder="至少 8 位强密码"
                   size="large"
+                />
+              </n-form-item>
+              <n-form-item :label="t('auth.setup.token')" path="setupToken">
+                <n-input
+                  v-model:value="setupForm.setupToken"
+                  type="password"
+                  size="large"
+                  :input-props="{ autocomplete: 'off' }"
                   @keyup.enter="handleSetup"
                 />
               </n-form-item>
@@ -73,6 +81,9 @@
                 创建管理员并登录
               </n-button>
             </n-form>
+            <n-alert v-else-if="needsLocalSetup" type="info" :bordered="false" class="login-alert">
+              {{ t("auth.setup.server_only") }}
+            </n-alert>
 
             <n-form
               v-else
@@ -179,6 +190,7 @@ const devModeAvailable = ref(false);
 const legacyTokenAvailable = ref(false);
 const localAuthReady = ref(false);
 const needsLocalSetup = ref(false);
+const localSetupAvailable = ref(false);
 const activeTab = ref<"password" | "token" | "telegram">("token");
 const telegramReady = ref(false);
 const linkMode = ref(false);
@@ -197,7 +209,7 @@ const tokenInputRef = ref<InputInst | null>(null);
 
 const formData = reactive({ token: "" });
 const pwdForm = reactive({ username: "", password: "" });
-const setupForm = reactive({ username: "admin", password: "" });
+const setupForm = reactive({ username: "admin", password: "", setupToken: "" });
 
 const rules: FormRules = {
   token: [{ required: true, message: "请输入管理 Token", trigger: ["input", "blur"] }],
@@ -208,13 +220,14 @@ const pwdRules: FormRules = {
 };
 const setupRules: FormRules = {
   username: [{ required: true, message: "请输入管理员用户名", trigger: ["input", "blur"] }],
+  setupToken: [{ required: true, message: t("auth.setup.token_required"), trigger: ["input", "blur"] }],
   password: [
     { required: true, message: "请输入管理员密码", trigger: ["input", "blur"] },
     { min: 8, message: "密码长度至少 8 位", trigger: ["input", "blur"] },
   ],
 };
 
-watch([() => formData.token, () => pwdForm.username, () => pwdForm.password, () => setupForm.password], () => {
+watch([() => formData.token, () => pwdForm.username, () => pwdForm.password, () => setupForm.password, () => setupForm.setupToken], () => {
   errorMessage.value = "";
 });
 
@@ -237,6 +250,7 @@ async function handleSetup() {
       username: setupForm.username.trim(),
       display_name: setupForm.username.trim(),
       password: setupForm.password,
+      setup_token: setupForm.setupToken.trim(),
     });
     await fetchSession(true);
     message.success("管理员初始化成功，已登录");
@@ -355,6 +369,7 @@ onMounted(async () => {
     legacyTokenAvailable.value = s.legacy_token_auth;
     localAuthReady.value = !!s.local_auth_ready;
     needsLocalSetup.value = !!s.needs_local_setup;
+    localSetupAvailable.value = !!s.local_setup_available;
     if (s.authenticated) {
       void afterLogin();
       return;

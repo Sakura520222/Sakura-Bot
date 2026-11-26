@@ -589,7 +589,7 @@ func (rh *ReviewHandler) HandleCallback(ctx context.Context, cb *mtproto.Callbac
 	return rh.answer(ctx, cb.QueryID, fmt.Sprintf("处理完成：%s", rowStr(res, "status")), true)
 }
 
-// Review 执行人工审核（支持 Telegram 数字 ID 或 WebUI "admin" 字符串）。
+// Review 执行人工审核，接收 Telegram 数字 ID 或 WebUI 认证身份。
 func (rh *ReviewHandler) Review(
 	ctx context.Context,
 	caseID string,
@@ -858,8 +858,26 @@ func (rh *ReviewHandler) ReleaseRestriction(ctx context.Context, st *guarddb.Sto
 	return nil
 }
 
+// WebConsoleAdmin is supplied by the authenticated HTTP authorization boundary.
+// The platform account ID is retained for moderation auditing.
+type WebConsoleAdmin string
+
+func (id WebConsoleAdmin) String() string { return "webui:" + string(id) }
+
+func webAdminLabel(actor any) (string, bool) {
+	switch value := actor.(type) {
+	case WebConsoleAdmin:
+		return value.String(), value != ""
+	case string:
+		if value == "admin" {
+			return "webui:admin", true
+		}
+	}
+	return "", false
+}
+
 func (rh *ReviewHandler) authorizedActor(ctx context.Context, actor any, chatID int64, web bool) bool {
-	if s, ok := actor.(string); ok && s == "admin" && web {
+	if _, ok := webAdminLabel(actor); ok && web {
 		return true
 	}
 	uid := actorToInt64(actor)
@@ -870,7 +888,7 @@ func (rh *ReviewHandler) authorizedActor(ctx context.Context, actor any, chatID 
 }
 
 func (rh *ReviewHandler) isGlobalAdmin(actor any) bool {
-	if s, ok := actor.(string); ok && s == "admin" {
+	if _, ok := webAdminLabel(actor); ok {
 		return true
 	}
 	uid := actorToInt64(actor)
@@ -878,8 +896,8 @@ func (rh *ReviewHandler) isGlobalAdmin(actor any) bool {
 }
 
 func parseReviewerIdentity(actor any) (*int64, string) {
-	if s, ok := actor.(string); ok && s == "admin" {
-		return nil, "webui:admin"
+	if label, ok := webAdminLabel(actor); ok {
+		return nil, label
 	}
 	uid := actorToInt64(actor)
 	if uid > 0 {

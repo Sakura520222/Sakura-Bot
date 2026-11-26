@@ -17,6 +17,7 @@ import (
 	guarddb "github.com/Sakura520222/Sakura-Bot/internal/db/guard"
 	"github.com/Sakura520222/Sakura-Bot/internal/guard"
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
 )
 
@@ -64,12 +65,18 @@ func (s *Server) withGuard(next guardHandler) http.HandlerFunc {
 			writeHTTPError(w, http.StatusServiceUnavailable, s.guardMessage("guard.unavailable"))
 			return
 		}
-		user := wikiActor(r)
-		if user == "admin" {
+		user, authenticated := UserFromContext(r.Context())
+		if user.UserID == "admin" {
 			next(w, r, service, "admin")
 			return
 		}
-		id, err := strconv.ParseInt(user, 10, 64)
+		tc, scoped := tenant.FromContext(r.Context())
+		if authenticated && scoped && user.IsPlatformOwner && user.UserID != "" &&
+			tc.HasRole(tenant.RoleTenantOwner, tenant.RoleTenantAdmin) && s.canAccessLegacyAdminAPI(user, tc) {
+			next(w, r, service, guard.WebConsoleAdmin(user.UserID))
+			return
+		}
+		id, err := strconv.ParseInt(user.UserID, 10, 64)
 		if err != nil || !slices.Contains(service.DefaultAdmins(), id) {
 			writeHTTPError(w, http.StatusForbidden, s.guardMessage("error.permission_denied"))
 			return

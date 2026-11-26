@@ -198,7 +198,10 @@ func TestTrustedProxiesRealClientIP(t *testing.T) {
 	}
 }
 
+const testSetupToken = "test-setup-token-for-authorized-owner"
+
 func TestV1DualStackCookieAuthCSRFAndAdminGuard(t *testing.T) {
+	t.Setenv("WEBUI_SETUP_TOKEN", testSetupToken)
 	idSvc := setupTestIdentityService(t)
 	server := New(Deps{
 		Config:   webTestConfig(t),
@@ -211,9 +214,23 @@ func TestV1DualStackCookieAuthCSRFAndAdminGuard(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"needs_local_setup":true`) {
 		t.Fatalf("首次会话应提示需要初始化本地管理员: %s", w.Body.String())
 	}
+	if !strings.Contains(w.Body.String(), `"local_setup_available":true`) {
+		t.Fatal("configured setup should be advertised to this self-hosted console")
+	}
+
+	ownerFields := `{"username":"owner","display_name":"Owner","password":"StrongPassword!2026"`
+	for _, body := range []string{ownerFields + "}", ownerFields + `,"setup_token":"incorrect"}`} {
+		refused := webTestResponse(t, server, http.MethodPost, "/api/v1/auth/setup", body, "", http.StatusForbidden)
+		if len(refused.Result().Cookies()) != 0 {
+			t.Fatal("unauthorized setup issued a session")
+		}
+	}
+	if initialized, err := idSvc.HasLocalAdmin(t.Context()); err != nil || initialized {
+		t.Fatal("an invalid setup request changed administrator state", err)
+	}
 
 	// 2. 首次初始化本地 Argon2id 管理员，在 HTTPS 反代下自动下发 __Host- Secure Cookie。
-	setupReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/setup", strings.NewReader(`{"username":"owner","display_name":"Owner","password":"StrongPassword!2026"}`))
+	setupReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/setup", strings.NewReader(ownerFields+`,"setup_token":"`+testSetupToken+`"}`))
 	setupReq.RemoteAddr = "127.0.0.1:12345"
 	setupReq.Header.Set("X-Forwarded-Proto", "https")
 	setupReq.Header.Set("Content-Type", "application/json")
