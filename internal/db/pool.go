@@ -351,14 +351,38 @@ func (m *Manager) EnsureLegacyTenantColumns(ctx context.Context) error {
 // HoldMainBotLease 获取主进程单实例 MySQL 命名锁（main_runtime:<db>），
 // 防止双主实例并发运行（对齐 HoldAssistantLease 的心跳守护与释放语义）。
 var ErrMainBotLeaseBusy = errors.New("another main bot runtime holds the database lease")
+var ErrQANotificationLeaseBusy = errors.New("another QA worker holds the notification lease")
 
 func (m *Manager) HoldMainBotLease(ctx context.Context, stop context.CancelFunc) (func(), error) {
-	conn, err := m.DB.Conn(ctx)
+	return holdServiceLease(ctx, m.DB, "main_runtime:", ErrMainBotLeaseBusy, stop)
+}
+
+// HoldQANotificationLease coordinates original background notifications
+// independently of how many workers process inbound Telegram updates.
+func (m *Manager) HoldQANotificationLease(ctx context.Context, stop context.CancelFunc) (func(), error) {
+	if m.qaConnector == nil {
+		return holdServiceLease(ctx, m.DB, "qa_notify:", ErrQANotificationLeaseBusy, stop)
+	}
+	source := sql.OpenDB(m.qaConnector)
+	source.SetMaxOpenConns(1)
+	release, err := holdServiceLease(ctx, source, "qa_notify:", ErrQANotificationLeaseBusy, stop)
+	if err != nil {
+		_ = source.Close()
+		return nil, err
+	}
+	return func() {
+		release()
+		_ = source.Close()
+	}, nil
+}
+
+func holdServiceLease(ctx context.Context, source *sql.DB, prefix string, busy error, stop context.CancelFunc) (func(), error) {
+	conn, err := source.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var name string
-	if err := conn.QueryRowContext(ctx, `SELECT CONCAT('main_runtime:',DATABASE())`).Scan(&name); err != nil {
+	if err := conn.QueryRowContext(ctx, `SELECT CONCAT(?,DATABASE())`, prefix).Scan(&name); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -374,9 +398,9 @@ func (m *Manager) HoldMainBotLease(ctx context.Context, stop context.CancelFunc)
 			return nil, err
 		}
 		if !locked.Valid {
-			return nil, errors.New("MySQL could not acquire the main Bot lease")
+			return nil, errors.New("MySQL could not acquire a service lease")
 		}
-		return nil, ErrMainBotLeaseBusy
+		return nil, busy
 	}
 	monitor, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})

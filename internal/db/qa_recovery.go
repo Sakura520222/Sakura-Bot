@@ -18,6 +18,14 @@ import (
 func (m *Manager) HoldQABillingRuntime(ctx context.Context, stop context.CancelFunc) (func(), error) {
 	return m.holdQARuntime(ctx, stop, false)
 }
+
+// QABillingRuntimeID identifies this process's live MySQL witness.
+func (m *Manager) QABillingRuntimeID() string {
+	if id := m.qaOwner.Load(); id != nil {
+		return *id
+	}
+	return ""
+}
 func (m *Manager) holdQARuntime(ctx context.Context, stop context.CancelFunc, exclusive bool) (func(), error) {
 	// Keep liveness independent of the application's bounded transaction pool.
 	source := m.DB
@@ -90,8 +98,8 @@ func (m *Manager) holdQARuntime(ctx context.Context, stop context.CancelFunc, ex
 	}, nil
 }
 
-// RecoverReservations handles unowned legacy rows only at single-runtime
-// startup, after HoldAssistantLease excludes older single-instance binaries.
+// RecoverReservations handles unowned legacy rows after the old QA poller
+// has stopped. Active reservations with runtime witnesses are skipped.
 func (m *Manager) RecoverReservations(ctx context.Context) error {
 	s, e := qaScopeFrom(ctx)
 	if e != nil {

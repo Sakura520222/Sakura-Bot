@@ -3,7 +3,6 @@
 package webapi
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
@@ -15,7 +14,6 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/go-sql-driver/mysql"
-	"github.com/go-telegram/bot/models"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -223,6 +221,11 @@ func testMySQLAssistantBilling(t *testing.T, polling bool, sharedMode ...bool) {
 	}
 	worker := as
 	if shared {
+		_, err := db.Exec(`INSERT INTO telegram_webhook_inbox(account_id,bot_id,update_id,tenant_id,partition_key,kind,payload,status,available_at,created_at)
+			VALUES('assistant',102,9,?,'qa:29','qa_legacy','{}','pending',0,?)`, tenant.DefaultTenantID, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
 		var e error
 		worker, e = newRuntime(settings, pdb, database.DialectMySQL, api, nil)
 		if e != nil {
@@ -234,10 +237,17 @@ func testMySQLAssistantBilling(t *testing.T, polling bool, sharedMode ...bool) {
 		}
 		defer closeEngine()
 		worker.UseAssistantEngine(engine)
-		worker.UseLegacyQA(func(context.Context, *models.Update) error { t.Fatal("hosted request reached original QA"); return nil })
 	}
 	if worked, err := worker.ProcessOne(t.Context()); !worked || err != nil {
 		t.Fatal("worker", worked, err)
+	}
+	if shared {
+		var status string
+		if err := db.QueryRow(`SELECT status FROM telegram_webhook_inbox
+			WHERE account_id='assistant' AND bot_id=102 AND update_id=9 AND tenant_id=?`, tenant.DefaultTenantID).
+			Scan(&status); err != nil || status != "pending" {
+			t.Fatal("hosted worker claimed an original QA update", status, err)
+		}
 	}
 	var rows int
 	err = db.QueryRow(`SELECT COUNT(*) FROM ai_usage_records WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND feature_code='channel_question' AND input_tokens=11 AND output_tokens=4 AND total_cost_micros=19`, ten.ID, comm.ID, source.ID).Scan(&rows)

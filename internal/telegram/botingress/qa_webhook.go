@@ -53,9 +53,8 @@ func NewQAWebhookAssistant(cfg *config.Config, pdb *database.PlatformDB, d datab
 	}, r.enqueueQAWebhook)
 	return r, nil
 }
-func (r *Runtime) UseLegacyQA(fn LegacyQADispatch) { r.qaLegacy = fn }
 func (r *Runtime) RunQAWebhook(ctx context.Context, legacyOnly bool) error {
-	if r.qaWebhookKeys == nil || r.qaLegacy == nil {
+	if r.qaConsumer == "" {
 		return ErrQATransport
 	}
 	if legacyOnly {
@@ -65,8 +64,7 @@ func (r *Runtime) RunQAWebhook(ctx context.Context, legacyOnly bool) error {
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
 	finished := make(chan struct{})
-	// Preserve the original dispatcher ordering and its in-memory submission
-	// FSM, independently of potentially long hosted model requests.
+	// Original updates retain per-chat ordering independently of hosted jobs.
 	go func() {
 		defer close(finished)
 		r.runLegacyQA(work)
@@ -80,13 +78,20 @@ func (r *Runtime) RunQAWebhook(ctx context.Context, legacyOnly bool) error {
 func (r *Runtime) runLegacyQA(ctx context.Context) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	var cleanup time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
 		}
-		worked, e := r.processOne(ctx, " AND i.kind='qa_legacy'")
+		if now := r.now(); !now.Before(cleanup) {
+			if err := r.pruneQAConsumers(ctx); err != nil && ctx.Err() == nil {
+				r.logger.Warn("原 QA 消费者记录清理稍后重试")
+			}
+			cleanup = now.Add(time.Minute)
+		}
+		worked, e := r.processOne(ctx, legacyQAWithAffinity, r.qaConsumer, r.now().Add(-qaChatIdle).UnixMilli())
 		wait := time.Second
 		if e == nil && worked {
 			wait = time.Millisecond
@@ -120,8 +125,8 @@ func (r *Runtime) RegisterSharedQA(ctx context.Context, endpoint string, updateT
 	if err = r.lockQAReceiver(ctx, tx); err != nil {
 		return err
 	}
-	var running bool
-	if err = tx.QueryRowContext(ctx, `SELECT IS_USED_LOCK(CONCAT('qa_runtime:',DATABASE())) IS NOT NULL`).Scan(&running); err != nil {
+	running, err := activeQAConsumer(ctx, tx, r.botID)
+	if err != nil {
 		return err
 	}
 	if !running {
@@ -153,8 +158,8 @@ func qaScope(bot, update int64) crypto.AADScope {
 	return crypto.AADScope{TenantID: tenant.DefaultTenantID, ResourceType: "qa_webhook", ResourceID: fmt.Sprintf("%d/%d", bot, update)}
 }
 
-// The holder of the original QA singleton lease selects its operating mode.
-// A stale WebUI will answer 503 after the consumer has switched to polling.
+// The polling runtime takes its exclusive lease before changing modes.
+// A stale WebUI answers 503 after the receiver has switched to polling.
 func SelectQATransport(ctx context.Context, pdb *database.PlatformDB, botID int64, webhook bool) error {
 	mode := "polling"
 	if webhook {
@@ -168,13 +173,18 @@ func SelectQATransport(ctx context.Context, pdb *database.PlatformDB, botID int6
 		return e
 	}
 	defer tx.Rollback()
-	_, e = tx.ExecContext(ctx, `INSERT INTO telegram_qa_transports(bot_id,mode,updated_at) VALUES(?,?,?) ON DUPLICATE KEY UPDATE bot_id=bot_id`, botID, mode, time.Now().UnixMilli())
+	previous, e := lockQATransport(ctx, tx, botID, mode)
 	if e != nil {
 		return e
 	}
-	var previous string
-	if e = tx.QueryRowContext(ctx, `SELECT mode FROM telegram_qa_transports WHERE bot_id=? FOR UPDATE`, botID).Scan(&previous); e != nil {
-		return e
+	if !webhook {
+		running, err := activeQAConsumer(ctx, tx, botID)
+		if err != nil {
+			return err
+		}
+		if running {
+			return errors.New("the QA webhook still has active workers")
+		}
 	}
 	if previous == "webhook" && !webhook {
 		var pending bool

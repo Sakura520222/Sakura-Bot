@@ -200,14 +200,22 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 		return 1
 	}
 	var releaseBilling func()
-	// Original submissions, appeal delivery and Wiki streams share state in
-	// one QA process. The database lease also excludes an overlapping poller.
-	releaseBilling, err = dbMgr.HoldAssistantLease(ctx, stop)
+	if cfg.QAUsesWebhook() {
+		releaseBilling, err = dbMgr.HoldQABillingRuntime(ctx, stop)
+	} else {
+		releaseBilling, err = dbMgr.HoldAssistantLease(ctx, stop)
+	}
 	if err != nil {
 		logger.Error("无法注册 QA 计费进程", "error", err)
 		return 1
 	}
-	defer releaseBilling()
+	var detachQA func()
+	defer func() {
+		if detachQA != nil {
+			detachQA()
+		}
+		releaseBilling()
+	}()
 	accountID, ok := tg.BotIDFromToken(token)
 	if !ok {
 		logger.Error("QA_BOT_TOKEN 身份无效")
@@ -218,14 +226,13 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 			logger.Error("QA 长轮询无法取得接收权", "error", err)
 			return 1
 		}
-	}
-	if err := botingress.SelectQATransport(ctx, dbMgr.PlatformDB(), accountID, cfg.QAUsesWebhook()); err != nil {
-		if cfg.UsesDatabaseConfig() || !botingress.QAModeTableMissing(err) {
+		if err := botingress.SelectQATransport(ctx, dbMgr.PlatformDB(), accountID, false); err != nil &&
+			(cfg.UsesDatabaseConfig() || !botingress.QAModeTableMissing(err)) {
 			logger.Error("无法持久化 QA 接收模式", "error", err)
 			return 1
 		}
 	}
-	if !cfg.MultiReplicaEnabled() {
+	if !cfg.QAUsesWebhook() && !cfg.MultiReplicaEnabled() {
 		if err := dbMgr.RecoverReservations(ctx); err != nil {
 			logger.Error("恢复消息计费失败", "error", err)
 			return 1
@@ -235,9 +242,11 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 		logger.Error("无法恢复已退出的 QA 进程预约", "error", err)
 		return 1
 	}
-	if err := dbMgr.RecoverNotificationDeliveries(ctx); err != nil {
-		logger.Error("无法恢复原 QA 通知投递", "error", err)
-		return 1
+	if !cfg.QAUsesWebhook() {
+		if err := dbMgr.RecoverNotificationDeliveries(ctx); err != nil {
+			logger.Error("无法恢复原 QA 通知投递", "error", err)
+			return 1
+		}
 	}
 	maintenance, stopMaintenance := context.WithCancel(ctx)
 	maintained := make(chan struct{})
@@ -411,11 +420,17 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 	// set_my_commands 16 条（qa_bot.py:950-967；失败仅记日志不退出，R18）。
 	registerBotCommands(ctx, qaBot, logger)
 
-	// 两个周期 job（PTB job_queue 对齐：申诉 interval=5, first=5；通知
-	// interval=30, first=10）。独立 goroutine，ctx 取消即退出（README 硬规则 1）。
-	go appealHandler.RunAppealDeliver(ctx)
+	if cfg.QAUsesWebhook() {
+		detachQA, err = account.runtime.AttachQAConsumer(ctx, dbMgr.QABillingRuntimeID(), disp.HandleWebhookUpdate)
+		if err != nil {
+			logger.Error("无法加入原 QA Webhook 消费", "type", fmt.Sprintf("%T", err))
+			return 1
+		}
+	}
+	push := handlers.NewPushJob(dbMgr, tgClient, token, slogBridge{logger})
+	stopJobs := startQAJobs(ctx, cfg, dbMgr, appealHandler.RunAppealDeliver, push.Run, logger)
+	defer stopJobs()
 	go imageStore.Run(ctx)
-	go handlers.NewPushJob(dbMgr, tgClient, token, slogBridge{logger}).Run(ctx)
 
 	// ── 10. 长轮询主循环（阻塞至 ctx 取消；workers=1 保证在途 handler
 	// 完成或随 ctx 中止后 Start 才返回）。
@@ -423,7 +438,6 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 	botDone := make(chan struct{})
 	go func() {
 		if cfg.QAUsesWebhook() {
-			account.runtime.UseLegacyQA(disp.HandleWebhookUpdate)
 			if err := account.runtime.RunQAWebhook(ctx, externalWorkers); err != nil && ctx.Err() == nil {
 				logger.Error("QA Webhook 消费者停止", "error", err)
 				stop()

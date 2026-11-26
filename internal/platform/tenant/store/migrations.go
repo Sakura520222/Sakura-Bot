@@ -616,6 +616,7 @@ func P0Migrations() []database.Migration {
 		hostedWikiRuntimeMigration(),
 		qaWebhookConsumerMigration(),
 		nativeMainWebhookMigration(),
+		qaWebhookReplicaMigration(),
 	}
 }
 

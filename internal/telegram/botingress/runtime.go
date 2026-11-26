@@ -44,6 +44,7 @@ type Runtime struct {
 	pollingAssistant                  bool
 	qaWebhookKeys                     *crypto.KeyRing
 	qaLegacy                          LegacyQADispatch
+	qaConsumer                        string
 	agents                            agentApprovalService
 	distribution                      *distribution.Store
 	guard                             *managedguard.Store

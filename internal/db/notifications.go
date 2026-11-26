@@ -180,7 +180,7 @@ func (m *Manager) FinishNotificationDelivery(ctx context.Context, id int64, stat
 	return e
 }
 
-// Only the active QA singleton calls this before it starts its notification job.
+// The active notification job holder calls this before starting delivery.
 func (m *Manager) RecoverNotificationDeliveries(ctx context.Context) error {
 	tid, e := queueTenant(ctx)
 	if e != nil {

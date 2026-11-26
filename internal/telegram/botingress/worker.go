@@ -64,13 +64,7 @@ func (r *Runtime) consumeInbox(ctx context.Context, allowRegistration bool) erro
 			}
 			cleanup = now.Add(time.Minute)
 		}
-		var worked bool
-		var err error
-		if r.qaWebhookKeys != nil {
-			worked, err = r.processOne(ctx, " AND i.kind<>'qa_legacy'")
-		} else {
-			worked, err = r.ProcessOne(ctx)
-		}
+		worked, err := r.ProcessOne(ctx)
 		delay := time.Second
 		if err != nil && ctx.Err() == nil {
 			r.logger.Warn("Telegram Webhook 消费暂缓", "account", r.account)
@@ -85,22 +79,24 @@ func (r *Runtime) consumeInbox(ctx context.Context, allowRegistration bool) erro
 // sendMessage is different: Telegram offers no idempotency key. If the
 // response or receipt is lost, keep an 'unknown' receipt and do not resend.
 func (r *Runtime) ProcessOne(ctx context.Context) (bool, error) {
-	if r.qaWebhookKeys != nil && r.qaLegacy == nil {
-		return false, ErrQATransport
+	if r.qaWebhookKeys != nil {
+		return r.processOne(ctx, " AND i.kind<>'qa_legacy'")
 	}
 	return r.processOne(ctx, "")
 }
-func (r *Runtime) processOne(ctx context.Context, kindFilter string) (bool, error) {
+func (r *Runtime) processOne(ctx context.Context, kindFilter string, filterArgs ...any) (bool, error) {
 	var e entry
 	now := r.now().UnixMilli()
-	err := r.db.Raw().QueryRowContext(ctx, `SELECT i.update_id,i.status,i.partition_key FROM telegram_webhook_inbox i
+	args := append([]any{r.account, r.botID, now}, filterArgs...)
+	args = append(args, now)
+	err := r.db.Raw().QueryRowContext(ctx, `SELECT i.update_id,i.status,i.partition_key,i.kind FROM telegram_webhook_inbox i
         LEFT JOIN telegram_dispatch_turns turn ON turn.account_id=i.account_id AND turn.bot_id=i.bot_id AND turn.tenant_id=i.tenant_id
         WHERE i.account_id=? AND i.bot_id=? AND i.status IN ('pending','working','sending') AND i.available_at<=?`+kindFilter+`
         AND NOT EXISTS (SELECT 1 FROM telegram_webhook_partitions p WHERE p.account_id=i.account_id AND p.bot_id=i.bot_id AND p.partition_key=i.partition_key AND p.lease_until>?)
         AND NOT EXISTS (SELECT 1 FROM telegram_webhook_inbox prev WHERE prev.account_id=i.account_id AND prev.bot_id=i.bot_id
            AND prev.partition_key=i.partition_key AND prev.update_id<i.update_id AND prev.status IN ('pending','working','sending'))
         ORDER BY CASE WHEN i.kind='guard' THEN 0 WHEN i.kind IN ('picker','selection','agent_preview','agent_decision','guard_review') THEN 1 WHEN i.kind IN ('assistant','qa_legacy') THEN 2 ELSE 3 END,
-          COALESCE(turn.served_at,0),i.available_at,i.update_id LIMIT 1`, r.account, r.botID, now, now).Scan(&e.id, &e.status, &e.partition)
+          COALESCE(turn.served_at,0),i.available_at,i.update_id LIMIT 1`, args...).Scan(&e.id, &e.status, &e.partition, &e.kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -113,6 +109,12 @@ func (r *Runtime) processOne(ctx context.Context, kindFilter string) (bool, erro
 		return false, err
 	}
 	defer r.releasePartition(ctx, e)
+	if e.kind == "qa_legacy" && r.qaConsumer != "" {
+		claimed, err := r.claimQAChat(ctx, e.partition)
+		if err != nil || !claimed {
+			return false, err
+		}
+	}
 	if e.status == "sending" {
 		_, err = r.db.Raw().ExecContext(ctx, `UPDATE telegram_webhook_inbox SET status='unknown',payload='',lease_id='' WHERE account_id=? AND bot_id=? AND update_id=? AND status='sending' AND available_at<=?`, r.account, r.botID, e.id, now)
 		return true, err
