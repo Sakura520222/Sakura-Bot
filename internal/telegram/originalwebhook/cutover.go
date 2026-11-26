@@ -38,7 +38,7 @@ func (q *Queue) RecordNative(ctx context.Context, event mtproto.WebhookEvent) (b
 	if mode != "mtproto" {
 		return false, ErrNativeInactive
 	}
-	pin, allowed, err := q.scope(ctx, tx, event)
+	pin, allowed, err := q.scope(ctx, tx, event, true)
 	if err != nil {
 		return false, err
 	}

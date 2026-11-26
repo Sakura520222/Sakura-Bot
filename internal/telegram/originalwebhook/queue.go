@@ -14,13 +14,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 type Policy struct {
-	Unbound func(context.Context, mtproto.WebhookEvent) (bool, error)
+	// Unbound may reserve a possible original discussion during Capture.
+	// The true argument requires proof before any original handler runs.
+	Unbound func(context.Context, mtproto.WebhookEvent, bool) (bool, error)
 	Admin   func(int64) bool
 	Guard   func(int64) bool
 }
@@ -41,10 +44,12 @@ type Queue struct {
 	db   *sql.DB
 	bot  int64
 	gate Policy
+	keys *crypto.KeyRing
 }
 
-func New(db *database.PlatformDB, bot int64, gate Policy) *Queue {
-	return &Queue{db: db.Raw(), bot: bot, gate: gate}
+// A transport-only caller can omit keys. Receiving a body always requires a key ring.
+func New(db *database.PlatformDB, bot int64, keys *crypto.KeyRing, gate Policy) *Queue {
+	return &Queue{db: db.Raw(), bot: bot, gate: gate, keys: keys}
 }
 
 type Pin struct {
@@ -53,7 +58,7 @@ type Pin struct {
 	OldGuard                 bool
 }
 
-func (q *Queue) scope(ctx context.Context, tx *sql.Tx, e mtproto.WebhookEvent) (Pin, bool, error) {
+func (q *Queue) scope(ctx context.Context, tx *sql.Tx, e mtproto.WebhookEvent, verifyUnbound bool) (Pin, bool, error) {
 	p := Pin{Chat: e.ChatID}
 	if p.Chat == 0 {
 		return p, false, nil
@@ -100,7 +105,7 @@ func (q *Queue) scope(ctx context.Context, tx *sql.Tx, e mtproto.WebhookEvent) (
 	if q.gate.Unbound == nil || e.Kind == "" {
 		return p, false, nil
 	}
-	allowed, err := q.gate.Unbound(ctx, e)
+	allowed, err := q.gate.Unbound(ctx, e, verifyUnbound)
 	if allowed && err == nil {
 		p.Tenant, p.Community = tenant.DefaultTenantID, tenant.DefaultCommunityID
 		if q.gate.Guard != nil {
@@ -111,7 +116,7 @@ func (q *Queue) scope(ctx context.Context, tx *sql.Tx, e mtproto.WebhookEvent) (
 }
 func readPin(ctx context.Context, tx *sql.Tx, bot, update int64) (Pin, error) {
 	var p Pin
-	e := tx.QueryRowContext(ctx, "SELECT chat_id,COALESCE(tenant_id,''),community_id,asset_id,old_guard FROM original_main_updates WHERE bot_id=? AND update_id=? FOR UPDATE", bot, update).Scan(&p.Chat, &p.Tenant, &p.Community, &p.Asset, &p.OldGuard)
+	e := tx.QueryRowContext(ctx, "SELECT chat_id,COALESCE(tenant_id,''),community_id,asset_id,old_guard FROM original_main_updates WHERE bot_id=? AND update_id=?", bot, update).Scan(&p.Chat, &p.Tenant, &p.Community, &p.Asset, &p.OldGuard)
 	return p, e
 }
 
@@ -122,7 +127,7 @@ func (q *Queue) Capture(ctx context.Context, id int64, raw []byte) (Pin, error) 
 	if e != nil {
 		return Pin{}, e
 	}
-	tx, e := q.db.BeginTx(ctx, nil)
+	tx, e := q.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if e != nil {
 		return Pin{}, e
 	}
@@ -132,7 +137,16 @@ func (q *Queue) Capture(ctx context.Context, id int64, raw []byte) (Pin, error) 
 	if e != nil || mode != "webhook" {
 		return Pin{}, errors.New("original Webhook cutover is not active")
 	}
-	p, allow, e := q.scope(ctx, tx, event)
+	// The first binding is immutable. A retry can acknowledge an existing
+	// receipt even while a worker is verifying the original conversation.
+	pinned, e := readPin(ctx, tx, q.bot, id)
+	if e == nil {
+		return pinned, tx.Commit()
+	}
+	if !errors.Is(e, sql.ErrNoRows) {
+		return Pin{}, e
+	}
+	p, allow, e := q.scope(ctx, tx, event, false)
 	if e != nil {
 		return Pin{}, e
 	}
@@ -146,7 +160,7 @@ func (q *Queue) Capture(ctx context.Context, id int64, raw []byte) (Pin, error) 
 	var body []byte
 	state := "ignored"
 	if allow && event.Kind != "" {
-		body, e = json.Marshal(event)
+		body, e = q.protectPayload(p, id, event)
 		if e != nil {
 			return Pin{}, e
 		}
@@ -252,7 +266,7 @@ func (q *Queue) checkpoint(ctx context.Context, tx *sql.Tx, p Pin, id int64, ev 
 // A crash before dispatch retains pending. A crash during a side effect leaves
 // an uncertain receipt; operators can reconcile it without resending it.
 func (q *Queue) ProcessOne(ctx context.Context, deliver Deliver) (bool, error) {
-	tx, e := q.db.BeginTx(ctx, nil)
+	tx, e := q.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if e != nil {
 		return false, e
 	}
@@ -260,23 +274,27 @@ func (q *Queue) ProcessOne(ctx context.Context, deliver Deliver) (bool, error) {
 	var id, at int64
 	var p Pin
 	var body []byte
+	now := time.Now()
 	e = tx.QueryRowContext(ctx, `SELECT x.update_id,x.chat_id,x.tenant_id,x.community_id,x.asset_id,x.body,x.created_ms FROM original_main_updates x
- WHERE x.bot_id=? AND x.tenant_id=? AND x.status='pending'
+ WHERE x.bot_id=? AND x.tenant_id=? AND x.status='pending' AND x.lease_ms<=?
  AND NOT EXISTS(SELECT 1 FROM original_main_updates y WHERE y.bot_id=x.bot_id AND y.chat_id=x.chat_id AND y.update_id<x.update_id AND y.status IN ('pending','dispatching'))
- ORDER BY x.created_ms,x.update_id LIMIT 1 FOR UPDATE SKIP LOCKED`, q.bot, tenant.DefaultTenantID).Scan(&id, &p.Chat, &p.Tenant, &p.Community, &p.Asset, &body, &at)
+ ORDER BY x.created_ms,x.update_id LIMIT 1 FOR UPDATE SKIP LOCKED`, q.bot, tenant.DefaultTenantID, now.UnixMilli()).Scan(&id, &p.Chat, &p.Tenant, &p.Community, &p.Asset, &body, &at)
 	if errors.Is(e, sql.ErrNoRows) {
 		return false, nil
 	}
 	if e != nil {
 		return false, e
 	}
-	var ev mtproto.WebhookEvent
-	if e = json.Unmarshal(body, &ev); e != nil {
-		return false, e
+	if now.Sub(time.UnixMilli(at)) > telegramRetention {
+		return q.discardPending(ctx, tx, p, id)
 	}
-	current, allow, e := q.scope(ctx, tx, ev)
+	ev, e := q.openPayload(p, id, body)
 	if e != nil {
-		return false, e
+		return q.delayPending(ctx, tx, p, id, e)
+	}
+	current, allow, e := q.scope(ctx, tx, ev, true)
+	if e != nil {
+		return q.delayPending(ctx, tx, p, id, e)
 	}
 	if allow {
 		foreign, e := foreignForward(ctx, tx, ev)
@@ -285,7 +303,7 @@ func (q *Queue) ProcessOne(ctx context.Context, deliver Deliver) (bool, error) {
 		}
 		allow = !foreign
 	}
-	allow = allow && current.Tenant == p.Tenant && current.Asset == p.Asset && current.Community == p.Community && time.Since(time.UnixMilli(at)) <= 24*time.Hour
+	allow = allow && current.Tenant == p.Tenant && current.Asset == p.Asset && current.Community == p.Community && time.Since(time.UnixMilli(at)) <= telegramRetention
 	if allow && ev.Kind == "participants" {
 		allow, e = q.members(ctx, tx, p, id, &ev)
 		if e != nil {
@@ -299,11 +317,7 @@ func (q *Queue) ProcessOne(ctx context.Context, deliver Deliver) (bool, error) {
 		}
 	}
 	if !allow {
-		_, e = tx.ExecContext(ctx, "UPDATE original_main_updates SET status='discarded',body=NULL WHERE tenant_id=? AND bot_id=? AND update_id=?", p.Tenant, q.bot, id)
-		if e != nil {
-			return false, e
-		}
-		return true, tx.Commit()
+		return q.discardPending(ctx, tx, p, id)
 	}
 	claim := database.NewUUIDv7Hex()
 	_, e = tx.ExecContext(ctx, "UPDATE original_main_updates SET status='dispatching',claim=?,lease_ms=? WHERE tenant_id=? AND bot_id=? AND update_id=?", claim, time.Now().Add(2*time.Minute).UnixMilli(), p.Tenant, q.bot, id)
@@ -356,6 +370,27 @@ func (q *Queue) ProcessOne(ctx context.Context, deliver Deliver) (bool, error) {
 	_, e = q.db.ExecContext(finish, "UPDATE original_main_updates SET status=?,body=NULL,claim='',lease_ms=0 WHERE tenant_id=? AND bot_id=? AND update_id=? AND claim=? AND status='dispatching'", state, p.Tenant, q.bot, id, claim)
 	return true, e
 }
+
+func (q *Queue) discardPending(ctx context.Context, tx *sql.Tx, p Pin, id int64) (bool, error) {
+	if _, e := tx.ExecContext(ctx, "UPDATE original_main_updates SET status='discarded',body=NULL,lease_ms=0 WHERE tenant_id=? AND bot_id=? AND update_id=?", p.Tenant, q.bot, id); e != nil {
+		return false, e
+	}
+	return true, tx.Commit()
+}
+
+// Back off before another attempt on this chat. An inaccessible key or
+// unresolved discussion must not prevent unrelated chats from proceeding.
+func (q *Queue) delayPending(ctx context.Context, tx *sql.Tx, p Pin, id int64, cause error) (bool, error) {
+	if _, err := tx.ExecContext(ctx, "UPDATE original_main_updates SET lease_ms=? WHERE tenant_id=? AND bot_id=? AND update_id=?",
+		time.Now().Add(time.Minute).UnixMilli(), p.Tenant, q.bot, id); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, cause
+}
+
 func (q *Queue) Run(ctx context.Context, deliver Deliver, log *slog.Logger) error {
 	if log == nil {
 		log = slog.Default()

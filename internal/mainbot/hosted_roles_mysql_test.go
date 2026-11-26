@@ -174,6 +174,9 @@ func TestMySQLHostedPlatformRoles(t *testing.T) {
 		default:
 		}
 		if state() == "done" {
+			t.Run("original Bot discussion lookup runs after ingress", func(t *testing.T) {
+				exerciseOriginalDiscussionQueue(t, db, subject)
+			})
 			return
 		}
 		time.Sleep(75 * time.Millisecond)

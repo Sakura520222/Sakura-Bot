@@ -13,13 +13,18 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/guard"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/originalwebhook"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 )
 
-func originalQueue(cfg *config.Config, db *database.PlatformDB, bot int64, g *legacyOwnership, api *tg.DirectBotAPI) *originalwebhook.Queue {
-	return originalwebhook.New(db, bot, originalwebhook.Policy{
+func originalQueue(cfg *config.Config, db *database.PlatformDB, bot int64, g *legacyOwnership, api *tg.DirectBotAPI) (*originalwebhook.Queue, error) {
+	keys, err := runtimeconfig.KeyRing(cfg, true)
+	if err != nil {
+		return nil, errors.New("original main Bot queue requires a valid shared key ring")
+	}
+	return originalwebhook.New(db, bot, keys, originalwebhook.Policy{
 		Admin: func(id int64) bool { return slices.Contains(cfg.AdminIDs(), id) },
 		Guard: func(chat int64) bool {
 			p, e := guard.ParseGuardConfig(cfg.RawSnapshot())
@@ -29,8 +34,8 @@ func originalQueue(cfg *config.Config, db *database.PlatformDB, bot int64, g *le
 			v := p.Groups[strconv.FormatInt(chat, 10)]
 			return v.Enabled
 		},
-		Unbound: func(ctx context.Context, ev mtproto.WebhookEvent) (bool, error) {
-			if g == nil {
+		Unbound: func(ctx context.Context, ev mtproto.WebhookEvent, verify bool) (bool, error) {
+			if g == nil || g.requireBinding {
 				return false, nil
 			}
 			g.refresh(cfg)
@@ -70,6 +75,12 @@ func originalQueue(cfg *config.Config, db *database.PlatformDB, bot int64, g *le
 				return false, nil
 			}
 			if source != old || until <= time.Now().Unix() {
+				if !verify {
+					// Capture may pin a possible original discussion as encrypted
+					// work. Its asset is still empty, so typed hosted routing
+					// cannot treat it as an owned channel.
+					return true, nil
+				}
 				if api == nil {
 					return false, nil
 				}
@@ -91,7 +102,7 @@ func originalQueue(cfg *config.Config, db *database.PlatformDB, bot int64, g *le
 			g.link(ctx, source, ev.ChatID)
 			return g.unbound(ctx, ev.ChatID), nil
 		},
-	})
+	}), nil
 }
 func prepareOriginalReceiver(ctx context.Context, cfg *config.Config, db *database.PlatformDB, g *legacyOwnership, api *tg.DirectBotAPI) (*originalwebhook.Queue, error) {
 	if err := cfg.ValidateMainTransport(); err != nil {
@@ -104,7 +115,10 @@ func prepareOriginalReceiver(ctx context.Context, cfg *config.Config, db *databa
 	if !ok {
 		return nil, errors.New("invalid main Bot token")
 	}
-	q := originalQueue(cfg, db, id, g, api)
+	q, err := originalQueue(cfg, db, id, g, api)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.MainWebhookTransport() {
 		return q, nil
 	}

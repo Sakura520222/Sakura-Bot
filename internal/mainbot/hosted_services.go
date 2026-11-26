@@ -93,7 +93,11 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 			if !ok {
 				return accounts, errors.New("invalid original Bot identity")
 			}
-			main.UseOriginalQueue(originalQueue(cfg, db, botID, newLegacyOwnership(cfg, deps.TenantRepo, db.Raw(), nil), deps.DirectBotAPI))
+			queue, err := originalQueue(cfg, db, botID, newLegacyOwnership(cfg, deps.TenantRepo, db.Raw(), nil), deps.DirectBotAPI)
+			if err != nil {
+				return accounts, err
+			}
+			main.UseOriginalQueue(queue)
 		}
 		main.UseRedis(deps.Cache.Client())
 		main.UseArchive(deps.KnowledgeArchive)

@@ -42,7 +42,7 @@ func PrepareMainWebhook(ctx context.Context, cfg *config.Config) error {
 	if _, err := botingress.NewMain(cfg, pdb, database.DialectMySQL, api, nil); err != nil {
 		return err
 	}
-	queue := originalwebhook.New(pdb, id, originalwebhook.Policy{})
+	queue := originalwebhook.New(pdb, id, nil, originalwebhook.Policy{})
 	return queue.PrepareWebhook(ctx, endpoint, func(call context.Context) (originalwebhook.RemoteReceiver, error) {
 		return originalReceiverInfo(call, api, token)
 	})
