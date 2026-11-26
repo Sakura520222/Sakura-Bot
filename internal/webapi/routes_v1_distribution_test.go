@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
@@ -27,7 +28,8 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
  CREATE TABLE forward_smart_policies(rule_id TEXT PRIMARY KEY,tenant_id TEXT,policy_json TEXT);
  CREATE TABLE managed_chats(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,telegram_chat_id INTEGER,chat_type TEXT,title TEXT,username TEXT,enabled INTEGER);
  INSERT INTO managed_chats VALUES('src','a','c',-1001,'channel','source','',TRUE),('dst','a','c',-1002,'channel','target','',TRUE),('foreign','b','other',-1003,'channel','foreign','',TRUE);
- CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT,target_asset TEXT,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT);`)
+ CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT,target_asset TEXT,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT);
+ CREATE TABLE forward_reconciliation(rule_id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,bot_id INTEGER,pts INTEGER DEFAULT 0,status TEXT DEFAULT '',checked_at INTEGER DEFAULT 0,due_at INTEGER DEFAULT 0,earliest_at INTEGER DEFAULT 0,lease_id TEXT DEFAULT '',lease_until INTEGER DEFAULT 0);`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,4 +68,20 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 		t.Fatal("missing live verification")
 	}
 	req("c", tenant.RoleOperator, "GET", "", 200)
+	work, err := s.deps.Distribution.ClaimReconciliation(t.Context(), 81)
+	if err != nil || work == nil {
+		t.Fatalf("reconciliation work missing: %+v %v", work, err)
+	}
+	if err := s.deps.Distribution.FinishReconciliation(t.Context(), *work, distribution.ReconciliationResult{
+		State: distribution.ReconciliationCurrent, PTS: 100, Delay: 5 * time.Minute,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	url += "/" + work.Rule.ID + "/reconcile"
+	req("other", tenant.RoleOperator, "POST", "", 403)
+	req("c", tenant.RoleAnalyst, "POST", "", 403)
+	req("c", tenant.RoleOperator, "POST", "", 200)
+	if checks != 1 {
+		t.Fatal("the manual action should only schedule the authorized background check")
+	}
 }

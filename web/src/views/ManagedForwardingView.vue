@@ -14,8 +14,15 @@
           <strong>{{ channelName(r.source_asset) }} → {{ channelName(r.target_asset) }}</strong>
           <n-space align="center" class="mt-xs">
             <n-tag size="small">{{ t('dist.'+r.mode) }}</n-tag><n-tag size="small" :type="r.enabled?'success':'default'">{{ t(r.enabled?'dist.active':'dist.paused') }}</n-tag>
+            <n-tag v-if="r.reconciliation" size="small" :type="r.reconciliation.state === 'current' ? 'success' : 'warning'"
+              :title="new Date(r.reconciliation.checked_at).toLocaleString()">
+              {{ t('dist.reconcile.' + r.reconciliation.state) }}
+            </n-tag>
             <n-button size="small" quaternary @click="open(r)">{{ t("dist.edit") }}</n-button>
             <n-button size="small" quaternary @click="history(r)">{{ t("dist.deliveries") }}</n-button>
+            <n-button v-if="r.enabled && r.reconciliation" size="small" quaternary :disabled="busy" @click="scheduleReconciliation(r)">
+              {{ t("dist.reconcile.schedule") }}
+            </n-button>
             <n-popconfirm v-if="mayDelete" @positive-click="remove(r)"><template #trigger><n-button size="small" quaternary type="error" :disabled="busy">{{ t("dist.remove") }}</n-button></template>{{ t("dist.remove_hint") }}</n-popconfirm>
           </n-space>
         </n-list-item>
@@ -56,6 +63,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { isAxiosError } from "axios";
+import { useMessage } from "naive-ui";
 import api from "@/api/client";
 import { useAuthSession } from "@/api/auth";
 import { listCommunities, listManagedChats, type Community, type ManagedChat } from "@/api/onboarding";
@@ -72,6 +80,7 @@ interface Rule {
   sync_edits: boolean;
   enabled: boolean;
   smart?:SmartPolicy;
+  reconciliation?: { state: string; checked_at: number };
 }
 
 interface Mapping {
@@ -83,6 +92,7 @@ interface Mapping {
 }
 
 const { t } = useI18n();
+const messages = useMessage();
 const { session } = useAuthSession();
 const communities = ref<Community[]>([]);
 const community = ref("");
@@ -267,6 +277,21 @@ async function retry(mapping: Mapping) {
   try {
     await api.post(base.value + "/" + selected.value.id + "/deliveries/" + mapping.id + "/retry");
     await history(selected.value);
+  } catch (e) {
+    problem(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function scheduleReconciliation(rule: Rule) {
+  if (busy.value) return;
+  busy.value = true;
+  error.value = "";
+  try {
+    await api.post(base.value + "/" + encodeURIComponent(rule.id) + "/reconcile");
+    messages.success(t("dist.reconcile.scheduled"));
+    await reload();
   } catch (e) {
     problem(e);
   } finally {

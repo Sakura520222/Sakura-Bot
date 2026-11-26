@@ -34,26 +34,30 @@ func (r *Runtime) CheckDistribution(ctx context.Context, source, target int64) e
 	return r.checkDistribution(ctx, source, target, false)
 }
 func (r *Runtime) checkDistribution(ctx context.Context, source, target int64, removing bool) error {
+	_, err := r.checkDistributionAccess(ctx, source, target, removing)
+	return err
+}
+func (r *Runtime) checkDistributionAccess(ctx context.Context, source, target int64, removing bool) (string, error) {
 	chat, err := r.api.GetChat(ctx, r.token, source)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if chat == nil || chat.ID != source || chat.Type != models.ChatTypeChannel {
-		return ErrDistributionRights
+		return "", ErrDistributionRights
 	}
 	if chat.HasProtectedContent && !removing {
-		return ErrProtectedChannel
+		return "", ErrProtectedChannel
 	}
 	for _, id := range []int64{source, target} {
 		m, err := r.api.GetChatMember(ctx, r.token, id, r.botID)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if !channelAdmin(m, r.botID, id == target) {
-			return ErrDistributionRights
+			return "", ErrDistributionRights
 		}
 	}
-	return nil
+	return chat.Username, nil
 }
 func (r *Runtime) RunDistribution(ctx context.Context) error {
 	if r.distribution == nil {

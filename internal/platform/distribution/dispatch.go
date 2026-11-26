@@ -29,6 +29,13 @@ func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batc
 		return false, err
 	}
 	stale := !r.Enabled || r.Revision != b.Rule.Revision
+	if !stale && b.Publish {
+		paging, err := s.reconciliationPaging(ctx, tx, r, b.Items[0].Bot)
+		if err != nil {
+			return false, err
+		}
+		stale = paging
+	}
 	for _, before := range b.Items {
 		row, err := tx.QueryRowContext(ctx, "SELECT "+mapFields+" FROM forward_message_mappings WHERE tenant_id=? AND rule_id=? AND source_message_id=?"+s.lockSuffix(), r.Tenant, r.ID, before.SourceID)
 		if err != nil {
@@ -41,7 +48,7 @@ func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batc
 		if m.Status != want || m.Lease != b.Lease {
 			return false, nil
 		}
-		if m.Update != before.Update || m.Changed != before.Changed || m.Deleted != before.Deleted {
+		if m.Update != before.Update || m.Changed != before.Changed || m.SourcePTS != before.SourcePTS || m.Deleted != before.Deleted {
 			stale = true
 		}
 	}

@@ -511,6 +511,9 @@ func runBot(
 			if !cfg.MainWebhookTransport() {
 				bindNative(events, botOpts.Dispatcher, bot, accounts.main, func(chat int64) bool { return guardService.Group(chat).Enabled }, logger)
 			}
+			if accounts.main != nil {
+				group.Go(func() error { return accounts.main.RunDistributionReconciliation(runCtx, bot) })
+			}
 		}
 		server := webapi.New(deps)
 		if cfg.InPlaceSaaS() && embeddedTasks {

@@ -36,22 +36,23 @@ func (s *Store) lockSuffix() string {
 }
 
 type Rule struct {
-	ID         string       `json:"id"`
-	Tenant     string       `json:"-"`
-	Community  string       `json:"community_id"`
-	Source     string       `json:"source_asset"`
-	Target     string       `json:"target_asset"`
-	Mode       string       `json:"mode"`
-	Edits      bool         `json:"sync_edits"`
-	Delete     string       `json:"delete_policy"`
-	Enabled    bool         `json:"enabled"`
-	Since      int64        `json:"enabled_since"`
-	Revision   int64        `json:"revision"`
-	SourceChat int64        `json:"source_chat_id"`
-	TargetChat int64        `json:"target_chat_id"`
-	Locale     string       `json:"-"`
-	Smart      *SmartPolicy `json:"smart,omitempty"`
-	Consent    bool         `json:"-"`
+	ID             string                `json:"id"`
+	Tenant         string                `json:"-"`
+	Community      string                `json:"community_id"`
+	Source         string                `json:"source_asset"`
+	Target         string                `json:"target_asset"`
+	Mode           string                `json:"mode"`
+	Edits          bool                  `json:"sync_edits"`
+	Delete         string                `json:"delete_policy"`
+	Enabled        bool                  `json:"enabled"`
+	Since          int64                 `json:"enabled_since"`
+	Revision       int64                 `json:"revision"`
+	SourceChat     int64                 `json:"source_chat_id"`
+	TargetChat     int64                 `json:"target_chat_id"`
+	Locale         string                `json:"-"`
+	Smart          *SmartPolicy          `json:"smart,omitempty"`
+	Reconciliation *ReconciliationStatus `json:"reconciliation,omitempty"`
+	Consent        bool                  `json:"-"`
 }
 
 const ruleSelect = `SELECT r.id,r.tenant_id,r.community_id,r.source_asset,r.target_asset,r.mode,r.sync_edits,r.delete_policy,r.enabled,r.enabled_since,r.revision,
@@ -101,7 +102,18 @@ func (s *Store) List(ctx context.Context, c string) ([]Rule, error) {
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if len(out) > 0 {
+		if err := s.loadReconciliation(ctx, tid, c, out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 func valid(r Rule) bool {
 	return (r.Mode == "smart" || (r.Mode == "copy" || r.Mode == "native") && r.Smart == nil) && (r.Delete == "mark" || r.Delete == "delete" || r.Delete == "keep") && r.Source != "" && r.Target != "" && r.Source != r.Target
@@ -164,6 +176,9 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 				return err
 			}
 			if !r.Enabled {
+				if _, err = tx.ExecContext(ctx, `DELETE FROM forward_reconciliation WHERE tenant_id=? AND community_id=? AND rule_id=?`, tc.TenantID, c, r.ID); err != nil {
+					return err
+				}
 				_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='paused',reason_code='rule_paused',lease_id='',desired_json='' WHERE tenant_id=? AND rule_id=? AND sync_status IN ('pending','working','failed')`, tc.TenantID, r.ID)
 				if err != nil {
 					return err

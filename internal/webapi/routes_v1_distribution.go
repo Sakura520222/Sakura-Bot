@@ -16,7 +16,7 @@ import (
 
 func (s *Server) registerDistribution(mux *http.ServeMux) {
 	const p = "/api/v1/communities/{community_id}/forwarding/rules"
-	for _, pattern := range []string{"GET " + p, "POST " + p, "PUT " + p + "/{rule_id}", "DELETE " + p + "/{rule_id}", "GET " + p + "/{rule_id}/deliveries", "POST " + p + "/{rule_id}/deliveries/{mapping_id}/retry"} {
+	for _, pattern := range []string{"GET " + p, "POST " + p, "PUT " + p + "/{rule_id}", "DELETE " + p + "/{rule_id}", "GET " + p + "/{rule_id}/deliveries", "POST " + p + "/{rule_id}/deliveries/{mapping_id}/retry", "POST " + p + "/{rule_id}/reconcile"} {
 		mux.HandleFunc(pattern, s.handleDistribution)
 	}
 }
@@ -93,6 +93,8 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 		}
 	case r.PathValue("mapping_id") != "":
 		err = svc.Retry(r.Context(), c, id, r.PathValue("mapping_id"))
+	case r.Method == "POST" && id != "":
+		err = svc.ScheduleReconciliation(r.Context(), c, id)
 	default:
 		var input struct {
 			Source   string                    `json:"source_asset"`

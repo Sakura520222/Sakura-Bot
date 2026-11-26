@@ -30,6 +30,7 @@ type Content struct {
 	CaptionAbove bool                   `json:"show_caption_above_media,omitempty"`
 	Protected    bool                   `json:"protected,omitempty"`
 	Edited       bool                   `json:"edited,omitempty"`
+	SourcePTS    int64                  `json:"-"`
 }
 type post struct {
 	ID              int64                  `json:"message_id"`

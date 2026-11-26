@@ -23,6 +23,7 @@ type Mapping struct {
 	Album       string  `json:"album,omitempty"`
 	Changed     int64   `json:"source_time"`
 	Update      int64   `json:"source_update"`
+	SourcePTS   int64   `json:"-"`
 	Deleted     bool    `json:"deleted"`
 	Bot         int64   `json:"-"`
 	Due         int64   `json:"-"`
@@ -32,12 +33,12 @@ type Mapping struct {
 	AppliedHash string  `json:"-"`
 }
 
-const mapFields = "id,rule_id,source_message_id,target_message_id,sync_status,reason_code,attempts,source_grouped_id,source_time,source_update,source_deleted,bot_id,due_at,lease_id,desired_json,applied_json,applied_hash"
+const mapFields = "id,rule_id,source_message_id,target_message_id,sync_status,reason_code,attempts,source_grouped_id,source_time,source_update,source_pts,source_deleted,bot_id,due_at,lease_id,desired_json,applied_json,applied_hash"
 
 func scanMap(row scanner) (Mapping, error) {
 	var m Mapping
 	var d, a string
-	err := row.Scan(&m.ID, &m.RuleID, &m.SourceID, &m.TargetID, &m.Status, &m.Reason, &m.Attempts, &m.Album, &m.Changed, &m.Update, &m.Deleted, &m.Bot, &m.Due, &m.Lease, &d, &a, &m.AppliedHash)
+	err := row.Scan(&m.ID, &m.RuleID, &m.SourceID, &m.TargetID, &m.Status, &m.Reason, &m.Attempts, &m.Album, &m.Changed, &m.Update, &m.SourcePTS, &m.Deleted, &m.Bot, &m.Due, &m.Lease, &d, &a, &m.AppliedHash)
 	if err == nil && d != "" {
 		err = json.Unmarshal([]byte(d), &m.Desired)
 	}
@@ -160,96 +161,129 @@ func (s *Store) Observe(ctx context.Context, chat tenant.ManagedChat, bot, updat
 			if !r.Enabled || r.Source != chat.ID || r.SourceChat != chat.TelegramChatID {
 				return nil
 			}
-			m, err := getMapping(ctx, tx, r, c.ID)
-			exists := err == nil
-			if !exists && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			if exists && (m.Deleted || m.Bot != bot || !deleted && (c.Changed < m.Changed || c.Changed == m.Changed && update <= m.Update)) {
-				return nil
-			}
-			if !exists && !deleted && c.Published < r.Since {
-				return nil
-			}
-			if exists && m.TargetID > 0 && !deleted && !c.Protected && !r.Edits {
-				return nil
-			}
-			// Repeated delivery can have a different transport cursor for the
-			// exact same source revision. Keep an in-flight or sent rewrite intact.
-			if exists && r.Mode == "smart" && !deleted && !c.Protected && c.Changed == m.Changed {
-				if m.Desired.Kind != "" && m.Desired.hash() == c.hash() {
-					return nil
-				}
-				if m.Status == "sent" {
-					copy := m
-					copy.Desired = c
-					row, e := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_smart_versions WHERE tenant_id=? AND rule_id=? AND mapping_id=? AND billing_key=? AND state='ready'`, tid, r.ID, m.ID, smartKey(r, copy))
-					if e != nil {
-						return e
-					}
-					var n int
-					if e = row.Scan(&n); e != nil {
-						return e
-					}
-					if n > 0 {
-						return nil
-					}
-				}
-			}
-			state, reason := "pending", ""
-			payload := ""
-			album := c.Album
-			clock, seq := c.Changed, update
-			if deleted {
-				clock, seq = m.Changed, m.Update
-				album = m.Album
-				if m.TargetID == 0 {
-					state = "removed"
-				} else if r.Delete == "keep" {
-					state = "retained"
-				}
-			} else if c.Protected {
-				state, reason = "blocked", "protected_content"
-			} else {
-				raw, err := json.Marshal(c)
-				if err != nil {
-					return err
-				}
-				payload = string(raw)
-			}
-			if exists && (m.Status == "sending" || m.Status == "working" || m.Status == "unknown" || m.Status == "conflict") {
-				state, reason = m.Status, m.Reason
-			}
-			now := s.now().UnixMilli()
-			due := now
-			if album != "" && !deleted && m.TargetID == 0 {
-				due += 2000
-			}
-			if state == "sending" || state == "working" {
-				due = m.Due
-			}
-			if exists {
-				if r.Mode == "smart" && (deleted || c.Protected) {
-					if _, err = tx.ExecContext(ctx, `UPDATE forward_smart_versions SET state='withdrawn',output_text='' WHERE tenant_id=? AND rule_id=? AND mapping_id=?`, tid, r.ID, m.ID); err != nil {
-						return err
-					}
-				}
-				_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET source_time=?,source_update=?,source_deleted=?,desired_json=?,source_grouped_id=?,sync_status=?,reason_code=?,due_at=?,attempts=0,updated_at=? WHERE tenant_id=? AND rule_id=? AND id=?`,
-					clock, seq, deleted, payload, album, state, reason, due, now, tid, r.ID, m.ID)
-			} else {
-				_, err = tx.ExecContext(ctx, `INSERT INTO forward_message_mappings(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,source_grouped_id,target_chat_id,bot_id,source_time,source_update,source_deleted,desired_json,applied_json,sync_status,reason_code,due_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?)`, database.NewUUIDv7Hex(), tid, chat.CommunityID, r.ID, r.SourceChat, c.ID, album, r.TargetChat, bot, clock, seq, deleted, payload, state, reason, due, now)
-			}
-			if err == nil && !exists && album != "" && state == "pending" {
-				_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',due_at=? WHERE tenant_id=? AND rule_id=? AND source_grouped_id=? AND target_message_id=0 AND sync_status='blocked' AND reason_code='album_incomplete' AND desired_json<>''`, due, tid, r.ID, album)
-			}
-			return err
+			return s.observeSource(ctx, tx, r, bot, update, c, deleted)
 		})
 		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func advancesMapping(m Mapping, update int64, c Content) bool {
+	if c.SourcePTS > 0 && m.SourcePTS >= c.SourcePTS {
+		return false
+	}
+	if c.Changed != m.Changed {
+		return c.Changed > m.Changed
+	}
+	// In a tie, a current Telegram snapshot takes precedence. Webhook IDs
+	// and native receipt IDs cannot be compared with a channel PTS.
+	return c.SourcePTS > 0 || update > m.Update && (m.SourcePTS == 0 || c.Protected)
+}
+
+func rememberSourceSnapshot(ctx context.Context, tx *database.TenantTx, rule Rule, m Mapping, pts int64) error {
+	if pts <= m.SourcePTS {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings SET source_pts=? WHERE tenant_id=? AND rule_id=? AND id=?`,
+		pts, rule.Tenant, rule.ID, m.ID)
+	return err
+}
+
+func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule, bot, update int64, c Content, deleted bool) error {
+	m, err := getMapping(ctx, tx, r, c.ID)
+	exists := err == nil
+	if !exists && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if exists && (m.Deleted || m.Bot != bot || !deleted && !advancesMapping(m, update, c)) {
+		return nil
+	}
+	if !exists && !deleted && c.Published < r.Since {
+		return nil
+	}
+	if exists && m.TargetID > 0 && !deleted && !c.Protected && !r.Edits {
+		return nil
+	}
+	if exists && c.SourcePTS > 0 && !deleted && !c.Protected && c.Changed == m.Changed && r.Mode != "smart" {
+		if (m.Desired.Kind != "" && m.Desired.hash() == c.hash()) || (m.Status == "sent" && m.Applied.Kind != "" && m.Applied.hash() == c.hash()) {
+			return rememberSourceSnapshot(ctx, tx, r, m, c.SourcePTS)
+		}
+	}
+	// Repeated delivery can have a different transport cursor for the
+	// exact same source revision. Keep an in-flight or sent rewrite intact.
+	if exists && r.Mode == "smart" && !deleted && !c.Protected && c.Changed == m.Changed {
+		if m.Desired.Kind != "" && m.Desired.hash() == c.hash() {
+			return rememberSourceSnapshot(ctx, tx, r, m, c.SourcePTS)
+		}
+		if m.Status == "sent" {
+			copy := m
+			copy.Desired = c
+			row, e := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_smart_versions WHERE tenant_id=? AND rule_id=? AND mapping_id=? AND billing_key=? AND state='ready'`, r.Tenant, r.ID, m.ID, smartKey(r, copy))
+			if e != nil {
+				return e
+			}
+			var n int
+			if e = row.Scan(&n); e != nil {
+				return e
+			}
+			if n > 0 {
+				return rememberSourceSnapshot(ctx, tx, r, m, c.SourcePTS)
+			}
+		}
+	}
+	state, reason := "pending", ""
+	payload := ""
+	album := c.Album
+	clock, seq, pts := c.Changed, update, c.SourcePTS
+	if pts > 0 {
+		seq = m.Update
+	}
+	if deleted {
+		clock, seq, pts = m.Changed, m.Update, m.SourcePTS
+		album = m.Album
+		if m.TargetID == 0 {
+			state = "removed"
+		} else if r.Delete == "keep" {
+			state = "retained"
+		}
+	} else if c.Protected {
+		state, reason = "blocked", "protected_content"
+	} else {
+		raw, err := json.Marshal(c)
+		if err != nil {
+			return err
+		}
+		payload = string(raw)
+	}
+	if exists && (m.Status == "sending" || m.Status == "working" || m.Status == "unknown" || m.Status == "conflict") {
+		state, reason = m.Status, m.Reason
+	}
+	now := s.now().UnixMilli()
+	due := now
+	if album != "" && !deleted && m.TargetID == 0 {
+		due += 2000
+	}
+	if state == "sending" || state == "working" {
+		due = m.Due
+	}
+	if exists {
+		if r.Mode == "smart" && (deleted || c.Protected) {
+			if _, err = tx.ExecContext(ctx, `UPDATE forward_smart_versions SET state='withdrawn',output_text='' WHERE tenant_id=? AND rule_id=? AND mapping_id=?`, r.Tenant, r.ID, m.ID); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET source_time=?,source_update=?,source_pts=?,source_deleted=?,desired_json=?,source_grouped_id=?,sync_status=?,reason_code=?,due_at=?,attempts=0,updated_at=? WHERE tenant_id=? AND rule_id=? AND id=?`,
+			clock, seq, pts, deleted, payload, album, state, reason, due, now, r.Tenant, r.ID, m.ID)
+	} else {
+		_, err = tx.ExecContext(ctx, `INSERT INTO forward_message_mappings(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,source_grouped_id,target_chat_id,bot_id,source_time,source_update,source_pts,source_deleted,desired_json,applied_json,sync_status,reason_code,due_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?)`, database.NewUUIDv7Hex(), r.Tenant, r.Community, r.ID, r.SourceChat, c.ID, album, r.TargetChat, bot, clock, seq, pts, deleted, payload, state, reason, due, now)
+	}
+	if err == nil && !exists && album != "" && state == "pending" {
+		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',due_at=? WHERE tenant_id=? AND rule_id=? AND source_grouped_id=? AND target_message_id=0 AND sync_status='blocked' AND reason_code='album_incomplete' AND desired_json<>''`, due, r.Tenant, r.ID, album)
+	}
+	return err
 }
 
 // EnqueueDeleted consumes authenticated MTProto channel tombstones. They are
@@ -281,6 +315,8 @@ func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
       JOIN managed_chats src ON src.id=r.source_asset AND src.tenant_id=r.tenant_id AND src.community_id=r.community_id AND src.enabled=TRUE AND src.chat_type='channel'
       JOIN managed_chats dst ON dst.id=r.target_asset AND dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.enabled=TRUE AND dst.chat_type='channel'
       WHERE m.bot_id=? AND (r.enabled=TRUE OR m.sync_status='sending') AND m.sync_status IN ('pending','working','sending') AND m.due_at<=?
+      AND (m.sync_status='sending' OR m.target_message_id>0 OR m.source_deleted=TRUE OR NOT EXISTS (
+       SELECT 1 FROM forward_reconciliation f WHERE f.tenant_id=m.tenant_id AND f.rule_id=m.rule_id AND f.bot_id=m.bot_id AND f.status='catching_up'))
       AND NOT EXISTS (SELECT 1 FROM forward_message_mappings prev WHERE prev.tenant_id=m.tenant_id AND prev.rule_id=m.rule_id AND prev.bot_id=m.bot_id
        AND prev.source_message_id<m.source_message_id AND prev.sync_status IN ('pending','working','sending')
        AND (m.source_grouped_id='' OR prev.source_grouped_id<>m.source_grouped_id))
@@ -319,6 +355,12 @@ func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
 			return nil
 		}
 		b := Batch{Rule: r, Lease: database.NewUUIDv7Hex(), Items: []Mapping{m}, Publish: m.TargetID == 0 && !m.Deleted}
+		if b.Publish {
+			paging, err := s.reconciliationPaging(ctx, tx, r, bot)
+			if err != nil || paging {
+				return err
+			}
+		}
 		if b.Publish && m.Album != "" {
 			rows, err := tx.QueryContext(ctx, "SELECT "+mapFields+" FROM forward_message_mappings WHERE tenant_id=? AND rule_id=? AND source_grouped_id=? AND bot_id=? ORDER BY source_message_id LIMIT 11", tid, id, m.Album, bot)
 			if err != nil {
