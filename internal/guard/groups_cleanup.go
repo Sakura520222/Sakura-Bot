@@ -1250,7 +1250,21 @@ func (dc *DeletedUserCleanup) Step(ctx context.Context) {
 
 		if idx < 0 || idx >= int64(len(rawGroups)) {
 			job["status"] = "completed"
-			_ = st.SaveDeletedCleanupJob(ctx, job)
+			issues, e := st.DeletedCleanupHasIssues(ctx, jobID)
+			if e != nil {
+				return e
+			}
+			for _, raw := range rawGroups {
+				if g, ok := raw.(map[string]any); ok && rowStr(g, "status") == "failed" {
+					issues = true
+				}
+			}
+			if issues {
+				job["status"] = "partial"
+			}
+			if e = st.SaveDeletedCleanupJob(ctx, job); e != nil {
+				return e
+			}
 			dc.releaseDirectory()
 			return nil
 		}
@@ -1284,7 +1298,9 @@ func (dc *DeletedUserCleanup) Step(ctx context.Context) {
 				ah := u.AccessHash
 				cands = append(cands, guarddb.DeletedUserCandidate{UserID: u.ID, AccessHash: &ah})
 			}
-			_ = st.AddDeletedCleanupCandidates(ctx, jobID, chatID, cands)
+			if err = st.AddDeletedCleanupCandidates(ctx, jobID, chatID, cands); err != nil {
+				return err
+			}
 			grpMap["offset"] = page.NextOffset
 			grpMap["scanned"] = rowInt64(grpMap, "scanned") + int64(page.Scanned)
 			if page.Done {
@@ -1294,7 +1310,10 @@ func (dc *DeletedUserCleanup) Step(ctx context.Context) {
 			_ = st.SaveDeletedCleanupJob(ctx, job)
 
 		case "removing":
-			item, _ := st.NextPendingDeletedCleanupItem(ctx, jobID, chatID)
+			item, readErr := st.NextPendingDeletedCleanupItem(ctx, jobID, chatID)
+			if readErr != nil {
+				return readErr
+			}
 			if item == nil {
 				grpMap["status"] = "completed"
 				payload["group_index"] = idx + 1
@@ -1303,23 +1322,15 @@ func (dc *DeletedUserCleanup) Step(ctx context.Context) {
 				return nil
 			}
 			uid := rowInt64(item, "user_id")
-			var kickErr error
-			if isBasicGroupID(chatID) {
-				kickErr = dc.svc.ops.KickBasicGroup(ctx, chatID, uid)
-			} else {
-				kickErr = dc.svc.ops.Ban(ctx, chatID, uid)
-				if kickErr == nil {
-					_ = dc.svc.ops.Unban(ctx, chatID, uid)
-				}
+			if rowStr(item, "status") == "removing" {
+				return st.UpdateDeletedCleanupItem(ctx, jobID, chatID, uid, "skipped", "旧任务继承的历史记录，本次未扫描到当前成员")
 			}
-			if kickErr != nil {
-				_ = st.UpdateDeletedCleanupItem(ctx, jobID, chatID, uid, "failed", kickErr.Error())
-			} else {
-				if !isBasicGroupID(chatID) && dc.svc.appCfg != nil && dc.svc.appCfg.TelegramBotToken() != "" {
-					_ = dc.svc.ops.RevokeMessagesViaBotAPI(ctx, dc.svc.appCfg.TelegramBotToken(), chatID, uid)
-				}
-				_ = st.UpdateDeletedCleanupItem(ctx, jobID, chatID, uid, "removed", "已移除已销号成员")
+			claimed, e := st.ClaimDeletedCleanupItem(ctx, jobID, chatID, uid)
+			if e != nil || !claimed {
+				return e
 			}
+			status, message := removeScannedDeleted(ctx, dc.svc.ops, chatID, uid)
+			return st.UpdateDeletedCleanupItem(ctx, jobID, chatID, uid, status, message)
 		default:
 			payload["group_index"] = idx + 1
 			job["payload"] = payload

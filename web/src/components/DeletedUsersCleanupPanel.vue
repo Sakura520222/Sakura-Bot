@@ -11,8 +11,7 @@
     <div class="dum-body">
       <!-- 流程说明：先讲清机制与安全边界，再给出操作 -->
       <p class="dum-desc">
-        逐项确认 Telegram 已销号标记与权限后移除，并清理该账号消息；也复核旧记录中的遗留消息。
-        Telegram 无法解析销号账号时，由现有 UserBot 扫描本群可见历史，主 Bot 逐条核对作者后删除，进度保存在后台。黑白名单保留。
+        扫描当前群成员中的已销号账号，逐项移除并核验结果。此任务不单独删除历史消息。回执不明确的账号会标记为待核查。
       </p>
 
       <!-- 第一步：选择范围并启动 -->
@@ -97,11 +96,11 @@
               </div>
               <div class="dum-status-meta">
                 群组 {{ job.checked_groups }}/{{ job.groups.length }} · 已扫描 {{ scanned }} 个成员
-                · 已完成账号 {{ job.counts.removed || 0 }} · 已保留 {{ job.counts.skipped || 0 }} · 失败 {{ job.counts.failed || 0 }}
-                · 待处理 {{ (job.counts.pending || 0) + (job.counts.removing || 0) + (job.counts.history_pending || 0) }}
+                · 已移除 {{ job.counts.removed || 0 }} · 已保留 {{ job.counts.skipped || 0 }} · 失败 {{ job.counts.failed || 0 }}
+                · 待核查 {{ (job.counts.review || 0) + (job.counts.history_pending || 0) }} · 待处理 {{ (job.counts.pending || 0) + (job.counts.removing || 0) }}
               </div>
               <div v-if="historyScanned" class="dum-status-meta">
-                历史消息已核验 {{ historyScanned }} 条 · 已删除 {{ historyDeleted }} 条
+                旧任务记录的历史消息核验数 {{ historyScanned }} · 删除数 {{ historyDeleted }}
               </div>
               <div v-if="job.error" class="dum-status-error">
                 {{ job.error }}<template v-if="job.status === 'waiting'">（预计 {{ date(job.retry_at) }} 继续）</template>
@@ -165,7 +164,7 @@ const issues = computed(() => editor.value ? Object.values(editor.value.states).
 const scanned = computed(() => job.value?.groups.reduce((total, group) => total + group.scanned, 0) || 0);
 const historyScanned = computed(() => job.value?.groups.reduce((total, group) => total + (group.history_scanned || 0), 0) || 0);
 const historyDeleted = computed(() => job.value?.groups.reduce((total, group) => total + (group.history_deleted || 0), 0) || 0);
-const statusNames: Record<string, string> = { running: "正在清理", waiting: "等待重试", completed: "清理完成", partial: "部分完成，请查看群组结果", cancelled: "清理已停止", scanning: "扫描成员", removing: "移除已销号成员", failed: "未完成", removed: "已移除", skipped: "已保留" };
+const statusNames: Record<string, string> = { running: "正在清理", waiting: "等待重试", completed: "清理完成", partial: "部分完成，请查看群组结果", cancelled: "清理已停止", scanning: "扫描成员", removing: "移除已销号成员", failed: "未完成", removed: "已移除", skipped: "已保留", review: "待核查" };
 type DeletedCleanupResult = DeletedCleanupJob["results"][number];
 const date = (value?: string | null) => value ? new Date(/Z$|[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`).toLocaleString("zh-CN", { hour12: false }) : "等待检查";
 const historyOptions = computed(() => state.value?.history.map(row => ({ label: `${date(row.created_at)} · ${row.trigger_type === "scheduled" ? "定期" : "手动"} · ${statusNames[row.status] || row.status}`, value: row.id })) || []);

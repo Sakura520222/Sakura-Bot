@@ -55,7 +55,7 @@ func (s *Store) LatestScheduledDeletedCleanup(ctx context.Context, botID int64) 
 	`, botID)
 }
 
-// CreateDeletedCleanupJob 创建已销号成员清理任务，并继承历史同群已移除/失败成员以便复核残留消息
+// CreateDeletedCleanupJob 创建已销号成员清理任务；本次扫描提供本次移除的候选名单。
 // （逐字对齐 deleted_cleanup_repository.py:44-90 create）。
 func (s *Store) CreateDeletedCleanupJob(ctx context.Context, botID int64, actor, requestID string, groups []map[string]any, requestedChatIDs []int64, trigger string) (Row, error) {
 	if trigger == "" {
@@ -86,23 +86,6 @@ func (s *Store) CreateDeletedCleanupJob(ctx context.Context, botID int64, actor,
 		return nil, err
 	}
 
-	for _, grp := range groups {
-		chatID := rowInt(Row(grp), "chat_id")
-		if chatID == 0 {
-			continue
-		}
-		if _, err := s.Exec(ctx, `
-			INSERT IGNORE INTO moderation_deleted_cleanup_items
-			(job_id,chat_id,user_id,access_hash,status,updated_at)
-			SELECT ?,i.chat_id,i.user_id,MAX(i.access_hash),'removing',?
-			FROM moderation_deleted_cleanup_items i
-			JOIN moderation_deleted_cleanup_jobs j ON j.id=i.job_id
-			WHERE j.bot_id=? AND i.chat_id=? AND i.status IN ('removed','failed') AND i.job_id<>?
-			GROUP BY i.chat_id,i.user_id
-		`, jobID, nowStr, botID, chatID, jobID); err != nil {
-			return nil, err
-		}
-	}
 	return s.GetDeletedCleanupJob(ctx, botID, jobID)
 }
 
@@ -146,9 +129,9 @@ func (s *Store) AddDeletedCleanupCandidates(ctx context.Context, jobID string, c
 			hashArg = *u.AccessHash
 		}
 		if _, err := s.Exec(ctx, `
-			INSERT IGNORE INTO moderation_deleted_cleanup_items
+			INSERT INTO moderation_deleted_cleanup_items
 			(job_id,chat_id,user_id,access_hash,status,updated_at)
-			VALUES (?,?,?,?,'pending',?)
+			VALUES (?,?,?,?,'pending',?) ON DUPLICATE KEY UPDATE status=IF(status='removing','pending',status)
 		`, jobID, chatID, u.UserID, hashArg, nowStr); err != nil {
 			return err
 		}
@@ -163,6 +146,17 @@ func (s *Store) NextPendingDeletedCleanupItem(ctx context.Context, jobID string,
 		WHERE job_id=? AND chat_id=? AND status IN ('pending','removing')
 		ORDER BY user_id LIMIT 1
 	`, jobID, chatID)
+}
+
+// ClaimDeletedCleanupItem makes interruption or a lost Telegram receipt visible.
+// Only a positively acknowledged result may replace this conservative marker.
+func (s *Store) ClaimDeletedCleanupItem(ctx context.Context, job string, chat, user int64) (bool, error) {
+	n, e := s.Exec(ctx, "UPDATE moderation_deleted_cleanup_items SET status='review',message=?,updated_at=? WHERE job_id=? AND chat_id=? AND user_id=? AND status='pending'", "移除处理已开始，等待核对 Telegram 回执", db.MysqlDatetime6(db.NowUTC()), job, chat, user)
+	return n == 1, e
+}
+func (s *Store) DeletedCleanupHasIssues(ctx context.Context, job string) (bool, error) {
+	r, e := s.One(ctx, "SELECT 1 AS present FROM moderation_deleted_cleanup_items WHERE job_id=? AND status IN ('review','failed','history_pending') LIMIT 1", job)
+	return r != nil, e
 }
 
 // HistoryPendingDeletedCleanupItems 取出某群待清理遗留历史消息的已销号成员列表（deleted_cleanup_repository.py:122-126）。

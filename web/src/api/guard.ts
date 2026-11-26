@@ -206,7 +206,7 @@ export interface DeletedCleanupJob {
   id: string; actor: string; trigger_type: "manual" | "scheduled";
   status: "running" | "waiting" | "completed" | "partial" | "cancelled";
   groups: DeletedCleanupGroup[]; checked_groups: number; error: string | null;
-  counts: Partial<Record<"pending" | "removing" | "removed" | "skipped" | "failed" | "history_pending", number>>;
+  counts: Partial<Record<"pending" | "removing" | "removed" | "skipped" | "failed" | "review" | "history_pending", number>>;
   results: { chat_id: number; user_id: number; status: string; message: string; updated_at: string }[];
   created_at: string; updated_at: string; retry_at: string;
 }
