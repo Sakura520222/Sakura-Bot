@@ -506,7 +506,9 @@ func runBot(
 		if err := bot.SetBotCommands(cmdCtx, "", botcmd.AllBotCommands()); err != nil && runCtx.Err() == nil {
 			logger.Warn("注册主 Bot 命令菜单失败", "error", err)
 		}
-		notifyStartup(cmdCtx, bot, cfg, logger)
+		if cfg.Env.GetBoolDef("SAKURA_NOTIFY_STARTUP", !cfg.IsSaaSMode()) {
+			notifyStartup(cmdCtx, bot, cfg, logger)
+		}
 		for _, language := range []struct{ telegram, app string }{{"zh", i18n.LangZhCN}, {"en", i18n.LangEnUS}} {
 			if err := bot.SetBotCommands(cmdCtx, language.telegram, botcmd.LocalizedBotCommands(language.app)); err != nil && runCtx.Err() == nil {
 				logger.Warn("注册主 Bot 本地化命令菜单失败", "language", language.telegram, "error", err)
