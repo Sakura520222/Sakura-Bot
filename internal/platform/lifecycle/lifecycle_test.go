@@ -147,7 +147,8 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if _, e = spaces.Draft(site.ctx, site.community, sp.ID, wikispaces.DraftInput{Slug: "article", Title: "News", Markdown: site.slug + " private draft", Key: "draft", Evidence: refs}); e != nil {
+			graph := []wikispaces.GraphItem{{Kind: "event", Label: site.slug + " reviewed event", Date: "2026-01-01", Evidence: 1}}
+			if _, e = spaces.Draft(site.ctx, site.community, sp.ID, wikispaces.DraftInput{Slug: "article", Title: "News", Markdown: site.slug + " private draft", Key: "draft", Evidence: refs, Graph: graph}); e != nil {
 				t.Fatal(e)
 			}
 		}
@@ -292,7 +293,7 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 		t.Fatal(err)
 	}
 	media := false
-	wikiDraft := false
+	wikiDraft, wikiGraph := false, false
 	for _, f := range z.File {
 		r, err := f.Open()
 		if err != nil {
@@ -311,12 +312,15 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 		if f.Name == "data/wiki_space_revisions.ndjson" {
 			wikiDraft = strings.Contains(string(body), "archived-wiki-a private draft")
 		}
+		if f.Name == "data/wiki_space_graph_items.ndjson" {
+			wikiGraph = strings.Contains(string(body), "archived-wiki-a reviewed event") && !strings.Contains(string(body), "archived-wiki-b")
+		}
 	}
 	if !media {
 		t.Fatal("missing private media")
 	}
-	if dialect == database.DialectMySQL && !wikiDraft {
-		t.Fatal("missing tenant Wiki draft")
+	if dialect == database.DialectMySQL && (!wikiDraft || !wikiGraph) {
+		t.Fatal("missing tenant Wiki draft or graph metadata")
 	}
 	clock = clock.Add(11 * time.Minute)
 	if _, err = svc.Download(a, id, ticket); !errors.Is(err, ErrMissing) {
@@ -394,7 +398,7 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	}
 	var keep int
 	if dialect == database.DialectMySQL {
-		for _, table := range []string{"wiki_spaces", "wiki_space_slugs", "wiki_publication_policies", "wiki_space_revisions", "wiki_space_evidence"} {
+		for _, table := range []string{"wiki_spaces", "wiki_space_slugs", "wiki_publication_policies", "wiki_space_revisions", "wiki_space_evidence", "wiki_space_graph_items"} {
 			for _, v := range []struct {
 				tid  string
 				want int

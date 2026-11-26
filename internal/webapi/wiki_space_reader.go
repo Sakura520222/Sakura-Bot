@@ -96,6 +96,7 @@ func (s *Server) registerSpaceReader(mux *http.ServeMux) {
 					}
 				case "/graph":
 					opts.Mode = "graph"
+					opts.Slug = r.URL.Query().Get("topic")
 				case "":
 				default:
 					opts.Mode = "page"
@@ -148,13 +149,17 @@ func writeSpaceReader(w http.ResponseWriter, r *http.Request, v wikispaces.View,
 		for _, p := range v.Pages {
 			nodes = append(nodes, spacePageLink{p.Slug, p.Title})
 		}
-		edges := []map[string]string{}
+		edges := []wikispaces.Edge{}
 		for _, e := range v.Edges {
 			if visible[e.From] && visible[e.To] {
-				edges = append(edges, map[string]string{"from": e.From, "to": e.To})
+				edges = append(edges, e)
 			}
 		}
-		writeJSON(w, 200, map[string]any{"nodes": nodes, "edges": edges})
+		writeJSON(w, 200, struct {
+			Nodes []spacePageLink        `json:"nodes"`
+			Edges []wikispaces.Edge      `json:"edges"`
+			Topic *wikispaces.GraphTopic `json:"topic,omitempty"`
+		}{Nodes: nodes, Edges: edges, Topic: v.Topic})
 	default:
 		for _, p := range v.Pages {
 			if p.Slug != r.PathValue("page_slug") {

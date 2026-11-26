@@ -84,8 +84,10 @@ func isolatedWikiDatabase(t *testing.T, version int) *sql.DB {
 		t.Fatal("migration upgrade", version, v)
 	}
 	if v := apply(latest); len(v) != 0 {
-		t.Fatal("V34 replay", v)
+		t.Fatal("migration replay", version, v)
 	}
+	// Run the current store after checking the specific migration's upgrade.
+	apply(migrations)
 	return db
 }
 

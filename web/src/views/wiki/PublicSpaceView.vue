@@ -65,20 +65,79 @@
               }}</n-button>
             </n-list-item></n-list
           >
-          <section v-if="graph.edges.length">
+          <section v-if="graph.nodes.length">
             <h2>{{ t("spaces.graph") }}</h2>
-            <ul>
-              <li v-for="edge in graph.edges" :key="edge.from + '/' + edge.to">
+            <n-select
+              v-model:value="graphFocus"
+              :options="topics"
+              :placeholder="t('spaces.graph_topic')"
+              :aria-label="t('spaces.graph_topic')"
+              filterable
+              clearable
+            />
+            <ul v-if="edges.length">
+              <li
+                v-for="edge in edges"
+                :key="`${edge.from}/${edge.to}/${edge.label || ''}/${edge.evidence || ''}`"
+              >
                 <n-button text @click="openPage(edge.from)">{{
                   pageTitle(edge.from)
                 }}</n-button>
-                →
+                <n-button
+                  v-if="edge.evidence"
+                  text
+                  type="primary"
+                  @click="openPage(edge.from, edge.evidence)"
+                >
+                  {{ edge.label }}
+                </n-button>
+                <span v-else aria-hidden="true">→</span>
                 <n-button text @click="openPage(edge.to)">{{
                   pageTitle(edge.to)
                 }}</n-button>
               </li>
             </ul>
           </section>
+          <template v-if="topic">
+            <section v-if="topic.events.length">
+              <h2>{{ t("spaces.graph_timeline") }}</h2>
+              <n-list>
+                <n-list-item v-for="(event, index) in topic.events" :key="index">
+                  <n-space>
+                    <time :datetime="event.date">{{ event.date }}</time>
+                    <n-button text type="primary" @click="openTopicCitation(event.evidence)">
+                      {{ event.label }}
+                    </n-button>
+                  </n-space>
+                </n-list-item>
+              </n-list>
+            </section>
+            <section v-if="topic.channels.length">
+              <h2>{{ t(topic.channels.length > 1 ? "spaces.graph_compare" : "spaces.citations") }}</h2>
+              <n-grid
+                :cols="topic.channels.length > 1 ? '1 s:2' : 1"
+                responsive="screen"
+                :x-gap="12"
+                :y-gap="12"
+              >
+                <n-gi v-for="(channel, index) in topic.channels" :key="index">
+                  <n-card size="small" :title="t('spaces.graph_channel', { number: index + 1 })">
+                    <n-list>
+                      <n-list-item v-for="item in channel.citations" :key="item.number">
+                        <n-space align="center">
+                          <n-button text type="primary" @click="openTopicCitation(item.number)">
+                            [{{ item.number }}]
+                          </n-button>
+                          <n-text depth="3">{{ sourceDate(item.published_at) }}</n-text>
+                        </n-space>
+                        <div>{{ item.excerpt || t("spaces.verified") }}</div>
+                      </n-list-item>
+                    </n-list>
+                  </n-card>
+                </n-gi>
+              </n-grid>
+            </section>
+          </template>
         </template>
       </template>
     </n-spin>
@@ -116,7 +175,9 @@ const pageURL = (slug: string) =>
   home.value + "/pages/" + encodeURIComponent(slug);
 const query = ref(""),
   search = ref(""),
-  localPage = ref("");
+  localPage = ref(""),
+  localAnchor = ref(""),
+  graphFocus = ref<string | null>(null);
 const page = computed(() =>
   props.privateBase ? localPage.value : String(route.params.pageSlug || ""),
 );
@@ -124,6 +185,11 @@ const index = ref<ReaderIndex>(),
   article = ref<Article>(),
   graph = ref<Graph>({ nodes: [], edges: [] }),
   matches = ref<PageLink[]>([]);
+const topics = computed(() => graph.value.nodes.map((page) => ({ label: page.title, value: page.slug })));
+const topic = computed(() =>
+  graph.value.topic?.slug === graphFocus.value ? graph.value.topic : undefined,
+);
+const edges = computed(() => graphFocus.value && !topic.value ? [] : graph.value.edges);
 const busy = ref(false),
   error = ref("");
 let ctl: AbortController | undefined,
@@ -145,8 +211,9 @@ async function refresh(reset: boolean) {
   error.value = "";
   try {
     const selected = page.value,
+      focus = graphFocus.value,
       root = base.value;
-    const [idx, doc, edges, results] = await Promise.all([
+    const [idx, doc, connections, results] = await Promise.all([
       readSpace<ReaderIndex>(root, "", current.signal),
       selected
         ? readSpace<Article>(
@@ -155,7 +222,13 @@ async function refresh(reset: boolean) {
             current.signal,
           )
         : undefined,
-      !selected ? readSpace<Graph>(root, "/graph", current.signal) : undefined,
+      !selected
+        ? readSpace<Graph>(
+            root,
+            "/graph" + (focus ? "?topic=" + encodeURIComponent(focus) : ""),
+            current.signal,
+          )
+        : undefined,
       !selected && search.value
         ? readSpace<ReaderIndex>(
             root,
@@ -168,10 +241,12 @@ async function refresh(reset: boolean) {
     index.value = idx;
     article.value = doc;
     matches.value = (results || idx).pages;
-    graph.value = edges || { nodes: [], edges: [] };
-    if (reset && /^#source-[1-9]\d*$/.test(route.hash)) {
+    graph.value = connections || { nodes: [], edges: [] };
+    if (focus && connections && !connections.topic) graphFocus.value = null;
+    const anchor = props.privateBase ? localAnchor.value : route.hash.slice(1);
+    if (reset && /^source-[1-9]\d*$/.test(anchor)) {
       await nextTick();
-      document.getElementById(route.hash.slice(1))?.scrollIntoView();
+      if (ctl === current) document.getElementById(anchor)?.scrollIntoView();
     }
   } catch {
     if (ctl === current && !current.signal.aborted) {
@@ -187,9 +262,20 @@ function find() {
     void refresh(true);
   } else search.value = query.value.trim();
 }
-function openPage(slug: string) {
-  if (props.privateBase) localPage.value = slug;
-  else void router.push(pageURL(slug));
+function openPage(slug: string, number?: number) {
+  const anchor = number ? "source-" + number : "";
+  if (props.privateBase) {
+    localAnchor.value = anchor;
+    localPage.value = slug;
+  } else {
+    void router.push({ path: pageURL(slug), hash: anchor ? "#" + anchor : "" });
+  }
+}
+function openTopicCitation(number: number) {
+  if (topic.value) openPage(topic.value.slug, number);
+}
+function sourceDate(seconds: number) {
+  return new Date(seconds * 1000).toLocaleDateString();
 }
 function pageTitle(slug: string) {
   return index.value?.pages.find((p) => p.slug === slug)?.title || slug;
@@ -198,6 +284,9 @@ function visible() {
   if (!document.hidden) void refresh(false);
 }
 watch([base, page, search], () => void refresh(true), { immediate: true });
+watch(graphFocus, () => {
+  if (!page.value) void refresh(false);
+});
 onMounted(() => {
   document.addEventListener("visibilitychange", visible);
   timer = setInterval(visible, 30000);

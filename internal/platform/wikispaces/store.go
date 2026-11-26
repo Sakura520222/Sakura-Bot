@@ -56,24 +56,26 @@ type Evidence struct {
 	URL          string `json:"url,omitempty"`
 }
 type DraftInput struct {
-	Slug     string     `json:"slug"`
-	Title    string     `json:"title"`
-	Markdown string     `json:"markdown"`
-	Key      string     `json:"key"`
-	Evidence []Evidence `json:"evidence"`
-	Links    []string   `json:"links"`
+	Slug     string      `json:"slug"`
+	Title    string      `json:"title"`
+	Markdown string      `json:"markdown"`
+	Key      string      `json:"key"`
+	Evidence []Evidence  `json:"evidence"`
+	Links    []string    `json:"links"`
+	Graph    []GraphItem `json:"graph,omitempty"`
 }
 type Revision struct {
-	ID         string     `json:"id,omitempty"`
-	Slug       string     `json:"slug,omitempty"`
-	Title      string     `json:"title,omitempty"`
-	Markdown   string     `json:"markdown,omitempty"`
-	Status     string     `json:"status,omitempty"`
-	AuthorID   string     `json:"author_id,omitempty"`
-	ReviewerID string     `json:"reviewer_id,omitempty"`
-	Evidence   []Evidence `json:"evidence"`
-	Links      []string   `json:"links"`
-	CreatedAt  int64      `json:"created_at,omitempty"`
+	ID         string      `json:"id,omitempty"`
+	Slug       string      `json:"slug,omitempty"`
+	Title      string      `json:"title,omitempty"`
+	Markdown   string      `json:"markdown,omitempty"`
+	Status     string      `json:"status,omitempty"`
+	AuthorID   string      `json:"author_id,omitempty"`
+	ReviewerID string      `json:"reviewer_id,omitempty"`
+	Evidence   []Evidence  `json:"evidence"`
+	Links      []string    `json:"links"`
+	Graph      []GraphItem `json:"graph,omitempty"`
+	CreatedAt  int64       `json:"created_at,omitempty"`
 }
 type Publication struct {
 	ID        string `json:"id"`
@@ -82,14 +84,17 @@ type Publication struct {
 	CreatedAt int64  `json:"created_at"`
 }
 type Edge struct {
-	From string `json:"from"`
-	To   string `json:"to"`
+	From     string `json:"from"`
+	To       string `json:"to"`
+	Label    string `json:"label,omitempty"`
+	Evidence int    `json:"evidence,omitempty"`
 }
 type View struct {
 	Space       Space       `json:"space"`
 	Publication Publication `json:"publication"`
 	Pages       []Revision  `json:"pages"`
 	Edges       []Edge      `json:"edges"`
+	Topic       *GraphTopic `json:"topic,omitempty"`
 }
 type Store struct {
 	grants *rolegrants.Store

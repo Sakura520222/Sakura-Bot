@@ -26,6 +26,13 @@ export interface Evidence {
   text?: string;
   excerpt?: string;
 }
+export interface GraphItem {
+  kind: "relation" | "event";
+  label: string;
+  evidence: number;
+  target?: string;
+  date?: string;
+}
 export interface Revision {
   id: string;
   slug: string;
@@ -36,6 +43,7 @@ export interface Revision {
   reviewer_id: string;
   evidence: Evidence[] | null;
   links: string[] | null;
+  graph?: GraphItem[];
 }
 export interface Publication {
   id: string;
@@ -59,7 +67,14 @@ export interface Article extends PageLink {
 }
 export interface Graph {
   nodes: PageLink[];
-  edges: { from: string; to: string }[];
+  edges: { from: string; to: string; label?: string; evidence?: number }[];
+  topic?: {
+    slug: string;
+    channels: {
+      citations: { number: number; published_at: number; excerpt?: string }[];
+    }[];
+    events: GraphItem[];
+  };
 }
 export function spacesURL(cid: string, id?: string) {
   return (

@@ -45,6 +45,7 @@ var exportFields = map[string]string{
 	"wiki_space_domains":        "community_id space_id hostname verified_at",
 	"wiki_space_revisions":      "id community_id space_id slug title markdown links_json state author_id reviewer_id created_ms",
 	"wiki_space_evidence":       "community_id space_id revision_id ordinal asset_id message_id source_revision grant_version source_epoch excerpt",
+	"wiki_space_graph_items":    "community_id space_id revision_id ordinal evidence_ordinal kind label target_slug event_date",
 	"wiki_space_publications":   "id community_id space_id previous_id action created_ms actor_id",
 	"wiki_space_manifest":       "community_id space_id publication_id slug revision_id",
 	"wiki_page_revisions":       "id channel_id page_id title content markdown search_text approved rejected created_at", "wiki_revisions": "id page_id content markdown created_at",

@@ -31,6 +31,9 @@ func normalized(in DraftInput) (DraftInput, error) {
 		refs = append(refs, r)
 	}
 	in.Evidence = refs
+	if err := normalizeGraph(&in); err != nil {
+		return in, err
+	}
 	return in, nil
 }
 func (s *Store) Draft(ctx context.Context, cid, id string, input DraftInput) (v Revision, e error) {
@@ -68,6 +71,13 @@ func (s *Store) Draft(ctx context.Context, cid, id string, input DraftInput) (v 
 		}
 		for i, ref := range in.Evidence {
 			if e = q.exec(`INSERT INTO wiki_space_evidence(tenant_id,community_id,space_id,revision_id,ordinal,asset_id,message_id,source_revision,grant_version,source_epoch,excerpt) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, q.tid, cid, id, rid, i+1, ref.AssetID, ref.MessageID, ref.Revision, ref.GrantVersion, ref.SourceEpoch, ref.Excerpt); e != nil {
+				return e
+			}
+		}
+		for i, item := range in.Graph {
+			e = q.exec(`INSERT INTO wiki_space_graph_items(tenant_id,community_id,space_id,revision_id,ordinal,evidence_ordinal,kind,label,target_slug,event_date)
+ VALUES(?,?,?,?,?,?,?,?,?,?)`, q.tid, cid, id, rid, i+1, item.Evidence, item.Kind, item.Label, item.Target, item.Date)
+			if e != nil {
 				return e
 			}
 		}
@@ -113,6 +123,9 @@ func (q state) revision(id string, public bool) (v Revision, e error) {
 		return v, e
 	}
 	v.Evidence, e = q.refs(id)
+	if e == nil {
+		v.Graph, e = q.revisionGraph(id)
+	}
 	return
 }
 func (s *Store) Revisions(ctx context.Context, cid, id string) (out []Revision, e error) {

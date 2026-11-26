@@ -140,6 +140,9 @@ func (q state) view(public bool, opts ReadOptions) (v View, e error) {
 		body, links = "r.markdown", "r.links_json"
 	case "index", "search":
 	case "graph":
+		if opts.Slug != "" && !validSlug(opts.Slug) {
+			return v, ErrNotFound
+		}
 		links = "r.links_json"
 	case "page":
 		if !validSlug(opts.Slug) {
@@ -191,13 +194,20 @@ func (q state) view(public bool, opts ReadOptions) (v View, e error) {
 			return v, e
 		}
 	}
+	if opts.Mode == "graph" && visible[opts.Slug] {
+		if e = q.topicGraph(&v, opts.Slug); e != nil {
+			return v, e
+		}
+	}
 	for i := range v.Pages {
 		p := &v.Pages[i]
 		links := []string{}
 		for _, dst := range p.Links {
 			if visible[dst] {
 				links = append(links, dst)
-				v.Edges = append(v.Edges, Edge{From: p.Slug, To: dst})
+				if v.Topic == nil || p.Slug == v.Topic.Slug || dst == v.Topic.Slug {
+					v.Edges = append(v.Edges, Edge{From: p.Slug, To: dst})
+				}
 			}
 		}
 		p.Links = links

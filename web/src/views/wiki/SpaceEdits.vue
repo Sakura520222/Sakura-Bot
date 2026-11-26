@@ -55,12 +55,48 @@
               v-model:value="e.excerpt"
               :placeholder="t('spaces.excerpt_hint')"
           /></n-form-item>
+          <n-form-item :label="t('spaces.graph')" :show-feedback="false">
+            <n-dynamic-input v-model:value="graph" :on-create="newGraphItem" :max="64">
+              <template #default="{ value }">
+                <n-space vertical>
+                  <n-select v-model:value="value.kind" :options="graphKinds" />
+                  <n-input
+                    v-model:value="value.label"
+                    :maxlength="200"
+                    :placeholder="t('spaces.graph_label')"
+                    :input-props="{ 'aria-label': t('spaces.graph_label') }"
+                  />
+                  <n-select
+                    v-if="value.kind === 'relation'"
+                    v-model:value="value.target"
+                    tag
+                    filterable
+                    :options="linkOptions"
+                    :placeholder="t('spaces.graph_target')"
+                  />
+                  <n-input
+                    v-else
+                    v-model:value="value.date"
+                    :maxlength="10"
+                    :placeholder="t('spaces.graph_date')"
+                    :input-props="{ 'aria-label': t('spaces.graph_date') }"
+                  />
+                  <n-select
+                    v-model:value="value.citation"
+                    filterable
+                    :options="citationOptions"
+                    :placeholder="t('spaces.citations')"
+                  />
+                </n-space>
+              </template>
+            </n-dynamic-input>
+          </n-form-item>
           <n-button
             attr-type="submit"
             type="primary"
             :loading="busy"
             :disabled="
-              !slug || !title.trim() || !markdown.trim() || !evidence.length
+              !slug || !title.trim() || !markdown.trim() || !evidence.length || !graphValid
             "
             >{{ t("spaces.draft") }}</n-button
           >
@@ -95,6 +131,11 @@
             <p v-if="rev.links?.length">
               {{ t("spaces.links") }} · {{ rev.links.join(", ") }}
             </p>
+            <n-list v-if="rev.graph?.length">
+              <n-list-item v-for="(item, i) in rev.graph" :key="i">
+                {{ item.label }} · {{ item.target || item.date }} [{{ item.evidence }}]
+              </n-list-item>
+            </n-list>
             <n-space>
               <n-button v-if="editor" size="small" @click="revise(rev)">{{
                 t("spaces.revise")
@@ -183,6 +224,7 @@ import {
   newSpaceKey,
   type WikiSpace,
   type Evidence,
+  type GraphItem,
   type Revision,
   type Publication,
 } from "@/api/wiki-spaces";
@@ -208,6 +250,8 @@ const title = ref(""),
   markdown = ref(""),
   links = ref<string[]>([]),
   evidence = ref<Evidence[]>([]);
+type GraphDraft = Omit<GraphItem, "evidence"> & { citation: string | null };
+const graph = ref<GraphDraft[]>([]);
 const asset = ref(""),
   available = ref<Evidence[]>([]),
   chats = ref<ManagedChat[]>([]),
@@ -239,6 +283,27 @@ const linkOptions = computed(() =>
   ),
 );
 const key = (e: Evidence) => e.asset_id + ":" + e.message_id;
+const graphKinds = computed(() => [
+  { label: t("spaces.graph_relation"), value: "relation" },
+  { label: t("spaces.graph_event"), value: "event" },
+]);
+const citationOptions = computed(() =>
+  evidence.value.map((e, i) => ({
+    label: `[${i + 1}] ${e.excerpt || e.text || e.message_id}`,
+    value: key(e),
+  })),
+);
+const graphValid = computed(() =>
+  graph.value.every((item) =>
+    item.label.trim() && citationOptions.value.some((e) => e.value === item.citation) &&
+    (item.kind === "relation"
+      ? !!item.target && item.target !== slug.value
+      : /^\d{4}-\d{2}-\d{2}$/.test(item.date || "")),
+  ),
+);
+function newGraphItem(): GraphDraft {
+  return { kind: "relation", label: "", citation: null, target: "", date: "" };
+}
 const chosen = (e: Evidence) => evidence.value.some((x) => key(x) === key(e));
 function select(e: Evidence, checked: boolean) {
   evidence.value = evidence.value.filter((x) => key(x) !== key(e));
@@ -309,12 +374,19 @@ async function run(action: () => Promise<unknown>) {
   }
 }
 function draft() {
+  if (!graphValid.value) return;
   const payload = {
     slug: slug.value,
     title: title.value.trim(),
     markdown: markdown.value,
     links: links.value,
     evidence: evidence.value.map(({ text, ...ref }) => ref),
+    graph: graph.value.map((item) => ({
+      kind: item.kind,
+      label: item.label.trim(),
+      evidence: evidence.value.findIndex((entry) => key(entry) === item.citation) + 1,
+      ...(item.kind === "relation" ? { target: item.target } : { date: item.date }),
+    })),
   };
   const body = JSON.stringify(payload);
   if (lastBody !== body || !lastKey) {
@@ -332,6 +404,7 @@ function draft() {
     markdown.value = "";
     evidence.value = [];
     links.value = [];
+    graph.value = [];
   });
 }
 function revise(r: Revision) {
@@ -340,6 +413,10 @@ function revise(r: Revision) {
   markdown.value = r.markdown;
   evidence.value = (r.evidence || []).map((x) => ({ ...x }));
   links.value = [...(r.links || [])];
+  graph.value = (r.graph || []).map(({ evidence: position, ...item }) => {
+    const ref = evidence.value[position - 1];
+    return { ...item, citation: ref ? key(ref) : null };
+  });
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 function review(r: Revision, approve: boolean) {
