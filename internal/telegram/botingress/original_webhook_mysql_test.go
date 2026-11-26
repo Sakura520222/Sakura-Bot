@@ -137,6 +137,10 @@ func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
 	if e = q.ActivateWebhook(ctx, endpoint, pending); e == nil {
 		t.Fatal("the old backlog became eligible without native receipts")
 	}
+	if e = q.PrepareWebhook(ctx, endpoint, pending); e == nil {
+		t.Fatal("the old backlog passed the preparation check without native receipts")
+	}
+	count(0, "SELECT COUNT(*) FROM main_bot_webhook_handover WHERE bot_id=?", botID)
 	before := strings.ReplaceAll(strings.ReplaceAll(dm, "\"update_id\":10", "\"update_id\":9"), "\"message_id\":100", "\"message_id\":99")
 	recorded, e := mtproto.ParseWebhookEvent([]byte(before), botID)
 	if e != nil {
@@ -146,10 +150,68 @@ func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
 		t.Fatal("native receipt was not stored", allow, e)
 	}
 	stamp := time.Now().UnixMilli()
-	exec("UPDATE main_bot_transport SET observed_since_ms=?,heartbeat_ms=? WHERE bot_id=?", stamp-time.Duration(25*time.Hour).Milliseconds(), stamp, botID)
+	since := stamp - (25 * time.Hour).Milliseconds()
+	exec("UPDATE main_bot_transport SET observed_since_ms=?,heartbeat_ms=? WHERE bot_id=?", since, stamp, botID)
+	checking, respond := make(chan struct{}), make(chan struct{})
+	prepared := make(chan error, 1)
+	go func() {
+		prepared <- q.PrepareWebhook(ctx, endpoint, func(call context.Context) (originalwebhook.RemoteReceiver, error) {
+			close(checking)
+			select {
+			case <-respond:
+				return pending(call)
+			case <-call.Done():
+				return originalwebhook.RemoteReceiver{}, call.Err()
+			}
+		})
+	}()
+	<-checking
+	nativeCtx, releaseNative := context.WithTimeout(ctx, time.Second)
+	_, liveErr := q.RecordNative(nativeCtx, recorded)
+	releaseNative()
+	close(respond)
+	if liveErr != nil {
+		t.Fatal("Telegram preparation blocked the live receiver", liveErr)
+	}
+	if e = <-prepared; e != nil {
+		t.Fatal("live cutover verification", e)
+	}
+	count(1, "SELECT COUNT(*) FROM main_bot_transport WHERE bot_id=? AND mode='mtproto' AND observed_since_ms=?", botID, since)
+	if e = rt.register(ctx); e == nil || registers.Load() != 0 {
+		t.Fatal("preparation enabled Webhook registration alongside MTProto")
+	}
+	var expires int64
+	if e = db.QueryRow("SELECT expires_ms FROM main_bot_webhook_handover WHERE bot_id=?", botID).Scan(&expires); e != nil {
+		t.Fatal(e)
+	}
+	// Represent a Compose restart that took more than the live-heartbeat limit.
+	last := stamp - time.Minute.Milliseconds()
+	exec("UPDATE main_bot_transport SET heartbeat_ms=? WHERE bot_id=?", last, botID)
+	exec("UPDATE main_bot_webhook_handover SET heartbeat_ms=? WHERE bot_id=?", last, botID)
+	if e = q.PrepareWebhook(ctx, endpoint, pending); e == nil {
+		t.Fatal("a stale receiver issued a new preparation record")
+	}
+	if e = q.ActivateWebhook(ctx, "https://another.example/webhooks/telegram/bot/main", pending); e == nil {
+		t.Fatal("the prepared observation worked for a different endpoint")
+	}
+	exec("UPDATE main_bot_transport SET changed_ms=changed_ms+1 WHERE bot_id=?", botID)
+	if e = q.ActivateWebhook(ctx, endpoint, pending); e == nil {
+		t.Fatal("a replacement native receiver reused an earlier preparation")
+	}
+	exec("UPDATE main_bot_transport SET changed_ms=changed_ms-1,observed_since_ms=? WHERE bot_id=?", last, botID)
+	if e = q.ActivateWebhook(ctx, endpoint, pending); e == nil {
+		t.Fatal("an invalidated native observation reused the preparation")
+	}
+	exec("UPDATE main_bot_transport SET observed_since_ms=? WHERE bot_id=?", since, botID)
+	exec("UPDATE main_bot_webhook_handover SET expires_ms=? WHERE bot_id=?", last, botID)
+	if e = q.ActivateWebhook(ctx, endpoint, pending); e == nil {
+		t.Fatal("an expired preparation was consumed")
+	}
+	exec("UPDATE main_bot_webhook_handover SET expires_ms=? WHERE bot_id=?", expires, botID)
 	if e = q.ActivateWebhook(ctx, endpoint, pending); e != nil {
 		t.Fatal(e)
 	}
+	count(0, "SELECT COUNT(*) FROM main_bot_webhook_handover WHERE bot_id=?", botID)
 	if e = rt.register(ctx); e != nil {
 		t.Fatal(e)
 	}

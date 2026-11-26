@@ -2,7 +2,6 @@ package originalwebhook
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -105,29 +104,36 @@ func (q *Queue) ActivateWebhook(ctx context.Context, endpoint string, remote fun
 	if _, err = tx.ExecContext(ctx, `INSERT INTO main_bot_transport(bot_id,mode,changed_ms) VALUES(?,'mtproto',?) ON DUPLICATE KEY UPDATE bot_id=bot_id`, q.bot, time.Now().UnixMilli()); err != nil {
 		return err
 	}
-	var mode string
-	var since, last int64
-	err = tx.QueryRowContext(ctx, `SELECT mode,observed_since_ms,heartbeat_ms FROM main_bot_transport WHERE bot_id=? FOR UPDATE`, q.bot).Scan(&mode, &since, &last)
-	if errors.Is(err, sql.ErrNoRows) {
-		return errors.New("main Bot transport fence is missing")
-	}
+	o, err := loadObservation(ctx, tx, q.bot)
 	if err != nil {
 		return err
+	}
+	if o.mode != "mtproto" && o.mode != "webhook" {
+		return errors.New("main Bot transport fence has an invalid mode")
 	}
 	state, err := remote(ctx)
 	if err != nil {
 		return err
 	}
-	if state.URL != "" && (state.URL != endpoint || mode != "webhook") {
+	if state.URL != "" && (state.URL != endpoint || o.mode != "webhook") {
 		return errors.New("main Bot already has a different receiver")
 	}
-	if mode == "mtproto" && state.Pending > 0 {
+	if o.mode == "mtproto" && state.Pending > 0 {
 		now := time.Now().UnixMilli()
-		if since == 0 || last-since < telegramRetention.Milliseconds() || now-last > nativeFreshness.Milliseconds() || last > now {
-			return fmt.Errorf("main Bot has %d pending updates and lacks 24 hours of continuous native receipts", state.Pending)
+		if !o.coveredBacklog(now) {
+			prepared, err := q.matchesHandover(ctx, tx, o, endpoint, now)
+			if err != nil {
+				return err
+			}
+			if !prepared {
+				return fmt.Errorf("main Bot has %d pending updates and no valid cutover observation", state.Pending)
+			}
 		}
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE main_bot_transport SET mode='webhook',changed_ms=? WHERE bot_id=?`, time.Now().UnixMilli(), q.bot); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM main_bot_webhook_handover WHERE bot_id=?`, q.bot); err != nil {
 		return err
 	}
 	return tx.Commit()

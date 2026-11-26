@@ -617,6 +617,7 @@ func P0Migrations() []database.Migration {
 		qaWebhookConsumerMigration(),
 		nativeMainWebhookMigration(),
 		qaWebhookReplicaMigration(),
+		mainWebhookHandoverMigration(),
 	}
 }
 

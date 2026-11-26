@@ -18,5 +18,5 @@
 
 1. 记录两个原 Bot 的 `getWebhookInfo` 状态，备份原 Compose 参数和 `data/.env`。为各个 Webhook 配置独立密钥，给内部 Wiki 助手配置单独的 `INTERNAL_SERVICE_SECRET`。外部 HTTPS 地址仍指向原 WebUI。
 2. 原 QA 开启 `QA_BOT_EXEC_MODE=external`、`QA_BOT_TRANSPORT=webhook`，并设置 `ASSISTANT_WEBHOOK_PUBLIC_URL` 为 `https://原站点/webhooks/telegram/bot/assistant`。由原 Compose 重建服务，让旧长轮询退出并等待新 QA 启动。使用 `docker exec sakura-bot sakura-qa --register-webhook` 注册。命令检查同一 Bot 是否有可用的 QA 工作进程、当前注册地址和长轮询积压。
-3. 主 Bot 首次进入 Webhook 模式前，先运行包含 V44 回执的 MTProto 版本。Telegram 仍有积压时，等待数据库连续保留至少 24 小时的原接收回执。完成核对后设置 `SAKURA_MAIN_TRANSPORT=webhook`、`TELEGRAM_WEBHOOK_SECRET`、`TELEGRAM_WEBHOOK_PUBLIC_URL=https://原站点/webhooks/telegram/bot/main`，由原项目重建服务。原 Bot 账号在新的进程中使用 MTProto 纯 RPC 会话。
+3. 主 Bot 首次进入 Webhook 模式前，先运行包含 V44 回执的 MTProto 版本。Telegram 仍有积压时，等待数据库连续保留至少 24 小时的原接收回执。完成备份和 V46 迁移后，让候选二进制读取用于替换的 `SAKURA_MAIN_TRANSPORT=webhook`、`TELEGRAM_WEBHOOK_SECRET`、`TELEGRAM_WEBHOOK_PUBLIC_URL=https://原站点/webhooks/telegram/bot/main`，并在原 MTProto 接收器仍在线时执行 `sakura-main --prepare-main-webhook`。准备命令核准后，原项目在五分钟内重建同一个服务。替换进程以 MTProto 纯 RPC 模式运行，消费本次交接记录并注册 Webhook。
 4. 回切前核对 Telegram 和数据库中正在投递的更新。调用 `deleteWebhook` 时保留待投递更新，核对返回地址为空。数据库收件队列排空后，在原 Compose 恢复环境并重启原进程组。[Telegram Bot API](https://core.telegram.org/bots/api#deletewebhook)

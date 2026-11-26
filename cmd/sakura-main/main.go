@@ -43,6 +43,7 @@ func run() int {
 	exportState := flag.String("export-deployment-state", "", "导出默认租户配置、总结和投票状态到新的私有目录")
 	exportConfig := flag.String("export-default-config", "", "将当前运行配置导出到新建的私有文件以便回切")
 	migratePlatform := flag.Bool("migrate-platform", false, "执行平台数据库版本迁移后退出")
+	prepareMainWebhook := flag.Bool("prepare-main-webhook", false, "使用候选配置核对并记录原主 Bot 的 Webhook 切换条件")
 	webOnly := flag.Bool("web-only", false, "仅启动 WebUI，不连接 Telegram 或 MySQL")
 	loginUserBot := flag.Bool("login-userbot", false, "交互登录 UserBot 并保存会话")
 	migrateVectors := flag.Bool("migrate-vectors", false, "停机时从旧 ChromaDB 创建 SQLite 向量库")
@@ -53,7 +54,7 @@ func run() int {
 		return 0
 	}
 	modes := 0
-	for _, enabled := range []bool{*guardBackfill, *backfill, *adoptMedia, *restoreConfig != 0, *exportState != "", *importConfig, *exportConfig != "", *controlPlane, *setupOwner != "", *migratePlatform, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors} {
+	for _, enabled := range []bool{*guardBackfill, *backfill, *adoptMedia, *restoreConfig != 0, *exportState != "", *importConfig, *exportConfig != "", *controlPlane, *setupOwner != "", *migratePlatform, *prepareMainWebhook, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors} {
 		if enabled {
 			modes++
 		}
@@ -173,6 +174,14 @@ func run() int {
 			slog.Error("平台数据库迁移失败", "error", err)
 			return 1
 		}
+		return 0
+	}
+	if *prepareMainWebhook {
+		if err := mainbot.PrepareMainWebhook(ctx, config.Default()); err != nil {
+			slog.Error("原主 Bot Webhook 切换条件未通过", "error", err)
+			return 1
+		}
+		slog.Info("原主 Bot Webhook 切换检查已记录")
 		return 0
 	}
 	if *migrateVectors || *verifyVectors {
