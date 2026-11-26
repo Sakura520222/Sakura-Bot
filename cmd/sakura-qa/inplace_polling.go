@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/sharedcache"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
@@ -23,6 +24,25 @@ type qaAccount struct {
 	runtime *botingress.Runtime
 	fetch   qaFetch
 	close   func()
+}
+
+func registerSharedWebhook(ctx context.Context, cfg *config.Config, api *tg.DirectBotAPI) error {
+	if err := cfg.ValidateQATransport(); err != nil {
+		return err
+	}
+	if !cfg.QAUsesWebhook() {
+		return botingress.ErrQATransport
+	}
+	manager := db.New(cfg)
+	if err := manager.Open(ctx); err != nil {
+		return errors.New("QA registration could not connect to its database")
+	}
+	defer manager.Close()
+	receiver, err := botingress.NewQAWebhookAssistant(cfg, manager.PlatformDB(), database.DialectMySQL, api, slog.Default())
+	if err != nil {
+		return err
+	}
+	return receiver.RegisterSharedQA(ctx, cfg.Env.Get("ASSISTANT_WEBHOOK_PUBLIC_URL"), allUpdateTypes)
 }
 
 func openSharedQA(cfg *config.Config, db *database.PlatformDB, cache *sharedcache.Store, api *tg.DirectBotAPI, log *slog.Logger) (*qaAccount, error) {

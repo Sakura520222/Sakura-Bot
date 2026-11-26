@@ -79,7 +79,18 @@ func run() int {
 	// 信号：SIGTERM（主进程 stop）/ SIGINT（Ctrl-C）→ ctx 取消。
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	return runQA(ctx, stop, config.Default(), tg.NewDirectBotAPI(), nil)
+	cfg, api := config.Default(), tg.NewDirectBotAPI()
+	if len(os.Args) == 2 && os.Args[1] == "--register-webhook" {
+		call, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := registerSharedWebhook(call, cfg, api); err != nil {
+			slog.Error("原 QA Webhook 注册未完成", "error", err)
+			return 1
+		}
+		slog.Info("原 QA Webhook 已注册")
+		return 0
+	}
+	return runQA(ctx, stop, cfg, api, nil)
 }
 
 func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, direct *tg.DirectBotAPI, extra []bot.Option) int {
@@ -119,6 +130,11 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 	}
 	if err := cfg.ValidateQATransport(); err != nil {
 		logger.Error("QA 接收配置无效", "error", err)
+		return 1
+	}
+	externalWorkers, workerModeErr := cfg.ExternalPlatformWorkers()
+	if workerModeErr != nil {
+		logger.Error("QA 工作器配置无效", "error", workerModeErr)
 		return 1
 	}
 
@@ -394,7 +410,7 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 	go func() {
 		if cfg.QAUsesWebhook() {
 			account.runtime.UseLegacyQA(disp.HandleWebhookUpdate)
-			if err := account.runtime.RunQAWebhook(ctx); err != nil && ctx.Err() == nil {
+			if err := account.runtime.RunQAWebhook(ctx, externalWorkers); err != nil && ctx.Err() == nil {
 				logger.Error("QA Webhook 消费者停止", "error", err)
 				stop()
 			}

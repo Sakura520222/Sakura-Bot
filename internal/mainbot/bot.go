@@ -13,6 +13,8 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/botcmd"
@@ -42,6 +44,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/scheduler"
 	"github.com/Sakura520222/Sakura-Bot/internal/submission"
 	"github.com/Sakura520222/Sakura-Bot/internal/summary"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/originalwebhook"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/Sakura520222/Sakura-Bot/internal/vectors"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
@@ -337,6 +340,29 @@ func runBot(
 		TriggerRestart: restart, TriggerReleaseRestart: releaseRestart, TriggerShutdown: stop, WorkDir: ".", Logger: logger,
 	})
 
+	botOpts.RPCOnly = cfg.MainWebhookTransport()
+	original, err := prepareOriginalReceiver(ctx, cfg, manager.PlatformDB(), legacy, directBot)
+	if err != nil {
+		return err
+	}
+	var receiptsInterrupted atomic.Bool
+	if original != nil && !botOpts.RPCOnly {
+		botOpts.Dispatcher.ObserveNative(func(eventCtx context.Context, event mtproto.WebhookEvent) bool {
+			verify, done := context.WithTimeout(eventCtx, 3*time.Second)
+			defer done()
+			allow, err := original.RecordNative(verify, event)
+			if errors.Is(err, originalwebhook.ErrNativeInactive) {
+				stop()
+				return false
+			}
+			if err != nil {
+				receiptsInterrupted.Store(true)
+				logger.Debug("原主 Bot 的接收回执暂不可用")
+				return true
+			}
+			return allow
+		})
+	}
 	group, runCtx := errgroup.WithContext(ctx)
 	externalWorkers, err := cfg.ExternalPlatformWorkers()
 	if err != nil {
@@ -484,11 +510,6 @@ func runBot(
 	}
 
 	ready := make(chan struct{}, 1)
-	botOpts.RPCOnly = cfg.MainWebhookTransport()
-	original, transportErr := prepareOriginalReceiver(runCtx, cfg, manager.PlatformDB(), legacy, directBot)
-	if transportErr != nil {
-		return transportErr
-	}
 	botOpts.OnReady = func(context.Context, *mtproto.ProfileSummary) {
 		select {
 		case ready <- struct{}{}:
@@ -513,8 +534,11 @@ func runBot(
 		if err := guardService.Start(runCtx); err != nil {
 			return fmt.Errorf("启动 Sakura Guard: %w", err)
 		}
-		if original != nil {
-			if err := original.Activate(runCtx, "webhook", nil); err != nil {
+		if original != nil && botOpts.RPCOnly {
+			endpoint := strings.TrimSpace(cfg.Env.Get("TELEGRAM_WEBHOOK_PUBLIC_URL"))
+			if err := original.ActivateWebhook(runCtx, endpoint, func(c context.Context) (originalwebhook.RemoteReceiver, error) {
+				return originalReceiverInfo(c, directBot, botOpts.BotToken)
+			}); err != nil {
 				return err
 			}
 			// Separate peer workers prevent a long-running original command from
@@ -524,6 +548,11 @@ func runBot(
 					return original.Run(runCtx, originalDelivery(bot, botOpts.Dispatcher, directBot, botOpts.BotToken), logger)
 				})
 			}
+		}
+		if original != nil && !botOpts.RPCOnly {
+			group.Go(func() error {
+				return original.TrackNative(runCtx, bot.IsConnected, func() bool { return receiptsInterrupted.Swap(false) })
+			})
 		}
 		tasks.Start(runCtx)
 		if originalWorker || cfg.QABotExternal() {

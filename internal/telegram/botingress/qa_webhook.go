@@ -54,9 +54,13 @@ func NewQAWebhookAssistant(cfg *config.Config, pdb *database.PlatformDB, d datab
 	return r, nil
 }
 func (r *Runtime) UseLegacyQA(fn LegacyQADispatch) { r.qaLegacy = fn }
-func (r *Runtime) RunQAWebhook(ctx context.Context) error {
+func (r *Runtime) RunQAWebhook(ctx context.Context, legacyOnly bool) error {
 	if r.qaWebhookKeys == nil || r.qaLegacy == nil {
 		return ErrQATransport
+	}
+	if legacyOnly {
+		r.runLegacyQA(ctx)
+		return nil
 	}
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -65,28 +69,85 @@ func (r *Runtime) RunQAWebhook(ctx context.Context) error {
 	// FSM, independently of potentially long hosted model requests.
 	go func() {
 		defer close(finished)
-		timer := time.NewTimer(0)
-		defer timer.Stop()
-		for {
-			select {
-			case <-work.Done():
-				return
-			case <-timer.C:
-			}
-			worked, e := r.processOne(work, " AND i.kind='qa_legacy'")
-			wait := time.Second
-			if e == nil && worked {
-				wait = time.Millisecond
-			} else if e != nil && work.Err() == nil {
-				r.logger.Warn("原 QA Webhook 消费暂缓")
-			}
-			timer.Reset(wait)
-		}
+		r.runLegacyQA(work)
 	}()
 	e := r.consumeInbox(work, false)
 	cancel()
 	<-finished
 	return e
+}
+
+func (r *Runtime) runLegacyQA(ctx context.Context) {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		worked, e := r.processOne(ctx, " AND i.kind='qa_legacy'")
+		wait := time.Second
+		if e == nil && worked {
+			wait = time.Millisecond
+		} else if e != nil && ctx.Err() == nil {
+			r.logger.Warn("原 QA Webhook 消费暂缓")
+		}
+		timer.Reset(wait)
+	}
+}
+
+// RunSharedHostedQA can run on multiple platform workers. The original QA
+// handler and its legacy state never attach to these workers.
+func (r *Runtime) RunSharedHostedQA(ctx context.Context) error {
+	if r.qaWebhookKeys == nil {
+		return ErrQATransport
+	}
+	return r.consumeInbox(ctx, false)
+}
+
+// RegisterSharedQA is an explicit, fenced operation on the existing Bot.
+// A first switch must not replay an unacknowledged legacy polling backlog.
+func (r *Runtime) RegisterSharedQA(ctx context.Context, endpoint string, updateTypes []string) error {
+	if r.qaWebhookKeys == nil || endpoint == "" || len(updateTypes) == 0 {
+		return ErrQATransport
+	}
+	tx, err := r.db.Raw().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = r.lockQAReceiver(ctx, tx); err != nil {
+		return err
+	}
+	var running bool
+	if err = tx.QueryRowContext(ctx, `SELECT IS_USED_LOCK(CONCAT('qa_runtime:',DATABASE())) IS NOT NULL`).Scan(&running); err != nil {
+		return err
+	}
+	if !running {
+		return errors.New("the existing QA process must be ready before registering its receiver")
+	}
+	var current struct {
+		URL     string `json:"url"`
+		Pending int64  `json:"pending_update_count"`
+	}
+	if err = r.api.CallMethod(ctx, r.token, "getWebhookInfo", nil, &current); err != nil {
+		return errors.New("could not verify original QA transport with Telegram")
+	}
+	if current.URL != "" && current.URL != endpoint {
+		return errors.New("the QA Bot is already registered at a different endpoint")
+	}
+	if current.URL == "" && current.Pending > 0 {
+		return fmt.Errorf("the QA Bot has %d outstanding polling updates", current.Pending)
+	}
+	var registered bool
+	if err = r.api.CallMethod(ctx, r.token, "setWebhook", map[string]any{
+		"url": endpoint, "secret_token": r.secret, "allowed_updates": updateTypes,
+		"drop_pending_updates": false, "max_connections": 1,
+	}, &registered); err != nil || !registered {
+		return errors.New("Telegram did not confirm QA Webhook registration")
+	}
+	return tx.Commit()
 }
 func qaScope(bot, update int64) crypto.AADScope {
 	return crypto.AADScope{TenantID: tenant.DefaultTenantID, ResourceType: "qa_webhook", ResourceID: fmt.Sprintf("%d/%d", bot, update)}

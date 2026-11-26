@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -91,7 +92,7 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 	must(e)
 	internal := listener.Addr().String()
 	must(listener.Close())
-	var sent, polls, registered atomic.Int32
+	var sent, polls, registered, outstanding atomic.Int32
 	var flood, lost, titleSeen atomic.Bool
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -124,7 +125,21 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 		case "/bot81:fixture/getUpdates":
 			polls.Add(1)
 			fmt.Fprint(w, `{"ok":true,"result":[]}`)
-		case "/bot81:fixture/setWebhook", "/bot81:fixture/deleteWebhook":
+		case "/bot81:fixture/getWebhookInfo":
+			fmt.Fprintf(w, `{"ok":true,"result":{"url":"","pending_update_count":%d}}`, outstanding.Load())
+		case "/bot81:fixture/setWebhook":
+			var settings struct {
+				URL     string   `json:"url"`
+				Secret  string   `json:"secret_token"`
+				Drop    bool     `json:"drop_pending_updates"`
+				Max     int      `json:"max_connections"`
+				Updates []string `json:"allowed_updates"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&settings); err != nil || settings.Drop || settings.Max != 1 ||
+				settings.URL != "https://wiki.example.com/webhooks/telegram/bot/assistant" || settings.Secret != "qa-fixture-secret" ||
+				!strings.Contains(strings.Join(settings.Updates, ","), "callback_query") {
+				t.Error("original QA registration options were invalid", err)
+			}
 			registered.Add(1)
 			fmt.Fprint(w, `{"ok":true,"result":true}`)
 		default:
@@ -178,6 +193,10 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 		t.Fatal("overlapping receiver", code)
 	}
 	must(botingress.SelectQATransport(ctx, pdb, 81, true))
+	endpoint := cfg.Env.Get("ASSISTANT_WEBHOOK_PUBLIC_URL")
+	if err := rt.RegisterSharedQA(ctx, endpoint, allUpdateTypes); err == nil || registered.Load() != 0 {
+		t.Fatal("registration succeeded without a QA process lease")
+	}
 	for range 2 {
 		if code := post(51, 729, 729, "/start", "qa-fixture-secret"); code != 200 {
 			t.Fatal("webhook intake", code)
@@ -308,6 +327,15 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 	}
 	if polls.Load() != 0 || registered.Load() != 0 || sent.Load() != 4 {
 		t.Fatal("duplicate receiver or effects", polls.Load(), registered.Load(), sent.Load())
+	}
+	outstanding.Store(2)
+	if err := rt.RegisterSharedQA(ctx, endpoint, allUpdateTypes); err == nil || registered.Load() != 0 {
+		t.Fatal("QA switched with an unacknowledged polling backlog")
+	}
+	outstanding.Store(0)
+	must(rt.RegisterSharedQA(ctx, endpoint, allUpdateTypes))
+	if registered.Load() != 1 {
+		t.Fatal("successful registration did not contact Telegram once")
 	}
 	// Do not cancel before the child has handled the explicit graceful stop.
 	must(os.WriteFile(filepath.Join(dir, "stop"), nil, 0600))

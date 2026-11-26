@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,6 +49,25 @@ type Dispatcher struct {
 	userNameHandlers  []handlerEntry[func(ctx context.Context, ev UserNameEvent)]
 	partHandlers      []handlerEntry[func(ctx context.Context, ev ParticipantEvent)]
 	chatShareHandlers []handlerEntry[func(ctx context.Context, ev ChatSharedEvent)]
+	nativeObserver    func(context.Context, WebhookEvent) bool
+}
+
+// ObserveNative connects the original runtime's protocol transition receipts.
+// Install it before starting the client. Webhook dispatch has its own receipts.
+func (d *Dispatcher) ObserveNative(fn func(context.Context, WebhookEvent) bool) {
+	d.nativeObserver = fn
+}
+
+func (d *Dispatcher) allowNativeMessage(ctx context.Context, message *IncomingMessage, kind string) bool {
+	if d.nativeObserver == nil || message == nil || message.IsOut {
+		return true
+	}
+	stamp := message.Date
+	if kind == "edit" && message.EditDate != nil {
+		stamp = *message.EditDate
+	}
+	return d.nativeObserver(ctx, WebhookEvent{Kind: kind, ChatID: message.ChatID, Username: message.ChatUsername,
+		Actor: message.SenderID, Occurred: stamp.Unix(), Message: message})
 }
 
 // NewDispatcher 构造实时事件分发器并完成底层 tg.UpdateDispatcher 钩子绑定。
@@ -376,6 +396,9 @@ func (d *Dispatcher) safeCall(eventName string, fn func()) {
 }
 
 func (d *Dispatcher) emitNewMessage(ctx context.Context, msg *IncomingMessage) {
+	if !d.allowNativeMessage(ctx, msg, "message") {
+		return
+	}
 	for _, fn := range snapshotHandlers(&d.mu, &d.newMsgHandlers) {
 		fn := fn
 		d.safeCall("OnNewMessage", func() { fn(ctx, msg) })
@@ -383,6 +406,9 @@ func (d *Dispatcher) emitNewMessage(ctx context.Context, msg *IncomingMessage) {
 }
 
 func (d *Dispatcher) emitEditMessage(ctx context.Context, msg *IncomingMessage) {
+	if !d.allowNativeMessage(ctx, msg, "edit") {
+		return
+	}
 	for _, fn := range snapshotHandlers(&d.mu, &d.editMsgHandlers) {
 		fn := fn
 		d.safeCall("OnMessageEdited", func() { fn(ctx, msg) })
@@ -397,6 +423,10 @@ func (d *Dispatcher) emitDeletedMessages(ctx context.Context, ev DeletedMessages
 }
 
 func (d *Dispatcher) emitCallback(ctx context.Context, ev CallbackEvent) {
+	if d.nativeObserver != nil && !d.nativeObserver(ctx, WebhookEvent{Kind: "callback", ChatID: ev.ChatID, Actor: ev.SenderID,
+		Callback: &ev, CallbackID: strconv.FormatInt(ev.QueryID, 10)}) {
+		return
+	}
 	for _, fn := range snapshotHandlers(&d.mu, &d.callbackHandlers) {
 		fn := fn
 		d.safeCall("OnCallbackQuery", func() { fn(ctx, ev) })
@@ -404,6 +434,9 @@ func (d *Dispatcher) emitCallback(ctx context.Context, ev CallbackEvent) {
 }
 
 func (d *Dispatcher) emitJoinRequest(ctx context.Context, ev JoinRequestEvent) {
+	if d.nativeObserver != nil && !d.nativeObserver(ctx, WebhookEvent{Kind: "join_request", ChatID: ev.ChatID, Actor: ev.UserID, Occurred: ev.Date.Unix(), JoinRequest: &ev}) {
+		return
+	}
 	for _, fn := range snapshotHandlers(&d.mu, &d.joinReqHandlers) {
 		fn := fn
 		d.safeCall("OnJoinRequest", func() { fn(ctx, ev) })
@@ -418,6 +451,16 @@ func (d *Dispatcher) emitUserName(ctx context.Context, ev UserNameEvent) {
 }
 
 func (d *Dispatcher) emitParticipant(ctx context.Context, ev ParticipantEvent) {
+	if d.nativeObserver != nil {
+		stream, receipt := "mtproto", int64(ev.QTS)
+		if ev.ActionMessageID > 0 {
+			stream, receipt = "service", int64(ev.ActionMessageID)
+		}
+		if !d.nativeObserver(ctx, WebhookEvent{Kind: "participants", ChatID: ev.ChatID, Actor: ev.ActorID, Occurred: ev.Date.Unix(),
+			MemberStream: stream, ServiceID: receipt, Participants: []ParticipantEvent{ev}}) {
+			return
+		}
+	}
 	for _, fn := range snapshotHandlers(&d.mu, &d.partHandlers) {
 		fn := fn
 		d.safeCall("OnParticipant", func() { fn(ctx, ev) })

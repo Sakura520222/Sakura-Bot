@@ -202,17 +202,32 @@ func (q *Queue) members(ctx context.Context, tx *sql.Tx, p Pin, id int64, ev *mt
 	return len(kept) > 0, nil
 }
 
-func (q *Queue) checkpoint(ctx context.Context, tx *sql.Tx, p Pin, id int64, ev mtproto.WebhookEvent, body []byte) (bool, error) {
+func (q *Queue) checkpoint(ctx context.Context, tx *sql.Tx, p Pin, id int64, ev mtproto.WebhookEvent) (bool, error) {
 	var key string
+	var version any
 	switch {
 	case ev.Message != nil:
 		key = fmt.Sprintf("m/%d/%d", p.Chat, ev.Message.ID)
+		kind := ""
+		if ev.Message.Media != nil {
+			kind = ev.Message.Media.Kind
+		}
+		// File IDs, access hashes and identity formatting differ by protocol.
+		version = struct {
+			Text, Media string
+		}{ev.Message.Text, kind}
 	case ev.Callback != nil:
 		key = "c/" + ev.CallbackID
+	case ev.JoinRequest != nil:
+		key = fmt.Sprintf("j/%d/%d/%d", p.Chat, ev.JoinRequest.UserID, ev.Occurred)
 	default:
 		return true, nil
 	}
 	encoded := sha256.Sum256([]byte(key))
+	body, err := json.Marshal(version)
+	if err != nil {
+		return false, err
+	}
 	hash := sha256.Sum256(body)
 	var lastTime, update int64
 	var oldEdit bool
@@ -223,7 +238,8 @@ func (q *Queue) checkpoint(ctx context.Context, tx *sql.Tx, p Pin, id int64, ev 
 		return false, e
 	}
 	edit := ev.Kind == "edit"
-	if e == nil && (ev.Callback != nil || !edit || bytes.Equal(prev, hash[:]) || ev.Occurred < lastTime || ev.Occurred == lastTime && oldEdit == edit && id <= update) {
+	if e == nil && (!edit || ev.Occurred < lastTime || ev.Occurred == lastTime && oldEdit &&
+		(bytes.Equal(prev, hash[:]) || id > 0 && update > 0 && id <= update)) {
 		return false, nil
 	}
 	args = append(args, ev.Occurred, edit, id, hash[:], time.Now().UnixMilli())
@@ -277,7 +293,7 @@ func (q *Queue) ProcessOne(ctx context.Context, deliver Deliver) (bool, error) {
 		}
 	}
 	if allow {
-		allow, e = q.checkpoint(ctx, tx, p, id, ev, body)
+		allow, e = q.checkpoint(ctx, tx, p, id, ev)
 		if e != nil {
 			return false, e
 		}
@@ -372,12 +388,9 @@ func (q *Queue) Run(ctx context.Context, deliver Deliver, log *slog.Logger) erro
 	return nil
 }
 
-// Activate is called by the singleton process that owns the original Bot session.
-// MTProto reception must be stopped before issuing a Webhook cutover grant.
-func (q *Queue) Activate(ctx context.Context, mode string, check func(context.Context) error) error {
-	if mode != "webhook" && mode != "mtproto" {
-		return errors.New("unknown main Bot transport")
-	}
+// ActivateNative returns the transport fence to the holder of the original
+// MTProto session after the upstream Webhook is removed and its queue drained.
+func (q *Queue) ActivateNative(ctx context.Context, check func(context.Context) error) error {
 	tx, e := q.db.BeginTx(ctx, nil)
 	if e != nil {
 		return e
@@ -392,7 +405,7 @@ func (q *Queue) Activate(ctx context.Context, mode string, check func(context.Co
 	if e != nil {
 		return e
 	}
-	if mode == "mtproto" && (old == "webhook" || check != nil) {
+	if old == "webhook" || check != nil {
 		if check == nil {
 			return errors.New("verify remote Webhook removal before enabling MTProto updates")
 		}
@@ -407,7 +420,7 @@ func (q *Queue) Activate(ctx context.Context, mode string, check func(context.Co
 			return errors.New("drain pending original Webhook deliveries before enabling MTProto updates")
 		}
 	}
-	_, e = tx.ExecContext(ctx, "UPDATE main_bot_transport SET mode=?,changed_ms=? WHERE bot_id=?", mode, time.Now().UnixMilli(), q.bot)
+	_, e = tx.ExecContext(ctx, "UPDATE main_bot_transport SET mode='mtproto',changed_ms=? WHERE bot_id=?", time.Now().UnixMilli(), q.bot)
 	if e != nil {
 		return e
 	}

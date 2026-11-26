@@ -5,7 +5,8 @@ import "github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 func nativeMainWebhookMigration() database.Migration {
 	return database.Migration{Version: 44, Name: "original_main_webhook", Description: "原主 Bot 单一接收传输与隔离的兼容分发回执", UpStatements: []string{
 		`CREATE TABLE IF NOT EXISTS main_bot_transport (
- bot_id BIGINT PRIMARY KEY,mode VARCHAR(12) NOT NULL,changed_ms BIGINT NOT NULL
+ bot_id BIGINT PRIMARY KEY,mode VARCHAR(12) NOT NULL,changed_ms BIGINT NOT NULL,
+ observed_since_ms BIGINT NOT NULL DEFAULT 0, heartbeat_ms BIGINT NOT NULL DEFAULT 0
  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS original_main_checkpoints(
  bot_id BIGINT NOT NULL,tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,asset_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,

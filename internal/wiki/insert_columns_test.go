@@ -101,7 +101,7 @@ func schemaColumns(t *testing.T) map[string]map[string]bool {
 	statements := append([]string(nil), SchemaStatements...)
 	// Externalized Wiki image references are owned by the versioned platform schema.
 	for _, migration := range tenantstore.P0Migrations() {
-		if migration.Name == "tenant_media_objects" {
+		if migration.Name == "tenant_media_objects" || migration.Name == "original_wiki_web_tasks" {
 			statements = append(statements, migration.UpStatements...)
 		}
 	}

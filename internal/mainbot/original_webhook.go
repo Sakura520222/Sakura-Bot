@@ -109,12 +109,8 @@ func prepareOriginalReceiver(ctx context.Context, cfg *config.Config, db *databa
 		return q, nil
 	}
 	check := func(c context.Context) error {
-		var info struct {
-			URL string `json:"url"`
-		}
-		call, done := context.WithTimeout(c, 10*time.Second)
-		defer done()
-		if e := api.CallMethod(call, cfg.TelegramBotToken(), "getWebhookInfo", nil, &info); e != nil {
+		info, e := originalReceiverInfo(c, api, cfg.TelegramBotToken())
+		if e != nil {
 			return e
 		}
 		if info.URL != "" {
@@ -122,7 +118,17 @@ func prepareOriginalReceiver(ctx context.Context, cfg *config.Config, db *databa
 		}
 		return nil
 	}
-	return nil, q.Activate(ctx, "mtproto", check)
+	return q, q.ActivateNative(ctx, check)
+}
+
+func originalReceiverInfo(ctx context.Context, api *tg.DirectBotAPI, token string) (originalwebhook.RemoteReceiver, error) {
+	var info originalwebhook.RemoteReceiver
+	call, done := context.WithTimeout(ctx, 10*time.Second)
+	defer done()
+	if err := api.CallMethod(call, token, "getWebhookInfo", nil, &info); err != nil {
+		return info, errors.New("could not verify original main Bot transport with Telegram")
+	}
+	return info, nil
 }
 func originalDelivery(bot *mtproto.Client, disp *mtproto.Dispatcher, api *tg.DirectBotAPI, token string) originalwebhook.Deliver {
 	return func(ctx context.Context, e mtproto.WebhookEvent) error {

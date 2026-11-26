@@ -139,6 +139,11 @@ func (a hostedAccounts) start(ctx context.Context, g *errgroup.Group, deps webap
 		r.UseAssistantEngine(server)
 		if !a.externalQA {
 			g.Go(func() error { return r.RunAssistant(ctx) })
+		} else if deps.Config.QAUsesWebhook() {
+			external, _ := deps.Config.ExternalPlatformWorkers()
+			if external {
+				g.Go(func() error { return r.RunSharedHostedQA(ctx) })
+			}
 		}
 	}
 }

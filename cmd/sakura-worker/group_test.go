@@ -6,6 +6,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -28,6 +29,11 @@ func TestOriginalRoleGroup(t *testing.T) {
 	roles, e = originalRoles(makeCfg(main + shared))
 	if e != nil || len(roles) != 3 || roles[2].name != "sakura-qa" {
 		t.Fatalf("shared QA: %+v %v", roles, e)
+	}
+	nativeMain := strings.Replace(main, "SAKURA_MAIN_TRANSPORT=webhook", "SAKURA_MAIN_TRANSPORT=mtproto", 1)
+	roles, e = originalRoles(makeCfg(nativeMain + shared))
+	if e != nil || len(roles) != 3 {
+		t.Fatalf("QA transport must be independently switchable: %+v %v", roles, e)
 	}
 	for _, extra := range []string{"QA_BOT_ENABLED=true\nQA_BOT_EXEC_MODE=subprocess\n", "QA_BOT_ENABLED=true\nQA_BOT_EXEC_MODE=external\nQA_BOT_TRANSPORT=polling\n"} {
 		if _, e := originalRoles(makeCfg(main + extra)); e == nil {

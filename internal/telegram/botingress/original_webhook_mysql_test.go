@@ -117,14 +117,31 @@ func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
 	}
 	now := time.Now().Unix() + 2
 	dm := fmt.Sprintf(`{"update_id":10,"message":{"date":%d,"message_id":100,"chat":{"type":"private","id":50},"from":{"id":50,"first_name":"synthetic"},"text":"/start"}}`, now)
-	if e = q.Activate(ctx, "mtproto", nil); e != nil {
+	if e = q.ActivateNative(ctx, nil); e != nil {
 		t.Fatal(e)
 	}
 	if e = rt.register(ctx); e == nil || registers.Load() != 0 {
 		t.Fatal("registered alongside MTProto")
 	}
 	send(dm, 503)
-	if e = q.Activate(ctx, "webhook", nil); e != nil {
+	const endpoint = "https://console.example/webhooks/telegram/bot/main"
+	pending := func(context.Context) (originalwebhook.RemoteReceiver, error) {
+		return originalwebhook.RemoteReceiver{Pending: 387}, nil
+	}
+	if e = q.ActivateWebhook(ctx, endpoint, pending); e == nil {
+		t.Fatal("the old backlog became eligible without native receipts")
+	}
+	before := strings.ReplaceAll(strings.ReplaceAll(dm, "\"update_id\":10", "\"update_id\":9"), "\"message_id\":100", "\"message_id\":99")
+	recorded, e := mtproto.ParseWebhookEvent([]byte(before), botID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if allow, e := q.RecordNative(ctx, recorded); e != nil || !allow {
+		t.Fatal("native receipt was not stored", allow, e)
+	}
+	stamp := time.Now().UnixMilli()
+	exec("UPDATE main_bot_transport SET observed_since_ms=?,heartbeat_ms=? WHERE bot_id=?", stamp-time.Duration(25*time.Hour).Milliseconds(), stamp, botID)
+	if e = q.ActivateWebhook(ctx, endpoint, pending); e != nil {
 		t.Fatal(e)
 	}
 	if e = rt.register(ctx); e != nil {
@@ -185,13 +202,19 @@ func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
 			t.Fatal("original worker", v, e)
 		}
 	}
-	if e = q.Activate(ctx, "mtproto", func(context.Context) error { return nil }); e == nil {
+	if e = q.ActivateNative(ctx, func(context.Context) error { return nil }); e == nil {
 		t.Fatal("unconsumed work lost on rollback")
 	}
 	step()
 	if rec.sends != 1 || rec.reply == "" {
 		t.Fatal("original command not executed", rec.sends)
 	}
+	send(before, 200)
+	step()
+	if rec.sends != 1 {
+		t.Fatal("Bot API retried a message already received through MTProto")
+	}
+	count(1, "SELECT COUNT(*) FROM original_main_updates WHERE bot_id=? AND update_id=9 AND status='discarded' AND body IS NULL", botID)
 	defaultCtx := tenant.WithContext(ctx, tenant.DefaultSelfHostedContext("fixture", "en-US"))
 	ten, comm, e := rt.repo.CreateTenant(ctx, "other", "Other", "en-US", "UTC")
 	if e != nil {
@@ -287,10 +310,10 @@ func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
 	otherDM := strings.ReplaceAll(strings.ReplaceAll(dm, `"update_id":10`, `"update_id":90`), `"id":50`, `"id":69`)
 	send(otherDM, 200)
 	count(1, "SELECT COUNT(*) FROM original_main_updates WHERE update_id=90 AND body IS NULL AND status='ignored'")
-	if e = q.Activate(ctx, "mtproto", func(context.Context) error { return errors.New("remote webhook active") }); e == nil {
+	if e = q.ActivateNative(ctx, func(context.Context) error { return errors.New("remote webhook active") }); e == nil {
 		t.Fatal("enabled duplicate receiver")
 	}
-	if e = q.Activate(ctx, "mtproto", func(context.Context) error { return nil }); e != nil {
+	if e = q.ActivateNative(ctx, func(context.Context) error { return nil }); e != nil {
 		t.Fatal(e)
 	}
 	send(dm, 503)

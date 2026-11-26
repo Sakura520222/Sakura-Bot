@@ -30,8 +30,11 @@ func originalRoles(cfg *config.Config) ([]childRole, error) {
 	if e != nil {
 		return nil, e
 	}
-	if !cfg.InPlaceSaaS() || !cfg.MainWebhookTransport() || !external {
-		return nil, errors.New("the original service group requires in-place SaaS, main webhook and external platform workers")
+	if !cfg.InPlaceSaaS() || !external {
+		return nil, errors.New("the original service group requires in-place SaaS and external platform workers")
+	}
+	if e = cfg.ValidateMainTransport(); e != nil {
+		return nil, e
 	}
 	if e = cfg.ValidateQATransport(); e != nil {
 		return nil, e
