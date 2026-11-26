@@ -29,6 +29,7 @@ type sourceChangesFixture struct {
 	requested []int64
 	channels  []int64
 	delta     mtproto.ChannelChanges
+	snapshot  func(int64, []int64) (mtproto.ChannelSnapshot, error)
 }
 
 func (*sourceChangesFixture) SelfID() int64     { return 81 }
@@ -37,6 +38,13 @@ func (f *sourceChangesFixture) FetchChannelChanges(_ context.Context, chat int64
 	f.requested = append(f.requested, pts)
 	f.channels = append(f.channels, chat)
 	return f.delta, nil
+}
+func (f *sourceChangesFixture) FetchChannelSnapshot(_ context.Context, chat int64, _ string, ids []int64) (mtproto.ChannelSnapshot, error) {
+	f.channels = append(f.channels, chat)
+	if f.snapshot == nil {
+		return mtproto.ChannelSnapshot{}, errors.New("unexpected history read")
+	}
+	return f.snapshot(chat, ids)
 }
 
 type targetMessageFixture func(int64, int64) (*mtproto.IncomingMessage, error)
@@ -97,7 +105,7 @@ func exerciseReconciliation(t *testing.T, db *sql.DB, dialect database.Dialect) 
 			fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, body.ID)
 		case "/bot81:test/deleteMessage":
 			deletes.Add(1)
-			if body.Chat != dst || body.ID != 1040 {
+			if body.Chat != dst || body.ID != 1040 && body.ID != 1047 {
 				t.Error("deleted an unrelated message")
 			}
 			fmt.Fprint(w, `{"ok":true,"result":true}`)
@@ -294,6 +302,7 @@ func exerciseReconciliation(t *testing.T, db *sql.DB, dialect database.Dialect) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	published = rule.Since + 1
 	_ = next(0)
 	if err := store.FinishReconciliation(ctx, w, distribution.ReconciliationResult{State: distribution.ReconciliationCurrent, PTS: 110}); err != nil {
 		t.Fatal(err)
@@ -418,4 +427,112 @@ func exerciseReconciliation(t *testing.T, db *sql.DB, dialect database.Dialect) 
 		t.Fatal(err)
 	}
 	checkMapping(44, "conflict", distribution.TargetRemoved)
+
+	observePost(45, 729, "target history to check")
+	do("UPDATE forward_message_mappings SET target_applied_at=0 WHERE tenant_id=? AND rule_id=?", tenantRow.ID, rule.ID)
+	targetStep(mtproto.ChannelChanges{HistoryGap: true, GapAnchor: &mtproto.ChannelHistoryAnchor{PTS: 250, TopMessageID: 1100}})
+	targetPosition(202, distribution.ReconciliationBackfill)
+	targetReads := 0
+	read.snapshot = func(chat int64, ids []int64) (mtproto.ChannelSnapshot, error) {
+		targetReads++
+		if chat != dst || !slices.Equal(ids, []int64{1045, 1031}) {
+			t.Fatalf("target history included unmapped messages: %d %v", chat, ids)
+		}
+		return mtproto.ChannelSnapshot{PTS: 251, Missing: ids}, nil
+	}
+	targetStep(mtproto.ChannelChanges{})
+	checkMapping(31, "conflict", distribution.TargetHistoryUnavailable)
+	checkMapping(45, "conflict", distribution.TargetHistoryUnavailable)
+	targetPosition(202, distribution.ReconciliationBackfill)
+	targetStep(mtproto.ChannelChanges{})
+	targetPosition(250, distribution.ReconciliationPaging)
+	targetStep(mtproto.ChannelChanges{PTS: 251, Final: true})
+	targetPosition(251, distribution.ReconciliationCurrent)
+	position(0, "")
+	if targetReads != 1 || deletes.Load() != 1 {
+		t.Fatalf("target history reads or delete calls = %d %d", targetReads, deletes.Load())
+	}
+
+	do("UPDATE forward_reconciliation SET lease_id='',lease_until=0 WHERE tenant_id=? AND rule_id=? AND side='source'", tenantRow.ID, rule.ID)
+	step(mtproto.ChannelChanges{PTS: 300, Final: true})
+	observePost(46, 730, "unavailable source with a destination")
+	observePost(47, 731, "deleted after the anchor")
+	do("UPDATE forward_message_mappings SET updated_at=1 WHERE tenant_id=? AND rule_id=? AND source_message_id IN (46,47)", tenantRow.ID, rule.ID)
+	step(mtproto.ChannelChanges{HistoryGap: true, GapAnchor: &mtproto.ChannelHistoryAnchor{PTS: 500, TopMessageID: 101}})
+	position(300, distribution.ReconciliationBackfill)
+	var firstPage []int64
+	for id := int64(101); id >= 2; id-- {
+		firstPage = append(firstPage, id)
+	}
+	read.snapshot = func(chat int64, ids []int64) (mtproto.ChannelSnapshot, error) {
+		if chat != src || !slices.Equal(ids, firstPage) {
+			t.Fatalf("source history did not restart from the same cursor: %d %v", chat, ids)
+		}
+		return mtproto.ChannelSnapshot{PTS: 499, Missing: []int64{46}}, nil
+	}
+	step(mtproto.ChannelChanges{})
+	position(300, distribution.ReconciliationBackfill)
+	checkMapping(46, "sent", "")
+	read.snapshot = func(chat int64, ids []int64) (mtproto.ChannelSnapshot, error) {
+		if chat != src || !slices.Equal(ids, firstPage) {
+			t.Fatalf("incorrect first source history batch: %d %v", chat, ids)
+		}
+		return mtproto.ChannelSnapshot{PTS: 501, Missing: []int64{46, 47, 99}, Messages: []*mtproto.IncomingMessage{{
+			ChatID: src, ID: 100, IsBroadcast: true, Text: "offline discovery", Date: time.Unix(rule.Since+1, 0),
+		}}}, nil
+	}
+	step(mtproto.ChannelChanges{})
+	position(300, distribution.ReconciliationBackfill)
+	checkMapping(46, "conflict", distribution.SourceHistoryUnavailable)
+	checkMapping(47, "conflict", distribution.SourceHistoryUnavailable)
+	checkMapping(100, "pending", "")
+	var missingMappings int
+	if err := db.QueryRow("SELECT COUNT(*) FROM forward_message_mappings WHERE tenant_id=? AND rule_id=? AND source_message_id=99",
+		tenantRow.ID, rule.ID).Scan(&missingMappings); err != nil || missingMappings != 0 {
+		t.Fatalf("recorded an unreadable unmapped source: %d %v", missingMappings, err)
+	}
+	do("UPDATE forward_message_mappings SET due_at=0 WHERE tenant_id=? AND rule_id=? AND source_message_id=100", tenantRow.ID, rule.ID)
+	if ok, err := r.ProcessDistribution(t.Context()); err != nil || ok {
+		t.Fatalf("delivered a history page before rejoining Telegram updates: %v %v", ok, err)
+	}
+	read.snapshot = func(chat int64, ids []int64) (mtproto.ChannelSnapshot, error) {
+		if chat != src || !slices.Equal(ids, []int64{1}) {
+			t.Fatalf("incorrect final source discovery batch: %d %v", chat, ids)
+		}
+		return mtproto.ChannelSnapshot{PTS: 501, Messages: []*mtproto.IncomingMessage{{
+			ChatID: src, ID: 1, IsBroadcast: true, Text: "before the rule was enabled", Date: time.Unix(rule.Since-1, 0),
+		}}}, nil
+	}
+	step(mtproto.ChannelChanges{})
+	read.snapshot = func(chat int64, ids []int64) (mtproto.ChannelSnapshot, error) {
+		if chat != src || !slices.Equal(ids, []int64{100, 47, 46, 45, 44, 42, 31, 30}) {
+			t.Fatalf("incorrect source mapping sweep: %d %v", chat, ids)
+		}
+		return mtproto.ChannelSnapshot{PTS: 501}, nil
+	}
+	step(mtproto.ChannelChanges{})
+	step(mtproto.ChannelChanges{})
+	position(500, distribution.ReconciliationPaging)
+	if deletes.Load() != 1 {
+		t.Fatal("backfill deleted a destination with no source delete update")
+	}
+	step(mtproto.ChannelChanges{PTS: 501, Final: true, Deleted: []int{47}})
+	position(501, distribution.ReconciliationCurrent)
+	observed.ID, observed.Text = 1047, "deleted after the anchor"
+	process()
+	checkMapping(47, "removed", "")
+	checkMapping(46, "conflict", distribution.SourceHistoryUnavailable)
+	if deletes.Load() != 2 {
+		t.Fatal("confirmed removal did not follow the rule after history recovery")
+	}
+	process()
+	checkMapping(100, "sent", "")
+	step(mtproto.ChannelChanges{HistoryGap: true, GapAnchor: &mtproto.ChannelHistoryAnchor{PTS: 600, TopMessageID: 103}})
+	read.snapshot = func(chat int64, ids []int64) (mtproto.ChannelSnapshot, error) {
+		if chat != src || !slices.Equal(ids, []int64{103, 102}) {
+			t.Fatalf("rescanned previously covered source history: %d %v", chat, ids)
+		}
+		return mtproto.ChannelSnapshot{PTS: 601}, nil
+	}
+	step(mtproto.ChannelChanges{})
 }

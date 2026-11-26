@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	TargetChanged    = "target_changed"
-	TargetRemoved    = "target_removed"
-	TargetUnverified = "target_unverified"
+	TargetChanged            = "target_changed"
+	TargetRemoved            = "target_removed"
+	TargetHistoryUnavailable = "target_history_unavailable"
+	TargetUnverified         = "target_unverified"
 )
 
 // TargetContentConflict compares the applied content with an authorized snapshot.

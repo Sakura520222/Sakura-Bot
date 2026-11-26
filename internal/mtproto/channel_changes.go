@@ -17,9 +17,21 @@ type ChannelChanges struct {
 	SnapshotPTS int64
 	Final       bool
 	HistoryGap  bool
+	GapAnchor   *ChannelHistoryAnchor
 	RetryAfter  time.Duration
 	Messages    []*IncomingMessage
 	Deleted     []int
+}
+
+type ChannelHistoryAnchor struct {
+	PTS          int64
+	TopMessageID int64
+}
+
+type ChannelSnapshot struct {
+	PTS      int64
+	Messages []*IncomingMessage
+	Missing  []int64
 }
 
 // FetchChannelChanges reads an authorized broadcast's channel PTS without
@@ -58,7 +70,13 @@ func (c *Client) FetchChannelChanges(ctx context.Context, chatID int64, username
 		return ChannelChanges{PTS: int64(v.Pts), Final: v.Final, RetryAfter: telegramChannelDelay(timeout)}, nil
 	case *tg.UpdatesChannelDifferenceTooLong:
 		timeout, _ := v.GetTimeout()
-		return ChannelChanges{PTS: pts, HistoryGap: true, RetryAfter: telegramChannelDelay(timeout)}, nil
+		gap := ChannelChanges{PTS: pts, HistoryGap: true, RetryAfter: telegramChannelDelay(timeout)}
+		if dialog, ok := v.Dialog.(*tg.Dialog); ok && dialog != nil && PeerMarkedID(dialog.Peer) == chatID {
+			if latest, ok := dialog.GetPts(); ok && int64(latest) > pts && dialog.TopMessage >= 0 {
+				gap.GapAnchor = &ChannelHistoryAnchor{PTS: int64(latest), TopMessageID: int64(dialog.TopMessage)}
+			}
+		}
+		return gap, nil
 	case *tg.UpdatesChannelDifference:
 		timeout, _ := v.GetTimeout()
 		result := ChannelChanges{PTS: int64(v.Pts), Final: v.Final, RetryAfter: telegramChannelDelay(timeout)}
@@ -89,36 +107,76 @@ func (c *Client) channelInput(ctx context.Context, api *tg.Client, chatID int64,
 // FetchChannelMessage uses the same authenticated peer as the difference reader.
 // A nil message with no error requires an explicit empty result for this ID.
 func (c *Client) FetchChannelMessage(ctx context.Context, chatID int64, username string, messageID int64) (*IncomingMessage, error) {
+	snapshot, err := c.FetchChannelSnapshot(ctx, chatID, username, []int64{messageID})
+	if err != nil {
+		return nil, err
+	}
+	if len(snapshot.Messages) == 1 {
+		return snapshot.Messages[0], nil
+	}
+	if len(snapshot.Missing) == 1 {
+		return nil, nil
+	}
+	return nil, errors.New("Telegram did not confirm the target channel message")
+}
+
+const ChannelSnapshotLimit = 100
+
+// FetchChannelSnapshot verifies the chat and every requested ID. Service
+// messages cover an ID without contributing content. Only MessageEmpty
+// authoritatively covers an absent ID; an omitted response never does.
+func (c *Client) FetchChannelSnapshot(ctx context.Context, chatID int64, username string, ids []int64) (ChannelSnapshot, error) {
 	api := c.API()
-	if api == nil || messageID <= 0 || messageID > math.MaxInt32 {
-		return nil, errors.New("invalid Telegram channel message")
+	if api == nil || len(ids) == 0 || len(ids) > ChannelSnapshotLimit {
+		return ChannelSnapshot{}, errors.New("invalid Telegram channel snapshot request")
 	}
 	input, err := c.channelInput(ctx, api, chatID, username)
 	if err != nil {
-		return nil, err
+		return ChannelSnapshot{}, err
 	}
-	res, err := api.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
-		Channel: input, ID: []tg.InputMessageClass{&tg.InputMessageID{ID: int(messageID)}},
-	})
+	wanted := make(map[int]bool, len(ids))
+	request := make([]tg.InputMessageClass, 0, len(ids))
+	for _, id := range ids {
+		if id < 1 || id > math.MaxInt32 || wanted[int(id)] {
+			return ChannelSnapshot{}, errors.New("invalid Telegram channel message ID")
+		}
+		wanted[int(id)] = true
+		request = append(request, &tg.InputMessageID{ID: int(id)})
+	}
+	res, err := api.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{Channel: input, ID: request})
 	if err != nil {
-		return nil, err
+		return ChannelSnapshot{}, err
 	}
 	snapshot, ok := res.(*tg.MessagesChannelMessages)
-	if !ok || snapshot.Pts <= 0 || len(snapshot.Messages) != 1 {
-		return nil, errors.New("Telegram did not confirm the target channel message")
+	if !ok || snapshot.Pts <= 0 || len(snapshot.Messages) != len(ids) {
+		return ChannelSnapshot{}, errors.New("incomplete Telegram channel snapshot")
 	}
-	switch m := snapshot.Messages[0].(type) {
-	case *tg.Message:
-		if m != nil && int64(m.ID) == messageID && PeerMarkedID(m.PeerID) == chatID {
-			c.Peers().ApplyUsersChats(snapshot.Users, snapshot.Chats)
-			return convertTGMessage(m, tg.EntitiesFrom(snapshot.Users, snapshot.Chats), c.Peers(), c.SelfID()), nil
+	c.Peers().ApplyUsersChats(snapshot.Users, snapshot.Chats)
+	entities := tg.EntitiesFrom(snapshot.Users, snapshot.Chats)
+	result := ChannelSnapshot{PTS: int64(snapshot.Pts)}
+	for _, raw := range snapshot.Messages {
+		switch m := raw.(type) {
+		case *tg.Message:
+			if m != nil && wanted[m.ID] && PeerMarkedID(m.PeerID) == chatID {
+				delete(wanted, m.ID)
+				result.Messages = append(result.Messages, convertTGMessage(m, entities, c.Peers(), c.SelfID()))
+				continue
+			}
+		case *tg.MessageService:
+			if m != nil && wanted[m.ID] && PeerMarkedID(m.PeerID) == chatID {
+				delete(wanted, m.ID)
+				continue
+			}
+		case *tg.MessageEmpty:
+			if m != nil && wanted[m.ID] && (m.PeerID == nil || PeerMarkedID(m.PeerID) == chatID) {
+				delete(wanted, m.ID)
+				result.Missing = append(result.Missing, int64(m.ID))
+				continue
+			}
 		}
-	case *tg.MessageEmpty:
-		if m != nil && int64(m.ID) == messageID && (m.PeerID == nil || PeerMarkedID(m.PeerID) == chatID) {
-			return nil, nil
-		}
+		return ChannelSnapshot{}, errors.New("Telegram channel snapshot contains an unrelated message")
 	}
-	return nil, errors.New("Telegram returned an unrelated target channel message")
+	return result, nil
 }
 
 func telegramChannelDelay(seconds int) time.Duration {

@@ -28,7 +28,7 @@ func (s *Store) observeTarget(ctx context.Context, tx *database.TenantTx, tenant
 		if err != nil {
 			return false, err
 		}
-		if !change.Deleted {
+		if !change.Deleted && !change.Unreadable {
 			if TargetContentConflict(m.Applied, change.Content) != TargetChanged {
 				continue
 			}
@@ -49,8 +49,11 @@ func (s *Store) observeTarget(ctx context.Context, tx *database.TenantTx, tenant
 		return false, err
 	}
 	reason := TargetChanged
-	if change.Deleted {
+	switch {
+	case change.Deleted:
 		reason = TargetRemoved
+	case change.Unreadable:
+		reason = TargetHistoryUnavailable
 	}
 	for _, m := range affected {
 		if _, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='conflict',reason_code=?,lease_id='',updated_at=?

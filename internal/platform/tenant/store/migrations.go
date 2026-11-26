@@ -621,6 +621,7 @@ func P0Migrations() []database.Migration {
 		wikiSpaceGraphMigration(),
 		forwardingReconciliationMigration(),
 		forwardingTargetReconciliationMigration(),
+		forwardingHistoryReconciliationMigration(),
 	}
 }
 
