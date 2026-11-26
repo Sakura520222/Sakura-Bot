@@ -551,6 +551,10 @@ V38 按租户、社区和实际用户分隔 QA 钱包、积分流水、签到、
 - V44 为主 Bot 增加 MTProto 无更新的 RPC 模式、原受管事件桥和跨传输去重。原主 Bot 在 MTProto 模式开始记录消息、编辑、回调和成员事件的接收回执。首次切换遇到待送达积压时，要求已连续记录一个完整保留窗口。[Telegram Bot API](https://core.telegram.org/bots/api#getting-updates)
 - 原实例的进程组以原 WebUI 为唯一公开入口。原主 Bot、QA 和平台后台工作器在同一个容器中分工。独立部署同样可使用控制面和工作器角色。独立 QA 的 Wiki 内部请求需通过内部服务密钥鉴权。
 
+2026-11-26 已把 `c478c60` 部署到 `linux-server:/root/Sakura-Bot` 的原服务。Compose 项目为 `sakura-bot-go`，容器为 `sakura-bot`，WebUI 端口为 `8081`，数据库已迁移至 V44。原 QA 账号从无待确认积压的轮询切换到已注册的 HTTPS Webhook。切换前后均核对了 Telegram 的接收状态，站点通过 Webhook 请求头验证、MySQL 和 Redis 健康检查、登录、定价入口及 6 个公开 Wiki 频道的读取检查。
+
+切换前，主 Bot 在 Telegram 侧有 387 条待投递更新。主 Bot 继续用 MTProto 接收，数据库已开始更新接收观察窗口。下一次切换需实时复核该窗口和 Telegram 积压。切换前的环境及账务和迁移表备份位于服务器 `/root/Sakura-Bot/backups/original-transport-EqHvUqSQ/`。
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash
