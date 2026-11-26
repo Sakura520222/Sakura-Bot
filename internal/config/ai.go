@@ -32,7 +32,7 @@ func (c *Config) EffectiveAIConfig(purposes ...string) contracts.AIConf {
 	if !validAIPurpose(purpose) {
 		return contracts.AIConf{}
 	}
-	cfg, err := c.runtime.read()
+	cfg, err := c.readRuntime()
 	if err != nil {
 		// 未经 Init 的调用也必须拒绝无效配置，不能意外启用环境中的密钥。
 		return contracts.AIConf{}

@@ -329,6 +329,14 @@ func (c *Config) DeployMode() string { return c.Env.DeployMode() }
 // IsSaaSMode 判断当前是否运行于多租户 SaaS 模式。
 func (c *Config) IsSaaSMode() bool { return c.Env.DeployMode() == "saas" }
 
+// InPlaceSaaS keeps the original Telegram processes and web listener in the
+// existing deployment while enabling the tenant services on that same database.
+func (e *Env) InPlaceSaaS() bool {
+	return e != nil && e.DeployMode() == "saas" && e.GetBoolDef("SAKURA_IN_PLACE", false)
+}
+
+func (c *Config) InPlaceSaaS() bool { return c != nil && c.Env.InPlaceSaaS() }
+
 // MultiReplicaEnabled 判断是否启用无状态多副本模式（跳过单机租约锁）。
 func (e *Env) MultiReplicaEnabled() bool {
 	if e == nil {
@@ -337,7 +345,7 @@ func (e *Env) MultiReplicaEnabled() bool {
 	if _, set := e.Lookup(KeyMultiReplica); set {
 		return e.GetBoolDef(KeyMultiReplica, false)
 	}
-	return e.DeployMode() == "saas"
+	return e.DeployMode() == "saas" && !e.InPlaceSaaS()
 }
 
 // MultiReplicaEnabled 转发 Env.MultiReplicaEnabled。
@@ -351,7 +359,7 @@ func (e *Env) QABotExternal() bool {
 	if m := strings.ToLower(strings.TrimSpace(e.Get(KeyQABotExecMode))); m != "" {
 		return m == "external"
 	}
-	return e.DeployMode() == "saas"
+	return e.DeployMode() == "saas" && !e.InPlaceSaaS()
 }
 
 // QABotExternal 转发 Env.QABotExternal。

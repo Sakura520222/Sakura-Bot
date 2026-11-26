@@ -10,6 +10,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/ratelimit"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/go-telegram/bot/models"
 	"strings"
@@ -49,6 +50,9 @@ func (r *Runtime) pruneGuard(ctx context.Context) error {
 func (r *Runtime) ManagedGuard() *managedguard.Store { return r.guard }
 
 func (r *Runtime) routeGuard(ctx context.Context, updateID int64, m *message, edited bool) (string, string, task, error) {
+	return r.routeGuardFor(ctx, updateID, m, edited, nil)
+}
+func (r *Runtime) routeGuardFor(ctx context.Context, updateID int64, m *message, edited bool, chat *tenant.ManagedChat) (string, string, task, error) {
 	if m.Chat.ID >= 0 || m.ID <= 0 || m.Date <= 0 || m.From == nil || m.From.ID <= 0 || m.From.Bot || m.SenderChat != nil || m.GuestUser != nil || m.GuestChat != nil || m.BusinessID != "" {
 		return "", "", task{}, nil
 	}
@@ -66,15 +70,33 @@ func (r *Runtime) routeGuard(ctx context.Context, updateID int64, m *message, ed
 			return "", "", task{}, nil
 		}
 	}
-	chat, err := r.repo.ResolveChatOwner(ctx, m.Chat.ID)
-	if errors.Is(err, tenantstore.ErrNotFound) {
-		return "", "", task{}, nil
-	}
-	if err != nil {
-		return "", "", task{}, err
+	if chat == nil {
+		var err error
+		chat, err = r.repo.ResolveChatOwner(ctx, m.Chat.ID)
+		if errors.Is(err, tenantstore.ErrNotFound) {
+			return "", "", task{}, nil
+		}
+		if err != nil {
+			return "", "", task{}, err
+		}
 	}
 	if !chat.Enabled || string(chat.ChatType) != m.Chat.Type {
 		return "", "", task{}, nil
+	}
+	if !edited && m.Forward == nil && m.ViaBot == nil && m.ReplyTo != nil && m.ReplyTo.ID > 0 && m.ReplyTo.Chat.ID == m.Chat.ID {
+		cmd, mention, directed := strings.Cut(strings.TrimSpace(m.Text), "@")
+		if cmd == "/guard_review" {
+			if directed {
+				_, name := r.Identity(ctx)
+				if name == "" {
+					return "", "", task{}, errors.New("Bot identity unavailable")
+				}
+				if !strings.EqualFold(name, mention) {
+					return "", "", task{}, nil
+				}
+			}
+			return "guard_review", chat.TenantID, task{User: m.From.ID, Asset: chat.ID, Community: chat.CommunityID, ChatID: m.Chat.ID, MessageID: m.ReplyTo.ID, Topic: m.Thread}, nil
+		}
 	}
 	var spans []mtproto.EntitySpan
 	for _, field := range fields[:min(100, len(fields))] {
@@ -179,7 +201,7 @@ func (r *Runtime) moderate(ctx, queueCtx context.Context, e entry) error {
 	if c == nil {
 		return r.finish(queueCtx, e, "done")
 	}
-	wait, err := r.reserveSend(ctx, e.tenant, chat.TelegramChatID)
+	wait, err := r.reserveSend(ctx, e.tenant, chat.TelegramChatID, ratelimit.PrioritySafety, 1)
 	if err != nil {
 		return r.retry(queueCtx, e)
 	}
@@ -218,7 +240,7 @@ func (r *Runtime) moderate(ctx, queueCtx context.Context, e entry) error {
 	var flood *tg.RetryAfterError
 	if errors.As(err, &flood) {
 		delay := max(time.Second, time.Duration(min(flood.RetryAfter, 86400)*float64(time.Second)))
-		if err := r.floodWait(queueCtx, delay); err != nil {
+		if err := r.floodWait(queueCtx, chat.TelegramChatID, delay); err != nil {
 			return err
 		}
 		return r.deferEntry(queueCtx, e, delay, true)

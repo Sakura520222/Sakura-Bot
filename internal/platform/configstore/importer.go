@@ -57,6 +57,17 @@ func legacyDomainNamespaces() map[string][]string {
 // archiveLegacy 为 true 时，导入成功后为原文件生成只读归档副本（.v2.bak）而不删除原文件，
 // 保障自部署过渡期与回滚安全。
 func ImportLegacyDataDir(ctx context.Context, store *Store, dataDir string, archiveLegacy bool) (*LegacyImportReport, error) {
+	return importLegacy(ctx, store, dataDir, archiveLegacy, true)
+}
+
+// ImportLegacyConfiguration maintains the redacted compatibility views after the
+// runtime owns the complete summary/poll documents. Old files cannot replay a watermark.
+func ImportLegacyConfiguration(ctx context.Context, store *Store, dataDir string, archiveLegacy bool) (*LegacyImportReport, error) {
+	return importLegacy(ctx, store, dataDir, archiveLegacy, false)
+}
+
+func importLegacy(ctx context.Context, store *Store, dataDir string, archiveLegacy, importStates bool) (*LegacyImportReport, error) {
+
 	report := &LegacyImportReport{}
 	if strings.TrimSpace(dataDir) == "" {
 		return report, nil
@@ -101,6 +112,9 @@ func ImportLegacyDataDir(ctx context.Context, store *Store, dataDir string, arch
 	}
 
 	// 2. 导入 data/.last_summary_time.json（若存在）。
+	if !importStates {
+		return report, nil
+	}
 	watermarkPath := filepath.Join(dataDir, ".last_summary_time.json")
 	if raw, ok, err := readOptionalFile(watermarkPath); err != nil {
 		return report, fmt.Errorf("读取 %s 失败: %w", watermarkPath, err)

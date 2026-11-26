@@ -83,24 +83,15 @@
       <!-- 消费提醒与自动充值设置 + 平台管理员人工充值入口 -->
       <n-grid :cols="2" :x-gap="14" :y-gap="14" responsive="screen" item-responsive class="mt-md">
         <n-gi span="2 l:1">
-          <n-card title="余额提醒与自动充值策略" size="small">
+          <n-card title="钱包余额提醒" size="small">
             <n-form label-placement="left" :label-width="140">
               <n-form-item label="低余额告警阈值 ($)">
                 <n-input-number v-model:value="settingsForm.alertUSD" :min="0" :precision="2" :step="1" style="width: 100%" />
               </n-form-item>
-              <n-form-item label="启用自动充值">
-                <n-switch v-model:value="settingsForm.autoTopUpEnabled" />
-              </n-form-item>
-              <n-form-item label="触发充值阈值 ($)">
-                <n-input-number v-model:value="settingsForm.autoThresholdUSD" :min="0" :precision="2" :step="1" style="width: 100%" />
-              </n-form-item>
-              <n-form-item label="单次自动充值 ($)">
-                <n-input-number v-model:value="settingsForm.autoAmountUSD" :min="0" :precision="2" :step="5" style="width: 100%" />
-              </n-form-item>
             </n-form>
             <n-space justify="end">
               <n-button type="primary" size="small" :loading="savingSettings" @click="saveAlertSettings">
-                保存提醒与充值策略
+                保存余额提醒
               </n-button>
             </n-space>
           </n-card>
@@ -164,6 +155,7 @@
       </n-grid>
 
       <!-- 真实 Token 用量明细与追加式不可篡改账本 -->
+      <RecurringPaymentsPanel :owner="!!session?.roles?.includes('tenant_owner')" :plans="plans" :terms="terms" class="mt-md" />
       <n-card class="mt-md" size="small">
         <n-tabs type="line" animated>
           <n-tab-pane name="usage" tab="AI 真实用量明细">
@@ -190,6 +182,7 @@ import { NTag, useMessage, type DataTableColumns } from "naive-ui";
 import { useAuthSession } from "@/api/auth";
 import { useI18n } from "@/i18n";
 import TenantCompletionPanel from "./TenantCompletionPanel.vue";
+import RecurringPaymentsPanel from "./RecurringPaymentsPanel.vue";
 import {
   formatMicrosUSD,
   getBillingLedger,
@@ -239,9 +232,6 @@ const ledgerEntries = ref<LedgerEntryItem[]>([]);
 
 const settingsForm = reactive({
   alertUSD: 1,
-  autoTopUpEnabled: false,
-  autoThresholdUSD: 2,
-  autoAmountUSD: 10,
 });
 
 const redeemForm = reactive({
@@ -299,9 +289,6 @@ async function loadAll() {
     ledgerEntries.value = lg;
     terms.value = purchased;
     settingsForm.alertUSD = ov.account.low_balance_alert_micros / 1_000_000;
-    settingsForm.autoTopUpEnabled = ov.account.auto_topup_enabled;
-    settingsForm.autoThresholdUSD = ov.account.auto_topup_threshold_micros / 1_000_000;
-    settingsForm.autoAmountUSD = ov.account.auto_topup_amount_micros / 1_000_000;
   } catch (problem) {
     loadError.value = saveError(problem) || "加载账务数据失败";
   } finally {
@@ -327,11 +314,8 @@ async function saveAlertSettings() {
   try {
     await updateBillingSettings({
       low_balance_alert_micros: Math.round(settingsForm.alertUSD * 1_000_000),
-      auto_topup_enabled: settingsForm.autoTopUpEnabled,
-      auto_topup_threshold_micros: Math.round(settingsForm.autoThresholdUSD * 1_000_000),
-      auto_topup_amount_micros: Math.round(settingsForm.autoAmountUSD * 1_000_000),
     });
-    message.success("余额提醒与自动充值策略已保存");
+    message.success("余额提醒已保存");
     await loadAll();
   } catch (problem) {
     message.error(saveError(problem) || "保存策略失败");

@@ -89,7 +89,7 @@ func (s *Server) handleLifecycle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, ok := UserFromContext(r.Context())
-	if !ok || u.CSRFToken == "" || s.deps.ControlPlane == false {
+	if !ok || u.CSRFToken == "" || (!s.deps.ControlPlane && (s.deps.Config == nil || !s.deps.Config.InPlaceSaaS())) {
 		writeV1Error(w, 403, "OWNER_SESSION_REQUIRED", "需要平台账户会话", nil)
 		return
 	}

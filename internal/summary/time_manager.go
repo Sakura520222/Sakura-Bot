@@ -11,6 +11,8 @@
 package summary
 
 import (
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/statejson"
+
 	"encoding/json"
 	"fmt"
 	"os"
@@ -71,8 +73,9 @@ type persistedSummaryState struct {
 
 // TimeManager 线程安全读写 data/.last_summary_time.json（对齐 summary_time_manager.py）。
 type TimeManager struct {
-	mu   sync.Mutex
-	path string
+	shared statejson.Store
+	mu     sync.Mutex
+	path   string
 }
 
 // NewTimeManager 创建总结时间状态管理器。
@@ -84,11 +87,19 @@ func NewTimeManager(path string) *TimeManager {
 	return &TimeManager{path: p}
 }
 
+func (m *TimeManager) WithSharedState(store statejson.Store) *TimeManager {
+	return &TimeManager{path: m.path, shared: store}
+}
+
 // Path 返回底层 JSON 文件路径。
 func (m *TimeManager) Path() string { return m.path }
 
 // RemoveFile discards all state under the same lock as summary completion.
 func (m *TimeManager) RemoveFile() (bool, error) {
+	if m.shared != nil {
+		n, err := m.ClearAll()
+		return n > 0, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	err := os.Remove(m.path)
@@ -137,108 +148,104 @@ func (m *TimeManager) LoadAll() (map[string]ChannelSummaryState, error) {
 
 // SaveChannel 保存单个频道的总结时间与三类消息 ID。
 func (m *TimeManager) SaveChannel(channel string, state ChannelSummaryState) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	all, err := m.readAllLocked()
-	if err != nil {
-		all = map[string]ChannelSummaryState{}
-	}
-	norm := config.NormalizeChannelID(channel)
-	if key, ok := config.FindEquivalentChannelKey(all, norm); ok && key != norm {
-		delete(all, key)
-	}
-	if state.Time.IsZero() {
-		state.Time = time.Now().UTC()
-	} else {
-		state.Time = state.Time.UTC()
-	}
-	all[norm] = cloneState(state)
-	return m.writeAllLocked(all)
+	return m.edit(true, func(all map[string]ChannelSummaryState) bool {
+		norm := config.NormalizeChannelID(channel)
+		if key, ok := config.FindEquivalentChannelKey(all, norm); ok && key != norm {
+			delete(all, key)
+		}
+		if state.Time.IsZero() {
+			state.Time = time.Now().UTC()
+		} else {
+			state.Time = state.Time.UTC()
+		}
+		all[norm] = cloneState(state)
+		return true
+	})
 }
 
 // UpdatePollMessageIDs 仅更新指定频道的 poll_message_ids，保留原总结时间与 summary/button 消息 ID（供重新生成投票调用）。
 func (m *TimeManager) UpdatePollMessageIDs(channel string, pollIDs []int) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	all, err := m.readAllLocked()
-	if err != nil {
-		return err
-	}
-	norm := config.NormalizeChannelID(channel)
-	key := norm
-	st, ok := all[norm]
-	if !ok {
-		if eqKey, found := config.FindEquivalentChannelKey(all, norm); found {
-			key = eqKey
-			st = all[eqKey]
-			ok = true
+	return m.edit(false, func(all map[string]ChannelSummaryState) bool {
+		norm := config.NormalizeChannelID(channel)
+		key := norm
+		st, ok := all[norm]
+		if !ok {
+			if eqKey, found := config.FindEquivalentChannelKey(all, norm); found {
+				key = eqKey
+				st = all[eqKey]
+				ok = true
+			}
 		}
-	}
-	if !ok {
-		return nil
-	}
-	st.PollMessageIDs = nonNilInts(pollIDs)
-	all[key] = st
-	return m.writeAllLocked(all)
+		if !ok {
+			return false
+		}
+		st.PollMessageIDs = nonNilInts(pollIDs)
+		all[key] = st
+		return true
+	})
 }
 
 // DeleteChannel 删除单个频道的总结时间记录，返回是否实际命中删除。
 func (m *TimeManager) DeleteChannel(channel string) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	all, err := m.readAllLocked()
-	if err != nil {
-		return false, err
-	}
-	norm := config.NormalizeChannelID(channel)
-	if _, ok := all[norm]; ok {
-		delete(all, norm)
-		return true, m.writeAllLocked(all)
-	}
-	if key, ok := config.FindEquivalentChannelKey(all, norm); ok {
-		delete(all, key)
-		return true, m.writeAllLocked(all)
-	}
-	return false, nil
+	found := false
+	err := m.edit(false, func(all map[string]ChannelSummaryState) bool {
+		norm := config.NormalizeChannelID(channel)
+		if _, ok := all[norm]; ok {
+			delete(all, norm)
+			found = true
+		} else if k, ok := config.FindEquivalentChannelKey(all, norm); ok {
+			delete(all, k)
+			found = true
+		}
+		return found
+	})
+	return found, err
 }
 
 // ClearAll 清空全部频道的上次总结时间记录，返回清除的频道数。
 func (m *TimeManager) ClearAll() (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	all, err := m.readAllLocked()
+	n := 0
+	err := m.edit(true, func(all map[string]ChannelSummaryState) bool { n = len(all); clear(all); return true })
 	if err != nil {
-		all = map[string]ChannelSummaryState{}
-	}
-	n := len(all)
-	if err := m.writeAllLocked(map[string]ChannelSummaryState{}); err != nil {
 		return 0, err
 	}
 	return n, nil
 }
 
 func (m *TimeManager) readAllLocked() (map[string]ChannelSummaryState, error) {
-	rawBytes, err := os.ReadFile(m.path)
+	var rawBytes []byte
+	var err error
+	if m.shared != nil {
+		rawBytes, err = m.shared.Read()
+	} else {
+		rawBytes, err = os.ReadFile(m.path)
+	}
 	if err != nil {
 		if os.IsNotExist(err) {
 			return map[string]ChannelSummaryState{}, nil
 		}
 		return nil, err
 	}
+	return decodeSummaryState(rawBytes)
+}
+
+func decodeSummaryState(rawBytes []byte) (map[string]ChannelSummaryState, error) {
 	trimmed := strings.TrimSpace(string(rawBytes))
 	if trimmed == "" {
 		return map[string]ChannelSummaryState{}, nil
 	}
-	var rawMap map[string]rawSummaryState
+	var rawMap map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(trimmed), &rawMap); err != nil {
 		return nil, err
 	}
 	out := make(map[string]ChannelSummaryState, len(rawMap))
-	for ch, raw := range rawMap {
+	for ch, entry := range rawMap {
+		var raw rawSummaryState
+		if err := json.Unmarshal(entry, &raw); err != nil {
+			if err := json.Unmarshal(entry, &raw.Time); err != nil {
+				return nil, err
+			}
+		}
 		ts, err := parseSummaryTimestamp(raw.Time)
 		if err != nil {
 			continue
@@ -257,11 +264,7 @@ func (m *TimeManager) readAllLocked() (map[string]ChannelSummaryState, error) {
 	return out, nil
 }
 
-func (m *TimeManager) writeAllLocked(all map[string]ChannelSummaryState) error {
-	parent := filepath.Dir(m.path)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return err
-	}
+func encodeSummaryState(all map[string]ChannelSummaryState) ([]byte, error) {
 	payload := make(map[string]persistedSummaryState, len(all))
 	for ch, st := range all {
 		payload[ch] = persistedSummaryState{
@@ -271,11 +274,47 @@ func (m *TimeManager) writeAllLocked(all map[string]ChannelSummaryState) error {
 			ButtonMessageIDs:  nonNilInts(st.ButtonMessageIDs),
 		}
 	}
-	encoded, err := json.MarshalIndent(payload, "", "  ")
+	return json.MarshalIndent(payload, "", "  ")
+}
+
+func (m *TimeManager) edit(resetInvalidFile bool, update func(map[string]ChannelSummaryState) bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.shared != nil {
+		return m.shared.Change(func(raw []byte) ([]byte, bool, error) {
+			all, err := decodeSummaryState(raw)
+			if err != nil {
+				return nil, false, err
+			}
+			if !update(all) {
+				return nil, false, nil
+			}
+			encoded, err := encodeSummaryState(all)
+			return encoded, true, err
+		})
+	}
+	all, err := m.readAllLocked()
+	if err != nil {
+		if !resetInvalidFile {
+			return err
+		}
+		all = map[string]ChannelSummaryState{}
+	}
+	if !update(all) {
+		return nil
+	}
+	return m.writeAllLocked(all)
+}
+
+func (m *TimeManager) writeAllLocked(all map[string]ChannelSummaryState) error {
+	parent := filepath.Dir(m.path)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	encoded, err := encodeSummaryState(all)
 	if err != nil {
 		return err
 	}
-
 	var lastErr error
 	for attempt := 0; attempt < 5; attempt++ {
 		tmp, terr := os.CreateTemp(parent, ".last-summary-*.tmp")

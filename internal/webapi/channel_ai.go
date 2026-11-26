@@ -18,6 +18,8 @@ import (
 
 func (s *Server) channelAIError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, errChannelEvidenceChanged):
+		writeV1Error(w, 409, "CHANNEL_SOURCES_CHANGED", "归档授权或消息在生成期间发生变化，本次用量已记录", nil)
 	case errors.Is(err, tenant.ErrCrossTenantAccess):
 		writeV1Error(w, 403, "FORBIDDEN", "此会话已失去频道访问权限", nil)
 	case errors.Is(err, knowledgearchive.ErrChannelAIDisabled):
@@ -215,18 +217,60 @@ func (s *Server) channelSources(ctx context.Context, c tenant.ManagedChat, p kno
 	return sources, method, err
 }
 
+var errChannelEvidenceChanged = errors.New("channel source changed during generation")
+
+func (s *Server) completeAuthorizedChannel(ctx context.Context, c tenant.ManagedChat, p knowledgearchive.ChannelAISettings, question bool, input, price string, limit int, key string, authorize func(context.Context) error) (*billing.Completion, []knowledgearchive.Source, string, error) {
+	if authorize == nil || s.billingSvc == nil {
+		return nil, nil, "", billing.ErrInferenceConfig
+	}
+	if err := authorize(ctx); err != nil {
+		return nil, nil, "", err
+	}
+	prompt, feature := input, billing.ChannelQuestion
+	if !question {
+		prompt, feature = "Channel summary", billing.ChannelSummary
+	}
+	req := billing.CompletionRequest{Prompt: prompt, CredentialID: p.CredentialID, Model: p.Model, PriceVersion: price}
+	var sources []knowledgearchive.Source
+	var method string
+	result, err := s.billingSvc.CompleteChannel(ctx, s.byokStore, s.platformModel(), req, key, c, feature, func(call context.Context) ([]llm.Message, error) {
+		if err := authorize(call); err != nil {
+			return nil, err
+		}
+		var err error
+		sources, method, err = s.channelSources(call, c, p, question, prompt, limit)
+		if err != nil {
+			return nil, err
+		}
+		if err := authorize(call); err != nil {
+			return nil, err
+		}
+		user, _ := tenant.FromContext(call)
+		return channelPrompt(question, prompt, user.Locale, sources)
+	})
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if err := authorize(ctx); err != nil {
+		return nil, nil, "", err
+	}
+	fresh, err := s.deps.KnowledgeArchive.ChannelSources(ctx, c, p.Version, question, len(sources), sources)
+	if err != nil || len(fresh) != len(sources) {
+		return nil, nil, "", errChannelEvidenceChanged
+	}
+	return result, fresh, method, nil
+}
+
 func (s *Server) handleChannelAI(w http.ResponseWriter, r *http.Request) {
 	c, ok := s.archiveChat(w, r)
 	if !ok {
 		return
 	}
 	var question bool
-	feature := billing.ChannelSummary
 	switch r.PathValue("operation") {
 	case "summary":
 	case "question":
 		question = true
-		feature = billing.ChannelQuestion
 	default:
 		writeV1Error(w, 404, "NOT_FOUND", "操作不存在", nil)
 		return
@@ -278,39 +322,17 @@ func (s *Server) handleChannelAI(w http.ResponseWriter, r *http.Request) {
 		s.tenantAIError(w, billing.ErrPriceChanged)
 		return
 	}
-	prompt := b.Question
-	if !question {
-		prompt = "Channel summary"
-	}
-	req := billing.CompletionRequest{Prompt: prompt, CredentialID: p.CredentialID, Model: p.Model, PriceVersion: b.PriceVersion}
-	var sources []knowledgearchive.Source
-	var method string
-	result, err := s.billingSvc.CompleteChannel(r.Context(), s.byokStore, s.platformModel(), req, key, *c, feature, func(ctx context.Context) ([]llm.Message, error) {
-		var err error
-		sources, method, err = s.channelSources(ctx, *c, p, question, prompt, b.Limit)
-		if err != nil {
-			return nil, err
-		}
+	result, sources, method, err := s.completeAuthorizedChannel(r.Context(), *c, p, question, b.Question, b.PriceVersion, b.Limit, key, func(context.Context) error {
 		if !s.channelAIStillAuthorized(r, *c) {
-			return nil, tenant.ErrCrossTenantAccess
+			return tenant.ErrCrossTenantAccess
 		}
-		user, _ := tenant.FromContext(ctx)
-		return channelPrompt(question, prompt, user.Locale, sources)
+		return nil
 	})
 	if err != nil {
 		s.channelAIError(w, err)
 		return
 	}
-	// Revocations or edits during a long generation invalidate that answer.
-	if !s.channelAIStillAuthorized(r, *c) {
-		writeV1Error(w, 403, "FORBIDDEN", "此会话已失去频道访问权限", nil)
-		return
-	}
-	current, err := s.deps.KnowledgeArchive.ChannelSources(r.Context(), *c, p.Version, question, len(sources), sources)
-	if err != nil || len(current) != len(sources) {
-		writeV1Error(w, 409, "CHANNEL_SOURCES_CHANGED", "归档授权或消息在生成期间发生变化，本次用量已记录", nil)
-		return
-	}
+	current := sources
 	refs := make([]channelSourceRef, 0, len(current))
 	raw := strconv.FormatInt(c.TelegramChatID, 10)
 	for _, v := range current {

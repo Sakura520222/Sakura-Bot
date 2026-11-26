@@ -82,6 +82,7 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	s.registerV1KnowledgeRoutes(mux)
 	s.registerManagedGuard(mux)
 	s.registerDistribution(mux)
+	s.registerAssistantGrants(mux)
 	s.registerLifecycle(mux)
 	mux.HandleFunc("GET /api/v1/admin/telegram/webhooks/{account_id}", s.handleWebhookQueue)
 	mux.HandleFunc("POST /api/v1/admin/telegram/webhooks/{account_id}/{update_id}/retry", s.handleWebhookRetry)
@@ -92,21 +93,29 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	s.registerMedia(mux)
 	s.registerCustomBotRoutes(mux)
 	s.registerHostedUserBots(mux)
+	s.registerEdge(mux)
+	mux.HandleFunc("GET /api/v1/admin/operations", s.handleOperations)
 	mux.HandleFunc("GET /api/v1/admin/overview", s.handleV1AdminOverview)
 	mux.HandleFunc("GET /api/v1/admin/invites", s.handleV1AdminListInvites)
 	mux.HandleFunc("POST /api/v1/admin/invites", s.handleV1AdminCreateInvite)
 	mux.HandleFunc("DELETE /api/v1/admin/invites/{code}", s.handleV1AdminDisableInvite)
 
 	// 3.0 统一 Telegram Bot API Webhook 安全入站（Header X-Telegram-Bot-Api-Secret-Token 恒定时间校验）
-	if s.webhookHandler != nil {
-		mux.HandleFunc("POST /webhooks/telegram/bot/{account_id}", func(w http.ResponseWriter, r *http.Request) {
-			if s.deps.CustomBots != nil && strings.HasPrefix(r.PathValue("account_id"), "custom-") {
-				s.deps.CustomBots.ServeHTTP(w, r)
-				return
-			}
-			s.webhookHandler.ServeHTTP(w, r)
-		})
-	}
+	mux.HandleFunc("POST /webhooks/telegram/bot/{account_id}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("account_id") == "assistant" && s.deps.HostedAssistant != nil && s.deps.HostedAssistant.Handler != nil {
+			s.deps.HostedAssistant.Handler.ServeHTTP(w, r)
+			return
+		}
+		if s.deps.CustomBots != nil && strings.HasPrefix(r.PathValue("account_id"), "custom-") {
+			s.deps.CustomBots.ServeHTTP(w, r)
+			return
+		}
+		if s.webhookHandler == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.webhookHandler.ServeHTTP(w, r)
+	})
 
 	// P2 商业化闭环：套餐、账务与用量、BYOK 加密凭据、统一支付 Webhook
 	s.registerV1BillingRoutes(mux)
@@ -114,8 +123,9 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 
 func (s *Server) handleHealthLive(w http.ResponseWriter, _ *http.Request) {
 	writeV1OK(w, http.StatusOK, map[string]any{
-		"status":  "alive",
-		"version": version.Version,
+		"status":   "alive",
+		"revision": version.BuildRevision(),
+		"version":  version.Version,
 	}, "")
 }
 
@@ -130,6 +140,17 @@ func (s *Server) handleHealthReady(w http.ResponseWriter, r *http.Request) {
 			ready = false
 		} else {
 			checks["mysql"] = "ok"
+		}
+	}
+	if s.deps.Cache != nil {
+		ping, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		err := s.deps.Cache.Ping(ping)
+		cancel()
+		if err != nil {
+			checks["redis"] = "unreachable"
+			ready = false
+		} else {
+			checks["redis"] = "ok"
 		}
 	}
 	if !ready {
@@ -348,9 +369,7 @@ func (s *Server) handleV1AuthSetup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleV1AuthLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.authLoginRL.Allow(s.realClientIP(r), time.Now().UTC()) {
-		w.Header().Set("Retry-After", "60")
-		writeV1Error(w, http.StatusTooManyRequests, "RATE_LIMITED", "登录尝试过于频繁，请稍后重试", nil)
+	if !s.allowIP(w, r, s.authLoginRL, "auth", "登录尝试过于频繁，请稍后重试", time.Now().UTC()) {
 		return
 	}
 	var body struct {

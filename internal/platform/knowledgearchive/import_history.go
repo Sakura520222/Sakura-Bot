@@ -16,6 +16,18 @@ import (
 // ImportHistory adds missing text only. The caller holds its account/job fence
 // in this transaction. Historical records do not trigger real-time publishing.
 func (s *Store) ImportHistory(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat, since int64, items []Mutation) (int, error) {
+	return s.importTextHistory(ctx, tx, chat, since, items, "")
+}
+
+// ImportEdgeHistory records the device-attested origin of precisely the new revisions.
+// A device signature cannot attest that Telegram supplied the submitted text.
+func (s *Store) ImportEdgeHistory(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat, since int64, items []Mutation, device string) (int, error) {
+	if len(device) != 32 {
+		return 0, ErrInvalidMutation
+	}
+	return s.importTextHistory(ctx, tx, chat, since, items, device)
+}
+func (s *Store) importTextHistory(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat, since int64, items []Mutation, device string) (int, error) {
 	if err := validateChat(ctx, chat); err != nil {
 		return 0, err
 	}
@@ -54,6 +66,12 @@ func (s *Store) ImportHistory(ctx context.Context, tx *database.TenantTx, chat t
 		if ok, err := applyMutation(ctx, tx, chat, state, next, 0, 0, m); err != nil {
 			return 0, err
 		} else if ok {
+			if device != "" {
+				_, err = tx.ExecContext(ctx, `INSERT INTO edge_source_origins (tenant_id,community_id,managed_chat_id,telegram_message_id,revision,device_id) VALUES (?,?,?,?,?,?)`, chat.TenantID, chat.CommunityID, chat.ID, m.MessageID, next, device)
+				if err != nil {
+					return 0, err
+				}
+			}
 			saved++
 		}
 	}

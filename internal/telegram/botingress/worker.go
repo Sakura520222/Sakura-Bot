@@ -16,6 +16,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/ratelimit"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 )
 
@@ -30,10 +31,13 @@ type entry struct {
 }
 
 func (r *Runtime) Run(ctx context.Context) error {
+	return r.consumeInbox(ctx, true)
+}
+func (r *Runtime) consumeInbox(ctx context.Context, allowRegistration bool) error {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	var cleanup, nextRegister time.Time
-	registered := r.publicURL == ""
+	registered := !allowRegistration || r.publicURL == ""
 	for {
 		select {
 		case <-ctx.Done():
@@ -75,11 +79,13 @@ func (r *Runtime) ProcessOne(ctx context.Context) (bool, error) {
 	var e entry
 	now := r.now().UnixMilli()
 	err := r.db.Raw().QueryRowContext(ctx, `SELECT i.update_id,i.status,i.partition_key FROM telegram_webhook_inbox i
+        LEFT JOIN telegram_dispatch_turns turn ON turn.account_id=i.account_id AND turn.bot_id=i.bot_id AND turn.tenant_id=i.tenant_id
         WHERE i.account_id=? AND i.bot_id=? AND i.status IN ('pending','working','sending') AND i.available_at<=?
         AND NOT EXISTS (SELECT 1 FROM telegram_webhook_partitions p WHERE p.account_id=i.account_id AND p.bot_id=i.bot_id AND p.partition_key=i.partition_key AND p.lease_until>?)
         AND NOT EXISTS (SELECT 1 FROM telegram_webhook_inbox prev WHERE prev.account_id=i.account_id AND prev.bot_id=i.bot_id
            AND prev.partition_key=i.partition_key AND prev.update_id<i.update_id AND prev.status IN ('pending','working','sending'))
-        ORDER BY i.available_at,i.update_id LIMIT 1`, r.account, r.botID, now, now).Scan(&e.id, &e.status, &e.partition)
+        ORDER BY CASE WHEN i.kind='guard' THEN 0 WHEN i.kind IN ('picker','selection','agent_preview','agent_decision','guard_review') THEN 1 WHEN i.kind='assistant' THEN 2 ELSE 3 END,
+          COALESCE(turn.served_at,0),i.available_at,i.update_id LIMIT 1`, r.account, r.botID, now, now).Scan(&e.id, &e.status, &e.partition)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -119,6 +125,9 @@ func (r *Runtime) ProcessOne(ctx context.Context) (bool, error) {
 	if err = json.Unmarshal([]byte(raw), &e.body); err != nil {
 		return true, r.finish(ctx, e, "invalid")
 	}
+	if err = r.recordTurn(ctx, e.tenant); err != nil {
+		return true, r.retry(ctx, e)
+	}
 	if r.now().Sub(time.UnixMilli(e.created)) > 24*time.Hour ||
 		(e.kind == "picker" && r.now().Sub(time.UnixMilli(e.created)) > tenantstore.BindChallengeTTL) {
 		return true, r.finish(ctx, e, "expired")
@@ -146,6 +155,12 @@ func (r *Runtime) ProcessOne(ctx context.Context) (bool, error) {
 	}
 	if e.kind == "picker" {
 		return true, r.sendPicker(work, e)
+	}
+	if r.account == "assistant" && e.kind == "assistant" {
+		return true, r.runAssistant(ctx, e)
+	}
+	if e.kind == "guard_review" && (r.account == "main" || r.pollingAssistant) {
+		return true, r.reviewInChat(work, ctx, e)
 	}
 	if e.kind == "agent_preview" || e.kind == "agent_decision" {
 		return true, r.handleAgentApproval(work, e)
@@ -197,7 +212,10 @@ func (r *Runtime) sendPicker(ctx context.Context, e entry) error {
 	return r.sendPrivateReply(ctx, e, tg.DirectSendMessageParams{ChatID: e.body.User, Text: text, ReplyMarkup: keyboard, DisableWebPagePreview: true})
 }
 func (r *Runtime) sendPrivateReply(ctx context.Context, e entry, params tg.DirectSendMessageParams) error {
-	wait, err := r.reserveSend(ctx, e.tenant, e.body.User)
+	return r.sendInteractiveReply(ctx, e, e.body.User, params)
+}
+func (r *Runtime) sendInteractiveReply(ctx context.Context, e entry, chatID int64, params tg.DirectSendMessageParams) error {
+	wait, err := r.reserveSend(ctx, e.tenant, chatID, ratelimit.PriorityInteractive, 1)
 	if err != nil {
 		return r.retry(ctx, e)
 	}
@@ -230,7 +248,7 @@ func (r *Runtime) sendPrivateReply(ctx context.Context, e entry, params tg.Direc
 	var apiErr *tg.BotAPIError
 	if errors.As(err, &flood) {
 		delay := max(time.Second, time.Duration(min(flood.RetryAfter, 86400)*float64(time.Second)))
-		if err := r.floodWait(ctx, delay); err != nil {
+		if err := r.floodWait(ctx, chatID, delay); err != nil {
 			return err
 		}
 		return r.deferEntry(ctx, e, delay, true)
@@ -242,7 +260,17 @@ func (r *Runtime) sendPrivateReply(ctx context.Context, e entry, params tg.Direc
 }
 
 func (r *Runtime) finish(ctx context.Context, e entry, state string) error {
-	_, err := r.db.Raw().ExecContext(ctx, `UPDATE telegram_webhook_inbox SET status=?,payload='',lease_id='' WHERE account_id=? AND bot_id=? AND update_id=? AND lease_id=?`, state, r.account, r.botID, e.id, e.lease)
+	result, err := r.db.Raw().ExecContext(ctx, `UPDATE telegram_webhook_inbox SET status=?,payload='',lease_id='' WHERE account_id=? AND bot_id=? AND update_id=? AND lease_id=?`, state, r.account, r.botID, e.id, e.lease)
+	if err == nil && r.account == "assistant" {
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			_, err = r.db.Raw().ExecContext(ctx, `DELETE FROM assistant_replies WHERE tenant_id=? AND bot_id=? AND update_id=?`, e.tenant, r.botID, e.id)
+			return err
+		}
+	}
 	return err
 }
 
@@ -265,6 +293,30 @@ func (r *Runtime) deferEntry(ctx context.Context, e entry, delay time.Duration, 
 }
 
 func (r *Runtime) prune(ctx context.Context) error {
+	if r.account == "main-native" {
+		//nolint:tenantsql // Bounded metadata-only retention for the in-place transport; it does not read tenant message bodies.
+		q := `DELETE FROM mtproto_ingress_receipts WHERE bot_id=? AND created_ms<?`
+		if r.dialect == database.DialectMySQL {
+			q += " LIMIT 5000"
+		}
+		if _, err := r.db.Raw().ExecContext(ctx, q, r.botID, r.now().Add(-7*24*time.Hour).UnixMilli()); err != nil {
+			return err
+		}
+	}
+	//nolint:tenantsql // Platform maintenance removes expired scheduling metadata or expired protected responses.
+	if _, err := r.db.Raw().ExecContext(ctx, `DELETE FROM telegram_dispatch_turns WHERE served_at<?`, r.now().Add(-48*time.Hour).UnixMicro()); err != nil {
+		return err
+	}
+	if r.account == "assistant" {
+		//nolint:tenantsql // Platform maintenance removes expired scheduling metadata or expired protected responses.
+		if _, err := r.db.Raw().ExecContext(ctx, `DELETE FROM assistant_replies WHERE bot_id=? AND expires_at<=?`, r.botID, r.now().UnixMilli()); err != nil {
+			return err
+		}
+		//nolint:tenantsql // Platform maintenance removes expired scheduling metadata or expired protected responses.
+		if _, err := r.db.Raw().ExecContext(ctx, `DELETE FROM assistant_request_windows WHERE bot_id=? AND minute<?`, r.botID, r.now().Unix()/60-2); err != nil {
+			return err
+		}
+	}
 	// Telegram retains updates for up to 24 h. Keep metadata-only dedup
 	// receipts for another day. DB failures never acknowledge new updates.
 	q := `DELETE FROM telegram_webhook_inbox WHERE created_at<?`

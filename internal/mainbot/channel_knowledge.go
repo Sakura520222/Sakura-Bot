@@ -16,6 +16,7 @@ import (
 )
 
 type channelKnowledgeEvents struct {
+	legacy            *legacyOwnership
 	distributeDeleted func(context.Context, tenant.ManagedChat, []int64) error
 	resolve           func(context.Context, int64) (*tenant.ManagedChat, error)
 	apply             func(context.Context, tenant.ManagedChat, int64, []knowledgearchive.Mutation) error
@@ -26,7 +27,14 @@ type channelKnowledgeEvents struct {
 // message returns whether the event can continue to the default tenant's
 // legacy consumers. Only the main Bot supplies private archive content.
 func (k channelKnowledgeEvents) message(ctx context.Context, msg *mtproto.IncomingMessage, mainBot, edited bool) bool {
-	if msg.ChatID >= 0 || (msg.ChannelPTS <= 0 && !msg.IsBroadcast && !msg.IsSupergroup) {
+	if msg.ChatID >= 0 {
+		return true
+	}
+	if k.legacy != nil {
+		k.legacy.observe(msg.ChatID, msg.ChatUsername)
+		k.legacy.observeDiscussion(ctx, msg)
+	}
+	if msg.ChannelPTS <= 0 && !msg.IsBroadcast && !msg.IsSupergroup && !k.saas {
 		return true
 	}
 	var changes []knowledgearchive.Mutation
@@ -41,7 +49,7 @@ func (k channelKnowledgeEvents) message(ctx context.Context, msg *mtproto.Incomi
 				changedAt = msg.EditDate.Unix()
 			}
 			changes = []knowledgearchive.Mutation{{
-				MessageID: int64(msg.ID), PublishedAt: msg.Date.Unix(), ChangedAt: changedAt, Text: text,
+				MessageID: int64(msg.ID), PublishedAt: msg.Date.Unix(), ChangedAt: changedAt, Text: text, ProtectionKnown: true, Protected: msg.ProtectedContent,
 			}}
 		}
 	}
@@ -50,7 +58,7 @@ func (k channelKnowledgeEvents) message(ctx context.Context, msg *mtproto.Incomi
 
 func (k channelKnowledgeEvents) deleted(ctx context.Context, ev mtproto.DeletedMessagesEvent, mainBot bool) bool {
 	if ev.ChannelID <= 0 {
-		return true
+		return !k.saas || ev.ChatID != 0 && k.legacy != nil && k.legacy.allow(ctx, ev.ChatID)
 	}
 	var changes []knowledgearchive.Mutation
 	if mainBot && ev.ChannelPTS > 0 {
@@ -67,7 +75,7 @@ func (k channelKnowledgeEvents) deleted(ctx context.Context, ev mtproto.DeletedM
 func (k channelKnowledgeEvents) route(ctx context.Context, telegramChatID int64, pts int, changes []knowledgearchive.Mutation) bool {
 	chat, err := k.resolve(ctx, telegramChatID)
 	if errors.Is(err, tenantstore.ErrNotFound) {
-		return !k.saas
+		return !k.saas || k.legacy != nil && k.legacy.unbound(ctx, telegramChatID)
 	}
 	if err != nil {
 		k.logger.Warn("查询频道租户归属失败，已跳过该事件", "chat_id", telegramChatID, "error", err)
@@ -93,5 +101,5 @@ func (k channelKnowledgeEvents) route(ctx context.Context, telegramChatID int64,
 			k.logger.Warn("写入私有频道归档失败", "asset_id", chat.ID, "pts", pts, "error", err)
 		}
 	}
-	return chat.TenantID == tenant.DefaultTenantID
+	return chat.Enabled && chat.TenantID == tenant.DefaultTenantID
 }

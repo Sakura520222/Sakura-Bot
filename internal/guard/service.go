@@ -38,10 +38,11 @@ const (
 
 // Service 是主进程 Sakura Guard 统一协调与运行时入口（对齐 core/moderation/moderator.py:Moderator）。
 type Service struct {
-	repo   *guarddb.Repository
-	appCfg *config.Config
-	ops    TelegramOps
-	logger *slog.Logger
+	legacyChatAllowed func(context.Context, int64) bool
+	repo              *guarddb.Repository
+	appCfg            *config.Config
+	ops               TelegramOps
+	logger            *slog.Logger
 
 	cfgPtr atomic.Pointer[GuardConfig]
 
@@ -69,6 +70,14 @@ type Service struct {
 }
 
 type ServiceOption func(*Service)
+
+// WithChatScope checks the current owner before legacy moderation handles a Telegram event.
+func WithChatScope(allowed func(context.Context, int64) bool) ServiceOption {
+	return func(s *Service) { s.legacyChatAllowed = allowed }
+}
+func (s *Service) permitsChat(ctx context.Context, id int64) bool {
+	return s.legacyChatAllowed == nil || s.legacyChatAllowed(ctx, id)
+}
 
 // WithVisionCompleter injects the shared client configured for Guard OCR.
 func WithVisionCompleter(completer Completer) ServiceOption {
@@ -223,6 +232,9 @@ func (s *Service) ReloadFromAppConfig() error {
 
 // Authorized 检查数字用户 ID 是否具备指定群组的审核/配置管理权限（全局管理员、群 reviewer_ids 或开启 allow_group_admin_review 时的群管理员）。
 func (s *Service) Authorized(ctx context.Context, userID int64, chatID int64) bool {
+	if !s.permitsChat(ctx, chatID) {
+		return false
+	}
 	if userID <= 0 {
 		return false
 	}
@@ -991,7 +1003,7 @@ func isMissingParticipant(err error) bool {
 
 // HandleMessage 处理群组新消息与编辑消息。
 func (s *Service) HandleMessage(ctx context.Context, msg *mtproto.IncomingMessage) {
-	if msg == nil || msg.ChatID >= 0 {
+	if msg == nil || msg.ChatID >= 0 || !s.permitsChat(ctx, msg.ChatID) {
 		return
 	}
 	chatKind := "supergroup"
@@ -1063,6 +1075,9 @@ func (s *Service) HandleMessage(ctx context.Context, msg *mtproto.IncomingMessag
 
 // HandleParticipant 处理群成员加入、离开、被踢或权限变更事件。
 func (s *Service) HandleParticipant(ctx context.Context, ev mtproto.ParticipantEvent) {
+	if !s.permitsChat(ctx, ev.ChatID) {
+		return
+	}
 	if ev.ChatID >= 0 {
 		return
 	}
@@ -1158,7 +1173,7 @@ func (s *Service) HandleUserName(ctx context.Context, ev mtproto.UserNameEvent) 
 			continue
 		}
 		chatID, err := strconv.ParseInt(k, 10, 64)
-		if err != nil || chatID >= 0 {
+		if err != nil || chatID >= 0 || !s.permitsChat(ctx, chatID) {
 			continue
 		}
 		if s.ops != nil {
@@ -1182,7 +1197,7 @@ func (s *Service) HandleUserName(ctx context.Context, ev mtproto.UserNameEvent) 
 
 // HandleCallback 统一分发 sg:* 内联按钮回调。
 func (s *Service) HandleCallback(ctx context.Context, cb *mtproto.CallbackEvent) error {
-	if cb == nil {
+	if cb == nil || !s.permitsChat(ctx, cb.ChatID) {
 		return nil
 	}
 	parts := strings.Split(cb.DataString(), ":")

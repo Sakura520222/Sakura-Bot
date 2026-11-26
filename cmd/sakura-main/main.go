@@ -15,6 +15,8 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/mainbot"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
 )
 
@@ -24,9 +26,15 @@ func main() {
 
 func run() int {
 	showVersion := flag.Bool("version", false, "显示版本")
+	adoptMedia := flag.Bool("adopt-local-media", false, "验证并迁移原租户本地媒体到已配置的 S3 桶")
 	controlPlane := flag.Bool("control-plane", false, "启动托管控制台/API 服务")
 	setupOwner := flag.String("bootstrap-owner", "", "从服务器初始化本地平台所有者，值为用户名")
 	ownerPasswordFile := flag.String("owner-password-file", "", "本地所有者密码文件，仅用于 --bootstrap-owner")
+	restoreConfig := flag.Int64("restore-default-config", 0, "将保留的配置版本恢复为新的当前版本")
+	expectedConfig := flag.Int64("expected-config-version", 0, "恢复前当前版本的乐观锁校验")
+	importConfig := flag.Bool("migrate-default-config", false, "幂等导入默认租户的本地运行配置")
+	exportState := flag.String("export-deployment-state", "", "导出默认租户配置、总结和投票状态到新的私有目录")
+	exportConfig := flag.String("export-default-config", "", "将当前运行配置导出到新建的私有文件以便回切")
 	migratePlatform := flag.Bool("migrate-platform", false, "执行平台数据库版本迁移后退出")
 	webOnly := flag.Bool("web-only", false, "仅启动 WebUI，不连接 Telegram 或 MySQL")
 	loginUserBot := flag.Bool("login-userbot", false, "交互登录 UserBot 并保存会话")
@@ -38,18 +46,34 @@ func run() int {
 		return 0
 	}
 	modes := 0
-	for _, enabled := range []bool{*controlPlane, *setupOwner != "", *migratePlatform, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors} {
+	for _, enabled := range []bool{*adoptMedia, *restoreConfig != 0, *exportState != "", *importConfig, *exportConfig != "", *controlPlane, *setupOwner != "", *migratePlatform, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors} {
 		if enabled {
 			modes++
 		}
 	}
-	if flag.NArg() != 0 || modes > 1 || (*setupOwner == "") != (*ownerPasswordFile == "") {
+	if (*restoreConfig != 0) != (*expectedConfig != 0) || *restoreConfig < 0 || *expectedConfig < 0 || flag.NArg() != 0 || modes > 1 || (*setupOwner == "") != (*ownerPasswordFile == "") {
 		flag.Usage()
 		return 2
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *adoptMedia {
+		cfg := config.Default()
+		manager := db.NewMain(cfg)
+		if err := manager.OpenMain(ctx); err != nil {
+			slog.Error("打开媒体数据库失败", "error", err)
+			return 1
+		}
+		defer manager.Close()
+		count, err := mediaassets.AdoptLocalMedia(ctx, cfg, manager.DB)
+		if err != nil {
+			slog.Error("迁移本地媒体失败", "verified_objects", count, "error", err)
+			return 1
+		}
+		slog.Info("本地媒体已校验并接入目标存储", "verified_objects", count)
+		return 0
+	}
 	if *controlPlane {
 		if err := mainbot.RunControlPlane(ctx, config.Default()); err != nil {
 			slog.Error("控制台退出", "error", err)
@@ -60,6 +84,34 @@ func run() int {
 	if *setupOwner != "" {
 		if err := mainbot.BootstrapOwner(ctx, config.Default(), *setupOwner, *ownerPasswordFile); err != nil {
 			slog.Error("初始化本地所有者失败", "error", err)
+			return 1
+		}
+		return 0
+	}
+	if *restoreConfig != 0 || *importConfig || *exportConfig != "" || *exportState != "" {
+		cfg := config.Default()
+		manager := db.NewMain(cfg)
+		if err := manager.OpenMain(ctx); err != nil {
+			slog.Error("连接配置数据库失败", "error", err)
+			return 1
+		}
+		defer manager.Close()
+		if *importConfig {
+			if err := manager.RunVersionedMigrations(ctx); err != nil {
+				slog.Error("平台迁移失败", "error", err)
+				return 1
+			}
+		}
+		var err error
+		if *restoreConfig != 0 {
+			err = runtimeconfig.Restore(ctx, cfg, manager.PlatformDB(), *restoreConfig, *expectedConfig)
+		} else if *exportState != "" {
+			err = runtimeconfig.ExportDeployment(ctx, cfg, manager.PlatformDB(), *exportState)
+		} else {
+			err = runtimeconfig.Maintain(ctx, cfg, manager.PlatformDB(), *exportConfig)
+		}
+		if err != nil {
+			slog.Error("共享配置操作失败", "error", err)
 			return 1
 		}
 		return 0

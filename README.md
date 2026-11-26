@@ -47,7 +47,7 @@ GitHub Actions 发布包含主 Bot、助手 Bot 和 WebUI 的完整镜像。部�
 
 ### 多租户托管
 
-独立控制台可使用 MySQL、Qdrant 和私有 S3 兼容桶。通过服务器命令创建平台所有者后，可在 WebUI 发放注册邀请码。主 Bot 的自部署方式沿用上面的步骤。[SaaS 安装、密钥配置和升级](deploy/saas.md)
+已有服务请使用[原地 SaaS 升级](deploy/saas-inplace.md)，继续使用原入口、机器人和数据库。全新安装的独立控制台可使用 MySQL、Qdrant 和私有 S3 兼容桶。通过服务器命令创建平台所有者后，可在 WebUI 发放注册邀请码。主 Bot 的自部署方式沿用上面的步骤。[SaaS 安装、密钥配置和升级](deploy/saas.md)
 
 ## 目录结构
 

@@ -247,6 +247,15 @@ func (c *Config) SaveConfigMap(doc map[string]any) error {
 		return err
 	}
 
+	if c.shared.Load() != nil {
+		return c.updateDocument(func(current map[string]any) error {
+			clear(current)
+			for k, v := range normalized {
+				current[k] = v
+			}
+			return nil
+		})
+	}
 	var ev *ConfigChangedEvent
 	err = c.withExclusiveLock(func(cfgPath string) error {
 		var current map[string]any
@@ -276,6 +285,9 @@ func (c *Config) UpdateConfig(mutator func(doc map[string]any) error) error {
 		return nil
 	}
 
+	if c.shared.Load() != nil {
+		return c.updateDocument(mutator)
+	}
 	var ev *ConfigChangedEvent
 	err := c.withExclusiveLock(func(cfgPath string) error {
 		var current map[string]any
@@ -319,6 +331,9 @@ func (c *Config) UpdateConfig(mutator func(doc map[string]any) error) error {
 // 若外部写入导致配置损坏或校验失败，在同一文件锁内自动从 .backups / .last_valid / 内存快照回滚磁盘文件，
 // 并触发 ConfigValidationErrorEvent。
 func (c *Config) Reload(ctx context.Context) (rolledBack bool, err error) {
+	if c.shared.Load() != nil {
+		return false, c.RefreshDocument(ctx)
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

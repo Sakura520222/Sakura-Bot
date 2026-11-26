@@ -115,6 +115,8 @@ type GenerateResult struct {
 
 // ServiceDeps 注入总结核心服务所需的所有依赖。
 type ServiceDeps struct {
+	ScopeSource   func(context.Context, string) (context.Context, bool)
+	SourceAllowed func(context.Context) bool
 	Config        *config.Config
 	BotClient     func() mtproto.Messenger
 	HistoryClient func() mtproto.Messenger // 优先返回 UserBot，未启用或回退时返回可用 MTProto 客户端
@@ -328,6 +330,13 @@ func (s *Service) GenerateChannelSummary(
 	summaryType string,
 ) GenerateResult {
 	normChannel := config.NormalizeChannelID(channelRef)
+	if s.deps.ScopeSource != nil {
+		var ok bool
+		ctx, ok = s.deps.ScopeSource(ctx, normChannel)
+		if !ok {
+			return GenerateResult{ChannelID: normChannel, Error: "频道不属于默认租户"}
+		}
+	}
 	key := strings.ToLower(normChannel)
 	if _, active := s.inFlight.LoadOrStore(key, struct{}{}); active {
 		return GenerateResult{ChannelID: normChannel, Error: "该频道已有总结任务正在运行"}
@@ -487,7 +496,7 @@ func (s *Service) GenerateChannelSummary(
 		}
 	}
 
-	if s.deps.PushHandler != nil {
+	if s.deps.PushHandler != nil && (s.deps.SourceAllowed == nil || s.deps.SourceAllowed(ctx)) {
 		s.deps.PushHandler.NotifySummarySubscribers(ctx, normChannel, channelName, reportText)
 	}
 

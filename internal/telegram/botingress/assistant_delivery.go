@@ -1,0 +1,96 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package botingress
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
+	"time"
+)
+
+type localDeliveryError struct{ error }
+type messageReceipt struct {
+	ID int64 `json:"message_id"`
+}
+
+// Keep the grant, archive policy, evidence revisions and linked platform role
+// stable for the bounded send. Telegram membership itself has no atomic
+// compare-and-send operation; the worker queries it immediately beforehand.
+func (r *Runtime) sendUnderGrant(ctx context.Context, e entry, refs []knowledgearchive.Source, args map[string]any, out *messageReceipt) error {
+	call, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if len(refs) == 0 {
+		return r.api.CallMethod(call, r.token, "sendMessage", args, out)
+	}
+	tx, err := r.db.Raw().BeginTx(call, nil)
+	if err != nil {
+		return localDeliveryError{err}
+	}
+	defer tx.Rollback()
+	suffix := ""
+	if r.dialect == database.DialectMySQL {
+		suffix = " FOR UPDATE"
+	}
+	var source, audience, pinnedVersion, actualVersion string
+	query := `SELECT g.source_asset,g.audience,g.channel_version,p.version FROM assistant_group_grants g
+ JOIN tenants t ON t.id=g.tenant_id AND t.status='active'
+ JOIN managed_chats b ON b.id=g.group_asset AND b.tenant_id=g.tenant_id AND b.community_id=g.community_id AND b.enabled=TRUE
+ JOIN managed_chats s ON s.id=g.source_asset AND s.tenant_id=g.tenant_id AND s.community_id=g.community_id AND s.enabled=TRUE
+ JOIN private_channel_ai_settings p ON p.managed_chat_id=s.id AND p.tenant_id=s.tenant_id AND p.community_id=s.community_id
+ JOIN private_knowledge_archives a ON a.managed_chat_id=s.id AND a.tenant_id=s.tenant_id AND a.community_id=s.community_id AND a.enabled=TRUE
+ WHERE g.tenant_id=? AND g.community_id=? AND g.group_asset=? AND g.alias_name=? AND g.version=? AND b.telegram_chat_id=?`
+	if e.body.Command == "summary" {
+		query += " AND g.summary_enabled=TRUE AND p.summary_enabled=TRUE"
+	} else {
+		query += " AND g.ask_enabled=TRUE AND p.assistant_enabled=TRUE"
+	}
+	err = tx.QueryRowContext(call, query+suffix, e.tenant, e.body.Community, e.body.Asset, e.body.Alias, e.body.GrantVersion, e.body.ChatID).Scan(&source, &audience, &pinnedVersion, &actualVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrAssistantGrant
+	}
+	if err != nil {
+		return localDeliveryError{err}
+	}
+	if pinnedVersion != actualVersion {
+		return ErrAssistantGrant
+	}
+	if audience == "admins" || e.body.Command == "summary" || e.body.Destination > 0 {
+		var role, local string
+		err = tx.QueryRowContext(call, `SELECT m.role,COALESCE(g.role,'') FROM user_identities i JOIN platform_users u ON u.id=i.user_id AND u.status='active'
+       JOIN tenant_members m ON m.user_id=u.id AND m.tenant_id=? AND m.status='active'
+       LEFT JOIN team_community_grants g ON g.user_id=u.id AND g.tenant_id=m.tenant_id AND g.community_id=?
+       WHERE i.provider='telegram_oidc' AND i.subject=?`+suffix, e.tenant, e.body.Community, formatID(e.body.User)).Scan(&role, &local)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrAssistantGrant
+		}
+		if err != nil {
+			return localDeliveryError{err}
+		}
+		if role == "community_member" {
+			role = local
+		}
+		perm := rbac.PermAnalyticsRead
+		if audience == "admins" || e.body.Command == "summary" {
+			perm = rbac.PermCommunityManage
+		}
+		sub := rbac.Subject{Authenticated: true, TenantID: e.tenant, UserID: formatID(e.body.User), Roles: []string{role}}
+		if rbac.Authorize(sub, perm, rbac.Resource{TenantID: e.tenant, CommunityID: e.body.Community}) != nil {
+			return ErrAssistantGrant
+		}
+	}
+	for _, ref := range refs {
+		var id int64
+		err := tx.QueryRowContext(call, `SELECT s.telegram_message_id FROM private_knowledge_sources s JOIN assistant_source_permissions p ON p.tenant_id=s.tenant_id AND p.community_id=s.community_id AND p.managed_chat_id=s.managed_chat_id AND p.telegram_message_id=s.telegram_message_id AND p.revision=s.revision WHERE s.tenant_id=? AND s.community_id=? AND s.managed_chat_id=? AND s.telegram_message_id=? AND s.revision=? AND s.deleted=FALSE AND s.content<>''`+suffix, e.tenant, e.body.Community, source, ref.MessageID, ref.Revision).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrAssistantGrant
+		}
+		if err != nil {
+			return localDeliveryError{err}
+		}
+	}
+	return r.api.CallMethod(call, r.token, "sendMessage", args, out)
+}

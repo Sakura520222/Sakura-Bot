@@ -1,0 +1,81 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package mainbot
+
+import (
+	"context"
+	"database/sql"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	"github.com/Sakura520222/Sakura-Bot/internal/tg"
+	"github.com/Sakura520222/Sakura-Bot/internal/webapi"
+	_ "modernc.org/sqlite"
+)
+
+// Exercise the single WebUI with native ingress and the QA polling management view.
+// Construction, HTTP requests and shutdown use no Telegram network.
+func TestInPlaceServesLegacyAndTenantRoutesTogether(t *testing.T) {
+	tmp := t.TempDir()
+	en := filepath.Join(tmp, ".env")
+	if e := os.WriteFile(en, []byte("TELEGRAM_BOT_TOKEN=123:fixture\nQA_BOT_TOKEN=456:fixture\nQA_BOT_ENABLED=true\nSAKURA_DEPLOY_MODE=saas\nSAKURA_IN_PLACE=true\nSAKURA_MULTI_REPLICA=false\nSAKURA_HOSTED_USERBOTS=true\nSAKURA_EDGE_RELAY=true\nSAKURA_MASTER_KEK=v1:fixture-long-enough-key\nCUSTOM_BOT_WEBHOOK_ORIGIN=https://fixture.test\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	cfg := config.New(en, filepath.Join(tmp, "config.json"))
+	raw, e := sql.Open("sqlite", ":memory:")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer raw.Close()
+	raw.SetMaxOpenConns(1)
+	if _, e = raw.Exec("CREATE TABLE tenant_custom_bots (bot_id INTEGER)"); e != nil {
+		t.Fatal(e)
+	}
+	db := database.NewPlatformDB(raw)
+	ledger := billing.NewService(db, database.DialectSQLite)
+	deps := webapi.Deps{Config: cfg, Context: context.Background(), DirectBotAPI: tg.NewDirectBotAPI(), Billing: ledger, KnowledgeArchive: knowledgearchive.NewStore(db.Scoped(), database.DialectSQLite), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	if e := attachHostedArchive(cfg, db, ledger, &deps); e != nil {
+		t.Fatal(e)
+	}
+	accounts, e := attachHostedAccounts(cfg, db, &deps, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if deps.ControlPlane || deps.HostedUserBots == nil || deps.EdgeRelay == nil || deps.CustomBots == nil || deps.TenantLifecycle == nil || deps.ManagedGuard == nil || deps.Distribution == nil || deps.WebhookQueue == nil || deps.HostedAssistant == nil || !accounts.pollingQA {
+		t.Fatal("in-place facilities or transport ownership incomplete")
+	}
+	if accounts.main.Handler != nil || deps.HostedAssistant.Handler != nil {
+		t.Fatal("main or polling QA registered a second receiver")
+	}
+	srv := webapi.New(deps)
+	token, e := webapi.CreateAccessToken("admin", cfg.TelegramBotToken(), time.Now().UTC())
+	if e != nil {
+		t.Fatal(e)
+	}
+	query := func(method, path string, want int, body string) {
+		t.Helper()
+		r := httptest.NewRequest(method, path, nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		if w.Code != want || !strings.Contains(w.Body.String(), body) {
+			t.Fatalf("%s %s => %d %s", method, path, w.Code, w.Body.String())
+		}
+	}
+	query(http.MethodGet, "/api/wiki/account/session", 200, `"enabled":false`)
+	query(http.MethodGet, "/api/v1/auth/session", 200, `"legacy_admin_access":true`)
+	query(http.MethodGet, "/api/v1/tenants/current", 200, "tenant_id")
+	query(http.MethodPost, "/webhooks/telegram/bot/main", 404, "")
+	query(http.MethodPost, "/webhooks/telegram/bot/assistant", 404, "")
+}

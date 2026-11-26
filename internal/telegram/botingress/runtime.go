@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/redis/go-redis/v9"
 	"log/slog"
 	"net/url"
 	"regexp"
@@ -31,6 +32,9 @@ import (
 )
 
 type Runtime struct {
+	redisClient                       *redis.Client
+	assistantEngine                   AssistantEngine
+	pollingAssistant                  bool
 	agents                            agentApprovalService
 	distribution                      *distribution.Store
 	guard                             *managedguard.Store
@@ -92,6 +96,15 @@ func NewMain(cfg *config.Config, db *database.PlatformDB, dialect database.Diale
 			return nil, errors.New("TELEGRAM_WEBHOOK_PUBLIC_URL must be an HTTPS URL ending in /webhooks/telegram/bot/main")
 		}
 	}
+	return mainRuntime(cfg, db, dialect, api, logger, "main", secret, endpoint)
+}
+
+// NewNativeMain consumes only the updates from the existing MTProto dispatcher.
+func NewNativeMain(cfg *config.Config, db *database.PlatformDB, dialect database.Dialect, api *tg.DirectBotAPI, logger *slog.Logger) (*Runtime, error) {
+	return mainRuntime(cfg, db, dialect, api, logger, "main-native", "", "")
+}
+
+func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.Dialect, api *tg.DirectBotAPI, logger *slog.Logger, account, secret, endpoint string) (*Runtime, error) {
 	token := cfg.TelegramBotToken()
 	botID, ok := tg.BotIDFromToken(token)
 	if !ok {
@@ -104,16 +117,26 @@ func NewMain(cfg *config.Config, db *database.PlatformDB, dialect database.Diale
 		logger = slog.Default()
 	}
 	repo := tenantstore.NewRepository(db)
-	r := &Runtime{account: "main", token: token, botID: botID, secret: secret, publicURL: endpoint, db: db, dialect: dialect,
+	r := &Runtime{account: account, token: token, botID: botID, secret: secret, publicURL: endpoint, db: db, dialect: dialect,
 		distribution: distribution.New(db, dialect, billing.NewService(db, dialect).AdmitForwardingRule),
 		guard:        managedguard.New(db.Scoped(), dialect),
 		archive:      knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
 		api: api, logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
-	r.Handler = botapi.NewWebhookHandler(func(_ context.Context, id string) (string, bool, error) { return secret, id == r.account, nil }, r.enqueue)
+	if secret != "" {
+		r.Handler = botapi.NewWebhookHandler(func(_ context.Context, id string) (string, bool, error) { return secret, id == r.account, nil }, r.enqueue)
+	}
 	return r, nil
 }
 
 type message struct {
+	Protected bool `json:"has_protected_content"`
+	Thread    int  `json:"message_thread_id"`
+	ReplyTo   *struct {
+		ID   int64 `json:"message_id"`
+		Chat struct {
+			ID int64 `json:"id"`
+		} `json:"chat"`
+	} `json:"reply_to_message"`
 	Entities        []messageEntity `json:"entities"`
 	CaptionEntities []messageEntity `json:"caption_entities"`
 	ID              int64           `json:"message_id"`
@@ -154,22 +177,31 @@ type update struct {
 // Only the fields used by the consumer enter storage. In particular, neither a
 // raw start token nor a full Telegram profile is retained.
 type task struct {
-	AgentRef    string                     `json:"agent_ref,omitempty"`
-	AgentActor  string                     `json:"agent_actor,omitempty"`
-	AgentChoice string                     `json:"agent_choice,omitempty"`
-	CallbackID  string                     `json:"callback_id,omitempty"`
-	GuardCase   string                     `json:"guard_case,omitempty"`
-	MessageID   int64                      `json:"message_id,omitempty"`
-	User        int64                      `json:"user,omitempty"`
-	ChatID      int64                      `json:"chat_id,omitempty"`
-	RequestID   int32                      `json:"request_id,omitempty"`
-	Picker      *tenantstore.BindPicker    `json:"picker,omitempty"`
-	Community   string                     `json:"community,omitempty"`
-	Asset       string                     `json:"asset,omitempty"`
-	Source      *knowledgearchive.Mutation `json:"source,omitempty"`
+	Command      string                     `json:"command,omitempty"`
+	Alias        string                     `json:"alias,omitempty"`
+	GrantVersion string                     `json:"grant_version,omitempty"`
+	Question     string                     `json:"question,omitempty"`
+	Destination  int64                      `json:"destination,omitempty"`
+	Topic        int                        `json:"topic,omitempty"`
+	AgentRef     string                     `json:"agent_ref,omitempty"`
+	AgentActor   string                     `json:"agent_actor,omitempty"`
+	AgentChoice  string                     `json:"agent_choice,omitempty"`
+	CallbackID   string                     `json:"callback_id,omitempty"`
+	GuardCase    string                     `json:"guard_case,omitempty"`
+	MessageID    int64                      `json:"message_id,omitempty"`
+	User         int64                      `json:"user,omitempty"`
+	ChatID       int64                      `json:"chat_id,omitempty"`
+	RequestID    int32                      `json:"request_id,omitempty"`
+	Picker       *tenantstore.BindPicker    `json:"picker,omitempty"`
+	Community    string                     `json:"community,omitempty"`
+	Asset        string                     `json:"asset,omitempty"`
+	Source       *knowledgearchive.Mutation `json:"source,omitempty"`
 }
 
 func (r *Runtime) route(ctx context.Context, u update) (string, string, task, error) {
+	if r.account == "assistant" {
+		return r.routeAssistant(ctx, u.Message)
+	}
 	if r.agents != nil && r.customOwner == "" {
 		if matched, kind, tid, job, err := r.routeAgent(ctx, u); matched {
 			return kind, tid, job, err
@@ -236,6 +268,11 @@ func (r *Runtime) route(ctx context.Context, u update) (string, string, task, er
 		return "", "", task{}, nil
 	}
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: chat.TenantID, CommunityID: chat.CommunityID})
+	if m.Protected {
+		if err := r.archive.BlockTelegramEvidence(ctx, *chat, m.ID); err != nil {
+			return "", "", task{}, err
+		}
+	}
 	if r.distribution != nil {
 		if canonical, ok := distribution.DecodeUpdate(u.raw); ok {
 			if err := r.distribution.Observe(ctx, *chat, r.botID, u.ID, canonical, false); err != nil {
@@ -263,7 +300,7 @@ func (r *Runtime) route(ctx context.Context, u update) (string, string, task, er
 		}
 		changed = m.EditDate
 	}
-	src := knowledgearchive.Mutation{MessageID: m.ID, PublishedAt: m.Date, ChangedAt: changed, Text: text}
+	src := knowledgearchive.Mutation{MessageID: m.ID, PublishedAt: m.Date, ChangedAt: changed, Text: text, ProtectionKnown: true, Protected: m.Protected}
 	accept, err := r.archive.AcceptWebhookSource(ctx, *chat, src)
 	if !accept || err != nil {
 		return "", "", task{}, err
@@ -292,6 +329,10 @@ func (r *Runtime) enqueue(ctx context.Context, account string, updateID int64, r
 	if err != nil {
 		return err
 	}
+	return r.enqueueTask(ctx, account, updateID, kind, tenantID, job)
+}
+
+func (r *Runtime) enqueueTask(ctx context.Context, account string, updateID int64, kind, tenantID string, job task) error {
 	state := "pending"
 	payload := ""
 	if kind == "" {
@@ -319,7 +360,10 @@ func (r *Runtime) enqueue(ctx context.Context, account string, updateID int64, r
 		query += " ON CONFLICT(account_id,bot_id,update_id) DO NOTHING"
 	}
 	now := r.now().UnixMilli()
-	if _, err = r.db.Raw().ExecContext(ctx, query, account, r.botID, updateID, tenantID, partition, kind, payload, state, now, now); err != nil {
+	if kind == "assistant" {
+		return r.enqueueAsk(ctx, updateID, tenantID, query, job, payload)
+	}
+	if _, err := r.db.Raw().ExecContext(ctx, query, account, r.botID, updateID, tenantID, partition, kind, payload, state, now, now); err != nil {
 		return err
 	}
 	if kind != "" {
@@ -340,7 +384,7 @@ func (r *Runtime) register(ctx context.Context) error {
 	if r.agents != nil {
 		allowed = append(allowed, "callback_query")
 	}
-	if r.customOwner != "" {
+	if r.customOwner != "" || r.account == "assistant" {
 		allowed = []string{"message"}
 	}
 	err := r.api.CallMethod(ctx, r.token, "setWebhook", map[string]any{"url": r.publicURL, "secret_token": r.secret,

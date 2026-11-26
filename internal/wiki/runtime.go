@@ -26,14 +26,15 @@ const (
 
 // Runtime owns Wiki background jobs, the live event outbox and publication access checks.
 type Runtime struct {
-	Store     *Store
-	Collector *Collector
-	Engine    *Engine
-	Community *CommunityService
-	Accounts  *AccountService
-	Reader    *PublicReader
-	Research  *ResearchService
-	Avatar    *AvatarService
+	legacyChatAllowed func(context.Context, string) bool
+	Store             *Store
+	Collector         *Collector
+	Engine            *Engine
+	Community         *CommunityService
+	Accounts          *AccountService
+	Reader            *PublicReader
+	Research          *ResearchService
+	Avatar            *AvatarService
 
 	cfg     *config.Config
 	clients AvatarClientsProvider
@@ -52,6 +53,14 @@ type Runtime struct {
 	// Only the Run loop reads and writes these timestamps.
 	lastRefresh     time.Time
 	lastMaintenance time.Time
+}
+
+// SetLegacyChatGate installs the deployment tenant's ownership policy before Run.
+func (r *Runtime) SetLegacyChatGate(allowed func(context.Context, string) bool) {
+	r.legacyChatAllowed = allowed
+}
+func (r *Runtime) permitsLegacy(ctx context.Context, ref string) bool {
+	return r.legacyChatAllowed == nil || r.legacyChatAllowed(ctx, ref)
 }
 
 func NewRuntime(store *Store, cfg *config.Config, clients AvatarClientsProvider, collectorOpts ...CollectorOption) *Runtime {
@@ -268,6 +277,9 @@ func (r *Runtime) refreshChannels(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if !r.permitsLegacy(ctx, ref) {
+			continue
+		}
 		if old != nil {
 			allowed[old.ID] = true
 			if key == old.ID && verified[old.ID] {
@@ -301,7 +313,7 @@ func (r *Runtime) refreshChannels(ctx context.Context) error {
 		verified[channel.ID] = true
 	}
 	for _, channel := range channels {
-		if !allowed[channel.ID] {
+		if !allowed[channel.ID] && r.permitsLegacy(ctx, channel.ID) {
 			if err := r.invalidateAccess(ctx, channel.ID); err != nil {
 				return err
 			}
@@ -338,7 +350,7 @@ func (r *Runtime) scheduleChannels(ctx context.Context, now time.Time) error {
 		return err
 	}
 	for _, channel := range channels {
-		if !channel.Enabled {
+		if !channel.Enabled || !r.permitsLegacy(ctx, channel.ID) {
 			continue
 		}
 		if _, err := r.Community.DispatchApproved(ctx, channel.ID); err != nil {

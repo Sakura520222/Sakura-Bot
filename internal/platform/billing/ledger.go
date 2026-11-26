@@ -579,6 +579,11 @@ func (s *Service) SettleUsage(ctx context.Context, req SettleRequest) (*SettleRe
 		`, ledgerPublicID, tenantID, LedgerTypeAIUsage, -costMicros, newBalance, "usage:"+idem, recPublicID, note, nowStr); err != nil {
 			return nil, fmt.Errorf("写入用量账本失败: %w", err)
 		}
+		if alertThreshold > 0 && newBalance <= alertThreshold {
+			if err := s.notice(ctx, tx, "low_balance", recPublicID, "low:"+s.nowFn().UTC().Format(time.DateOnly), newBalance); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -694,7 +699,7 @@ func (s *Service) creditTopUpTx(ctx context.Context, tx *database.TenantTx, tena
 		return 0, false, scanErr
 	}
 
-	if current > math.MaxInt64-amountMicros {
+	if balanceWouldOverflow(current, amountMicros) {
 		return 0, false, errors.New("充值后余额超出整数范围")
 	}
 	newBal := current + amountMicros

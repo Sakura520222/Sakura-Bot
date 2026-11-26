@@ -42,6 +42,7 @@
       </n-card>
     </section>
     <HostedUserBotsPanel v-if="hostedAdmin" />
+    <EdgeRelayPanel v-if="hostedAdmin" />
     <UserBotView v-if="session?.legacy_admin_access" />
     <n-empty v-if="!hostedAdmin && !session?.legacy_admin_access" :description="t('custom.denied')" />
     <n-modal v-model:show="modal" preset="card" class="bot-dialog"
@@ -65,6 +66,7 @@ import { isAxiosError } from "axios";
 import { useAuthSession } from "@/api/auth";
 import { configureCustomBot, disableCustomBot, listCustomBots, type CustomBot } from "@/api/custom-bots";
 import { useI18n } from "@/i18n";
+import EdgeRelayPanel from "./EdgeRelayPanel.vue";
 import HostedUserBotsPanel from "./HostedUserBotsPanel.vue";
 import UserBotView from "./UserBotView.vue";
 

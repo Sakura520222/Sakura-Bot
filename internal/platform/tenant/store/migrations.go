@@ -596,6 +596,11 @@ func P0Migrations() []database.Migration {
 		agentRuntimeMigration(),
 		tenantLifecycleMigration(),
 		externalAPIMigration(),
+		edgeRelayMigration(),
+		recurringBillingMigration(),
+		hostedAssistantMigration(),
+		runtimeHistoryMigration(),
+		inPlaceIngressMigration(),
 	}
 }
 

@@ -52,6 +52,7 @@ jobs:
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
+          build-args: SOURCE_REVISION=${{ github.sha }}
           context: .
           platforms: linux/amd64
           push: true

@@ -5,7 +5,6 @@ package webapi
 
 import (
 	"context"
-	"crypto/sha256"
 	"log/slog"
 	"net/http"
 	"os"
@@ -20,6 +19,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/guard"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/sharedcache"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
@@ -27,12 +27,14 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/automation"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/edgerelay"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/integrations"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/lifecycle"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
@@ -47,6 +49,10 @@ import (
 
 // Deps contains the services owned by the main Bot process.
 type Deps struct {
+	Cache                    *sharedcache.Store
+	HostedAssistant          *botingress.Runtime
+	RateGate                 sharedcache.Gate
+	EdgeRelay                *edgerelay.Store
 	HostedUserBots           *userbotpool.Store
 	TenantLifecycle          *lifecycle.Service
 	Integrations             *integrations.Service
@@ -103,6 +109,8 @@ type Deps struct {
 }
 
 type Server struct {
+	ops            operationsStats
+	edgeRL         *IPRateLimiter
 	mediaIO        chan struct{}
 	deps           Deps
 	logger         *slog.Logger
@@ -182,31 +190,10 @@ func New(deps Deps) *Server {
 		onboardingSvc = onboardingSvc.WithManagedChatAdmission(billingSvc.AdmitManagedChat)
 	}
 	if paymentRouter == nil && billingSvc != nil {
-		paymentRouter = billing.NewPaymentRouter(billingSvc)
-		if deps.Config != nil && deps.Config.Env != nil {
-			for envKey, provName := range map[string]string{
-				"PAYMENT_WEBHOOK_SECRET_STRIPE": billing.PaymentProviderStripe,
-				"PAYMENT_WEBHOOK_SECRET_PADDLE": billing.PaymentProviderPaddle,
-				"PAYMENT_WEBHOOK_SECRET_STARS":  billing.PaymentProviderTelegramStars,
-			} {
-				if sec := strings.TrimSpace(deps.Config.Env.Get(envKey)); sec != "" {
-					paymentRouter.Register(billing.NewHMACPaymentProvider(provName, sec))
-				}
-			}
-			env := deps.Config.Env
-			if env.Get("STRIPE_SECRET_KEY") != "" || env.Get("STRIPE_WEBHOOK_SECRET") != "" {
-				native, err := billing.NewStripeCheckout(env.Get("STRIPE_SECRET_KEY"), env.Get("STRIPE_WEBHOOK_SECRET"), env.Get("STRIPE_RETURN_URL"))
-				if err != nil {
-					slog.Warn("Stripe Checkout 配置不完整", "error", err)
-				} else {
-					paymentRouter.Register(native)
-				}
-			}
-
-		}
+		paymentRouter = OpenPaymentRouter(deps.Config, billingSvc)
 	}
 	whHandler := deps.WebhookHandler
-	if whHandler == nil {
+	if whHandler == nil && (deps.ControlPlane || deps.Config == nil || !deps.Config.InPlaceSaaS()) {
 		cfg := deps.Config
 		whHandler = botapi.NewWebhookHandler(func(_ context.Context, accountID string) (string, bool, error) {
 			if cfg == nil {
@@ -219,7 +206,7 @@ func New(deps Deps) *Server {
 			return sec, true, nil
 		}, nil)
 	}
-	s := &Server{mediaIO: make(chan struct{}, 4),
+	s := &Server{edgeRL: NewIPRateLimiter(360, time.Minute, 4096), mediaIO: make(chan struct{}, 4),
 		deps:           deps,
 		logger:         deps.Logger,
 		startedAt:      deps.StartedAt,
@@ -252,6 +239,33 @@ func New(deps Deps) *Server {
 	return s
 }
 
+// OpenPaymentRouter uses the same provider configuration for HTTP callbacks and financial workers.
+func OpenPaymentRouter(cfg *config.Config, billingSvc *billing.Service) *billing.PaymentRouter {
+	paymentRouter := billing.NewPaymentRouter(billingSvc)
+	if cfg != nil && cfg.Env != nil {
+		for envKey, provName := range map[string]string{
+			"PAYMENT_WEBHOOK_SECRET_STRIPE": billing.PaymentProviderStripe,
+			"PAYMENT_WEBHOOK_SECRET_PADDLE": billing.PaymentProviderPaddle,
+			"PAYMENT_WEBHOOK_SECRET_STARS":  billing.PaymentProviderTelegramStars,
+		} {
+			if sec := strings.TrimSpace(cfg.Env.Get(envKey)); sec != "" {
+				paymentRouter.Register(billing.NewHMACPaymentProvider(provName, sec))
+			}
+		}
+		env := cfg.Env
+		if env.Get("STRIPE_SECRET_KEY") != "" || env.Get("STRIPE_WEBHOOK_SECRET") != "" {
+			native, err := billing.NewStripeCheckout(env.Get("STRIPE_SECRET_KEY"), env.Get("STRIPE_WEBHOOK_SECRET"), env.Get("STRIPE_RETURN_URL"))
+			if err != nil {
+				slog.Warn("Stripe Checkout 配置不完整", "error", err)
+			} else {
+				paymentRouter.Register(native)
+			}
+		}
+
+	}
+	return paymentRouter
+}
+
 // ClosePrivateKnowledge releases the vector index resources owned by this server.
 func (s *Server) ClosePrivateKnowledge() {
 	if s.privateIndex == nil {
@@ -273,6 +287,7 @@ func (s *Server) StopSummaryJobs() {
 
 func (s *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /metrics", s.prometheus)
 	s.registerV1Routes(mux)
 	if s.deps.ControlPlane {
 		mux.HandleFunc("GET /api/health", s.handleHealth)
@@ -303,6 +318,9 @@ func (s *Server) routes() *http.ServeMux {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	s.ops.active.Add(1)
+	defer func() { s.ops.active.Add(-1); s.ops.total.Add(1); s.ops.duration.Add(uint64(time.Since(start))) }()
 	s.handler.ServeHTTP(w, r)
 }
 
@@ -361,28 +379,11 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "index.html", info.ModTime(), index)
 }
 
-// resolveBYOKKeyRing 优先解析 SAKURA_MASTER_KEK；自部署未显式配置时从独立签名密钥或 BotToken 派生本地 KEK，
-// SaaS 模式严格要求显式配置 SAKURA_MASTER_KEK。
+// resolveBYOKKeyRing selects the deployment's stable envelope key.
 func resolveBYOKKeyRing(cfg *config.Config, mode netpolicy.DeployMode) *crypto.KeyRing {
-	if cfg != nil && cfg.Env != nil {
-		if rawKEK := strings.TrimSpace(cfg.Env.Get(config.KeyMasterKEK)); rawKEK != "" {
-			if kr, err := crypto.ParseKEKFromEnv(rawKEK); err == nil {
-				return kr
-			}
-		}
-	}
-	if mode == netpolicy.DeployModeSaaS {
+	ring, err := runtimeconfig.KeyRing(cfg, mode == netpolicy.DeployModeSaaS)
+	if err != nil {
 		return nil
 	}
-	seed := "sakura-self-hosted-dev-kek"
-	if cfg != nil && cfg.Env != nil {
-		if s := strings.TrimSpace(cfg.Env.Get(config.KeySessionSigningKey)); s != "" {
-			seed = "sakura-local-kek:" + s
-		} else if tok := strings.TrimSpace(cfg.TelegramBotToken()); tok != "" {
-			seed = "sakura-local-kek:" + tok
-		}
-	}
-	sum := sha256.Sum256([]byte(seed))
-	kr, _ := crypto.NewKeyRing("local-v1", map[string][32]byte{"local-v1": sum})
-	return kr
+	return ring
 }

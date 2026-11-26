@@ -137,6 +137,8 @@
                 quaternary size="small"
                 @click="guardTarget = { community: communityID, id: chat.id, name: chat.title || String(chat.telegram_chat_id) }"
               >Sakura Guard</n-button>
+              <n-button v-if="assistantAvailable && canUseIndex && chat.chat_type !== 'channel'" quaternary size="small"
+                @click="assistantGroup = chat">{{ t("assistant.title") }}</n-button>
               <template v-if="canBind">
                 <n-button
                   v-if="canEditArchive && chat.chat_type === 'channel'"
@@ -191,6 +193,7 @@
       </div>
     </template>
   </n-modal>
+  <AssistantGroupDialog v-if="assistantGroup" :community="communityID" :group="assistantGroup" @close="assistantGroup = null" />
   <ManagedGuardDialog v-if="guardTarget" :community="guardTarget.community" :asset="guardTarget.id" :name="guardTarget.name"
     :can-configure="canEditArchive" @close="guardTarget = null" />
   <PrivateArchiveDialog
@@ -220,6 +223,7 @@ import {
 import { useI18n } from "../../i18n";
 import CommunityMediaPanel from "./CommunityMediaPanel.vue";
 import PrivateArchiveDialog from "./PrivateArchiveDialog.vue";
+import AssistantGroupDialog from "./AssistantGroupDialog.vue";
 import ManagedGuardDialog from "./ManagedGuardDialog.vue";
 
 const { t } = useI18n();
@@ -256,6 +260,8 @@ const canUseIndex = computed(() => session.value?.roles?.some((role) => role ===
 const archiveTarget = ref<{ community: string; id: string; name: string } | null>(null);
 const guardTarget = ref<{ community: string; id: string; name: string } | null>(null);
 const guardAvailable = ref(false);
+const assistantAvailable = ref(false);
+const assistantGroup = ref<ManagedChat | null>(null);
 const canModerate = computed(() => guardAvailable.value && (canEditArchive.value || communityRoles.value[communityID.value] === "moderator" || session.value?.roles?.includes("moderator")));
 const loadingCommunities = ref(true);
 const communityError = ref(false);
@@ -386,6 +392,7 @@ async function loadCommunities() {
     customBots.value = result.custom_bots ?? [];
     communityRoles.value = result.community_roles ?? {};
     guardAvailable.value = result.managed_guard_available === true;
+    assistantAvailable.value = result.hosted_assistant_available === true;
     mediaAvailable.value = result.media_available === true;
   } catch {
     communityError.value = true;

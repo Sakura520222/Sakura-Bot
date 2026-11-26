@@ -245,3 +245,13 @@ func CancelOnPause(ctx context.Context, tx *database.TenantTx, chat tenant.Manag
 	_, e := tx.ExecContext(ctx, `UPDATE userbot_history_jobs SET state='cancelled',invite_box=NULL WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND state='queued'`, chat.TenantID, chat.CommunityID, chat.ID)
 	return e
 }
+
+// LocalHistoryJob lets the edge process supply its private invitation locally.
+// The normalized hash is used only by the fixed MTProto channel lookup.
+func LocalHistoryJob(since int64, limit, offset int, privateLink string) (Job, error) {
+	h, e := privateInvite(privateLink)
+	if e != nil || since <= 0 || limit < 1 || limit > PageSize || offset < 0 {
+		return Job{}, ErrInput
+	}
+	return Job{Since: since, Max: limit, Offset: offset, invite: h}, nil
+}

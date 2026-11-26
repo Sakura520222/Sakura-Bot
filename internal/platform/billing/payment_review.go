@@ -1,0 +1,101 @@
+package billing
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/url"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+)
+
+type PaymentReview struct {
+	ID       string `json:"id"`
+	Tenant   string `json:"tenant_id"`
+	Kind     string `json:"kind"`
+	State    string `json:"state"`
+	Amount   int64  `json:"amount_micros"`
+	Revision int    `json:"revision"`
+}
+
+func (r *PaymentRouter) Reviews(ctx context.Context) ([]PaymentReview, error) {
+	rows, err := r.billing.platform.Raw().QueryContext(ctx, `SELECT object_id,COALESCE(tenant_id,''),kind,state,principal_micros,serial FROM billing_stripe_adjustments WHERE state='review'
+	 UNION ALL SELECT order_id,tenant_id,'subscription',term_state,loss_micros,revision FROM billing_stripe_links WHERE term_state='review'
+	 UNION ALL SELECT order_id,tenant_id,'auto_charge',state,amount_cents*10000,0 FROM billing_auto_charges WHERE state='review' ORDER BY 1 LIMIT 100`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PaymentReview{}
+	for rows.Next() {
+		var v PaymentReview
+		if err := rows.Scan(&v.ID, &v.Tenant, &v.Kind, &v.State, &v.Amount, &v.Revision); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+func (r *PaymentRouter) RetryAdjustment(ctx context.Context, id string) error {
+	//nolint:tenantsql // Platform financial queue; this only schedules another authenticated Stripe GET.
+	res, err := r.billing.platform.Raw().ExecContext(ctx, `UPDATE billing_stripe_adjustments SET state='pending',serial=serial+1,next_at=0,lease_id='',failures=0 WHERE object_id=? AND state='review'`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		err = ErrPaymentOrderNotFound
+	}
+	return err
+}
+func (r *PaymentRouter) ReviewAutoCharge(ctx context.Context, order string, cancel, admin bool) error {
+	p, err := r.stripe()
+	if err != nil {
+		return err
+	}
+	s := r.billing
+	if admin {
+		var tid string
+		if err := s.platform.Raw().QueryRowContext(ctx, `SELECT tenant_id FROM billing_auto_charges WHERE order_id=?`, order).Scan(&tid); errors.Is(err, sql.ErrNoRows) {
+			return ErrPaymentOrderNotFound
+		} else if err != nil {
+			return err
+		}
+		ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid})
+	}
+	var c autoCharge
+	err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		if !admin {
+			tc, _ := tenant.FromContext(ctx)
+			if e := s.owner(ctx, tx, tc.ActorID); e != nil {
+				return e
+			}
+		}
+		var e error
+		c, e = s.charge(ctx, tx, order)
+		return e
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrPaymentOrderNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if c.pi == "" || c.state != "review" {
+		return ErrPaymentOrderMismatch
+	}
+	pi, err := p.getIntent(ctx, c.pi)
+	if err != nil {
+		return err
+	}
+	if !c.matches(pi) {
+		return ErrPaymentOrderMismatch
+	}
+	if cancel && (pi.Status == "requires_confirmation" || pi.Status == "requires_action" || pi.Status == "requires_payment_method") {
+		if err = p.api(ctx, "POST", "payment_intents/"+c.pi+"/cancel", "sakura-cancel-"+c.order, url.Values{"cancellation_reason": {"requested_by_customer"}}, &pi); err != nil {
+			return err
+		}
+	}
+	return r.observeIntent(ctx, c, pi)
+}

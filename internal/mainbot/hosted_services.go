@@ -1,0 +1,161 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package mainbot
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/edgerelay"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
+	"github.com/Sakura520222/Sakura-Bot/internal/webapi"
+	"golang.org/x/sync/errgroup"
+)
+
+// Shared between the independent role and the original Bot's WebUI. There is
+// one archive instance with all hooks, including in-transaction cancellation.
+func attachHostedArchive(cfg *config.Config, db *database.PlatformDB, service *billing.Service, deps *webapi.Deps) error {
+	hosted, err := userbotpool.Open(cfg, db, database.DialectMySQL)
+	if err != nil {
+		return err
+	}
+	deps.HostedUserBots = hosted
+	a := deps.KnowledgeArchive
+	if hosted != nil {
+		a = a.WithPauseHook(userbotpool.CancelOnPause)
+	}
+	a = a.WithPauseHook(edgerelay.CancelOnPause)
+	deps.KnowledgeArchive = a
+	if cfg.Env.GetBoolDef("SAKURA_EDGE_RELAY", false) {
+		deps.EdgeRelay = edgerelay.New(db, database.DialectMySQL, service, a)
+	}
+	return nil
+}
+
+type hostedAccounts struct {
+	main, assistant *botingress.Runtime
+	pollingQA       bool
+}
+
+func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *webapi.Deps, inPlace bool) (hostedAccounts, error) {
+	var accounts hostedAccounts
+	life, err := webapi.OpenTenantLifecycle(cfg, db, deps.PrivateKnowledge)
+	if err != nil {
+		return accounts, err
+	}
+	deps.TenantLifecycle = life
+	if inPlace {
+		accounts.main, err = botingress.NewNativeMain(cfg, db, database.DialectMySQL, deps.DirectBotAPI, deps.Logger)
+	} else {
+		accounts.main, err = botingress.NewMain(cfg, db, database.DialectMySQL, deps.DirectBotAPI, deps.Logger)
+	}
+	if err != nil {
+		return accounts, err
+	}
+	if inPlace {
+		accounts.pollingQA = true
+		if cfg.QABotEnabled() && cfg.QABotToken() != "" {
+			accounts.assistant, err = botingress.NewPollingAssistant(cfg, db, database.DialectMySQL, deps.DirectBotAPI, deps.Logger)
+		}
+	} else {
+		accounts.assistant, err = botingress.NewAssistant(cfg, db, database.DialectMySQL, deps.DirectBotAPI, deps.Logger)
+	}
+	if err != nil {
+		return accounts, err
+	}
+	custom, err := botingress.OpenCustomAccounts(cfg, db, database.DialectMySQL, deps.DirectBotAPI, deps.Billing, deps.Logger)
+	if err != nil {
+		return accounts, err
+	}
+	deps.CustomBots, deps.HostedAssistant = custom, accounts.assistant
+	if main := accounts.main; main != nil {
+		main.UseRedis(deps.Cache.Client())
+		main.UseArchive(deps.KnowledgeArchive)
+		main.UseAgentApprovals(deps.Agents)
+		deps.ManagedGuard = main.ManagedGuard()
+		deps.Distribution = main.Distribution()
+		deps.CheckDistribution = main.CheckDistribution
+		deps.WebhookQueue = main
+		if !inPlace {
+			deps.WebhookHandler = main.Handler
+			deps.BindingBotIdentity = main.Identity
+		}
+	}
+	if custom != nil {
+		custom.UseRedis(deps.Cache.Client())
+	}
+	if accounts.assistant != nil {
+		accounts.assistant.UseRedis(deps.Cache.Client())
+	}
+	return accounts, nil
+}
+
+func (a hostedAccounts) start(ctx context.Context, g *errgroup.Group, deps webapi.Deps, server *webapi.Server) {
+	if deps.TenantLifecycle != nil {
+		g.Go(func() error { return deps.TenantLifecycle.Run(ctx, deps.Logger) })
+	}
+	if r := a.main; r != nil {
+		g.Go(func() error { return r.Run(ctx) })
+		g.Go(func() error { return r.RunDistribution(ctx) })
+	}
+	if deps.CustomBots != nil {
+		g.Go(func() error { return deps.CustomBots.Run(ctx) })
+	}
+	if r := a.assistant; r != nil {
+		r.UseAssistantEngine(server)
+		if !a.pollingQA {
+			g.Go(func() error { return r.RunAssistant(ctx) })
+		}
+	}
+}
+
+// bindNative listens on the existing, authenticated Main MTProto dispatcher. No
+// second Telegram connection, listener or default-tenant archive writer is created.
+func bindNative(q *eventQueue, d *mtproto.Dispatcher, bot *mtproto.Client, r *botingress.Runtime, legacyGuard func(int64) bool, logger *slog.Logger) {
+	submit := func(c context.Context, chat int64, fn func(context.Context) error) {
+		q.submit(c, chat, func(work context.Context) {
+			for i := 0; i < 3; i++ {
+				if work.Err() != nil {
+					return
+				}
+				if fn(work) == nil {
+					return
+				}
+				if i == 2 {
+					logger.Warn("处理主 Bot 的租户更新失败")
+					return
+				}
+				t := time.NewTimer(time.Duration(i+1) * 200 * time.Millisecond)
+				select {
+				case <-work.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+			}
+		})
+	}
+	handle := func(c context.Context, m *mtproto.IncomingMessage, edit bool) {
+		if m == nil || (m.ChatID > 0 && !botingress.IsNativeAgentStart(m)) {
+			return
+		}
+		submit(c, m.ChatID, func(work context.Context) error {
+			return r.NativeMessage(work, m, edit, !m.IsBroadcast && m.ChatID < 0 && legacyGuard(m.ChatID))
+		})
+	}
+	d.OnNewMessage(func(c context.Context, m *mtproto.IncomingMessage) { handle(c, m, false) })
+	d.OnMessageEdited(func(c context.Context, m *mtproto.IncomingMessage) { handle(c, m, true) })
+	d.OnCallbackQuery(func(c context.Context, ev mtproto.CallbackEvent) {
+		if !botingress.IsNativeAgentCallback(ev) {
+			return
+		}
+		submit(c, ev.ChatID, func(work context.Context) error { return r.NativeCallback(work, ev, bot.GetMessages) })
+	})
+}

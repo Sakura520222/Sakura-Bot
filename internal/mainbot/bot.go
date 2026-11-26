@@ -4,11 +4,15 @@
 package mainbot
 
 import (
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/sharedcache"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
+
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/botcmd"
@@ -66,7 +70,7 @@ func runBot(
 		return fmt.Errorf("连接 MySQL: %w", err)
 	}
 	defer manager.Close()
-	if cfg.MultiReplicaEnabled() {
+	if cfg.MultiReplicaEnabled() && !cfg.InPlaceSaaS() {
 		logger.Info("多副本无状态模式运行：已跳过单机主 Bot 租约锁")
 	} else {
 		release, err := manager.HoldMainBotLease(ctx, stop)
@@ -78,11 +82,30 @@ func runBot(
 	if err := manager.InitMainDatabase(ctx); err != nil {
 		return fmt.Errorf("初始化 MySQL: %w", err)
 	}
+	cache, err := sharedcache.Open(cfg)
+	if err != nil {
+		return err
+	}
+	defer cache.Close()
+	detachCfg, err := runtimeconfig.Attach(ctx, cfg, manager.PlatformDB(), database.DialectMySQL, cache)
+	if err != nil {
+		return err
+	}
+	defer detachCfg()
+	i18n.SetLanguage(cfg.Language())
+	if level, ok := cfg.RawSnapshot()["log_level"].(string); ok {
+		logging.SetDefaultLevel(level)
+	}
+
 	// P0/P1 平滑兼容：启动时幂等将本地历史配置文件同步至默认租户的 MySQL configstore（只读不改写原文件）。
 	cfgStore := configstore.NewStore(manager.ScopedDB(), configstore.Options{})
 	defer cfgStore.Close()
 	bootstrapCtx := tenant.WithContext(ctx, tenant.DefaultSelfHostedContext("system", cfg.Language()))
-	if importRep, importErr := configstore.ImportLegacyDataDir(bootstrapCtx, cfgStore, cfg.DataDirectory(), false); importErr != nil {
+	importLegacy := configstore.ImportLegacyDataDir
+	if cfg.UsesDatabaseConfig() {
+		importLegacy = configstore.ImportLegacyConfiguration
+	}
+	if importRep, importErr := importLegacy(bootstrapCtx, cfgStore, cfg.DataDirectory(), false); importErr != nil {
 		logger.Warn("同步历史本地配置至 MySQL configstore 失败（不影响继续运行）", "error", importErr)
 	} else {
 		if importRep.ConfigImported || importRep.WatermarksImported > 0 || importRep.PollsImported {
@@ -136,6 +159,9 @@ func runBot(
 		return nil
 	}
 
+	legacy := newLegacyOwnership(cfg, tenantstore.NewRepository(manager.PlatformDB()), manager.DB, func() []*mtproto.Client { return []*mtproto.Client{user.Client(), bot} })
+	botClient = func() mtproto.Messenger { return legacy.wrap(bot) }
+	legacyHistory := func() mtproto.Messenger { return legacy.wrap(historyClient()) }
 	retrieval := vectors.NewReadWrite(cfg.VectorDBPath(), cfg.EmbeddingDimension())
 	defer retrieval.Close()
 	embedding := embedder.NewGenerator(cfg.Env, embedder.WithLogger(logger))
@@ -164,7 +190,7 @@ func runBot(
 	}
 	var images *media.ImagePipeline
 	wikiRuntime := wiki.NewRuntime(store, cfg, func() (mtproto.Messenger, mtproto.Messenger) {
-		return userClient(), bot
+		return legacy.wrap(userClient()), legacy.wrap(bot)
 	}, wiki.WithImageEnqueuer(func(ctx context.Context, channel *wiki.ChannelRecord, msg *mtproto.IncomingMessage) {
 		if !msg.Media.IsStaticImage() {
 			return
@@ -179,6 +205,9 @@ func runBot(
 		}
 	}))
 	defer wikiRuntime.Avatar.Wait()
+	if legacy != nil {
+		wikiRuntime.SetLegacyChatGate(func(ctx context.Context, ref string) bool { _, ok := legacy.resolve(ctx, ref); return ok })
+	}
 
 	ragHandler := rag.NewHandler(rag.Deps{
 		Config: cfg, VectorStore: retrieval, EmbedFn: embed, ImageText: manager.GetRecognizedImageText, Logger: logger,
@@ -199,10 +228,14 @@ func runBot(
 	}
 	defer images.Stop()
 
-	timeManager := summary.NewTimeManager(filepath.Join(cfg.DataDirectory(), ".last_summary_time.json"))
+	summaryState, pollState, err := runtimeconfig.StateDocuments(ctx, cfg, manager.PlatformDB(), database.DialectMySQL)
+	if err != nil {
+		return fmt.Errorf("初始化总结与投票持久状态: %w", err)
+	}
+	timeManager := summary.NewTimeManager(filepath.Join(cfg.DataDirectory(), ".last_summary_time.json")).WithSharedState(summaryState)
 	polls := poll.NewService(poll.ServiceDeps{
 		Config: cfg, Completer: newLLM("poll"), Pipeline: images, SummaryUpdater: timeManager, SummaryRepo: manager,
-		RegenStore: poll.NewRegenStore(filepath.Join(cfg.DataDirectory(), ".poll_regenerations.json")), Logger: logger,
+		RegenStore: poll.NewRegenStore(filepath.Join(cfg.DataDirectory(), ".poll_regenerations.json")).WithSharedState(pollState), Logger: logger,
 	})
 	autoPoll := poll.NewAutoPollHandler(poll.AutoPollDeps{
 		Config: cfg, BotClient: botClient, Completer: newLLM("poll"), Pipeline: images, Logger: logger,
@@ -218,19 +251,21 @@ func runBot(
 	summaryLLM := newLLM("summary")
 	directBot := tg.NewDirectBotAPI()
 	summaries := summary.NewService(summary.ServiceDeps{
-		Config: cfg, BotClient: botClient, HistoryClient: historyClient, DB: manager,
+		ScopeSource: legacy.summaryScope, SourceAllowed: legacy.permitsOrigin,
+		Config: cfg, BotClient: botClient, HistoryClient: legacyHistory, DB: manager,
 		Completer:   func() (summary.Completer, string) { return summaryLLM, cfg.EffectiveAIConfig("summary").Model },
 		VectorStore: vectorIndex, ImagePipeline: images, TimeManager: timeManager, PollSender: polls,
 		PushHandler: summary.NewPushHandler(manager, directBot, cfg.QABotToken, logger), Logger: logger,
 	})
 	// Forwarding uses the main Bot for both sides when UserBot is unavailable.
 	forward := forwarding.NewService(forwarding.ServiceDeps{
-		Config: cfg, Repo: manager, SendingClient: botClient,
+		ScopeSource: legacy.source,
+		Config:      cfg, Repo: manager, SendingClient: botClient,
 		MonitoringClient: func() mtproto.Messenger {
 			if c := userClient(); c != nil {
-				return c
+				return legacy.wrap(c)
 			}
-			return bot
+			return legacy.wrap(bot)
 		},
 		CacheDir: filepath.Join(cfg.DataDirectory(), "cache", "forwarding"), Logger: logger,
 	})
@@ -254,7 +289,8 @@ func runBot(
 	if err := manager.EnsureLegacyTenantColumns(ctx); err != nil {
 		return fmt.Errorf("收敛存量表租户扩列: %w", err)
 	}
-	guardService := guard.NewService(guardRepo, cfg, guard.NewMTProtoTelegramOps(bot, directBot), newLLM("guard"), logger,
+	guardService := guard.NewService(guardRepo, cfg, legacy.guardOps(guard.NewMTProtoTelegramOps(bot, directBot)), newLLM("guard"), logger,
+		guard.WithChatScope(legacy.allow),
 		guard.WithVisionCompleter(newLLM("guard_vision")),
 	)
 	defer guardService.Stop()
@@ -277,6 +313,7 @@ func runBot(
 	}()
 	registerJobs(tasks, cfg, manager, summaries, polls, requests, reviews, assistant, logger)
 	reloadJobs := cfg.Subscribe(0, func(_ context.Context, ev config.ConfigChangedEvent) {
+		legacy.refresh(cfg)
 		i18n.SetLanguage(cfg.Language())
 		if level, ok := ev.Config["log_level"].(string); ok {
 			logging.SetDefaultLevel(level)
@@ -308,6 +345,8 @@ func runBot(
 	billingSvc := billing.NewService(manager.PlatformDB(), database.DialectMySQL)
 	group.Go(func() error { billingSvc.RunInferenceRecovery(runCtx, logger); return nil })
 	group.Go(func() error { billingSvc.RunPlanGrants(runCtx, logger); return nil })
+	payments := webapi.OpenPaymentRouter(cfg, billingSvc)
+	group.Go(func() error { payments.RunRecurring(runCtx, logger); return nil })
 	events := newEventQueue(runCtx, group, logger)
 	var onboarding *chatOnboarding
 	tenantRepo := tenantstore.NewRepository(manager.PlatformDB())
@@ -322,6 +361,15 @@ func runBot(
 	external := webapi.OpenIntegrations(cfg, manager.PlatformDB())
 	group.Go(func() error { external.Run(runCtx, logger); return nil })
 	archive := knowledgearchive.NewStore(manager.ScopedDB(), database.DialectMySQL).WithChangeHook(workflows.ArchiveChanged).WithChangeHook(external.ArchiveChanged)
+	platformDeps := webapi.Deps{Config: cfg, DB: manager, Cache: cache, RateGate: sharedcache.RateGate(cache, manager.DB, cfg.IsSaaSMode() || cfg.MultiReplicaEnabled()),
+		Context: runCtx, TenantRepo: tenantRepo, DirectBotAPI: directBot, Integrations: external, Workflows: workflows, Agents: agents, Billing: billingSvc, Payments: payments,
+		KnowledgeArchive: archive, MediaAssets: mediaStore, WikiMediaStatus: store.MediaProgress, StartedAt: startedAt, Logger: logger, StaticDir: webStaticDir()}
+	if cfg.InPlaceSaaS() {
+		if err := attachHostedArchive(cfg, manager.PlatformDB(), billingSvc, &platformDeps); err != nil {
+			return err
+		}
+		archive = platformDeps.KnowledgeArchive
+	}
 	privateIndex, err := webapi.OpenArchiveIndex(cfg, manager.PlatformDB(), archive, embedding)
 	if err != nil {
 		logger.Warn("私有频道索引不可用", "error", err)
@@ -333,6 +381,7 @@ func runBot(
 	sharedKnowledge := webapi.OpenSharedKnowledge(cfg, manager.PlatformDB(), archive, privateIndex)
 	group.Go(func() error { sharedKnowledge.Run(runCtx, logger); return nil })
 	channelKnowledge := channelKnowledgeEvents{
+		legacy:  legacy,
 		resolve: tenantRepo.ResolveChatOwner, apply: archive.Apply, saas: cfg.IsSaaSMode(), logger: logger,
 	}
 	if botID, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
@@ -345,7 +394,7 @@ func runBot(
 	if cfg.WebUIEnabled() {
 		if botID, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
 			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo).WithChatBinding(workflows.ChatBound).WithChatBinding(external.ChatBound)
-			if cfg.Env.Get("TELEGRAM_BINDING_TRANSPORT") != "webhook" {
+			if cfg.InPlaceSaaS() || cfg.Env.Get("TELEGRAM_BINDING_TRANSPORT") != "webhook" {
 				onboarding = &chatOnboarding{
 					store: onboardingSvc, botID: botID, token: botOpts.BotToken,
 					api: directBot, locale: cfg.Language, logger: logger,
@@ -354,7 +403,7 @@ func runBot(
 		}
 	}
 	bindMessages(events, botOpts.Dispatcher, userOpts.Dispatcher, userClient, router, ragHandler, forward, polls, welcomeHandler, wikiRuntime, onboarding, channelKnowledge)
-	bindCallbacks(events, botOpts.Dispatcher, bot, router, welcomeHandler, polls, requests, reviews, wikiRuntime)
+	bindCallbacks(events, botOpts.Dispatcher, legacy.wrap(bot), router, welcomeHandler, polls, requests, reviews, wikiRuntime, legacy)
 	group.Go(func() error {
 		wikiRuntime.Run(runCtx)
 		return nil
@@ -370,7 +419,13 @@ func runBot(
 			}
 			var sources []string
 			for _, rule := range cfg.ForwardingConfig().Rules {
-				sources = append(sources, rule.SourceChannel)
+				if legacy == nil {
+					sources = append(sources, rule.SourceChannel)
+					continue
+				}
+				if id, ok := legacy.resolve(ctx, rule.SourceChannel); ok {
+					sources = append(sources, strconv.FormatInt(id, 10))
+				}
 			}
 			if len(sources) > 0 {
 				result := user.JoinAllForwardingChannels(ctx, sources)
@@ -385,22 +440,25 @@ func runBot(
 		})
 	}
 	if cfg.WebUIEnabled() {
-		server := webapi.New(webapi.Deps{
-			Integrations: external, Workflows: workflows,
-			Agents:  agents,
-			Context: runCtx,
-			Config:  cfg, DB: manager, BotClient: bot, UserBot: user, CommandRouter: router,
-			Scheduler: tasks, SummaryService: summaries, TimeManager: timeManager, PollRegenerations: polls.RegenStore(),
-			Vector: retrieval, Embedding: embedding, Images: images, HistoryClient: historyClient,
-			Guard: guardService, QAManager: assistant, TriggerRestart: restart, StartedAt: startedAt, DirectBotAPI: directBot,
-			Wiki:       wikiRuntime,
-			TenantRepo: tenantRepo, Onboarding: onboardingSvc,
-			KnowledgeArchive: archive, MediaAssets: mediaStore, WikiMediaStatus: store.MediaProgress,
-			SharedKnowledge:  sharedKnowledge,
-			Billing:          billingSvc,
-			PrivateKnowledge: privateIndex,
-			Logger:           logger, StaticDir: webStaticDir(),
-		})
+		deps := platformDeps
+		deps.BotClient, deps.UserBot, deps.CommandRouter = bot, user, router
+		deps.Scheduler, deps.SummaryService, deps.TimeManager, deps.PollRegenerations = tasks, summaries, timeManager, polls.RegenStore()
+		deps.Vector, deps.Embedding, deps.Images, deps.HistoryClient = retrieval, embedding, images, legacyHistory
+		deps.Guard, deps.QAManager, deps.TriggerRestart, deps.Wiki = guardService, assistant, restart, wikiRuntime
+		deps.Onboarding, deps.SharedKnowledge, deps.PrivateKnowledge = onboardingSvc, sharedKnowledge, privateIndex
+		var accounts hostedAccounts
+		if cfg.InPlaceSaaS() {
+			var err error
+			accounts, err = attachHostedAccounts(cfg, manager.PlatformDB(), &deps, true)
+			if err != nil {
+				return err
+			}
+			bindNative(events, botOpts.Dispatcher, bot, accounts.main, func(chat int64) bool { return guardService.Group(chat).Enabled }, logger)
+		}
+		server := webapi.New(deps)
+		if cfg.InPlaceSaaS() {
+			accounts.start(runCtx, group, deps, server)
+		}
 		group.Go(func() error {
 			defer server.StopSummaryJobs()
 			return serveWeb(runCtx, cfg, logger, server)

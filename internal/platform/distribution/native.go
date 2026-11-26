@@ -1,0 +1,96 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package distribution
+
+import (
+	"context"
+	"strconv"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	"github.com/go-telegram/bot/models"
+)
+
+func (s *Store) WantsNativeEvent(ctx context.Context, ch tenant.ManagedChat, msgID int64, edited bool) (bool, error) {
+	row, e := s.scoped.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM forwarding_rules WHERE tenant_id=? AND community_id=? AND source_asset=? AND enabled=TRUE)
+	 OR (? AND EXISTS(SELECT 1 FROM forward_message_mappings WHERE tenant_id=? AND community_id=? AND target_chat_id=? AND target_message_id=?))`, ch.TenantID, ch.CommunityID, ch.ID, edited, ch.TenantID, ch.CommunityID, ch.TelegramChatID, msgID)
+	if e != nil {
+		return false, e
+	}
+	var ok bool
+	e = row.Scan(&ok)
+	return ok, e
+}
+
+// FromMTProto uses the same UTF-16, media and content-policy checks as webhook posts.
+func FromMTProto(msg *mtproto.IncomingMessage, edited bool) (Content, bool) {
+	if msg == nil || msg.ID <= 0 || msg.Date.IsZero() || !msg.IsBroadcast {
+		return Content{}, false
+	}
+	m := post{ID: int64(msg.ID), Date: msg.Date.Unix(), Protected: msg.ProtectedContent}
+	if edited {
+		if msg.EditDate == nil {
+			return Content{}, false
+		}
+		m.EditDate = msg.EditDate.Unix()
+	}
+	if msg.GroupedID != 0 {
+		m.Album = strconv.FormatInt(msg.GroupedID, 10)
+	}
+	replyPeer, _, _ := msg.BotReplyContext()
+	if msg.ReplyToMsgID > 0 && replyPeer == msg.ChatID {
+		m.Reply = &struct {
+			ID int64 `json:"message_id"`
+		}{int64(msg.ReplyToMsgID)}
+	}
+	if m.Protected {
+		return normalizePost(&m, edited)
+	}
+	entities := make([]models.MessageEntity, 0, len(msg.Entities))
+	for _, ent := range msg.Entities {
+		t := ent.Kind
+		if t == "text_url" {
+			t = "text_link"
+		} else if t == "strike" {
+			t = "strikethrough"
+		}
+		item := models.MessageEntity{Type: models.MessageEntityType(t), Offset: ent.Offset, Length: ent.Length, URL: ent.URL, Language: ent.Language}
+		if t == "text_mention" {
+			if ent.UserID <= 0 {
+				continue
+			}
+			item.User = &models.User{ID: ent.UserID}
+			item.URL = ""
+		}
+		entities = append(entities, item)
+	}
+	if msg.Media == nil || msg.Media.Kind == "webpage" {
+		m.Text, m.Entities = msg.Text, entities
+	} else {
+		m.Caption, m.CaptionEntities = msg.Text, entities
+		v := Media{File: msg.Media.BotFileID(), Unique: msg.Media.MediaID}
+		switch msg.Media.Kind {
+		case "photo":
+			m.Photos = []Media{v}
+		case "video":
+			m.Video = &v
+		case "audio":
+			m.Audio = &v
+		case "document":
+			m.Document = &v
+		case "gif":
+			m.Animation = &v
+		case "voice":
+			m.Voice = &v
+		case "sticker":
+			m.Sticker = &v
+		case "video_note":
+			m.VideoNote = &v
+		case "poll":
+			m.Poll = &struct{}{}
+		default:
+			return Content{}, false
+		}
+	}
+	return normalizePost(&m, edited)
+}

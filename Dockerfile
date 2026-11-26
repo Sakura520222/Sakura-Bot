@@ -6,6 +6,7 @@ COPY web/ ./
 RUN npm run build
 
 FROM golang:1.27.4-alpine AS go-builder
+ARG SOURCE_REVISION=
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 WORKDIR /src
@@ -15,7 +16,7 @@ COPY VERSION ./
 COPY cmd/ cmd/
 COPY internal/ internal/
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -buildvcs=false -ldflags="-s -w -X github.com/Sakura520222/Sakura-Bot/internal/version.Version=$(tr -d '\r\n' < VERSION)" -o /out/ ./cmd/sakura-main ./cmd/sakura-qa ./cmd/sakura-worker
+    go build -trimpath -buildvcs=false -ldflags="-s -w -X github.com/Sakura520222/Sakura-Bot/internal/version.Revision=$SOURCE_REVISION -X github.com/Sakura520222/Sakura-Bot/internal/version.Version=$(tr -d '\r\n' < VERSION)" -o /out/ ./cmd/sakura-main ./cmd/sakura-qa ./cmd/sakura-worker
 
 FROM debian:bookworm-slim
 ENV TZ=Asia/Shanghai \

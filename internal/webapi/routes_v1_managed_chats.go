@@ -68,7 +68,7 @@ func (s *Server) handleV1ManagedChatPermissions(w http.ResponseWriter, r *http.R
 	var botID int64
 	var username string
 	token := s.botToken()
-	if s.deps.ControlPlane || s.deps.CustomBots != nil {
+	if s.deps.ControlPlane || (s.deps.Config != nil && s.deps.Config.InPlaceSaaS()) || s.deps.CustomBots != nil {
 		accountID, err := s.tenantRepo.BoundCustomBot(r.Context(), chat.ID)
 		if err != nil {
 			customBotError(w, err)

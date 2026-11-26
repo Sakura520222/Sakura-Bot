@@ -202,3 +202,17 @@ func (s *Store) Review(ctx context.Context, chat tenant.ManagedChat, id string, 
 		return s.audit(ctx, tx, chat, "case.reviewed", c.ID, c.Revision)
 	})
 }
+
+func (s *Store) ReviewMessage(ctx context.Context, chat tenant.ManagedChat, msg int64) error {
+	if err := scope(ctx, chat); err != nil {
+		return err
+	}
+	c, err := getCase(ctx, s.db, chat, msg)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && c.Status == "clean" {
+		return ErrAsset
+	}
+	if err != nil {
+		return err
+	}
+	return s.Review(ctx, chat, c.ID, c.Update)
+}

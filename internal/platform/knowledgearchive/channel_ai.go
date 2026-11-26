@@ -87,9 +87,21 @@ func (s *Store) SetChannelAI(ctx context.Context, c tenant.ManagedChat, p Channe
 	return p, err
 }
 
-// ChannelSources rehydrates only current, non-deleted revisions after checking the
-// channel binding, live archive and opt-in version within the same SELECT.
-// candidates preserves the rank returned by the private vector index or the local text search.
+type groupEvidence struct{}
+
+func ForTelegram(ctx context.Context) context.Context {
+	return context.WithValue(ctx, groupEvidence{}, true)
+}
+func (s *Store) BlockTelegramEvidence(ctx context.Context, chat tenant.ManagedChat, id int64) error {
+	if err := validateChat(ctx, chat); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM assistant_source_permissions WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_message_id=?`, chat.TenantID, chat.CommunityID, chat.ID, id)
+	return err
+}
+
+// ChannelSources rehydrates current revisions under live authorization while
+// preserving the rank returned by the private index or local text search.
 func (s *Store) ChannelSources(ctx context.Context, c tenant.ManagedChat, version string, question bool, limit int, candidates []Source) ([]Source, error) {
 	if err := validateChat(ctx, c); err != nil {
 		return nil, err
@@ -111,6 +123,9 @@ func (s *Store) ChannelSources(ctx context.Context, c tenant.ManagedChat, versio
 		query += " AND p.assistant_enabled=TRUE"
 	} else {
 		query += " AND p.summary_enabled=TRUE"
+	}
+	if restricted, _ := ctx.Value(groupEvidence{}).(bool); restricted {
+		query += ` AND EXISTS(SELECT 1 FROM assistant_source_permissions allow_group WHERE allow_group.tenant_id=s.tenant_id AND allow_group.community_id=s.community_id AND allow_group.managed_chat_id=s.managed_chat_id AND allow_group.telegram_message_id=s.telegram_message_id AND allow_group.revision=s.revision)`
 	}
 	if len(candidates) > 0 {
 		query += " AND s.telegram_message_id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(candidates)), ",") + ")"

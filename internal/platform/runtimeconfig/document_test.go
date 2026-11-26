@@ -1,0 +1,281 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package runtimeconfig
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/sharedcache"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/poll"
+	"github.com/Sakura520222/Sakura-Bot/internal/summary"
+	"github.com/go-sql-driver/mysql"
+)
+
+func TestMySQLEncryptedRuntimeConfig(t *testing.T) {
+	raw := os.Getenv("MYSQL_TEST_DSN")
+	if raw == "" {
+		t.Skip("MYSQL_TEST_DSN is not configured")
+	}
+	dbc, err := mysql.ParseDSN(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbc.DBName = ""
+	admin, err := sql.Open("mysql", dbc.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	name := "sakura_config_test_" + database.NewUUIDv7Hex()
+	if _, err := admin.Exec("CREATE DATABASE " + name + " CHARACTER SET utf8mb4"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := admin.Exec("DROP DATABASE " + name); err != nil {
+			t.Error(err)
+		}
+	}()
+	dbc.DBName = name
+	db, err := sql.Open("mysql", dbc.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	runner, err := database.NewMigrationRunner(tenantstore.P0Migrations()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.LockName = name
+	if _, err = runner.Apply(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	pdb := database.NewPlatformDB(db)
+	makeConfig := func(seed string) *config.Config {
+		t.Helper()
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.json")
+		if err := os.WriteFile(path, []byte(seed), 0600); err != nil {
+			t.Fatal(err)
+		}
+		env := filepath.Join(dir, ".env")
+		settings := "SAKURA_DEPLOY_MODE=saas\nSAKURA_MASTER_KEK=" + strings.Repeat("ae", 32) + "\nREDIS_URL=" + os.Getenv("SAKURA_TEST_REDIS_URL") + "\n"
+		if err := os.WriteFile(env, []byte(settings), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.New(env, path)
+		if err := cfg.InitForService(); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	const seed = `{"counter":0,"integration_private_key":"synthetic-secret-value","language":"en-US"}`
+	a, b := makeConfig(seed), makeConfig("invalid unused seed")
+	cache, err := sharedcache.Open(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	detachA, err := Attach(t.Context(), a, pdb, database.DialectMySQL, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detachA()
+	detachB, err := Attach(t.Context(), b, pdb, database.DialectMySQL, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detachB()
+	if got := b.RawSnapshot()["integration_private_key"]; got != "synthetic-secret-value" {
+		t.Fatal("missing decrypted settings")
+	}
+	var wg sync.WaitGroup
+	var updateErr = make(chan error, 24)
+	for i := range 24 {
+		client := a
+		if i%2 != 0 {
+			client = b
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			updateErr <- client.UpdateConfig(func(doc map[string]any) error {
+				n, err := strconv.Atoi(doc["counter"].(json.Number).String())
+				if err != nil {
+					return err
+				}
+				doc["counter"] = n + 1
+				return nil
+			})
+		}()
+	}
+	wg.Wait()
+	close(updateErr)
+	for err := range updateErr {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(7 * time.Second)
+	for time.Now().Before(deadline) {
+		if a.RawSnapshot()["counter"].(json.Number).String() == "24" && b.RawSnapshot()["counter"].(json.Number).String() == "24" {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	for _, cfg := range []*config.Config{a, b} {
+		if n := cfg.RawSnapshot()["counter"].(json.Number).String(); n != "24" {
+			t.Fatalf("lost a committed change: %s", n)
+		}
+	}
+	bad := errors.New("abort")
+	if err = a.UpdateConfig(func(doc map[string]any) error { doc["counter"] = 99; return bad }); !errors.Is(err, bad) {
+		t.Fatal(err)
+	}
+	var payload, version string
+	if err = db.QueryRow("SELECT payload,CAST(version AS CHAR) FROM tenant_configs WHERE tenant_id=? AND namespace=?", tenant.DefaultTenantID, runtimeNamespace).Scan(&payload, &version); err != nil || strings.Contains(payload, "synthetic-secret-value") || version != "25" {
+		t.Fatalf("sealed state, version %s: %v", version, err)
+	}
+	var history int
+	if err = db.QueryRow("SELECT COUNT(*) FROM runtime_config_history WHERE tenant_id=? AND namespace=?", tenant.DefaultTenantID, runtimeNamespace).Scan(&history); err != nil || history != 20 {
+		t.Fatal(history, err)
+	}
+	file, err := os.ReadFile(a.ConfigPath())
+	if err != nil || !bytes.Equal(file, []byte(seed)) {
+		t.Fatal("import file modified", err)
+	}
+	out := filepath.Join(t.TempDir(), "rollback.json")
+	if err := Maintain(context.Background(), a, pdb, out); err != nil {
+		t.Fatal(err)
+	}
+	if err := Maintain(context.Background(), a, pdb, out); err == nil {
+		t.Fatal("rollback export replaced an existing file")
+	}
+	const oldState = `{"channel":"2026-01-01T03:00:00Z"}`
+	seedPath := filepath.Join(a.DataDirectory(), ".last_summary_time.json")
+	if err := os.WriteFile(seedPath, []byte(oldState), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ss, ps, err := StateDocuments(t.Context(), a, pdb, database.DialectMySQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss2, ps2, err := StateDocuments(t.Context(), b, pdb, database.DialectMySQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	times := summary.NewTimeManager(seedPath).WithSharedState(ss)
+	mirror := summary.NewTimeManager(filepath.Join(b.DataDirectory(), "unused")).WithSharedState(ss2)
+	saved := time.Date(2026, 11, 12, 4, 0, 0, 0, time.UTC)
+	if err := times.SaveChannel("@testchannel", summary.ChannelSummaryState{Time: saved, SummaryMessageIDs: []int{1, 2}}); err != nil {
+		t.Fatal(err)
+	}
+	st, found, err := mirror.LoadChannel("@testchannel")
+	if err != nil || !found || !st.Time.Equal(saved) || len(st.SummaryMessageIDs) != 2 {
+		t.Fatal("shared watermark", found, err)
+	}
+	if old, err := os.ReadFile(seedPath); err != nil || string(old) != oldState {
+		t.Fatal("old state file changed")
+	}
+	one, two := poll.NewRegenStore("").WithSharedState(ps), poll.NewRegenStore("").WithSharedState(ps2)
+	if err := one.Add("@testchannel", 9, poll.RegenRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			writer := one
+			if i%2 > 0 {
+				writer = two
+			}
+			ok, _, dupe := writer.IncrementVote("@testchannel", 9, int64(i+100))
+			if !ok || dupe {
+				t.Error("vote lost")
+			}
+		}()
+	}
+	wg.Wait()
+	rec, ok := one.Get("@testchannel", 9)
+	if !ok || rec.VoteCount != 12 {
+		t.Fatalf("unexpected votes: %+v", rec)
+	}
+	if ok, count, dupe := two.IncrementVote("@testchannel", 9, 100); ok || count != 12 || !dupe {
+		t.Fatal("duplicate vote", ok, count, dupe)
+	}
+	exportDir := filepath.Join(t.TempDir(), "full")
+	if err := ExportDeployment(t.Context(), a, pdb, exportDir); err != nil {
+		t.Fatal(err)
+	}
+	recovered, ok := poll.NewRegenStore(filepath.Join(exportDir, ".poll_regenerations.json")).Get("@testchannel", 9)
+	if !ok || recovered.VoteCount != 12 {
+		t.Fatal("old file reader could not recover votes")
+	}
+	if _, err := times.ClearAll(); err != nil {
+		t.Fatal(err)
+	}
+	var nwatermark int
+	if err := db.QueryRow("SELECT COUNT(*) FROM summary_watermarks WHERE tenant_id=?", tenant.DefaultTenantID).Scan(&nwatermark); err != nil || nwatermark != 0 {
+		t.Fatal("stale normalized watermark", err)
+	}
+
+	// A controller without Redis still shares authentication capacity through
+	// MySQL. Two gate instances must not each grant their own quota.
+	sqlA := sharedcache.RateGate(nil, db, true)
+	sqlB := sharedcache.RateGate(nil, db, true)
+	var limits = make(chan bool, 12)
+	for i := range 12 {
+		gate := sqlA
+		if i%2 != 0 {
+			gate = sqlB
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			allowed, e := gate.Allow(t.Context(), "fixture", "same-client", 4, time.Minute)
+			if e != nil {
+				t.Error(e)
+			}
+			limits <- allowed
+		}()
+	}
+	wg.Wait()
+	close(limits)
+	admitted := 0
+	for allowed := range limits {
+		if allowed {
+			admitted++
+		}
+	}
+	if admitted != 4 {
+		t.Fatalf("shared SQL gate admitted %d", admitted)
+	}
+
+	if err := Restore(t.Context(), a, pdb, 24, 24); !errors.Is(err, ErrConfigVersion) {
+		t.Fatal("stale restore", err)
+	}
+	if err := Restore(t.Context(), a, pdb, 24, 25); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RefreshDocument(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.RawSnapshot()["counter"].(json.Number).String(); got != "23" {
+		t.Fatal("restored wrong revision", got)
+	}
+
+}

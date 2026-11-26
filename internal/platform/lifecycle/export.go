@@ -27,10 +27,11 @@ import (
 // can be introduced by adding a column to a table.
 var hexID = regexp.MustCompile("^[0-9a-f]{32}$")
 var exportFields = map[string]string{
-	"tenants":        "id slug name status default_locale timezone created_at updated_at",
-	"communities":    "id slug name locale telegram_admin_sync_policy created_at updated_at",
-	"managed_chats":  "id community_id telegram_chat_id chat_type title username enabled verified_at created_at",
-	"tenant_members": "user_id role status created_at", "team_community_grants": "user_id community_id role",
+	"assistant_group_grants": "community_id group_asset source_asset alias_name audience ask_enabled summary_enabled price_version updated_at",
+	"tenants":                "id slug name status default_locale timezone created_at updated_at",
+	"communities":            "id slug name locale telegram_admin_sync_policy created_at updated_at",
+	"managed_chats":          "id community_id telegram_chat_id chat_type title username enabled verified_at created_at",
+	"tenant_members":         "user_id role status created_at", "team_community_grants": "user_id community_id role",
 	"tenant_configs": "namespace version payload updated_at", "summary_watermarks": "channel_id watermark updated_at",
 	"summaries":   "id channel_id channel_name summary summary_text content message_count start_time end_time created_at ai_model summary_type keywords topics",
 	"wiki_spaces": "id community_id name visibility", "wiki_pages": "id channel_id title slug kind topic updated_at",

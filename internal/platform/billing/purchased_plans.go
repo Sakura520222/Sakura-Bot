@@ -152,7 +152,7 @@ func (s *Service) activatePurchasedTerm(ctx context.Context, tx *database.Tenant
 	if err = row.Scan(&id); err != nil {
 		return err
 	}
-	row, err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(ends_at),0) FROM billing_plan_purchases WHERE tenant_id=?`, tid)
+	row, err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(p.ends_at),0) FROM billing_plan_purchases p LEFT JOIN billing_stripe_links l ON l.tenant_id=p.tenant_id AND l.order_id=p.order_id WHERE p.tenant_id=? AND COALESCE(l.term_state,'')<>'ended'`, tid)
 	if err != nil {
 		return err
 	}
@@ -201,14 +201,18 @@ func (s *Service) activatePurchasedTerm(ctx context.Context, tx *database.Tenant
 }
 
 func (s *Service) grantDueMonths(ctx context.Context, tx *database.TenantTx, tid, order string) error {
-	row, err := tx.QueryRowContext(ctx, `SELECT plan_code,months,monthly_grant_micros,grace_days,starts_at,ends_at,grants_posted
-		FROM billing_plan_purchases WHERE tenant_id=? AND order_id=?`+s.forUpdateSuffix(), tid, order)
+	row, err := tx.QueryRowContext(ctx, `SELECT p.plan_code,p.months,p.monthly_grant_micros,p.grace_days,p.starts_at,p.ends_at,p.grants_posted,COALESCE(l.term_state,'')
+		FROM billing_plan_purchases p LEFT JOIN billing_stripe_links l ON l.tenant_id=p.tenant_id AND l.order_id=p.order_id WHERE p.tenant_id=? AND p.order_id=?`+s.forUpdateSuffix(), tid, order)
 	if err != nil {
 		return err
 	}
 	var term PurchasedTerm
-	if err := row.Scan(&term.Plan, &term.Months, &term.Grant, &term.Grace, &term.Start, &term.End, &term.Posted); err != nil {
+	var hold string
+	if err := row.Scan(&term.Plan, &term.Months, &term.Grant, &term.Grace, &term.Start, &term.End, &term.Posted, &hold); err != nil {
 		return err
+	}
+	if hold == "review" || hold == "ended" {
+		return nil
 	}
 	now := s.nowFn().UTC()
 	if term.Start == 0 || term.Start > now.Unix() || term.Posted >= term.Months {
@@ -277,7 +281,7 @@ func (s *Service) ListPurchasedTerms(ctx context.Context) ([]PurchasedTerm, erro
 }
 
 func (s *Service) applyDuePlans(ctx context.Context) error {
-	rows, err := s.platform.Raw().QueryContext(ctx, `SELECT tenant_id,order_id FROM billing_plan_purchases p WHERE next_grant_at>0 AND next_grant_at<=? AND EXISTS (SELECT 1 FROM tenants t WHERE t.id=p.tenant_id AND t.status='active') ORDER BY next_grant_at,order_id LIMIT 100`, s.nowFn().Unix())
+	rows, err := s.platform.Raw().QueryContext(ctx, `SELECT p.tenant_id,p.order_id FROM billing_plan_purchases p LEFT JOIN billing_stripe_links l ON l.tenant_id=p.tenant_id AND l.order_id=p.order_id WHERE COALESCE(l.term_state,'') NOT IN ('review','ended') AND p.next_grant_at>0 AND p.next_grant_at<=? AND EXISTS (SELECT 1 FROM tenants t WHERE t.id=p.tenant_id AND t.status='active') ORDER BY p.next_grant_at,p.order_id LIMIT 100`, s.nowFn().Unix())
 	if err != nil {
 		return err
 	}

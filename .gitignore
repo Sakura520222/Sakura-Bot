@@ -101,3 +101,7 @@ data/summary_runs/
 
 # Persisted image binaries (metadata stays in MySQL)
 data/images/
+
+# Local envelope encryption keys
+data/.sakura-secrets/
+/.sakura/inplace/

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"github.com/redis/go-redis/v9"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -64,14 +65,15 @@ type credentials struct {
 }
 
 type CustomAccounts struct {
-	db       *database.PlatformDB
-	dialect  database.Dialect
-	keys     *crypto.KeyRing
-	api      *tg.DirectBotAPI
-	billing  *billing.Service
-	origin   string
-	reserved map[int64]bool
-	logger   *slog.Logger
+	redisClient *redis.Client
+	db          *database.PlatformDB
+	dialect     database.Dialect
+	keys        *crypto.KeyRing
+	api         *tg.DirectBotAPI
+	billing     *billing.Service
+	origin      string
+	reserved    map[int64]bool
+	logger      *slog.Logger
 }
 
 // OpenCustomAccounts uses an explicit deployment KEK. An unconfigured instance keeps
@@ -109,7 +111,7 @@ func OpenCustomAccounts(cfg *config.Config, db *database.PlatformDB, dialect dat
 		logger = slog.Default()
 	}
 	reserved := map[int64]bool{}
-	for _, token := range []string{cfg.TelegramBotToken(), cfg.QABotToken()} {
+	for _, token := range []string{cfg.TelegramBotToken(), cfg.QABotToken(), cfg.Env.Get("HOSTED_ASSISTANT_BOT_TOKEN")} {
 		if id, ok := tg.BotIDFromToken(token); ok {
 			reserved[id] = true
 		}
@@ -364,7 +366,7 @@ func (m *CustomAccounts) Attach(a CustomAccount) func(context.Context, *database
 
 func (m *CustomAccounts) runtime(rec customRecord, v credentials) *Runtime {
 	repo := tenantstore.NewRepository(m.db)
-	return &Runtime{customOwner: rec.tenantID, customGeneration: rec.Generation, account: rec.queueKey(), token: v.Token, botID: rec.BotID, secret: v.Secret, db: m.db, dialect: m.dialect,
+	return &Runtime{redisClient: m.redisClient, customOwner: rec.tenantID, customGeneration: rec.Generation, account: rec.queueKey(), token: v.Token, botID: rec.BotID, secret: v.Secret, db: m.db, dialect: m.dialect,
 		repo: repo, onboarding: tenantstore.NewOnboardingService(repo), api: m.api, logger: m.logger, now: time.Now, wake: make(chan struct{}, 1)}
 }
 

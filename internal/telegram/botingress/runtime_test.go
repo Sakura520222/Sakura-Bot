@@ -28,6 +28,8 @@ import (
 )
 
 const sqliteSchema = distributionSchema + `
+CREATE TABLE assistant_source_permissions(tenant_id TEXT,community_id TEXT,managed_chat_id TEXT,telegram_message_id INTEGER,revision INTEGER,PRIMARY KEY(tenant_id,community_id,managed_chat_id,telegram_message_id));
+CREATE TABLE telegram_dispatch_turns(tenant_id TEXT,account_id TEXT,bot_id INTEGER,served_at INTEGER,PRIMARY KEY(account_id,bot_id,tenant_id));
 CREATE TABLE tenants(id TEXT PRIMARY KEY,slug TEXT,name TEXT,status TEXT,default_locale TEXT,timezone TEXT,created_at TEXT,updated_at TEXT);
 CREATE TABLE communities(id TEXT PRIMARY KEY,tenant_id TEXT,slug TEXT,name TEXT,locale TEXT,telegram_admin_sync_policy TEXT,created_at TEXT,updated_at TEXT);
 CREATE TABLE managed_chats(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,telegram_chat_id INTEGER UNIQUE,chat_type TEXT,title TEXT,username TEXT,enabled INTEGER,verified_at TEXT,created_at TEXT,updated_at TEXT);

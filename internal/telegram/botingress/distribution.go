@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/ratelimit"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/go-telegram/bot/models"
 	"strings"
@@ -89,7 +90,7 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 		pre = distribution.Outcome{Status: "blocked", Code: "protected_content"}
 	}
 	if pre.Status == "" {
-		wait, err := r.reserveSend(work, b.Rule.Tenant, b.Rule.TargetChat)
+		wait, err := r.reserveSend(work, b.Rule.Tenant, b.Rule.TargetChat, ratelimit.PriorityBackground, len(b.Items))
 		switch {
 		case err != nil:
 			pre = distribution.Outcome{Status: "pending", Delay: time.Second, CountFailure: true, Code: "limiter_unavailable"}
@@ -108,7 +109,7 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 		}
 	}
 	if pre.Code == "telegram_429" {
-		if err := r.floodWait(ctx, pre.Delay); err != nil {
+		if err := r.floodWait(ctx, b.Rule.TargetChat, pre.Delay); err != nil {
 			return true, err
 		}
 	}
@@ -125,7 +126,7 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 		return out
 	})
 	if err == nil && flood > 0 {
-		err = r.floodWait(ctx, flood)
+		err = r.floodWait(ctx, b.Rule.TargetChat, flood)
 	}
 	return true, err
 }

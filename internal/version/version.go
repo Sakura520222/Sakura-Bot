@@ -11,5 +11,38 @@
 // Package version 提供全仓库唯一的权威版本号常量。
 package version
 
+import (
+	"encoding/hex"
+	"os"
+	"runtime/debug"
+)
+
 // Version 是 Sakura-Bot 的权威版本号。
 var Version = "2.6.4"
+
+// Revision may be injected by an image builder that compiles from a Git archive.
+var Revision string
+
+func BuildRevision() string {
+	v := Revision
+	if v == "" {
+		v = os.Getenv("SAKURA_BUILD_REVISION")
+	}
+	if v == "" {
+		if info, ok := debug.ReadBuildInfo(); ok {
+			for _, item := range info.Settings {
+				if item.Key == "vcs.revision" {
+					v = item.Value
+					break
+				}
+			}
+		}
+	}
+	if len(v) != 40 && len(v) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(v); err != nil {
+		return ""
+	}
+	return v
+}

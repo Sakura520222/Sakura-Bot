@@ -110,9 +110,7 @@ func (s *Server) handleV1AuthLogoutAll(w http.ResponseWriter, r *http.Request) {
 // handleV1AuthRegister 提供 P1 内测邀请制注册：原子消费邀请码并创建独立隔离租户。
 func (s *Server) handleV1AuthRegister(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.authLoginRL.Allow(s.realClientIP(r), time.Now().UTC()) {
-		w.Header().Set("Retry-After", "60")
-		writeV1Error(w, http.StatusTooManyRequests, "RATE_LIMITED", "注册请求过于频繁，请稍后重试", nil)
+	if !s.allowIP(w, r, s.authLoginRL, "auth", "请求过于频繁，请稍后重试", time.Now().UTC()) {
 		return
 	}
 	if s.identitySvc == nil {
@@ -289,7 +287,7 @@ func (s *Server) handleV1ListCommunities(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	writeV1OK(w, http.StatusOK, map[string]any{"items": items, "can_bind_chats": canBind, "custom_bots": customBots, "community_roles": tc.CommunityRoles, "managed_guard_available": s.deps.ManagedGuard != nil, "media_available": s.deps.MediaAssets != nil}, "")
+	writeV1OK(w, http.StatusOK, map[string]any{"items": items, "can_bind_chats": canBind, "custom_bots": customBots, "community_roles": tc.CommunityRoles, "hosted_assistant_available": s.deps.HostedAssistant != nil, "managed_guard_available": s.deps.ManagedGuard != nil, "media_available": s.deps.MediaAssets != nil}, "")
 }
 
 func (s *Server) handleV1ListManagedChats(w http.ResponseWriter, r *http.Request) {

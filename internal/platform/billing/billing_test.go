@@ -14,6 +14,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,9 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
+//go:embed testdata/recurring_sqlite.sql
+var recurringDDL string
+
 func openBillingTestDB(t *testing.T) (*database.PlatformDB, *Service) {
 	t.Helper()
 	raw, err := sql.Open("sqlite", ":memory:")
@@ -38,6 +42,9 @@ func openBillingTestDB(t *testing.T) (*database.PlatformDB, *Service) {
 		t.Fatal(err)
 	}
 	raw.SetMaxOpenConns(1)
+	if _, err := raw.Exec(recurringDDL); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = raw.Close() })
 
 	stmts := []string{

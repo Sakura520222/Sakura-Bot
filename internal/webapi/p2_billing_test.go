@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -37,6 +39,13 @@ func openP2BillingServer(t *testing.T, deployMode netpolicy.DeployMode, setup ..
 		t.Fatal(err)
 	}
 	raw.SetMaxOpenConns(1)
+	recurring, err := os.ReadFile(filepath.Join("..", "platform", "billing", "testdata", "recurring_sqlite.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = raw.Exec(string(recurring)); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = raw.Close() })
 
 	for _, ddl := range []string{

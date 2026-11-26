@@ -13,12 +13,23 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
+	"github.com/Sakura520222/Sakura-Bot/internal/edgeclient"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "edge" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		e := edgeclient.Command(ctx, os.Args[2:])
+		stop()
+		if e != nil {
+			fmt.Fprintln(os.Stderr, e)
+			os.Exit(1)
+		}
+		return
+	}
 	show := flag.Bool("version", false, "show version")
 	flag.Parse()
 	if *show {

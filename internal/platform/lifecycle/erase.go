@@ -421,6 +421,20 @@ func (s *Service) clearRouting(ctx context.Context, tx *sql.Tx, c catalogue, tid
 	return nil
 }
 func (s *Service) recordFinances(ctx context.Context, tx *sql.Tx, c catalogue, j eraseJob) error {
+	for _, pending := range []struct{ table, condition string }{
+		{"billing_auto_charges", "state IN ('new','creating','prepared','confirming','pending','review')"},
+		{"billing_stripe_adjustments", "state IN ('pending','review')"}, {"billing_stripe_links", "term_state='review'"},
+	} {
+		if c[pending.table]["tenant_id"] {
+			var n int
+			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+ident(pending.table)+" WHERE tenant_id=? AND "+pending.condition, j.tid).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				return errFinance
+			}
+		}
+	}
 	if c["billing_inference_calls"]["state"] {
 		var n int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM billing_inference_calls WHERE tenant_id=? AND state NOT IN ('settled','voided')`, j.tid).Scan(&n); err != nil {
@@ -464,13 +478,14 @@ func (s *Service) recordFinances(ctx context.Context, tx *sql.Tx, c catalogue, j
 	for _, spec := range []struct{ table, category, query string }{
 		{"payment_orders", "payment", `SELECT external_order_id,CAST(created_at AS CHAR),status,provider,currency,amount_micros,credits_micros FROM payment_orders WHERE tenant_id=?`},
 		{"usage_ledger", "ledger", `SELECT public_id,CAST(created_at AS CHAR),entry_type,'','USD',amount_micros,balance_after_micros FROM usage_ledger WHERE tenant_id=?`},
+		{"billing_payment_movements", "payment_adjustment", `SELECT id,CAST(created_at AS CHAR),kind,'stripe','USD',amount_micros,wallet_change FROM billing_payment_movements WHERE tenant_id=?`},
 	} {
 		if !c[spec.table]["tenant_id"] {
 			continue
 		}
 		// Keyset by primary public reference so retention is bounded in process memory.
 		key := "public_id"
-		if spec.table == "payment_orders" {
+		if spec.table == "payment_orders" || spec.table == "billing_payment_movements" {
 			key = "id"
 		}
 		last := ""

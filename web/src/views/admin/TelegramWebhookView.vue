@@ -2,6 +2,7 @@
   <div class="page">
     <header class="page-header">
       <h2 class="page-title">{{ t("webhook.title") }}</h2>
+      <n-select v-model:value="account" style="max-width: 12rem" :disabled="loading || busy !== null" :options="[{label:'Main Bot',value:'main'},{label:'Assistant Bot',value:'assistant'}]" aria-label="Bot" @update:value="load"/>
       <n-button secondary :loading="loading" @click="load">{{ t("ai.completion.reload") }}</n-button>
     </header>
     <n-alert v-if="error" type="error" class="mt-md">{{ t(error) }}</n-alert>
@@ -34,13 +35,14 @@ import { useI18n } from "@/i18n";
 interface Issue { update_id: number; status: string; attempts: number; retryable: boolean }
 interface Queue { account_id: string; counts: Record<string, number>; issues: Issue[] }
 const { t } = useI18n();
-const endpoint = "/v1/admin/telegram/webhooks/main";
+const account = ref("main");
+const endpoint = computed(() => "/v1/admin/telegram/webhooks/"+account.value);
 const state = ref<Queue | null>(null);
 const loading = ref(true);
 const disabled = ref(false);
 const busy = ref<number | null>(null);
 const error = ref("");
-const statuses = computed(() => ["pending", "working", "sending", "done", "failed", "unknown", "ignored", "rejected", "invalid", "expired"]
+const statuses = computed(() => ["pending", "working", "sending", "done", "failed", "unknown", "limited", "ignored", "rejected", "invalid", "expired"]
   .filter(key => ["pending", "failed", "unknown"].includes(key) || (state.value?.counts[key] ?? 0) > 0));
 const columns = computed<DataTableColumns<Issue>>(() => [
   { title: "Update ID", key: "update_id" },
@@ -52,7 +54,7 @@ const columns = computed<DataTableColumns<Issue>>(() => [
 
 async function load() {
   loading.value = true; error.value = ""; disabled.value = false;
-  try { state.value = (await apiClient.get<{ data: Queue }>(endpoint)).data.data; }
+  try { state.value = (await apiClient.get<{ data: Queue }>(endpoint.value)).data.data; }
   catch (e) {
     state.value = null;
     if (isAxiosError(e) && e.response?.data?.code === "WEBHOOK_QUEUE_UNAVAILABLE") disabled.value = true;
@@ -62,7 +64,7 @@ async function load() {
 async function replay(id: number) {
   if (busy.value !== null) return;
   busy.value = id;
-  try { await apiClient.post(endpoint + "/" + id + "/retry"); await load(); }
+  try { await apiClient.post(endpoint.value + "/" + id + "/retry"); await load(); }
   catch { await load(); error.value = "webhook.retry_error"; }
   finally { busy.value = null; }
 }

@@ -66,10 +66,13 @@ func DecodeUpdate(raw json.RawMessage) (Content, bool) {
 	if u.Edit != nil {
 		m = u.Edit
 	}
+	return normalizePost(m, u.Edit != nil)
+}
+func normalizePost(m *post, edited bool) (Content, bool) {
 	if m == nil || m.ID <= 0 || m.Date <= 0 || len(m.Album) > 96 {
 		return Content{}, false
 	}
-	c := Content{ID: m.ID, Published: m.Date, Changed: m.Date, Edited: u.Edit != nil, Album: m.Album, Protected: m.Protected || m.Paid}
+	c := Content{ID: m.ID, Published: m.Date, Changed: m.Date, Edited: edited, Album: m.Album, Protected: m.Protected || m.Paid}
 	if c.Edited {
 		if m.EditDate < m.Date {
 			return Content{}, false

@@ -55,7 +55,16 @@ func (s *Store) WithChangeHook(h func(context.Context, *database.TenantTx, tenan
 // WithPauseHook withdraws dependent history grants in the same transaction as closing the archive.
 func (s *Store) WithPauseHook(h func(context.Context, *database.TenantTx, tenant.ManagedChat) error) *Store {
 	clone := *s
-	clone.onPause = h
+	if s.onPause == nil {
+		clone.onPause = h
+	} else if h != nil {
+		clone.onPause = func(c context.Context, tx *database.TenantTx, chat tenant.ManagedChat) error {
+			if err := s.onPause(c, tx, chat); err != nil {
+				return err
+			}
+			return h(c, tx, chat)
+		}
+	}
 	return &clone
 }
 
@@ -66,11 +75,13 @@ type State struct {
 }
 
 type Mutation struct {
-	MessageID   int64
-	PublishedAt int64
-	Deleted     bool
-	Text        string
-	ChangedAt   int64
+	ProtectionKnown bool `json:"protection_known,omitempty"`
+	Protected       bool `json:"protected,omitempty"`
+	MessageID       int64
+	PublishedAt     int64
+	Deleted         bool
+	Text            string
+	ChangedAt       int64
 }
 
 type Cursor struct {
@@ -198,6 +209,13 @@ func (s *Store) SetEnabled(ctx context.Context, chat tenant.ManagedChat, enabled
 // message. The archive revision is assigned at commit order so a late event
 // for a different message still becomes visible to polling clients.
 func (s *Store) Apply(ctx context.Context, chat tenant.ManagedChat, pts int64, changes []Mutation) error {
+	for _, c := range changes {
+		if c.ProtectionKnown && c.Protected {
+			if err := s.BlockTelegramEvidence(ctx, chat, c.MessageID); err != nil {
+				return err
+			}
+		}
+	}
 	return s.apply(ctx, chat, pts, 0, changes)
 }
 
@@ -320,6 +338,13 @@ func applyMutation(ctx context.Context, tx *database.TenantTx, chat tenant.Manag
 	}
 	if err == nil && change.ChangedAt > 0 {
 		err = saveClock(ctx, tx, chat, change, updateID, clockExists)
+	}
+	if err == nil && change.ProtectionKnown {
+		_, err = tx.ExecContext(ctx, `DELETE FROM assistant_source_permissions WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_message_id=?`, chat.TenantID, chat.CommunityID, chat.ID, change.MessageID)
+		if err == nil && !change.Protected && !change.Deleted && change.Text != "" {
+			_, err = tx.ExecContext(ctx, `INSERT INTO assistant_source_permissions(tenant_id,community_id,managed_chat_id,telegram_message_id,revision)
+			 SELECT tenant_id,community_id,managed_chat_id,telegram_message_id,revision FROM private_knowledge_sources WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_message_id=?`, chat.TenantID, chat.CommunityID, chat.ID, change.MessageID)
+		}
 	}
 	return !unchanged && err == nil, err
 }

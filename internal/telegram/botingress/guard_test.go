@@ -39,7 +39,7 @@ func TestManagedGuardDelivery(t *testing.T) {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec("PRAGMA foreign_keys=ON;" + sqliteSchema + guardFixture); err != nil {
+	if _, err = db.Exec("PRAGMA foreign_keys=ON;" + sqliteSchema + guardFixture + assistantFixture); err != nil {
 		t.Fatal(err)
 	}
 	exerciseGuard(t, db, database.DialectSQLite)
@@ -85,6 +85,8 @@ func exerciseGuard(t *testing.T, db *sql.DB, dialect database.Dialect) {
 			}
 			deleted.Add(1)
 			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case "/bot99:guard/sendMessage":
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":501}}`)
 		default:
 			t.Error("unexpected Telegram method")
 		}
@@ -193,6 +195,23 @@ func exerciseGuard(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	}
 	if p.Revision != 2 || checks.Load() != 0 || deleted.Load() != 0 {
 		t.Fatal("observe mode sent a Telegram request")
+	}
+	// A real, unlinked group admin may review an existing observation in sync mode.
+	send(52, 52, 22, "/guard_review", false, fmt.Sprintf(`,"reply_to_message":{"message_id":2,"chat":{"id":%d}}`, chatID))
+	process()
+	for _, c := range list() {
+		if c.MessageID == 2 && !c.Reviewed {
+			t.Fatal("live Telegram moderator review was not applied")
+		}
+	}
+	if _, err = db.Exec("UPDATE communities SET telegram_admin_sync_policy='strict_webui_only' WHERE tenant_id=? AND id=?", chat.TenantID, ca); err != nil {
+		t.Fatal(err)
+	}
+	send(53, 53, 22, "/guard_review", false, fmt.Sprintf(`,"reply_to_message":{"message_id":2,"chat":{"id":%d}}`, chatID))
+	process()
+	var decision string
+	if err = db.QueryRow("SELECT status FROM telegram_webhook_inbox WHERE account_id='main' AND update_id=53").Scan(&decision); err != nil || decision != "rejected" {
+		t.Fatal("unlinked administrator passed strict policy")
 	}
 	send(3, 3, 22, "spam", false, "")
 	process()

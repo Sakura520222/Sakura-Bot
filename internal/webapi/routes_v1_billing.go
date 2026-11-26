@@ -25,6 +25,7 @@ import (
 
 func (s *Server) registerV1BillingRoutes(mux *http.ServeMux) {
 	s.registerV1AIRoutes(mux)
+	s.registerRecurringRoutes(mux)
 	mux.HandleFunc("GET /api/v1/admin/billing/tenants", s.handleBillingTenants)
 	mux.HandleFunc("POST /api/v1/admin/billing/tenants/{tenant_id}/paid-terms", s.handleOfflinePlan)
 	mux.HandleFunc("GET /api/v1/plans", s.handleV1ListPlans)
@@ -106,6 +107,10 @@ func (s *Server) handleV1BillingUpdateSettings(w http.ResponseWriter, r *http.Re
 	var patch billing.AccountSettingsPatch
 	if err := readJSONBody(r, &patch, 16*1024); err != nil {
 		writeV1Error(w, http.StatusBadRequest, "INVALID_JSON", "无效的账务设置参数", nil)
+		return
+	}
+	if patch.AutoTopUpEnabled != nil || patch.AutoTopUpThresholdMicros != nil || patch.AutoTopUpAmountMicros != nil {
+		writeV1Error(w, 409, "AUTO_CONSENT_REQUIRED", "请通过自动充值授权页面绑定或变更扣款条件", nil)
 		return
 	}
 	acc, err := s.billingSvc.UpdateAccountSettings(r.Context(), patch)

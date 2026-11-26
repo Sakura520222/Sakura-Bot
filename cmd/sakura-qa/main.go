@@ -30,6 +30,10 @@
 package main
 
 import (
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/sharedcache"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
+
 	"context"
 	"fmt"
 	"log/slog"
@@ -75,7 +79,7 @@ func run() int {
 
 	// ── 1. 配置快照（Python import 期：core/config.py 加载 .env + config.json）。
 	cfg := config.Default()
-	if err := cfg.Init(); err != nil {
+	if err := cfg.InitForService(); err != nil {
 		// 日志系统尚未就绪，走默认 stderr logger；失败即启动失败
 		//（对齐 Python import 崩溃 → 健康拉起重试）。
 		slog.Error(fmt.Sprintf("配置初始化失败: %v", err))
@@ -96,11 +100,6 @@ func run() int {
 		}
 	}()
 
-	// ── 3. 语言与申诉菜单文案（core/config.py:438 的 import 期求值语义；
-	// QA_MENU_APPEAL = t("appeal.menu") 每进程只求值一次）。
-	i18n.SetLanguage(cfg.Language())
-	tg.MenuAppeal = i18n.T("appeal.menu", nil)
-
 	// ── 4. 令牌与开关检查（qa_bot.py:96-103）。
 	token := cfg.QABotToken()
 	if token == "" {
@@ -119,6 +118,42 @@ func run() int {
 	// ── 6. 单例组（qa_bot.py:109-117 构造顺序：quota → 引擎 → 会话 → 用户系统；
 	// Go 侧会话管理器先于引擎构造——引擎 Deps 需要其指针，行为等价）。
 	dbMgr := db.New(cfg)
+	// ── 7. MySQL 池 + 业务 DDL + guard schema（post_init，qa_bot.py:943-947；
+	// 失败 DatabaseError 上抛 → 进程启动失败非零退出）。
+	if err := dbMgr.Open(ctx); err != nil {
+		logger.Error(fmt.Sprintf("MySQL初始化失败: %v", err))
+		return 1
+	}
+	defer func() { _ = dbMgr.Close() }()
+	if err := dbMgr.InitDatabase(ctx); err != nil {
+		logger.Error(fmt.Sprintf("数据库初始化失败: %v", err))
+		return 1
+	}
+	var shared *sharedcache.Store
+	if cfg.UsesDatabaseConfig() {
+		if err := dbMgr.RunVersionedMigrations(ctx); err != nil {
+			logger.Error("初始化共享配置结构失败", "error", err)
+			return 1
+		}
+		cache, err := sharedcache.Open(cfg)
+		if err != nil {
+			logger.Error("Redis 配置无效")
+			return 1
+		}
+		defer cache.Close()
+		shared = cache
+		detach, err := runtimeconfig.Attach(ctx, cfg, dbMgr.PlatformDB(), database.DialectMySQL, cache)
+		if err != nil {
+			logger.Error("共享配置不可用", "error", err)
+			return 1
+		}
+		defer detach()
+	}
+	// ── 3. 语言与申诉菜单文案（core/config.py:438 的 import 期求值语义；
+	// QA_MENU_APPEAL = t("appeal.menu") 每进程只求值一次）。
+	i18n.SetLanguage(cfg.Language())
+	tg.MenuAppeal = i18n.T("appeal.menu", nil)
+
 	quota, qErr := newQuotaManager(cfg, dbMgr, logger)
 	if qErr != nil {
 		// __init__ 期限额刷新失败 = Python ValidationError 崩溃语义。
@@ -133,17 +168,6 @@ func run() int {
 	conversations := engine.NewConversations(dbMgr)
 	users := qauser.New(dbMgr)
 
-	// ── 7. MySQL 池 + 业务 DDL + guard schema（post_init，qa_bot.py:943-947；
-	// 失败 DatabaseError 上抛 → 进程启动失败非零退出）。
-	if err := dbMgr.Open(ctx); err != nil {
-		logger.Error(fmt.Sprintf("MySQL初始化失败: %v", err))
-		return 1
-	}
-	defer func() { _ = dbMgr.Close() }()
-	if err := dbMgr.InitDatabase(ctx); err != nil {
-		logger.Error(fmt.Sprintf("数据库初始化失败: %v", err))
-		return 1
-	}
 	if err := dbMgr.InitComments(ctx); err != nil {
 		logger.Error("评论表初始化失败", "error", err)
 		return 1
@@ -181,8 +205,21 @@ func run() int {
 	logger.Info("问答Bot初始化完成（向量检索、Wiki、会话与用户系统）")
 
 	// ── 8/9. Bot 构造 + 分发链注册。
+	var polling *qaPolling
+	if cfg.InPlaceSaaS() {
+		var err error
+		polling, err = openInPlaceQA(cfg, dbMgr.PlatformDB(), shared, logger)
+		if err != nil {
+			logger.Error("QA 同账号租户路由装配失败", "error", err)
+			return 1
+		}
+		defer polling.close()
+	}
 	disp := tg.NewDispatcher(slogBridge{logger})
 	workers := cfg.QABotWorkers()
+	if polling != nil {
+		workers = 1
+	}
 	botOpts := []bot.Option{
 		// 全 update 类型（对齐 run_polling(allowed_updates=Update.ALL_TYPES)）。
 		bot.WithAllowedUpdates(bot.AllowedUpdates(allUpdateTypes)),
@@ -308,7 +345,11 @@ func run() int {
 	logger.Info("问答Bot已启动，等待消息...")
 	botDone := make(chan struct{})
 	go func() {
-		qaBot.Start(ctx)
+		if polling != nil {
+			polling.run(ctx, disp.HandleUpdate, logger)
+		} else {
+			qaBot.Start(ctx)
+		}
 		close(botDone)
 	}()
 	<-botDone

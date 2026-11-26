@@ -128,9 +128,9 @@ func (s *Sharing) syncShared(ctx context.Context, j sharedJob) error {
 	var size int64
 	var skipped bool
 	if usable {
-		row, err := s.archive.db.QueryRowContext(ctx, `SELECT telegram_message_id,revision,deleted,content FROM private_knowledge_sources
+		row, err := s.archive.db.QueryRowContext(ctx, `SELECT telegram_message_id,revision,deleted,content FROM private_knowledge_sources s
 			WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND (revision>? OR (revision=? AND telegram_message_id>?))
-			AND EXISTS(SELECT 1`+liveGrantJoin+` AND g.tenant_id=? AND g.id=?)
+			`+trustedSharedRevision+` AND EXISTS(SELECT 1`+liveGrantJoin+` AND g.tenant_id=? AND g.id=?)
 			ORDER BY revision,telegram_message_id LIMIT 1`, j.chat.TenantID, j.chat.CommunityID, j.chat.ID, j.cursor.Revision, j.cursor.Revision, j.cursor.MessageID, j.chat.TenantID, j.id)
 		if err != nil {
 			return err

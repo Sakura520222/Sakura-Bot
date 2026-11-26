@@ -97,33 +97,34 @@ type ForwardHeader struct {
 
 // IncomingMessage 是实时事件与单条消息查询统一使用的标准化消息结构。
 type IncomingMessage struct {
-	ID            int              `json:"id"`
-	ChatID        int64            `json:"chat_id"` // Bot API 标记 ID（频道/超群 -100xxx，普通群 -xxx，私聊 +xxx）
-	ChannelPTS    int              `json:"-"`       // Only set on channel message updates.
-	ChatTitle     string           `json:"chat_title,omitempty"`
-	ChatUsername  string           `json:"chat_username,omitempty"`
-	IsBroadcast   bool             `json:"is_broadcast,omitempty"`
-	IsSupergroup  bool             `json:"is_supergroup,omitempty"`
-	IsBasicGroup  bool             `json:"is_basic_group,omitempty"`
-	IsPrivate     bool             `json:"is_private,omitempty"`
-	IsOut         bool             `json:"is_out,omitempty"`
-	SenderID      int64            `json:"sender_id,omitempty"` // 频道广播或匿名发言可能为 0
-	SenderChatID  int64            `json:"sender_chat_id,omitempty"`
-	Sender        ProfileSummary   `json:"sender"`
-	ViaBotID      int64            `json:"via_bot_id,omitempty"`
-	GuestCallerID int64            `json:"guest_caller_id,omitempty"`
-	Text          string           `json:"text"`
-	Date          time.Time        `json:"date"`
-	EditDate      *time.Time       `json:"edit_date,omitempty"`
-	GroupedID     int64            `json:"grouped_id,omitempty"`
-	ReplyToMsgID  int              `json:"reply_to_msg_id,omitempty"`
-	ReplyToTopID  int              `json:"reply_to_top_id,omitempty"`
-	FwdFrom       *ForwardHeader   `json:"fwd_from,omitempty"`
-	Entities      []EntitySpan     `json:"entities,omitempty"`
-	HasButtons    bool             `json:"has_buttons,omitempty"`
-	Media         *MediaAttachment `json:"media,omitempty"`
-	PostLink      string           `json:"post_link,omitempty"`
-	Raw           any              `json:"-"`
+	ProtectedContent bool             `json:"protected_content,omitempty"`
+	ID               int              `json:"id"`
+	ChatID           int64            `json:"chat_id"` // Bot API 标记 ID（频道/超群 -100xxx，普通群 -xxx，私聊 +xxx）
+	ChannelPTS       int              `json:"-"`       // Only set on channel message updates.
+	ChatTitle        string           `json:"chat_title,omitempty"`
+	ChatUsername     string           `json:"chat_username,omitempty"`
+	IsBroadcast      bool             `json:"is_broadcast,omitempty"`
+	IsSupergroup     bool             `json:"is_supergroup,omitempty"`
+	IsBasicGroup     bool             `json:"is_basic_group,omitempty"`
+	IsPrivate        bool             `json:"is_private,omitempty"`
+	IsOut            bool             `json:"is_out,omitempty"`
+	SenderID         int64            `json:"sender_id,omitempty"` // 频道广播或匿名发言可能为 0
+	SenderChatID     int64            `json:"sender_chat_id,omitempty"`
+	Sender           ProfileSummary   `json:"sender"`
+	ViaBotID         int64            `json:"via_bot_id,omitempty"`
+	GuestCallerID    int64            `json:"guest_caller_id,omitempty"`
+	Text             string           `json:"text"`
+	Date             time.Time        `json:"date"`
+	EditDate         *time.Time       `json:"edit_date,omitempty"`
+	GroupedID        int64            `json:"grouped_id,omitempty"`
+	ReplyToMsgID     int              `json:"reply_to_msg_id,omitempty"`
+	ReplyToTopID     int              `json:"reply_to_top_id,omitempty"`
+	FwdFrom          *ForwardHeader   `json:"fwd_from,omitempty"`
+	Entities         []EntitySpan     `json:"entities,omitempty"`
+	HasButtons       bool             `json:"has_buttons,omitempty"`
+	Media            *MediaAttachment `json:"media,omitempty"`
+	PostLink         string           `json:"post_link,omitempty"`
+	Raw              any              `json:"-"`
 }
 
 // CallbackEvent 表示内联按钮回调查询事件。

@@ -42,6 +42,7 @@
                     >
                       <component :is="item.icon" class="navigation-icon" aria-hidden="true" />
                       <span class="navigation-label">{{ item.label }}</span>
+                      <n-badge v-if="item.key==='/billing' && unreadPayments>0" :value="unreadPayments" :max="99" />
                     </RouterLink>
                   </template>
                   {{ item.label }}
@@ -137,6 +138,7 @@
 <script setup lang="ts">
 import { isTenantPage } from "@/router/tenant-pages";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Component } from "vue";
+import {refreshPaymentUnread,unreadPayments,resetPaymentUnread} from "@/api/payments";
 import { useRoute, useRouter } from "vue-router";
 import { version as webuiVersion } from "../../package.json";
 import { logoutV1, useAuthSession } from "@/api/auth";
@@ -259,6 +261,7 @@ const allGroups = computed<MenuGroupDef[]>(() => [
           items: [
             { key: "/admin/runtime", label: t("platform.nav.admin_runtime"), icon: BuildOutlined },
             { key: "/admin/telegram", label: t("webhook.title"), icon: BuildOutlined },
+            { key: "/admin/operations", label: t("ops.title"), icon: BuildOutlined },
             { key: "/admin/tenants", label: t("platform.terms.title"), icon: UserOutlined },
             { key: "/admin/invites", label: t("platform.invites.title"), icon: UserOutlined },
             { key: "/admin/pricing", label: t("ai.pricing.title"), icon: BarChartOutlined },
@@ -354,7 +357,15 @@ async function checkBotStatus() {
   }
 }
 
+let paymentTimer:ReturnType<typeof setInterval>|undefined;
+function pollPayments(){
+  if(!document.hidden && session.value?.authenticated && session.value.roles?.some(r=>r==="tenant_owner"||r==="tenant_admin"))
+    void refreshPaymentUnread().catch(()=>{});
+  else unreadPayments.value=0;
+}
+watch(()=>session.value?.tenant_id,()=>{resetPaymentUnread();pollPayments()},{immediate:true});
 onMounted(() => {
+  paymentTimer=setInterval(pollPayments,60000);
   mobileViewport.addEventListener("change", handleViewportChange);
   window.addEventListener("theme-change", syncTheme);
   void fetchSession();
@@ -363,6 +374,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  clearInterval(paymentTimer);
   mobileViewport.removeEventListener("change", handleViewportChange);
   window.removeEventListener("theme-change", syncTheme);
   if (healthTimer !== null) clearInterval(healthTimer);

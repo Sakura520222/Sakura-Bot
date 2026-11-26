@@ -133,6 +133,12 @@ export const appRoutes: RouteRecordRaw[] = [
 
       // 独立平台运维后台（/admin/*，仅 platform_owner 可访问，与租户工作台物理分域）
       {
+        path: "admin/operations",
+        name: "AdminOperations",
+        component: () => import("../views/admin/OperationsView.vue"),
+        meta: { requiresPlatformOwner: true },
+      },
+      {
         path: "admin/tenants",
         name: "AdminTenants",
         component: () => import("../views/billing/PlatformTenantsView.vue"),

@@ -42,6 +42,8 @@ var (
 
 // PaymentWebhookEvent 表示经签名验证后归一化生成的支付入账事件。
 type PaymentWebhookEvent struct {
+	nativeKind      string
+	intentID        string
 	Provider        string `json:"provider"`
 	ExternalOrderID string `json:"external_order_id"`
 	ExternalEventID string `json:"external_event_id"`
@@ -213,7 +215,14 @@ func (r *PaymentRouter) HandleWebhook(ctx context.Context, providerName string, 
 	if ev == nil { // An authenticated provider event unrelated to a completed payment.
 		return nil, nil
 	}
-	return r.settleOrder(ctx, prov.Name(), ev.ExternalOrderID, ev.ExternalEventID, ev.AmountMicros, ev.Currency, "")
+	if stripe, ok := prov.(*StripeCheckout); ok && ev.nativeKind != "" {
+		return r.nativeEvent(ctx, stripe, ev)
+	}
+	result, err := r.settleOrder(ctx, prov.Name(), ev.ExternalOrderID, ev.ExternalEventID, ev.AmountMicros, ev.Currency, "")
+	if err == nil && ev.intentID != "" {
+		err = r.linkStripePayment(ctx, result.OrderID, ev.intentID)
+	}
+	return result, err
 }
 
 var (
@@ -350,6 +359,9 @@ func (r *PaymentRouter) settleOrder(ctx context.Context, provider, externalID, e
 	if err := row.Scan(&id, &canonicalID, &expected, &unit, &credits, &status); err != nil {
 		return nil, err
 	}
+	if status == "failed" && provider == PaymentProviderStripe {
+		status = "pending"
+	} // A later authenticated success wins an out-of-order failure.
 	if externalID != canonicalID || paid != expected || !strings.EqualFold(currency, unit) || credits < 0 || (status != "pending" && status != "paid") {
 		return nil, ErrPaymentOrderMismatch
 	}
@@ -413,6 +425,11 @@ func (r *PaymentRouter) settleOrder(ctx context.Context, provider, externalID, e
 			eventID, r.billing.nowFn().UTC().Format("2006-01-02 15:04:05.000000"), tid, id)
 		if err != nil {
 			return nil, err
+		}
+		if provider != PaymentProviderStripe || !strings.HasPrefix(externalID, "auto_") {
+			if err = r.billing.notice(ctx, tx, "payment_received", id, "payment:"+id, expected); err != nil {
+				return nil, err
+			}
 		}
 	} else if !duplicate {
 		return nil, errors.New("已支付订单缺少原账本记录")

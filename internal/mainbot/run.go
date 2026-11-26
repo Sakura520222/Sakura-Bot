@@ -35,7 +35,11 @@ func Run(ctx context.Context, opts Options) error {
 	if err := ensureConfig(ctx, cfg.ConfigPath()); err != nil {
 		return err
 	}
-	if err := cfg.Init(); err != nil {
+	initialize := cfg.InitForService
+	if opts.WebOnly || opts.LoginUserBot {
+		initialize = cfg.Init
+	}
+	if err := initialize(); err != nil {
 		return err
 	}
 	logger, _, err := logging.Setup(logging.SetupMainOptionsFromEnv(cfg.Env))

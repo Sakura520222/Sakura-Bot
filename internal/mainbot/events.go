@@ -5,6 +5,7 @@ package mainbot
 
 import (
 	"context"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"log/slog"
 	"strings"
 
@@ -78,9 +79,21 @@ func bindMessages(
 		if msg == nil {
 			return
 		}
-		// Poll senders may be waiting for this exact discussion update.
-		polls.NotifyDiscussionMessage(msg)
+		// A sender in the same event stripe can be waiting for this update.
+		// Deliver the signal outside the queue after verifying its discussion.
+		if knowledge.legacy == nil {
+			polls.NotifyDiscussionMessage(msg)
+		} else if msg.FwdFrom != nil {
+			knowledge.legacy.observe(msg.ChatID, msg.ChatUsername)
+			knowledge.legacy.observeDiscussion(ctx, msg)
+			if knowledge.legacy.allow(ctx, msg.ChatID) && (msg.FwdFrom.FromID == 0 || knowledge.legacy.allow(ctx, msg.FwdFrom.FromID)) {
+				polls.NotifyDiscussionMessage(msg)
+			}
+		}
 		queue.submit(ctx, msg.ChatID, func(ctx context.Context) {
+			if knowledge.saas && botingress.IsNativeAgentStart(msg) {
+				return
+			}
 			if onboarding != nil && onboarding.handleStart(ctx, msg) {
 				return
 			}
@@ -151,28 +164,38 @@ func bindMessages(
 func bindCallbacks(
 	queue *eventQueue, dispatcher *mtproto.Dispatcher, bot mtproto.Messenger,
 	router *botcmd.Router, welcomes *welcome.Handler, polls *poll.Service,
-	requests *submission.RequestService, reviews *submission.ReviewService, wikiRuntime *wiki.Runtime,
+	requests *submission.RequestService, reviews *submission.ReviewService, wikiRuntime *wiki.Runtime, legacy *legacyOwnership,
 ) {
 	dispatcher.OnCallbackQuery(func(ctx context.Context, ev mtproto.CallbackEvent) {
 		data := ev.DataString()
+		if legacy != nil && (strings.HasPrefix(data, "ag_y_") || strings.HasPrefix(data, "ag_n_") || !legacy.allow(ctx, ev.ChatID)) {
+			return
+		}
+		submit := func(ctx context.Context, id int64, job func(context.Context)) {
+			queue.submit(ctx, id, func(work context.Context) {
+				if legacy.allow(work, id) {
+					job(work)
+				}
+			})
+		}
 		switch {
 		case strings.HasPrefix(data, "sg:"):
 			// Guard owns its own callback registration.
 			return
 		case strings.HasPrefix(data, botcmd.MenuCallbackPrefix+":"):
-			queue.submit(ctx, ev.ChatID, func(ctx context.Context) { _ = router.HandleMenuCallback(ctx, ev) })
+			submit(ctx, ev.ChatID, func(ctx context.Context) { _ = router.HandleMenuCallback(ctx, ev) })
 		case strings.HasPrefix(data, "req_summary:"):
-			queue.submit(ctx, ev.ChatID, func(ctx context.Context) { _ = welcomes.HandleSummaryRequestCallback(ctx, ev) })
+			submit(ctx, ev.ChatID, func(ctx context.Context) { _ = welcomes.HandleSummaryRequestCallback(ctx, ev) })
 		case strings.HasPrefix(data, "request_regen_"):
-			queue.submit(ctx, ev.ChatID, func(ctx context.Context) { _ = polls.HandleVoteRegenRequestCallback(ctx, bot, ev) })
+			submit(ctx, ev.ChatID, func(ctx context.Context) { _ = polls.HandleVoteRegenRequestCallback(ctx, bot, ev) })
 		case strings.HasPrefix(data, "regen_poll_"):
-			queue.submit(ctx, ev.ChatID, func(ctx context.Context) { _ = polls.HandleAdminRegenCallback(ctx, bot, ev) })
+			submit(ctx, ev.ChatID, func(ctx context.Context) { _ = polls.HandleAdminRegenCallback(ctx, bot, ev) })
 		case strings.HasPrefix(data, "confirm_summary_"), strings.HasPrefix(data, "reject_summary_"):
-			queue.submit(ctx, ev.ChatID, func(ctx context.Context) { _ = requests.HandleCallback(ctx, ev) })
+			submit(ctx, ev.ChatID, func(ctx context.Context) { _ = requests.HandleCallback(ctx, ev) })
 		case strings.HasPrefix(data, "submission_"):
-			queue.submit(ctx, ev.ChatID, func(ctx context.Context) { _ = reviews.HandleCallback(ctx, ev) })
+			submit(ctx, ev.ChatID, func(ctx context.Context) { _ = reviews.HandleCallback(ctx, ev) })
 		default:
-			queue.submit(ctx, ev.ChatID, func(ctx context.Context) { wikiRuntime.HandleCallback(ctx, ev) })
+			submit(ctx, ev.ChatID, func(ctx context.Context) { wikiRuntime.HandleCallback(ctx, ev) })
 		}
 	})
 }

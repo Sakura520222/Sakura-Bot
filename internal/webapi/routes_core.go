@@ -72,6 +72,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 // ────────────────────────────── /api/auth ──────────────────────────────
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.allowIP(w, r, s.authLoginRL, "auth", "登录尝试过于频繁，请稍后重试", time.Now().UTC()) {
+		return
+	}
 	var body struct {
 		Token string `json:"token"`
 	}

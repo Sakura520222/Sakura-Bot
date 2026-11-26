@@ -776,13 +776,14 @@ func convertTGMessage(m *tg.Message, e tg.Entities, peers *PeerCache, selfID int
 	}
 	chatID := PeerMarkedID(m.PeerID)
 	inc := &IncomingMessage{
-		ID:     m.ID,
-		ChatID: chatID,
-		IsOut:  m.Out,
-		Text:   m.Message,
-		Date:   time.Unix(int64(m.Date), 0).UTC(),
-		Raw:    m,
-		Media:  extractMediaAttachment(m.Media),
+		ProtectedContent: m.Noforwards || m.PaidSuggestedPostStars || m.PaidSuggestedPostTon || len(m.RestrictionReason) > 0 || paidMedia(m.Media),
+		ID:               m.ID,
+		ChatID:           chatID,
+		IsOut:            m.Out,
+		Text:             m.Message,
+		Date:             time.Unix(int64(m.Date), 0).UTC(),
+		Raw:              m,
+		Media:            extractMediaAttachment(m.Media),
 	}
 
 	switch p := m.PeerID.(type) {
@@ -937,3 +938,5 @@ func joinNonEmptySpace(a, b string) string {
 		return b
 	}
 }
+
+func paidMedia(m tg.MessageMediaClass) bool { _, ok := m.(*tg.MessageMediaPaidMedia); return ok }

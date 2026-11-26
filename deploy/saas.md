@@ -1,5 +1,7 @@
 # Sakura-Bot 托管控制台部署
 
+已有 Sakura-Bot 服务请从[原地升级](saas-inplace.md)进入，沿用原数据库、端口、账号和 Telegram 接收链。本页的独立 Compose 实例用于全新安装。
+
 `sakura-main --control-plane` 提供租户登录、邀请、社区与资产、模型与钱包、私有索引 API 和 WebUI。两份控制台可以共用 MySQL 和 Qdrant。原有 `docker-compose.yml` 继续启动主 Bot、助手与自部署管理界面。
 
 ## 首次启动
@@ -12,6 +14,7 @@ umask 077
   {
     echo "MYSQL_PASSWORD=$(openssl rand -hex 32)"
     echo "MYSQL_ROOT_PASSWORD=$(openssl rand -hex 32)"
+    echo "REDIS_PASSWORD=$(openssl rand -hex 32)"
     echo "QDRANT_API_KEY=$(openssl rand -hex 32)"
     echo "SAKURA_MASTER_KEK=$(openssl rand -hex 32)"
   } > deploy/.env
@@ -37,7 +40,7 @@ unset owner_password
 使用现有 MySQL 8.4 时，为此控制台单独创建数据库与仅能访问该库的用户。将 `MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD` 写入 `deploy/.env`。同一 Docker 主机上的 MySQL 可使用 `host.docker.internal`。依次启动 `qdrant` 与 `control-plane` 两个服务：
 
 ```sh
-docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d qdrant
+docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d cache qdrant
 docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d --no-deps --build control-plane
 ```
 
@@ -84,3 +87,30 @@ docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d --no-deps
 请求使用 `Authorization: Bearer <社区密钥>`。工作流审批和账务管理通过平台会话进行。
 
 出站 Webhook 按订阅的社区和事件类型推送 JSON 元数据，包括受管资产 ID、事件时间以及适用的消息 ID、归档修订号。接收端应以 `X-Sakura-Event-ID` 去重，验证 `X-Sakura-Timestamp` 的新鲜度，使用界面签发的 UTF-8 密钥对 `timestamp + "." + 原始请求字节` 计算 HMAC-SHA256，并以常数时间比较 `X-Sakura-Signature` 中 `sha256=` 后的小写十六进制摘要。验签后返回 2xx。网络中断、408、429 和 5xx 在 24 小时内最多尝试八次。每个租户同时最多有一笔进行中的投递，消费者优先调度最近最少获服务的租户。配置地址须为公网 HTTPS，服务在实际建连时复核 DNS 结果。投递状态和人工重试入口均位于原社区的集成页。
+
+## 租户设备上的 Edge Relay
+
+在控制面设置 `SAKURA_EDGE_RELAY=true`。设备只向操作员指定的 HTTPS Origin 发起请求。平台主 Bot 或已绑定的 Custom Bot 需要具备目标频道的管理员权限，以便在发放任务和接收回填时核验频道内容保护状态与授权人的 Telegram 管理员身份。设备与服务器请保持时间同步，签名的时间偏差上限为 90 秒。
+
+1. 在「Telegram 账号 → Edge Relay」创建配对码。租户管理员须先关联自己的 Telegram 身份。配对码有效五分钟。
+2. 在自己的终端运行 `sakura-worker edge pair --origin https://console.example.com --device <控制台设备ID>`。按提示设置本地状态文件口令并输入配对码。将终端打印的完整公钥指纹粘贴回控制台确认。
+3. 在设备本机配置自己的 `TELEGRAM_API_ID`、`TELEGRAM_API_HASH`，执行 `sakura-worker edge login`。使用本人 Telegram 扫描终端二维码。如有两步验证，密码与 SRP 计算均留在本机。
+4. 在设备上执行 `sakura-worker edge allow --channel=-1001234567890 --days=30`，仅允许这一频道及回溯时长。首次解析已加入的私有频道时可追加 `--private-invite`，在终端输入邀请链接。设备不会自行加入频道。
+5. 开启该频道的社区私有归档，从账号页给此设备创建历史回填任务，运行 `sakura-worker edge run`。每页最多检查 40 条消息。设备读取前后都核验当前真实频道 ID、管理权限和内容保护标记；服务器也在回写前通过 Bot API 检查。任务断开后从服务端已确认的游标恢复。
+
+本地会话、设备私钥、频道邀请提示和 access hash 保存在口令加密的状态文件中。可用 `--state <文件>` 隔离不同设备配置，守护进程可通过 `--passphrase-file <本地受保护文件>` 解锁。每个配置同时只允许运行一个进程。一次性运行使用 `edge run --once`，撤销某个频道的本地许可使用 `edge deny --channel=<ID>`，密钥轮换使用 `edge rotate`，查看非敏感状态使用 `edge status`。修改本地配置或轮换前先停止正在使用相同状态文件的进程。
+
+在控制台解除配对会立即拒绝原设备签名并取消待处理任务。设备端的 `edge unlink` 会撤销云端授权、尝试注销本机 Telegram 设备会话并删除加密状态文件。若已在 Telegram「设置 → 设备」手动注销，可用 `edge forget` 删除本地配置。设备签名证明数据来源于该设备；该设备导入的消息版本仅供租户私有归档使用，平台共享知识索引会排除这些版本。
+
+
+## 运行配置、回切与监控
+
+V28 起，主 Bot、助手和控制台使用默认租户的 MySQL 运行配置。第一次启动读取本地 `data/config.json`，验证后使用信封加密保存。现有文件保留为导入源。后续保存会锁定配置行、更新版本，并保留最近 20 个加密历史版本。可在服务器用 `sakura-main --restore-default-config <历史版本> --expected-config-version <当前版本>` 恢复为新版本，冲突时会拒绝覆盖。Redis 广播只包含命名空间。通知丢失时各副本会重新检查数据库版本。未配置 Redis 的自部署每秒检查版本。
+
+总结时间、排除的消息 ID 和投票重新生成状态使用独立的事务文档。多个实例可以安全累计投票，原有时间和消息 ID 格式仍可读取。旧的本地状态文件不会在每次启动时覆盖数据库中的新状态。单实例自部署若有意继续用文件作为真实配置，可显式设置 `SAKURA_CONFIG_BACKEND=file`。
+
+自部署未配置 `SAKURA_MASTER_KEK` 时，在 `data/.sakura-secrets/keyring` 生成随机密钥，并保留迁移时使用的旧派生密钥供历史凭据解密。应一并备份这个私有目录。在尚未迁移的旧实例，更换 Bot Token 或签名密钥前先迁移并验证历史凭据。托管部署需要显式的稳定主密钥。
+
+用 `sakura-main --migrate-default-config` 可预先执行导入。回切到文件配置版本前，用当前镜像执行 `sakura-main --export-deployment-state /私有目录/新目录` 导出一致的 `config.json` 和已有的两种隐藏状态文件。导出目标需为新目录，文件中含部署凭据。回切旧程序时，需将 `data/.sakura-secrets/keyring` 中的密钥环通过受保护的 `SAKURA_MASTER_KEK` 配置提供给旧程序，才能读取迁移后新保存的凭据。
+
+`REDIS_URL` 连接本部署的私有 Redis 或 Valkey。`REDIS_NAMESPACE` 可分隔同一缓存实例上的多个部署。配置了 Redis 后，登录限流使用跨副本滑动窗口；缓存故障时认证接口返回 503。未配置 Redis 的托管控制台使用 MySQL 共享认证窗口。单实例自部署默认使用内存限流。`/api/health/ready` 检查 MySQL 和已配置的 Redis。平台所有者可在 `/admin/operations` 查看构建、数据库、队列与配置版本。为 `SAKURA_METRICS_TOKEN` 配置独立随机值后，Prometheus 可以用 Bearer 认证读取 `GET /metrics`。指标仅含聚合值。

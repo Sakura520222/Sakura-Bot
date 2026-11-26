@@ -37,6 +37,7 @@ type Repo interface {
 
 // ServiceDeps 配置频道消息转发服务。
 type ServiceDeps struct {
+	ScopeSource      func(context.Context, int64) context.Context
 	Config           *config.Config
 	Repo             Repo
 	MonitoringClient func() mtproto.Messenger // 优先 UserBot，否则回退 Bot
@@ -241,6 +242,9 @@ func (s *Service) executeForward(
 	rule config.ForwardingRule,
 	showDefaultFooter bool,
 ) error {
+	if s.deps.ScopeSource != nil {
+		ctx = s.deps.ScopeSource(ctx, msgs[0].ChatID)
+	}
 	sendCli := s.resolveSendingClient()
 	monCli := s.resolveMonitoringClient()
 	if sendCli == nil {

@@ -5,17 +5,27 @@ package webapi
 
 import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
 	"net/http"
 	"strconv"
 )
 
+func (s *Server) webhookQueue(account string) botapi.QueueOperations {
+	if account == "assistant" && s.deps.HostedAssistant != nil {
+		return s.deps.HostedAssistant
+	}
+	if q := s.deps.WebhookQueue; q != nil && (q.AccountID() == account || (account == "main" && q.AccountID() == "main-native")) {
+		return q
+	}
+	return nil
+}
 func (s *Server) authorizeWebhookOps(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Cache-Control", "no-store")
 	if err := rbac.Authorize(s.rbacSubject(r), rbac.PermPlatformAdmin, rbac.Resource{}); err != nil {
 		writeV1Error(w, http.StatusForbidden, "PLATFORM_ADMIN_REQUIRED", "队列运维需要平台所有者权限", nil)
 		return false
 	}
-	if q := s.deps.WebhookQueue; q == nil || q.AccountID() != r.PathValue("account_id") {
+	if s.webhookQueue(r.PathValue("account_id")) == nil {
 		writeV1Error(w, http.StatusNotFound, "WEBHOOK_QUEUE_UNAVAILABLE", "本实例未启用该 Bot 的 Webhook 队列", nil)
 		return false
 	}
@@ -25,7 +35,7 @@ func (s *Server) handleWebhookQueue(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeWebhookOps(w, r) {
 		return
 	}
-	q := s.deps.WebhookQueue
+	q := s.webhookQueue(r.PathValue("account_id"))
 	counts, err := q.Counts(r.Context())
 	if err != nil {
 		writeV1Error(w, 503, "WEBHOOK_QUEUE_READ_FAILED", "队列状态暂时不可用", nil)
@@ -47,7 +57,7 @@ func (s *Server) handleWebhookRetry(w http.ResponseWriter, r *http.Request) {
 		writeV1Error(w, 400, "INVALID_UPDATE_ID", "无效的 Telegram 更新编号", nil)
 		return
 	}
-	ok, err := s.deps.WebhookQueue.RetryFailed(r.Context(), id)
+	ok, err := s.webhookQueue(r.PathValue("account_id")).RetryFailed(r.Context(), id)
 	if err != nil {
 		writeV1Error(w, 503, "WEBHOOK_QUEUE_WRITE_FAILED", "重新入队失败", nil)
 		return

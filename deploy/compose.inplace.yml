@@ -1,0 +1,74 @@
+# Overlay for the existing Sakura-Bot Compose project. Keep its app service,
+# port, database configuration, data directory and logs.
+services:
+  sakura-summary-bot:
+    command: ["sakura-main"]
+    environment:
+      SAKURA_DEPLOY_MODE: saas
+      SAKURA_IN_PLACE: "true"
+      SAKURA_MULTI_REPLICA: "false"
+      QA_BOT_EXEC_MODE: subprocess
+    depends_on:
+      saas-cache:
+        condition: service_healthy
+      saas-qdrant:
+        condition: service_started
+      saas-objects:
+        condition: service_started
+  saas-cache:
+    image: ${SAKURA_REDIS_IMAGE:-redis:8.12.0-alpine}
+    restart: unless-stopped
+    user: redis
+    env_file: ./.sakura/inplace/cache.env
+    command:
+      - sh
+      - -ec
+      - 'test -n "$${REDIS_PASSWORD}" && exec redis-server --requirepass "$${REDIS_PASSWORD}" --appendonly yes --maxmemory-policy noeviction'
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli ping | grep -qx PONG"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+    volumes:
+      - inplace-cache:/data
+    networks:
+      sakura-network:
+        aliases: [cache]
+  saas-qdrant:
+    image: ${SAKURA_QDRANT_IMAGE:-qdrant/qdrant:v1.18.1}
+    restart: unless-stopped
+    env_file: ./.sakura/inplace/qdrant.env
+    volumes:
+      - inplace-qdrant:/qdrant/storage
+    networks:
+      sakura-network:
+        aliases: [qdrant]
+  saas-objects:
+    image: ${SAKURA_OBJECT_IMAGE:?Set the private S3-compatible server image}
+    restart: unless-stopped
+    env_file: ./.sakura/inplace/objects.env
+    environment:
+      MINIO_BROWSER: "off"
+      MINIO_API_REQUESTS_MAX: "16"
+      GOMEMLIMIT: 192MiB
+      GOMAXPROCS: "2"
+    command: ["server", "/data", "--address", ":9000", "--console-address", ":9001"]
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=32m
+    mem_limit: 384m
+    volumes:
+      - inplace-media:/data
+    networks:
+      sakura-network:
+        aliases: [sakura-private-objects]
+volumes:
+  inplace-cache:
+    external: true
+    name: ${SAKURA_CACHE_VOLUME:-sakura-cache-data}
+  inplace-qdrant:
+    external: true
+    name: ${SAKURA_QDRANT_VOLUME:-sakura-qdrant-data}
+  inplace-media:
+    external: true
+    name: ${SAKURA_MEDIA_VOLUME:-sakura-media-data}

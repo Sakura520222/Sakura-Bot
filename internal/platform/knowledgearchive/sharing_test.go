@@ -74,6 +74,9 @@ func exerciseShared(t *testing.T, db *sql.DB, dialect database.Dialect, vectors 
 	started, unblock := make(chan struct{}), make(chan struct{})
 	model := vectorstore.Model{ID: "shared-integration-v1", Dimension: 2}
 	s := NewSharing(archive, pdb, vectors, model, 1, func(ctx context.Context, text string) ([]float32, error) {
+		if strings.Contains(text, "EDGE_PRIVATE_FIXTURE") {
+			t.Error("device-attested text reached shared embedding")
+		}
 		if strings.Contains(text, "example.org") {
 			t.Error("untrusted URL reached embedding provider")
 		}
@@ -94,6 +97,12 @@ func exerciseShared(t *testing.T, db *sql.DB, dialect database.Dialect, vectors 
 	for i, c := range chats {
 		owners[i] = tenant.WithContext(t.Context(), tenant.Context{TenantID: c.TenantID, ActorID: "owner"})
 		if _, err := archive.SetEnabled(owners[i], c, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := pdb.Scoped().WithTenantTx(owners[i], nil, func(tx *database.TenantTx) error {
+			_, err := archive.ImportEdgeHistory(owners[i], tx, c, now.Unix()-10, []Mutation{{MessageID: 900, PublishedAt: now.Unix(), ChangedAt: now.Unix(), Text: "EDGE_PRIVATE_FIXTURE"}}, database.NewUUIDv7Hex())
+			return err
+		}); err != nil {
 			t.Fatal(err)
 		}
 		if err := archive.Apply(owners[i], c, 1, []Mutation{{MessageID: 1, PublishedAt: now.Unix() + 2, Text: "Research https://example.org/private and text"}}); err != nil {

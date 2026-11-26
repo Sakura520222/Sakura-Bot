@@ -17,6 +17,9 @@ import (
 
 // HandleJoinRequest records the requested action before responding to Telegram.
 func (s *Service) HandleJoinRequest(ctx context.Context, ev mtproto.JoinRequestEvent) {
+	if !s.permitsChat(ctx, ev.ChatID) {
+		return
+	}
 	if ev.ChatID >= 0 || ev.UserID <= 0 || s.ops == nil {
 		return
 	}

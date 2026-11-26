@@ -42,6 +42,7 @@ type Config struct {
 	// Env 是不可变的进程环境 + data/.env 快照。
 	Env *Env
 
+	shared  atomic.Pointer[sharedDocument]
 	runtime *RuntimeJSON
 	dataDir string
 
@@ -115,7 +116,8 @@ func (c *Config) ConfigPath() string {
 
 // readConfig 每次调用都重新 stat/热读 config.json（对齐 runtime_config.read()）。
 func (c *Config) readConfig() map[string]any {
-	return c.runtime.Read()
+	doc, _ := c.readRuntime()
+	return doc
 }
 
 // QABotToken 返回 QA_BOT_TOKEN（可能为空）。

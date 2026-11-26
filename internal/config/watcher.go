@@ -61,7 +61,9 @@ func (w *FileWatcher) initBaselineLocked() {
 	if w.initialized {
 		return
 	}
-	w.cfgStat = statFileState(w.cfg.ConfigPath())
+	if w.cfg.shared.Load() == nil {
+		w.cfgStat = statFileState(w.cfg.ConfigPath())
+	}
 	for _, kind := range []PromptType{PromptSummary, PromptPoll, PromptQA} {
 		path, err := w.cfg.PromptFilePath(kind)
 		if err == nil {
@@ -117,10 +119,13 @@ func (w *FileWatcher) PollOnce(ctx context.Context) {
 	}
 
 	cfgPath := w.cfg.ConfigPath()
-	curCfgStat := statFileState(cfgPath)
-	cfgChanged := curCfgStat != w.cfgStat
-	if cfgChanged {
-		w.cfgStat = curCfgStat
+	cfgChanged := false
+	if w.cfg.shared.Load() == nil {
+		cur := statFileState(cfgPath)
+		cfgChanged = cur != w.cfgStat
+		if cfgChanged {
+			w.cfgStat = cur
+		}
 	}
 
 	var changedPrompts []struct {

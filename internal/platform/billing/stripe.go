@@ -105,8 +105,9 @@ func (p *StripeCheckout) VerifyWebhook(payload []byte, header string) (*PaymentW
 		Data     struct {
 			Object struct {
 				ID, Mode, Currency string
-				PaymentStatus      string `json:"payment_status"`
-				AmountTotal        int64  `json:"amount_total"`
+				PaymentIntent      stripeRef `json:"payment_intent"`
+				PaymentStatus      string    `json:"payment_status"`
+				AmountTotal        int64     `json:"amount_total"`
 				Metadata           struct {
 					Product string `json:"sakura_product"`
 				}
@@ -117,6 +118,32 @@ func (p *StripeCheckout) VerifyWebhook(payload []byte, header string) (*PaymentW
 		return nil, err
 	}
 	session := ev.Data.Object
+	kind := ""
+	switch ev.Type {
+	case "refund.created", "refund.updated", "refund.failed", "charge.refund.updated":
+		kind = "refund"
+	case "charge.dispute.created", "charge.dispute.updated", "charge.dispute.closed", "charge.dispute.funds_withdrawn", "charge.dispute.funds_reinstated":
+		kind = "dispute"
+	case "payment_intent.succeeded", "payment_intent.payment_failed", "payment_intent.canceled", "payment_intent.processing":
+		if session.Metadata.Product == "auto_topup" {
+			kind = "auto_intent"
+		}
+	case "checkout.session.completed":
+		if session.Mode == "setup" && session.Metadata.Product == "auto_topup_setup" {
+			kind = "setup"
+		}
+	case "checkout.session.expired", "checkout.session.async_payment_failed":
+		if session.Mode == "payment" && (session.Metadata.Product == "wallet" || session.Metadata.Product == "subscription_term") {
+			kind = "closed_checkout"
+		}
+	}
+	if kind != "" {
+		prefix := map[string]string{"refund": "re_", "dispute": "dp_", "auto_intent": "pi_", "setup": "cs_", "closed_checkout": "cs_"}[kind]
+		if (!validStripeID(session.ID, prefix) && !(kind == "dispute" && validStripeID(session.ID, "du_"))) || !validStripeID(ev.ID, "evt_") {
+			return nil, ErrPaymentOrderMismatch
+		}
+		return &PaymentWebhookEvent{Provider: p.Name(), ExternalOrderID: session.ID, ExternalEventID: ev.ID, nativeKind: kind}, nil
+	}
 	if ev.Type != "checkout.session.completed" && ev.Type != "checkout.session.async_payment_succeeded" {
 		return nil, nil
 	}
@@ -126,5 +153,8 @@ func (p *StripeCheckout) VerifyWebhook(payload []byte, header string) (*PaymentW
 	if ev.ID == "" || session.Currency != "usd" || session.AmountTotal < 100 || session.AmountTotal > 1_000_000 || !strings.HasPrefix(session.ID, "cs_") {
 		return nil, ErrPaymentOrderMismatch
 	}
-	return &PaymentWebhookEvent{Provider: p.Name(), ExternalOrderID: session.ID, ExternalEventID: ev.ID, AmountMicros: session.AmountTotal * 10_000, Currency: "USD"}, nil
+	if session.PaymentIntent != "" && !validStripeID(string(session.PaymentIntent), "pi_") {
+		return nil, ErrPaymentOrderMismatch
+	}
+	return &PaymentWebhookEvent{Provider: p.Name(), ExternalOrderID: session.ID, ExternalEventID: ev.ID, AmountMicros: session.AmountTotal * 10_000, Currency: "USD", intentID: string(session.PaymentIntent)}, nil
 }

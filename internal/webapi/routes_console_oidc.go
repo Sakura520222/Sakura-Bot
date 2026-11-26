@@ -59,9 +59,7 @@ func (s *Server) startConsoleOIDC(w http.ResponseWriter, r *http.Request) {
 		writeV1Error(w, http.StatusForbidden, "OIDC_ORIGIN_REJECTED", "请从控制台发起授权", nil)
 		return
 	}
-	if !s.authLoginRL.Allow(s.realClientIP(r), time.Now().UTC()) {
-		w.Header().Set("Retry-After", "60")
-		writeV1Error(w, http.StatusTooManyRequests, "RATE_LIMITED", "请稍后重试", nil)
+	if !s.allowIP(w, r, s.authLoginRL, "auth", "请稍后重试", time.Now().UTC()) {
 		return
 	}
 	var body struct {

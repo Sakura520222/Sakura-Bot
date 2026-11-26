@@ -37,6 +37,7 @@
       <n-data-table v-else :data="items" :columns="columns" :scroll-x="660" size="small" :bordered="false" />
     </n-card>
     <InferenceReviewPanel class="mt-md" />
+    <PaymentReviewPanel class="mt-md" />
   </div>
 </template>
 
@@ -47,6 +48,7 @@ import { getPublishedModelPrices, publishModelPrice, type PublishedModelPrice } 
 import { saveError } from "@/composables/autosave";
 import { useI18n } from "@/i18n";
 import InferenceReviewPanel from "./InferenceReviewPanel.vue";
+import PaymentReviewPanel from "./PaymentReviewPanel.vue";
 
 const { t } = useI18n();
 const message = useMessage();

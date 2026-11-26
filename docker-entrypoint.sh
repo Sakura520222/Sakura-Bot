@@ -4,7 +4,7 @@ set -eu
 # Diagnostics and one-off utility commands should not change mounted data.
 case "${1##*/}" in
     sakura-main|sakura-qa)
-        if [ "${2:-}" = "--version" ] || [ "${2:-}" = "--help" ] || [ "${2:-}" = "--migrate-platform" ]; then
+        if [ "${2:-}" = "--version" ] || [ "${2:-}" = "--help" ] || [ "${2:-}" = "--migrate-platform" ] || [ "${2:-}" = "--migrate-default-config" ] || [ "${2:-}" = "--export-default-config" ] || [ "${2:-}" = "--export-deployment-state" ]; then
             exec "$@"
         fi
         ;;

@@ -52,12 +52,14 @@ func (s *Sharing) visible(ctx context.Context, id string) (visibleGrant, error) 
 	return g, err
 }
 
+const trustedSharedRevision = ` AND NOT EXISTS (SELECT 1 FROM edge_source_origins eo WHERE eo.tenant_id=s.tenant_id AND eo.community_id=s.community_id AND eo.managed_chat_id=s.managed_chat_id AND eo.telegram_message_id=s.telegram_message_id AND eo.revision=s.revision) `
+
 func (s *Sharing) evidence(ctx context.Context, g visibleGrant, message, revision int64) (SharedEvidence, error) {
 	origin := tenant.WithContext(ctx, tenant.Context{TenantID: g.chat.TenantID})
 	row, err := s.archive.db.QueryRowContext(origin, `SELECT s.published_at,s.content FROM private_knowledge_sources s
 		JOIN shared_knowledge_refs f ON f.tenant_id=s.tenant_id AND f.message_id=s.telegram_message_id AND f.revision=s.revision
 		WHERE s.tenant_id=? AND s.community_id=? AND s.managed_chat_id=? AND f.grant_id=? AND s.telegram_message_id=? AND s.revision=?
-		  AND s.deleted=FALSE AND s.content<>'' AND EXISTS(SELECT 1`+liveGrantJoin+`
+		  AND s.deleted=FALSE AND s.content<>'' `+trustedSharedRevision+` AND EXISTS(SELECT 1`+liveGrantJoin+`
 		      AND g.id=f.grant_id AND g.tenant_id=s.tenant_id AND g.community_id=s.community_id AND g.managed_chat_id=s.managed_chat_id
 		      AND j.model_id=? AND j.dimension=?)`, g.chat.TenantID, g.chat.CommunityID, g.chat.ID, g.id, message, revision, s.model.ID, s.model.Dimension)
 	if err != nil {
@@ -191,7 +193,7 @@ func (s *Sharing) Verify(ctx context.Context, evidence []SharedEvidence) error {
 	err := s.platform.Raw().QueryRowContext(ctx, `SELECT COUNT(*) FROM shared_knowledge_refs f
 		WHERE f.tenant_id=(SELECT g.tenant_id`+liveGrantJoin+` AND g.id=f.grant_id AND j.model_id=? AND j.dimension=?
 		  AND EXISTS(SELECT 1 FROM private_knowledge_sources s WHERE s.tenant_id=g.tenant_id AND s.community_id=g.community_id
-		    AND s.managed_chat_id=g.managed_chat_id AND s.telegram_message_id=f.message_id AND s.revision=f.revision AND s.deleted=FALSE AND s.content<>''))
+		    AND s.managed_chat_id=g.managed_chat_id AND s.telegram_message_id=f.message_id AND s.revision=f.revision AND s.deleted=FALSE AND s.content<>'' `+trustedSharedRevision+`))
 		AND (`+strings.Join(clauses, " OR ")+")", args...).Scan(&count)
 	if err == nil && count != len(evidence) {
 		return ErrSharedDenied

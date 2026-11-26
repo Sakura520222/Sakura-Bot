@@ -9,6 +9,8 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      cache:
+        condition: service_healthy
       qdrant:
         condition: service_started
     extra_hosts:
@@ -18,7 +20,10 @@ services:
     environment:
       SAKURA_DEPLOY_MODE: saas
       TENANT_FINANCIAL_RETENTION_DAYS: ${TENANT_FINANCIAL_RETENTION_DAYS:-0}
+      SAKURA_EDGE_RELAY: ${SAKURA_EDGE_RELAY:-false}
       SAKURA_HOSTED_USERBOTS: ${SAKURA_HOSTED_USERBOTS:-false}
+      REDIS_URL: ${REDIS_URL:-redis://:${REDIS_PASSWORD:-}@cache:6379/0}
+      SAKURA_METRICS_TOKEN: ${SAKURA_METRICS_TOKEN:-}
       WEBUI_HOST: 0.0.0.0
       WEBUI_PORT: 8080
       MYSQL_HOST: ${MYSQL_HOST:-mysql}
@@ -36,6 +41,9 @@ services:
       TELEGRAM_WEBHOOK_PUBLIC_URL: ${TELEGRAM_WEBHOOK_PUBLIC_URL:-}
       CUSTOM_BOT_WEBHOOK_ORIGIN: ${CUSTOM_BOT_WEBHOOK_ORIGIN:-}
       QA_BOT_TOKEN: ${QA_BOT_TOKEN:-}
+      HOSTED_ASSISTANT_BOT_TOKEN: ${HOSTED_ASSISTANT_BOT_TOKEN:-}
+      ASSISTANT_WEBHOOK_SECRET: ${ASSISTANT_WEBHOOK_SECRET:-}
+      ASSISTANT_WEBHOOK_PUBLIC_URL: ${ASSISTANT_WEBHOOK_PUBLIC_URL:-}
       OBJECT_STORAGE_DRIVER: ${OBJECT_STORAGE_DRIVER:-}
       S3_ENDPOINT: ${S3_ENDPOINT:-}
       S3_BUCKET: ${S3_BUCKET:-}
@@ -96,6 +104,20 @@ services:
       interval: 10s
       timeout: 5s
       retries: 12
+  cache:
+    image: ${SAKURA_REDIS_IMAGE:-redis:8.12.0-alpine}
+    restart: unless-stopped
+    user: redis
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command: ["sh", "-ec", "test -n \"$${REDIS_PASSWORD}\" && exec redis-server --requirepass \"$${REDIS_PASSWORD}\" --appendonly yes --maxmemory-policy noeviction"]
+    volumes:
+      - cache-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli ping | grep -qx PONG"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
   qdrant:
     image: qdrant/qdrant:v1.18.1
     restart: unless-stopped
@@ -105,4 +127,5 @@ services:
       - qdrant-data:/qdrant/storage
 volumes:
   mysql-data:
+  cache-data:
   qdrant-data:

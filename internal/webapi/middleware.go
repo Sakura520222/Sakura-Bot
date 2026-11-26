@@ -330,10 +330,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// 2. 第一方 Cookie 保护的 Wiki 账户 / 助手 / 社区接口（剥离 CORS 响应头并注入安全响应头）
 		if IsWikiFirstPartyCookieRequest(r.Method, path) {
 			if strings.HasSuffix(path, "/start") || strings.HasSuffix(path, "/callback") {
-				if !s.wikiLoginRL.Allow(s.realClientIP(r), now) {
-					w.Header().Set("Cache-Control", "no-store")
-					w.Header().Set("Retry-After", "60")
-					writeHTTPError(w, http.StatusTooManyRequests, "Wiki 登录请求过于频繁")
+				if !s.allowIP(w, r, s.wikiLoginRL, "wiki_login", "Wiki 登录请求过于频繁", now) {
 					return
 				}
 			}
@@ -355,10 +352,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 		// 3. 公开只读 Wiki 接口与爬虫预览（120/min IP 限流 + ETag 条件缓存）
 		if IsPublicWikiReadRequest(r.Method, path) {
-			if !s.wikiPublicRL.Allow(s.realClientIP(r), now) {
-				w.Header().Set("Cache-Control", "no-store")
-				w.Header().Set("Retry-After", "60")
-				writeHTTPError(w, http.StatusTooManyRequests, "Wiki 请求过于频繁")
+			if !s.allowIP(w, r, s.wikiPublicRL, "wiki_public", "Wiki 请求过于频繁", now) {
 				return
 			}
 			bw := newETagBufferWriter()

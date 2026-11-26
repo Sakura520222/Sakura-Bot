@@ -2,20 +2,22 @@
 
 > **权威架构总纲：** [Sakura-Bot 3.0 Architecture RFC.md](./Sakura-Bot%203.0%20Architecture%20RFC.md)（Draft 2.2）  
 > **实施分支：** `feat/saas-3.0`（基于 `main` v2.6.4 `8610ce0` 切出）  
-> **最后更新：** 2026-11-25
+> **最后更新：** 2026-11-26
+>
+> 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 
 ---
 
 ## 1. 总体路线图状态总览
 
-| 阶段 | 目标摘要 | 当前状态 | 关键里程碑 / 备注 |
-|---|---|---|---|
-| **P0** | 架构地基与现有顽疾先行治理（DB 迁移框架、规范 `telegram_chat_id`、`Tenant/Community/ManagedChat` + `ScopedDB` + SQL Linter、`configstore` + 本地配置导入、4 语种 `ctx` i18n、WebUI 核心减负） | 🟢 **已完成（已上生产实测验收）** | 完成 M0.1 ~ M0.5，V1~V3 迁移生产实测零损耗 |
-| **P1** | 双栈统一身份认证、封堵 CORS/反代安全漏洞、`/api/v1/*` 契约、`ObjectStorage` + 信封加密、共享 Bot 防噪声邻居限流、Webhook 安全入站、`/admin/*` 物理分域隔离、RBAC/ABAC + Telegram 端内权限映射、Bot-First 防抢注接入、拆解 `sakura-main`/`sakura-qa` 单机耦合 | 🟡 **部分完成**。Bot-First 绑定回执已接入主 Bot 和 WebUI，见 §5.6。共享 Bot 限流、端内权限映射与 Webhook 队列仍待接入 | 按 §5.5.1 核对各组件的运行范围 |
-| **P2** | SaaS 商业化 MVP（LLM 扩展 Usage + 断流估算、无单次 Token 硬截断、在途敞口保护 + 幂等账本、BYOK SSRF 分模式校验、Plans/PaymentProvider、WebUI AI 与商业域拆分） | 🟢 **已完成（M2.1 ~ M2.4 落地并部署实测）** ⚠️ 计费引擎与 BYOK 凭据尚无生产调用方，见 §5.5.1 | 准备进入 P3 多副本向量库、知识网络、Custom Bot 与 UserBot Worker |
-| **P3** | 多副本 `VectorStore`（Qdrant / 分区 SQLite）、三层知识网络、Custom Bot、独立 `sakura-worker` + UserBot 托管池/Edge Relay、三模式转发同步 | 🟡 进行中 | SQLite 有界检索、私有向量 API 和受管频道归档已上线，见 §5.7–5.9 |
-| **P4** | 持久化 Outbox（`SKIP LOCKED` + 分区锁保序）、AI Agent Runtime + Policy Engine、可视化 Workflow Engine | ⬜ 待启动 | — |
-| **P5** | 开放公开注册、外部 REST API / Webhook、跨频道知识图谱裁剪、数据导出与租户彻底注销、全链路压测与安全审计 | ⬜ 待启动 | — |
+| 阶段 | 已接入的主要能力 | 验收边界 |
+|---|---|---|
+| P0 | 版本化迁移、加密运行配置、总结与投票状态、跨进程通知、租户 SQL 检查 | 存量频道标识及全局表仍需逐域核对 |
+| P1 | 本地账号、OIDC、团队与社区权限、Bot 绑定、私有媒体和共享发送调度 | 原服务沿用原账号、主 MTProto 和 QA 长轮询；真实个人授权需由账号本人完成 |
+| P2 | 模型准入、BYOK、可恢复用量账本、年/月付套餐、授权扣费、退款与财务核对 | 财务回归使用隔离网关，真实商户参数由运营方管理 |
+| P3 | 私有归档与向量、授权共享、Custom Bot、云端 UserBot、Edge Relay、原生/复制分发 | AI Smart 改写、部分断线补偿和跨频道图谱仍待完善 |
+| P4 | 持久工作流、预演、分区保序、受控 Agent、审批、取消与费用归属 | 实际工具范围见 §5.13、§5.14 |
+| P5 | 社区范围 API 密钥、签名 Webhook、团队协作、导出、冷静期注销与财务留存 | 公开自助注册、Break-Glass、第三方审计及全平台规模压测仍有待办 |
 
 ---
 
@@ -455,6 +457,24 @@ V13 为每次群组绑定保存独立策略和案件。控制台「社区与频�
 - V23 团队页支持租户所有者导出脱敏数据、申请注销和在 7 天冷静期内撤销。后台按租户清除业务行、对象及向量，并单独保留核对所需的脱敏财务记录。后端无法确认对象归属、存储可用性或未结敞口时转入待复核。部署默认租户承载兼容业务数据，只开放导出。运维备份保留期由部署方管理。
 - V24 社区 API 密钥具有资源与动作范围，持久化哈希，支持轮换、撤销和到期。签名 Webhook 通过事务发件箱投递元数据。在实际拨号时复核公网地址，按租户分配发送机会，网络重试沿用同一投递 ID。外部 API、HMAC 验签及额度说明见[集成文档](../deploy/saas.md#社区-api-与签名-webhook)。
 - `8e0890f` 已在现有 Bot 和托管控制台运行，两个数据库均已验证 V20。托管媒体桶位于独立私有网络，应用仅持有该桶的操作权限。服务已升级至上游 `RELEASE.2025-10-15T17-29-55Z`（`9e49d5e`），已使用同一数据卷验证签名访问与匿名拒绝。[MinIO 上游安全修复版](https://github.com/minio/minio/releases/tag/RELEASE.2025-10-15T17-29-55Z)
+
+### 托管群助手与共享 Bot 调度
+
+V27 允许控制面使用独立 Assistant Bot 为受管群提供频道问答与总结，无需 UserBot Session。设置 `HOSTED_ASSISTANT_BOT_TOKEN`、`ASSISTANT_WEBHOOK_SECRET`，并将 Telegram Webhook 指向 `/webhooks/telegram/bot/assistant`。设置完整的 HTTPS `ASSISTANT_WEBHOOK_PUBLIC_URL` 会在启动时注册该地址。主 Bot、租户 Custom Bot、已配置的旧轮询 QA Bot 和托管助手使用各自的身份。常规自部署保留原来的接收方式。
+
+1. 将专用助手添加为目标群管理员；主 Bot 需要继续担任来源频道管理员。在来源频道开启归档、所需的 AI 功能和租户模型。
+2. 租户所有者或管理员在「社区与频道群组 → 目标群 → 群助手」选择同社区来源，设置命令别名、受众及操作，并确认向全群公开答案和引用。使用平台模型时会锁定当前报价；变更模型授权或价格后需要重新确认。在群里执行 `/ask 别名 问题`、`/summary 别名`。私聊的格式为 `/ask 群ID 别名 问题`、`/summary 群ID 别名`，需要已关联 Telegram 身份且有该社区访问权。
+3. 群问答可明确授权普通群成员；管理员受众或总结操作同时要求实时 Telegram 群管理员身份及本租户/社区管理角色。不接收匿名管理员、频道马甲、转发的指令或不属于原绑定的投递。主 Bot 支持回复一条群消息并发送 `/guard_review` 复核其案件，按群配置执行 `sync_moderator` 或 `strict_webui_only`。Telegram 对其他成员身份查询的可靠性取决于 Bot 管理员身份。[Telegram getChatMember](https://core.telegram.org/bots/api#getchatmember)
+4. 仅采纳当前频道授权、归档修订和主 Bot 已从 Telegram 确认可跨聊天引用的消息。旧归档缺少消息保护标志时仍可用于原有 WebUI 私有查询。受保护频道、受保护消息及撤回或已编辑的旧证据会阻止外发。发送前复核真实成员资格，并锁定本地授权、证据修订及相关平台角色。Telegram 平台自身的实时撤权与已经发出的网络请求仍可能竞态。
+5. 请求使用租户账本及稳定的 Bot/update 幂等键。完整回答生成后按 Telegram 消息长度分段并保留话题 ID、服务端引用链接、费用归属。模型输出已记账但结果未能持久化、或 Telegram 第一次发送回执不明时，任务标为 `unknown`，避免重复付费或重发。明确的 429 保留已生成分段和发送游标。
+
+共享 Bot 发送分为 P0 安全、P1 交互、P2 AI、P3 后台。跨副本同时限制 Bot、租户和 Chat，P2/P3 的合计速率和突发最多使用平台默认容量的 70%，后台自身最多使用 50%；媒体组按消息数扣除容量。相同优先级在有待处理任务的租户间轮转，同分区保持顺序。配置 `REDIS_URL` 时使用同槽 Lua 原子判定；故障时延后操作。未配置 Redis 时使用 MySQL 事务桶。单个 Chat 的 429 首先在该 Chat 冷却，5 秒内不同 Chat 连续触发则升级为同 Bot 冷却。每个租户每分钟受理最多 24 个助手命令，每名用户最多 4 个，每个租户最多 32 个排队/在途请求，同时只允许一个该租户的助手生成分区活动。平台运维的「Telegram 投递」可切换所选账号查看状态。[Telegram Bot 发送限制](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this)
+
+## 5.15 原实例部署与 V25–V29
+
+- V25–V28 增加可选 Edge Relay、明确授权的自动充值和钱包续期、托管群助手、共享限流和加密运行配置。旧自动充值偏好本身不会签发扣款授权。默认租户配置和隐藏状态可在回切前导出为原格式。
+- V29 直接通过原有 `sakura-main`、WebUI 和 QA 长轮询接入租户功能。主账号 MTProto 收据按 Bot 及事件摘要去重，同一 QA 长轮询按实际租户归属分流。原 Wiki、登录、受管会话和后端保留在既有服务与数据库。
+- 原地切换前应核对旧监控及调度资产、显式 Guard 群、实际频道 ID 与已有 peer 缓存。归属冲突以数据库绑定为准。隐藏状态及媒体的恢复演练使用独立恢复副本。原地部署的操作步骤见[说明](../deploy/saas-inplace.md)。
 
 ## 6. 验证命令速查（供接手者复核）
 

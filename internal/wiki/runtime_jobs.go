@@ -67,6 +67,9 @@ func (r *Runtime) runJob(parent context.Context, job *JobRecord) {
 }
 
 func (r *Runtime) advanceJob(ctx context.Context, job *JobRecord) error {
+	if !r.permitsLegacy(ctx, job.ChannelID) {
+		return ErrLeaseLost
+	}
 	channel, err := r.Store.GetChannel(ctx, job.ChannelID)
 	if err != nil {
 		return err

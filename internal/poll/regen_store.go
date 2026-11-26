@@ -11,6 +11,8 @@
 package poll
 
 import (
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/statejson"
+
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -38,8 +40,9 @@ type RegenRecord struct {
 
 // RegenStore 线程安全管理 data/.poll_regenerations.json（对齐 core/config.py:1129-1371）。
 type RegenStore struct {
-	mu   sync.Mutex
-	path string
+	shared statejson.Store
+	mu     sync.Mutex
+	path   string
 }
 
 // NewRegenStore 创建投票重生成状态管理器。
@@ -51,8 +54,17 @@ func NewRegenStore(path string) *RegenStore {
 	return &RegenStore{path: p}
 }
 
+func (s *RegenStore) WithSharedState(store statejson.Store) *RegenStore {
+	return &RegenStore{path: s.path, shared: store}
+}
+
 // RemoveFile clears the regeneration state without racing active votes.
 func (s *RegenStore) RemoveFile() (bool, error) {
+	if s.shared != nil {
+		removed := false
+		err := s.edit(func(all regenMap) bool { removed = len(all) > 0; clear(all); return removed })
+		return removed, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err := os.Remove(s.path)
@@ -64,24 +76,22 @@ func (s *RegenStore) RemoveFile() (bool, error) {
 
 // Add 写入一条新的投票重生成映射。
 func (s *RegenStore) Add(channel string, summaryMsgID int, rec RegenRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	all := s.loadLocked()
-	if all[channel] == nil {
-		all[channel] = map[string]RegenRecord{}
-	}
-	if rec.Timestamp == "" {
-		rec.Timestamp = time.Now().UTC().Format(time.RFC3339)
-	}
-	if rec.Voters == nil {
-		rec.Voters = []int64{}
-	}
-	if rec.SendToChannel {
-		rec.DiscussionForwardMsgID = nil
-	}
-	all[channel][strconv.Itoa(summaryMsgID)] = cloneRegenRecord(rec)
-	return s.saveLocked(all)
+	return s.edit(func(all regenMap) bool {
+		if all[channel] == nil {
+			all[channel] = map[string]RegenRecord{}
+		}
+		if rec.Timestamp == "" {
+			rec.Timestamp = time.Now().UTC().Format(time.RFC3339)
+		}
+		if rec.Voters == nil {
+			rec.Voters = []int64{}
+		}
+		if rec.SendToChannel {
+			rec.DiscussionForwardMsgID = nil
+		}
+		all[channel][strconv.Itoa(summaryMsgID)] = cloneRegenRecord(rec)
+		return true
+	})
 }
 
 // Get 获取指定频道与总结消息 ID 对应的记录。
@@ -120,73 +130,66 @@ func (s *RegenStore) FindBySummaryMessageID(summaryMsgID int) (string, *RegenRec
 
 // UpdatePollMessage 更新重新生成后的新投票消息 ID。
 func (s *RegenStore) UpdatePollMessage(channel string, summaryMsgID, newPollMsgID int, buttonMsgID *int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	all := s.loadLocked()
-	key := strconv.Itoa(summaryMsgID)
-	chMap, ok := all[channel]
-	if !ok {
-		return nil
-	}
-	rec, ok := chMap[key]
-	if !ok {
-		return nil
-	}
-	rec.PollMessageID = newPollMsgID
-	rec.ButtonMessageID = buttonMsgID
-	chMap[key] = rec
-	return s.saveLocked(all)
+	return s.edit(func(all regenMap) bool {
+		key := strconv.Itoa(summaryMsgID)
+		chMap, ok := all[channel]
+		if !ok {
+			return false
+		}
+		rec, ok := chMap[key]
+		if !ok {
+			return false
+		}
+		rec.PollMessageID = newPollMsgID
+		rec.ButtonMessageID = buttonMsgID
+		chMap[key] = rec
+		return true
+	})
 }
 
 // IncrementVote 为指定用户增加一次请求重生成投票（返回：是否成功写入、当前票数、是否重复投票）。
 func (s *RegenStore) IncrementVote(channel string, summaryMsgID int, userID int64) (bool, int, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	all := s.loadLocked()
 	key := strconv.Itoa(summaryMsgID)
-	chMap, ok := all[channel]
-	if !ok {
-		return false, 0, false
-	}
-	rec, ok := chMap[key]
-	if !ok {
-		return false, 0, false
-	}
-	for _, v := range rec.Voters {
-		if v == userID {
-			return false, rec.VoteCount, true
+	ok, count, duplicate := false, 0, false
+	err := s.edit(func(all regenMap) bool {
+		rec, found := all[channel][key]
+		if !found {
+			return false
 		}
-	}
-	rec.VoteCount++
-	rec.Voters = append(rec.Voters, userID)
-	chMap[key] = rec
-	if err := s.saveLocked(all); err != nil {
+		for _, v := range rec.Voters {
+			if v == userID {
+				count, duplicate = rec.VoteCount, true
+				return false
+			}
+		}
+		rec.VoteCount++
+		rec.Voters = append(rec.Voters, userID)
+		all[channel][key] = rec
+		ok, count = true, rec.VoteCount
+		return true
+	})
+	if err != nil {
 		return false, 0, false
 	}
-	return true, rec.VoteCount, false
+	return ok, count, duplicate
 }
 
 // ResetVotes 重置指定记录的票数与已投票名单。
 func (s *RegenStore) ResetVotes(channel string, summaryMsgID int) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	all := s.loadLocked()
+	ok := false
 	key := strconv.Itoa(summaryMsgID)
-	chMap, ok := all[channel]
-	if !ok {
-		return false
-	}
-	rec, ok := chMap[key]
-	if !ok {
-		return false
-	}
-	rec.VoteCount = 0
-	rec.Voters = []int64{}
-	chMap[key] = rec
-	return s.saveLocked(all) == nil
+	err := s.edit(func(all regenMap) bool {
+		rec, found := all[channel][key]
+		if !found {
+			return false
+		}
+		rec.VoteCount = 0
+		rec.Voters = []int64{}
+		all[channel][key] = rec
+		ok = true
+		return true
+	})
+	return ok && err == nil
 }
 
 // CleanupOld 清理超过 days 天的陈旧记录（对齐 cleanup_old_regenerations，默认 30 天）。
@@ -194,32 +197,65 @@ func (s *RegenStore) CleanupOld(days int) int {
 	if days <= 0 {
 		days = 30
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	all := s.loadLocked()
 	cutoff := time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour)
 	removed := 0
-	for ch, records := range all {
-		for sid, rec := range records {
-			ts, err := parseFlexTimestamp(rec.Timestamp)
-			if err == nil && ts.Before(cutoff) {
-				delete(records, sid)
-				removed++
+	err := s.edit(func(all regenMap) bool {
+		for ch, records := range all {
+			for sid, rec := range records {
+				ts, err := parseFlexTimestamp(rec.Timestamp)
+				if err == nil && ts.Before(cutoff) {
+					delete(records, sid)
+					removed++
+				}
+			}
+			if len(records) == 0 {
+				delete(all, ch)
 			}
 		}
-		if len(records) == 0 {
-			delete(all, ch)
-		}
-	}
-	if removed > 0 {
-		_ = s.saveLocked(all)
+		return removed > 0
+	})
+	if err != nil {
+		return 0
 	}
 	return removed
 }
 
+type regenMap = map[string]map[string]RegenRecord
+
+func (s *RegenStore) edit(update func(regenMap) bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shared != nil {
+		return s.shared.Change(func(raw []byte) ([]byte, bool, error) {
+			var values regenMap
+			if err := json.Unmarshal(raw, &values); err != nil {
+				return nil, false, err
+			}
+			if values == nil {
+				values = regenMap{}
+			}
+			if !update(values) {
+				return nil, false, nil
+			}
+			payload, err := json.Marshal(values)
+			return payload, true, err
+		})
+	}
+	values := s.loadLocked()
+	if !update(values) {
+		return nil
+	}
+	return s.saveLocked(values)
+}
+
 func (s *RegenStore) loadLocked() map[string]map[string]RegenRecord {
-	raw, err := os.ReadFile(s.path)
+	var raw []byte
+	var err error
+	if s.shared != nil {
+		raw, err = s.shared.Read()
+	} else {
+		raw, err = os.ReadFile(s.path)
+	}
 	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
 		return map[string]map[string]RegenRecord{}
 	}
