@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strconv"
 	"time"
@@ -119,29 +118,6 @@ func (d *SubmissionDrafts) save(ctx context.Context, actor int64, s *subSession)
 func (d *SubmissionDrafts) active(ctx context.Context, actor int64) bool {
 	_, err := d.records.Get(ctx, sessions.KindSubmissionFSM, actor, d.botKey)
 	return !errors.Is(err, sessions.ErrNotFound)
-}
-
-// RunExpiry reclaims expired sessions even when their users do not return.
-func (d *SubmissionDrafts) RunExpiry(ctx context.Context, log *slog.Logger) {
-	scope, err := originalDraftContext(ctx)
-	if err != nil {
-		return
-	}
-	timer := time.NewTicker(10 * time.Minute)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-			call, cancel := context.WithTimeout(scope, 3*time.Second)
-			_, err = d.records.CleanupExpired(call)
-			cancel()
-			if err != nil && ctx.Err() == nil {
-				log.Warn("已到期交互会话稍后清理")
-			}
-		}
-	}
 }
 
 type submissionEffectsKey struct{}

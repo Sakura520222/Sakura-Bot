@@ -80,6 +80,19 @@ func (c *Config) AttachDocument(ctx context.Context, repo DocumentRepository) (f
 		c.writeMu.Unlock()
 		return nil, err
 	}
+	withPrompts, err := c.importLegacyPrompts(ctx, repo, d, doc)
+	if err != nil {
+		c.writeMu.Unlock()
+		return nil, err
+	}
+	if withPrompts.Version != d.Version {
+		doc, err = decodeDocument(withPrompts.Payload)
+		if err != nil {
+			c.writeMu.Unlock()
+			return nil, err
+		}
+		d = withPrompts
+	}
 	binding := &sharedDocument{repo: repo, version: d.Version}
 	c.setSnapshot(doc)
 	c.version.Store(d.Version)
@@ -119,7 +132,7 @@ func (c *Config) RefreshDocument(ctx context.Context) error {
 	}
 	c.writeMu.Unlock()
 	if event != nil {
-		c.EventBus().Publish(ctx, *event)
+		c.publishDocumentEvent(ctx, *event)
 	}
 	return err
 }
@@ -153,7 +166,7 @@ func (c *Config) updateDocument(mutator func(map[string]any) error) error {
 	}
 	c.writeMu.Unlock()
 	if event != nil {
-		c.EventBus().Publish(ctx, *event)
+		c.publishDocumentEvent(ctx, *event)
 	}
 	return err
 }

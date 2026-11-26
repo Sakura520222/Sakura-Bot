@@ -498,6 +498,9 @@ func (r *Router) runWebUIOp(ctx context.Context, op string, params map[string]an
 		return map[string]any{"success": true, "message": msg, "data": map[string]any{"cleared": cleared}}, nil
 
 	case "db_clear":
+		if r.isSaaS() {
+			return nil, &HTTPError{StatusCode: http.StatusForbidden, Detail: "SaaS 模式仅支持按租户管理数据"}
+		}
 		if r.deps.DB == nil {
 			return nil, &HTTPError{StatusCode: http.StatusServiceUnavailable, Detail: "当前数据库管理器不支持清空操作"}
 		}

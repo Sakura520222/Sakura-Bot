@@ -8,7 +8,7 @@
 4. 将原项目的 `SAKURA_BOT_IMAGE` 指向候选镜像。V28 的运行配置和隐藏状态可用 `sakura-main --export-deployment-state <新的私有目录>` 导出回切副本。原本使用 LocalFS 的媒体可通过 `sakura-main --adopt-local-media` 复制到已配置的私有桶。命令逐条核对源与目标的大小和摘要，再切换原对象引用，保留源文件。存在旧私有 SQLite 向量分区时，还须先迁移并校验其数据。
 5. 通过原目录的 `docker compose up -d` 启动服务。复核原入口的 `/api/v1/auth/session`（`deploy_mode=saas`）、`/api/health/ready`、既有登录、公开 Wiki、受保护接口和主/助手进程。原库已有所有者时继续使用其登录。公开 `/api/v1/auth/setup` 在托管模式返回 403。
 
-应用回切使用升级前的镜像和 Compose 配置。回切到文件配置的版本前，应把迁移后新增的运行配置和状态导出到私有目录。原库的增量迁移与备份一并保留。
+应用回切使用升级前的镜像和 Compose 配置。回切到文件配置的版本前，先用 `sakura-main --export-deployment-state <新的私有目录>` 导出当前配置、水位线、投票状态及已入库的提示词，再用导出的文件恢复原数据目录。原库的增量迁移与备份一并保留。
 
 托管模式通过健康检查和日志报告启动状态。需要向原 Telegram 管理员发送启动通知时，可显式设置 `SAKURA_NOTIFY_STARTUP=true`。自部署默认继续发送原通知。
 

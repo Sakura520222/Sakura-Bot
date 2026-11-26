@@ -17,9 +17,12 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/botcmd"
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/sessions"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/originalwebhook"
@@ -28,18 +31,21 @@ import (
 
 type commandRecorder struct {
 	mtproto.Messenger
-	sends int
-	reply string
+	sends   int
+	reply   string
+	options mtproto.SendOptions
 }
 
-func (f *commandRecorder) SendMessage(_ context.Context, _ any, s string, _ mtproto.SendOptions) (int, error) {
+func (f *commandRecorder) SendMessage(_ context.Context, _ any, s string, opts mtproto.SendOptions) (int, error) {
 	f.sends++
 	f.reply = s
-	return 101, nil
+	f.options = opts
+	return 100 + f.sends, nil
 }
-func (f *commandRecorder) SelfID() int64     { return 139 }
-func (f *commandRecorder) BotID() int64      { return 139 }
-func (f *commandRecorder) IsConnected() bool { return true }
+func (f *commandRecorder) AnswerCallback(context.Context, int64, string, bool) error { return nil }
+func (f *commandRecorder) SelfID() int64                                             { return 139 }
+func (f *commandRecorder) BotID() int64                                              { return 139 }
+func (f *commandRecorder) IsConnected() bool                                         { return true }
 
 func TestMySQLOriginalWebhookBridge(t *testing.T) { withMySQLIngress(t, testOriginalBridge) }
 func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
@@ -182,6 +188,10 @@ func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
 		requests++
 	})
 	norm.OnCallbackQuery(func(c context.Context, v mtproto.CallbackEvent) {
+		if strings.HasPrefix(v.DataString(), botcmd.MenuCallbackPrefix+":") {
+			mtproto.NoteWebhookError(c, router.HandleMenuCallback(c, v))
+			return
+		}
 		if v.SenderID != 50 || v.DataString() != "fixture" {
 			t.Error("bad callback")
 		}
@@ -310,6 +320,93 @@ func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
 	otherDM := strings.ReplaceAll(strings.ReplaceAll(dm, `"update_id":10`, `"update_id":90`), `"id":50`, `"id":69`)
 	send(otherDM, 200)
 	count(1, "SELECT COUNT(*) FROM original_main_updates WHERE update_id=90 AND body IS NULL AND status='ignored'")
+
+	keys, e := crypto.NewKeyRing("test", map[string][32]byte{"test": {41}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	attach := func(c *config.Config) *botcmd.Router {
+		t.Helper()
+		detach, err := c.AttachDocument(ctx, runtimeconfig.New(pdb.Scoped(), keys, d, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(detach)
+		menus := botcmd.NewSharedMenuSessions(sessions.NewStore(pdb.Scoped(), d), keys, botID)
+		return botcmd.NewRouter(botcmd.Deps{Config: c, BotClient: func() mtproto.Messenger { return rec }, SharedMenus: menus})
+	}
+	router = attach(cfg)
+	privateMessage := func(update int, text string) {
+		t.Helper()
+		send(fmt.Sprintf(`{"update_id":%d,"message":{"date":%d,"message_id":%d,"chat":{"type":"private","id":50},"from":{"id":50},"text":%q}}`,
+			update, now, 600+update, text), 200)
+		step()
+	}
+	privateMessage(91, "/setaicfg")
+	if len(rec.options.Buttons) != 0 || !strings.Contains(rec.reply, "WebUI") {
+		t.Fatal("SaaS AI settings did not use the model catalog")
+	}
+	privateMessage(92, "/db_clear CONFIRM")
+	if len(rec.options.Buttons) != 0 {
+		t.Fatal("a SaaS command offered global database clearing")
+	}
+	if _, e = router.ExecuteWebUICommand(ctx, "db_clear", nil, true, botcmd.DangerConfirmText, "synthetic"); e == nil {
+		t.Fatal("SaaS command execution accepted global database clearing")
+	}
+	privateMessage(93, "/setprompt")
+	var button string
+	for _, row := range rec.options.Buttons {
+		for _, candidate := range row {
+			if strings.HasPrefix(candidate.Data, "mainbot:run:") {
+				button = candidate.Data
+			}
+		}
+	}
+	if button == "" {
+		t.Fatal("summary prompt confirmation missing")
+	}
+	message := 100 + rec.sends
+	var stored string
+	if e := db.QueryRow(`SELECT CAST(payload AS CHAR) FROM interactive_sessions
+		WHERE tenant_id=? AND session_kind=? AND actor_id=50`, tenant.DefaultTenantID, sessions.KindMainBotMenu).Scan(&stored); e != nil ||
+		strings.Contains(stored, strings.TrimPrefix(button, "mainbot:run:")) || strings.Contains(stored, "setprompt") {
+		t.Fatal("menu confirmation did not persist as encrypted state", e)
+	}
+	next := t.TempDir()
+	nextEnv := filepath.Join(next, ".env")
+	envContent, e := os.ReadFile(env)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(nextEnv, envContent, 0600); e != nil {
+		t.Fatal(e)
+	}
+	nextCfg := config.New(nextEnv, filepath.Join(next, "config.json"))
+	router = attach(nextCfg)
+	sends := rec.sends
+	if e := router.HandleMenuCallback(foreignCtx, mtproto.CallbackEvent{ChatID: 50, SenderID: 50, MessageID: message, Data: []byte(button)}); e != nil || rec.sends != sends {
+		t.Fatal("another tenant could claim the menu", e)
+	}
+	send(fmt.Sprintf(`{"update_id":94,"callback_query":{"id":"fixture-menu-confirm","from":{"id":50},"data":%q,"message":{"message_id":%d,"date":%d,"from":{"id":139,"is_bot":true},"chat":{"type":"private","id":50}}}}`,
+		button, message, now), 200)
+	step()
+	if rec.sends != sends+1 || len(rec.options.Buttons) != 1 || !strings.HasPrefix(rec.options.Buttons[0][0].Data, "mainbot:cancel:") {
+		t.Fatal("replacement router did not resume the menu")
+	}
+	if e := router.HandleMenuCallback(defaultCtx, mtproto.CallbackEvent{ChatID: 50, SenderID: 50, MessageID: message, Data: []byte(button)}); e != nil || rec.sends != sends+1 {
+		t.Fatal("confirmation was replayable", e)
+	}
+	router = botcmd.NewRouter(botcmd.Deps{Config: cfg, BotClient: func() mtproto.Messenger { return rec },
+		SharedMenus: botcmd.NewSharedMenuSessions(sessions.NewStore(pdb.Scoped(), d), keys, botID)})
+	privateMessage(95, "Synthetic shared summary prompt")
+	if e := nextCfg.RefreshDocument(ctx); e != nil {
+		t.Fatal(e)
+	}
+	if updated, e := nextCfg.GetPrompt(config.PromptSummary); e != nil || updated != "Synthetic shared summary prompt" {
+		t.Fatal("prompt was not shared by the original Bot workers", e)
+	}
+	count(0, "SELECT COUNT(*) FROM interactive_sessions WHERE tenant_id=? AND session_kind=? AND actor_id=50", tenant.DefaultTenantID, sessions.KindMainBotMenu)
+
 	if e = q.ActivateNative(ctx, func(context.Context) error { return errors.New("remote webhook active") }); e == nil {
 		t.Fatal("enabled duplicate receiver")
 	}

@@ -59,6 +59,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/sessions"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/qauser"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
@@ -345,7 +346,7 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 		records := sessions.NewStore(dbMgr.ScopedDB(), database.DialectMySQL)
 		drafts = handlers.NewSubmissionDrafts(records, keys, accountID)
 		imageStore = media.NewSharedStore(imageTTL, records, keys, accountID)
-		go drafts.RunExpiry(ctx, logger)
+		go records.RunExpiry(tenant.WithContext(ctx, tenant.DefaultSelfHostedContext("bot:qa", "")), logger)
 	}
 	submissionHandler := handlers.NewSubmissionHandler(handlers.Deps{
 		API:       handlers.TGClientAdapter{Client: tgClient},

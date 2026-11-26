@@ -109,6 +109,10 @@ func (r *Router) dispatchOpsCommand(
 		}
 
 	case "db_clear":
+		if r.isSaaS() {
+			r.reply(ctx, bot, chatID, replyTo, menuLabel(ctx, "SaaS 模式仅支持按租户管理数据。", "SaaS data management is scoped to each tenant."))
+			return
+		}
 		if strings.TrimSpace(rawArgs) != "CONFIRM" {
 			r.reply(ctx, bot, chatID, replyTo, "⚠️ **危险操作警告**\n此操作将清空所有历史总结、订阅、对话与转发数据！\n如确认执行，请发送：`/db_clear CONFIRM`")
 			return

@@ -114,6 +114,19 @@ func validateNormalizedMap(cfg map[string]any) error {
 	if _, err := parseAIProfiles(cfg); err != nil {
 		return fmt.Errorf("%w: %v", ErrConfigValidation, err)
 	}
+	if raw, exists := cfg[promptTemplatesKey]; exists {
+		templates, ok := raw.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%w: prompt_templates 必须是对象", ErrConfigValidation)
+		}
+		for _, kind := range promptTypes {
+			if value, exists := templates[string(kind)]; exists {
+				if _, ok := value.(string); !ok {
+					return fmt.Errorf("%w: prompt_templates.%s 必须是字符串", ErrConfigValidation, kind)
+				}
+			}
+		}
+	}
 
 	// 2. 顶层旧版 AI 字段类型检查。
 	for _, field := range []string{"api_key", "base_url", "model"} {

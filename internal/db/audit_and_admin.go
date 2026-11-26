@@ -803,6 +803,9 @@ func (m *Manager) ClearTable(ctx context.Context, table string) (int64, error) {
 // ClearAllData 按外键依赖顺序清空全部 14 张业务表（保留表结构与 db_version，对齐 mysql.py:2106-2158）。
 // 在单一专用连接上临时关闭 FOREIGN_KEY_CHECKS 并由 defer 强制恢复，绝不污染连接池。
 func (m *Manager) ClearAllData(ctx context.Context) (map[string]int64, int64, error) {
+	if m.cfg != nil && m.cfg.IsSaaSMode() {
+		return nil, 0, errors.New("whole-database deletion is disabled in SaaS mode")
+	}
 	conn, err := m.DB.Conn(ctx)
 	if err != nil {
 		return nil, 0, err

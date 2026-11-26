@@ -278,4 +278,83 @@ func TestMySQLEncryptedRuntimeConfig(t *testing.T) {
 		t.Fatal("restored wrong revision", got)
 	}
 
+	t.Run("shared prompts and legacy export", func(t *testing.T) {
+		ctx := t.Context()
+		must := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		must(a.UpdateConfig(func(doc map[string]any) error {
+			doc["qa_bot_persona"] = "original persona override"
+			return nil
+		}))
+		original := makeConfig("{}")
+		files := map[config.PromptType]string{
+			config.PromptSummary: "original summary",
+			config.PromptPoll:    "original poll",
+			config.PromptQA:      "file persona with lower precedence",
+		}
+		for kind, content := range files {
+			path, err := original.PromptFilePath(kind)
+			must(err)
+			must(os.WriteFile(path, []byte(content), 0600))
+		}
+		detach, err := Attach(ctx, original, pdb, database.DialectMySQL, cache)
+		must(err)
+		defer detach()
+		must(b.RefreshDocument(ctx))
+		assertPrompt := func(c *config.Config, kind config.PromptType, want string) {
+			t.Helper()
+			got, err := c.GetPrompt(kind)
+			if err != nil || got != want {
+				t.Fatalf("prompt %s mismatch: %v", kind, err)
+			}
+		}
+		assertPrompt(b, config.PromptSummary, "original summary")
+		assertPrompt(b, config.PromptPoll, "original poll")
+		assertPrompt(b, config.PromptQA, "original persona override")
+		if b.Persona() != "original persona override" {
+			t.Fatal("runtime persona changed during import")
+		}
+		updated := make(chan error, 2)
+		go func() { updated <- original.SavePrompt(config.PromptSummary, "updated shared summary") }()
+		go func() { updated <- b.SavePrompt(config.PromptQA, "updated shared persona") }()
+		for range 2 {
+			must(<-updated)
+		}
+		must(a.RefreshDocument(ctx))
+		assertPrompt(a, config.PromptSummary, "updated shared summary")
+		assertPrompt(a, config.PromptQA, "updated shared persona")
+		if a.Persona() != "updated shared persona" {
+			t.Fatal("assistant still used an old persona source")
+		}
+		must(b.ResetPrompt(config.PromptPoll))
+		path, err := original.PromptFilePath(config.PromptPoll)
+		must(err)
+		oldFile, err := os.ReadFile(path)
+		must(err)
+		if string(oldFile) != files[config.PromptPoll] {
+			t.Fatal("migration wrote to a legacy prompt file")
+		}
+		detach()
+		detachAgain, err := Attach(ctx, original, pdb, database.DialectMySQL, cache)
+		must(err)
+		defer detachAgain()
+		assertPrompt(original, config.PromptPoll, config.DefaultPollPrompt())
+		assertPrompt(original, config.PromptQA, "updated shared persona")
+
+		rollback := filepath.Join(t.TempDir(), "rollback")
+		must(ExportDeployment(ctx, original, pdb, rollback))
+		legacyEnv := filepath.Join(rollback, ".env")
+		must(os.WriteFile(legacyEnv, []byte("SAKURA_DEPLOY_MODE=self_hosted\nQA_BOT_PERSONA=old environment persona\n"), 0600))
+		oldReader := config.New(legacyEnv, filepath.Join(rollback, "config.json"))
+		must(oldReader.Init())
+		assertPrompt(oldReader, config.PromptSummary, "updated shared summary")
+		assertPrompt(oldReader, config.PromptPoll, config.DefaultPollPrompt())
+		if oldReader.Persona() != "updated shared persona" {
+			t.Fatal("legacy reader did not recover the effective persona")
+		}
+	})
 }

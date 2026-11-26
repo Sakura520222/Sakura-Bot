@@ -89,14 +89,21 @@ func normalizePromptType(kind PromptType) PromptType {
 
 // PromptFilePath 返回指定类型提示词文件在当前 Config 数据目录下的路径。
 func (c *Config) PromptFilePath(kind PromptType) (string, error) {
-	dir := c.DataDirectory()
+	name, err := promptFileName(kind)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(c.DataDirectory(), name), nil
+}
+
+func promptFileName(kind PromptType) (string, error) {
 	switch normalizePromptType(kind) {
 	case PromptSummary:
-		return filepath.Join(dir, "prompt.txt"), nil
+		return "prompt.txt", nil
 	case PromptPoll:
-		return filepath.Join(dir, "poll_prompt.txt"), nil
+		return "poll_prompt.txt", nil
 	case PromptQA:
-		return filepath.Join(dir, "qa_persona.txt"), nil
+		return "qa_persona.txt", nil
 	default:
 		return "", fmt.Errorf("%w: %q", ErrInvalidPromptType, kind)
 	}
@@ -109,6 +116,13 @@ func (c *Config) GetPrompt(kind PromptType) (string, error) {
 	def, err := DefaultPrompt(canonicalKind)
 	if err != nil {
 		return "", err
+	}
+	if c.usesSharedPrompts() {
+		return sharedPrompt(c.getSnapshot(), canonicalKind, def), nil
+	}
+	if c.IsSaaSMode() {
+		legacy, err := c.legacyPromptForImport(canonicalKind, c.readConfig())
+		return promptWithDefault(canonicalKind, legacy, def), err
 	}
 	path, err := c.PromptFilePath(canonicalKind)
 	if err != nil {
@@ -141,6 +155,15 @@ func (c *Config) GetPrompt(kind PromptType) (string, error) {
 // SavePrompt 原子写入指定类型的提示词内容并发布 PromptChangedEvent。
 func (c *Config) SavePrompt(kind PromptType, content string) error {
 	canonicalKind := normalizePromptType(kind)
+	if c.IsSaaSMode() {
+		if _, err := DefaultPrompt(canonicalKind); err != nil {
+			return err
+		}
+		return c.updateDocument(func(doc map[string]any) error {
+			setPromptTemplate(doc, canonicalKind, content)
+			return nil
+		})
+	}
 	path, err := c.PromptFilePath(canonicalKind)
 	if err != nil {
 		return err

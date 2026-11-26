@@ -92,6 +92,7 @@ type Deps struct {
 	VectorClearer         VectorClearer
 	WikiHandler           WikiCommandHandler
 	GuardHandler          GuardCommandHandler
+	SharedMenus           *SharedMenuSessions
 	TriggerRestart        func(reason string)
 	TriggerReleaseRestart func(reason, executable, staticDir string)
 	TriggerShutdown       func()
@@ -185,11 +186,7 @@ func (r *Router) handleFSMInput(ctx context.Context, bot mtproto.Messenger, msg 
 			return true
 		}
 		if r.states.ConsumePrompt(uid) && r.deps.Config != nil {
-			if err := r.deps.Config.SavePrompt(config.PromptSummary, text); err != nil {
-				r.reply(ctx, bot, msg.ChatID, msg.ID, "❌ 保存提示词失败: "+err.Error())
-			} else {
-				r.reply(ctx, bot, msg.ChatID, msg.ID, i18n.Text(ctx, "prompt.updated", nil))
-			}
+			r.savePromptInput(ctx, bot, msg, config.PromptSummary, text)
 		}
 		return true
 
@@ -205,11 +202,7 @@ func (r *Router) handleFSMInput(ctx context.Context, bot mtproto.Messenger, msg 
 			return true
 		}
 		if r.states.ConsumePollPrompt(uid) && r.deps.Config != nil {
-			if err := r.deps.Config.SavePrompt(config.PromptPoll, text); err != nil {
-				r.reply(ctx, bot, msg.ChatID, msg.ID, "❌ 保存投票提示词失败: "+err.Error())
-			} else {
-				r.reply(ctx, bot, msg.ChatID, msg.ID, i18n.Text(ctx, "poll_prompt.updated", nil))
-			}
+			r.savePromptInput(ctx, bot, msg, config.PromptPoll, text)
 		}
 		return true
 
@@ -315,13 +308,13 @@ func (r *Router) dispatchCanonical(
 		_, _ = bot.SendLongMessage(ctx, msg.ChatID, "🧠 **当前总结提示词**\n\n"+p, mtproto.SendOptions{ParseMode: "markdown", NoWebpage: true})
 	case "setprompt":
 		r.states.StartPrompt(msg.SenderID)
-		r.reply(ctx, bot, msg.ChatID, replyTo, i18n.Text(ctx, "prompt.enter_new", nil))
+		r.reply(ctx, bot, msg.ChatID, replyTo, promptEntryText(ctx, config.PromptSummary))
 	case "showpollprompt":
 		p, _ := r.deps.Config.GetPrompt(config.PromptPoll)
 		_, _ = bot.SendLongMessage(ctx, msg.ChatID, "🗳 **当前投票提示词**\n\n"+p, mtproto.SendOptions{ParseMode: "markdown", NoWebpage: true})
 	case "setpollprompt":
 		r.states.StartPollPrompt(msg.SenderID)
-		r.reply(ctx, bot, msg.ChatID, replyTo, i18n.Text(ctx, "poll_prompt.enter_new", nil))
+		r.reply(ctx, bot, msg.ChatID, replyTo, promptEntryText(ctx, config.PromptPoll))
 	case "showaicfg":
 		eff := r.deps.Config.EffectiveAIConfig("summary")
 		preview := config.MaskLegacyAPIKeyPreview(eff.APIKey)
@@ -330,6 +323,10 @@ func (r *Router) dispatchCanonical(
 		}
 		r.reply(ctx, bot, msg.ChatID, replyTo, fmt.Sprintf("🔧 **当前 AI 配置**\n• API Key: `%s`\n• Base URL: `%s`\n• Model: `%s`", preview, eff.BaseURL, eff.Model))
 	case "setaicfg":
+		if r.isSaaS() {
+			r.replyModelCatalog(ctx, bot, msg, replyTo)
+			return
+		}
 		r.states.StartAIConfig(msg.SenderID)
 		r.reply(ctx, bot, msg.ChatID, replyTo, "请输入 AI API Key。")
 	case "channelpoll":

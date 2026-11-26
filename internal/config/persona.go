@@ -48,6 +48,9 @@ func (c *Config) personaPath() string {
 //
 // 文件读取结果按 Python .strip() 去除首尾空白。
 func (c *Config) Persona() string {
+	if c.usesSharedPrompts() {
+		return sharedPrompt(c.getSnapshot(), PromptQA, defaultQAPersona)
+	}
 	// 1. config.json
 	if p := stringField(c.readConfig(), "qa_bot_persona"); p != "" {
 		slog.Debug("使用配置文件中的问答Bot人格")
@@ -55,18 +58,7 @@ func (c *Config) Persona() string {
 	}
 
 	// 2. 环境变量
-	if p, ok := c.Env.Lookup(KeyQABotPersona); ok && p != "" {
-		if strings.HasSuffix(p, ".txt") || strings.ContainsAny(p, `\/`) {
-			content, err := os.ReadFile(p)
-			if err == nil {
-				slog.Debug("从环境变量指定的文件加载问答Bot人格", "path", p)
-				return migratePersona(strings.TrimSpace(string(content)))
-			}
-			slog.Warn("从环境变量指定的文件加载人格失败，使用环境变量值作为人格文本",
-				"path", p, "error", err)
-			return migratePersona(p)
-		}
-		slog.Debug("使用环境变量中的问答Bot人格")
+	if p, ok := c.personaFromEnv(); ok {
 		return migratePersona(p)
 	}
 
@@ -88,6 +80,21 @@ func (c *Config) Persona() string {
 	}
 	slog.Error("读取人格文件失败，使用默认人格", "error", err)
 	return defaultQAPersona
+}
+
+func (c *Config) personaFromEnv() (string, bool) {
+	p, ok := c.Env.Lookup(KeyQABotPersona)
+	if !ok || p == "" {
+		return "", false
+	}
+	if strings.HasSuffix(p, ".txt") || strings.ContainsAny(p, `\/`) {
+		content, err := os.ReadFile(p)
+		if err == nil {
+			return strings.TrimSpace(string(content)), true
+		}
+		slog.Warn("无法读取环境变量指定的人格文件，使用环境变量值作为人格文本")
+	}
+	return p, true
 }
 
 const legacyQAPersona = `你是一个友好、专业的通用智能助手。

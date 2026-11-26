@@ -19,10 +19,13 @@ type menuActor struct{ chat, user int64 }
 const menuRunTTL = 10 * time.Minute
 
 type menuRun struct {
-	token, command, args string
-	messageID            int
-	expires              time.Time
-	awaitText, fsm       bool
+	Token     string    `json:"token"`
+	Command   string    `json:"command"`
+	Args      string    `json:"args,omitempty"`
+	MessageID int       `json:"message_id"`
+	Expires   time.Time `json:"expires"`
+	AwaitText bool      `json:"await_text,omitempty"`
+	FSM       bool      `json:"fsm,omitempty"`
 }
 
 type menuInput struct {
@@ -131,21 +134,28 @@ func (r *Router) openMenuCommand(ctx context.Context, bot mtproto.Messenger, msg
 		r.reply(ctx, bot, msg.ChatID, 0, menuLabel(ctx, "请在与 Bot 的私聊中打开此设置。", "Open this setting in a private chat with the bot."))
 		return nil
 	}
+	if command == "setaicfg" && r.isSaaS() {
+		r.replyModelCatalog(ctx, bot, msg, 0)
+		return nil
+	}
+	if command == "db_clear" && r.isSaaS() {
+		r.reply(ctx, bot, msg.ChatID, 0, menuLabel(ctx, "SaaS 模式仅支持按租户管理数据。", "SaaS data management is scoped to each tenant."))
+		return nil
+	}
 
-	now := time.Now()
-	run := menuRun{token: rand.Text(), command: command, args: args, expires: now.Add(menuRunTTL)}
+	run := menuRun{Token: rand.Text(), Command: command, Args: args}
 	input, hasInput := menuInputs[command]
 	// Values are not included in callback data or echoed back to Telegram.
-	run.awaitText = hasInput && input.hint != "" && args == ""
+	run.AwaitText = hasInput && input.hint != "" && args == ""
 	text := menuCommandLabel(ctx, command)
 	if command == "db_clear" {
 		text += "\n" + menuLabel(ctx, "将清空历史总结、订阅、对话、转发记录和向量索引。", "This clears summaries, subscriptions, conversations, forwarding data and vector indexes.")
 	}
-	if run.awaitText {
+	if run.AwaitText {
 		text += "\n\n" + menuLabel(ctx, "请回复这条消息，输入所需内容。", "Reply to this message with the parameters.") + "\n" + input.hint
 	}
 	button := func(label, action string) []mtproto.InlineButton {
-		return []mtproto.InlineButton{{Text: label, Data: BuildMenuCallback(action, run.token)}}
+		return []mtproto.InlineButton{{Text: label, Data: BuildMenuCallback(action, run.Token)}}
 	}
 	var rows [][]mtproto.InlineButton
 	if args == "" && len(input.choices) > 0 {
@@ -158,25 +168,11 @@ func (r *Router) openMenuCommand(ctx context.Context, bot mtproto.Messenger, msg
 	}
 	rows = append(rows, button(menuLabel(ctx, "取消", "Cancel"), "cancel"))
 	id, err := bot.SendMessage(ctx, msg.ChatID, text, mtproto.SendOptions{Buttons: rows, NoWebpage: true})
-	if err == nil {
-		run.messageID = id
-		r.menuMu.Lock()
-		for key, old := range r.menuRuns {
-			if !old.expires.After(now) {
-				if old.fsm {
-					r.states.Cancel(key.user)
-				}
-				delete(r.menuRuns, key)
-			}
-		}
-		key := menuActor{msg.ChatID, msg.SenderID}
-		if r.menuRuns[key].fsm {
-			r.states.Cancel(key.user)
-		}
-		r.menuRuns[key] = run
-		r.menuMu.Unlock()
+	if err != nil {
+		return err
 	}
-	return err
+	run.MessageID, run.Expires = id, time.Now().Add(menuRunTTL)
+	return r.saveMenu(ctx, menuActor{msg.ChatID, msg.SenderID}, run, true)
 }
 
 var oldMenuCommands = map[string]string{
@@ -225,13 +221,13 @@ func (r *Router) HandleMenuCallback(ctx context.Context, ev mtproto.CallbackEven
 		return r.showMenu(i18n.WithLanguage(ctx, value), bot, msg, MenuMain)
 	default:
 		key := menuActor{ev.ChatID, ev.SenderID}
-		r.menuMu.Lock()
-		run, ok := r.menuRuns[key]
-		valid := ok && run.token == value && run.messageID == ev.MessageID && time.Now().Before(run.expires)
-		if valid {
-			delete(r.menuRuns, key)
+		run, valid, err := r.takeMenu(ctx, key, func(run menuRun) bool {
+			return run.Token == value && run.MessageID == ev.MessageID && validMenuAction(run, action)
+		})
+		if err != nil {
+			_ = bot.AnswerCallback(ctx, ev.QueryID, menuLabel(ctx, "暂时无法处理此操作，请稍后重试。", "This action is temporarily unavailable. Try again shortly."), true)
+			return err
 		}
-		r.menuMu.Unlock()
 		if !valid {
 			return bot.AnswerCallback(ctx, ev.QueryID, menuLabel(ctx, "此操作已过期或属于其他用户。", "This action expired or belongs to another user."), true)
 		}
@@ -239,23 +235,21 @@ func (r *Router) HandleMenuCallback(ctx context.Context, ev mtproto.CallbackEven
 		msg.ID = ev.MessageID
 		switch action {
 		case "cancel":
-			if run.fsm {
+			if run.FSM && r.deps.SharedMenus == nil {
 				r.states.Cancel(ev.SenderID)
 			}
 			return r.showMenu(ctx, bot, msg, MenuMain)
 		case "skip":
-			if run.fsm && r.isAdmin(ev.SenderID) && r.states.Mode(ev.SenderID) == FSMAIConfig {
+			if r.isAdmin(ev.SenderID) && r.states.Mode(ev.SenderID) == FSMAIConfig {
 				r.handleFSMInput(ctx, bot, msg, "/skip")
 				return r.continueMenuFSM(ctx, bot, key, run)
 			}
 		case "run":
-			if input, found := menuInputs[run.command]; !found || input.optional || run.args != "" {
-				return r.executeMenuRun(ctx, bot, msg, run)
-			}
+			return r.executeMenuRun(ctx, bot, msg, run)
 		default:
-			for i, choice := range menuInputs[run.command].choices {
+			for i, choice := range menuInputs[run.Command].choices {
 				if action == fmt.Sprintf("pick%d", i) {
-					run.args = choice
+					run.Args = choice
 					return r.executeMenuRun(ctx, bot, msg, run)
 				}
 			}
@@ -264,46 +258,83 @@ func (r *Router) HandleMenuCallback(ctx context.Context, ev mtproto.CallbackEven
 	return nil
 }
 
+func validMenuAction(run menuRun, action string) bool {
+	if action == "cancel" {
+		return true
+	}
+	if run.FSM {
+		return action == "skip" && run.Command == "setaicfg"
+	}
+	input, found := menuInputs[run.Command]
+	if action == "run" {
+		return !found || input.optional || run.Args != ""
+	}
+	for i := range input.choices {
+		if action == fmt.Sprintf("pick%d", i) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Router) acceptMenuInput(ctx context.Context, bot mtproto.Messenger, msg *mtproto.IncomingMessage, text string) bool {
-	if strings.HasPrefix(text, "/") {
+	if strings.HasPrefix(text, "/") || (msg.ChatID != msg.SenderID && msg.ReplyToMsgID == 0) {
 		return false
 	}
 	key := menuActor{msg.ChatID, msg.SenderID}
-	r.menuMu.Lock()
-	run, ok := r.menuRuns[key]
-	accept := ok && run.awaitText && time.Now().Before(run.expires) &&
-		(msg.ChatID == msg.SenderID || msg.ReplyToMsgID == run.messageID)
-	if accept {
-		delete(r.menuRuns, key)
+	run, accept, err := r.takeMenu(ctx, key, func(run menuRun) bool {
+		return run.AwaitText && (msg.ChatID == msg.SenderID || msg.ReplyToMsgID == run.MessageID)
+	})
+	if err != nil {
+		mtproto.NoteWebhookError(ctx, err)
+		r.deps.Logger.Warn("主 Bot 操作会话读取失败", "type", fmt.Sprintf("%T", err))
+		return false
 	}
-	r.menuMu.Unlock()
 	if !accept {
 		return false
 	}
 	ctx = r.menuContext(ctx, msg.SenderID)
-	var err error
-	if run.fsm && r.isAdmin(msg.SenderID) {
+	if r.deps.SharedMenus != nil && run.FSM {
+		if !r.isAdmin(msg.SenderID) || msg.ChatID != msg.SenderID {
+			r.reply(ctx, bot, msg.ChatID, msg.ID, i18n.Text(ctx, "error.permission_denied", nil))
+			return true
+		}
+		if prompt, ok := menuPrompt(run.Command); ok {
+			r.savePromptInput(ctx, bot, msg, prompt, text)
+		}
+		return true
+	}
+	if run.FSM && r.isAdmin(msg.SenderID) {
 		r.handleFSMInput(ctx, bot, msg, text)
 		err = r.continueMenuFSM(ctx, bot, key, run)
 	} else {
-		err = r.openMenuCommand(ctx, bot, msg, run.command, text)
+		err = r.openMenuCommand(ctx, bot, msg, run.Command, text)
 	}
 	if err != nil {
-		r.deps.Logger.Warn("主 Bot 操作输入处理失败", "command", run.command, "chat", msg.ChatID, "error", err)
+		mtproto.NoteWebhookError(ctx, err)
+		r.deps.Logger.Warn("主 Bot 操作输入处理失败", "command", run.Command, "chat", msg.ChatID, "type", fmt.Sprintf("%T", err))
 	}
 	return true
 }
 
 func (r *Router) executeMenuRun(ctx context.Context, bot mtproto.Messenger, msg *mtproto.IncomingMessage, run menuRun) error {
-	if run.command == "db_clear" {
-		run.args = "CONFIRM"
+	key := menuActor{msg.ChatID, msg.SenderID}
+	if prompt, ok := menuPrompt(run.Command); ok && r.deps.SharedMenus != nil {
+		if !r.isAdmin(msg.SenderID) || msg.ChatID != msg.SenderID {
+			r.reply(ctx, bot, msg.ChatID, 0, i18n.Text(ctx, "error.permission_denied", nil))
+			return nil
+		}
+		return r.promptMenuInput(ctx, bot, key, run, promptEntryText(ctx, prompt), false)
 	}
-	r.dispatchCanonical(ctx, bot, msg, run.command, run.args, 0)
-	return r.continueMenuFSM(ctx, bot, menuActor{msg.ChatID, msg.SenderID}, run)
+	if run.Command == "db_clear" {
+		run.Args = "CONFIRM"
+	}
+	r.dispatchCanonical(ctx, bot, msg, run.Command, run.Args, 0)
+	return r.continueMenuFSM(ctx, bot, key, run)
 }
 
 func (r *Router) continueMenuFSM(ctx context.Context, bot mtproto.Messenger, key menuActor, run menuRun) error {
-	switch run.command {
+	switch run.Command {
 	case "setaicfg", "setprompt", "setpollprompt":
 	default:
 		return nil
@@ -312,25 +343,30 @@ func (r *Router) continueMenuFSM(ctx context.Context, bot mtproto.Messenger, key
 	if mode == FSMNone {
 		return nil
 	}
-	run.token, run.awaitText, run.fsm = rand.Text(), true, true
-	buttons := []mtproto.InlineButton{
-		{Text: menuLabel(ctx, "取消", "Cancel"), Data: BuildMenuCallback("cancel", run.token)},
-	}
-	if mode == FSMAIConfig {
-		buttons = append(buttons, mtproto.InlineButton{
-			Text: menuLabel(ctx, "保留当前值", "Keep current value"), Data: BuildMenuCallback("skip", run.token),
-		})
-	}
-	id, err := bot.SendMessage(ctx, key.chat, menuLabel(ctx, "请回复所需内容，或点击下方按钮。", "Reply with the requested value or use the buttons."), mtproto.SendOptions{
-		Buttons: [][]mtproto.InlineButton{buttons},
-	})
-	if err == nil {
-		run.messageID, run.expires = id, time.Now().Add(menuRunTTL)
-		r.menuMu.Lock()
-		r.menuRuns[key] = run
-		r.menuMu.Unlock()
-	} else {
+	err := r.promptMenuInput(ctx, bot, key, run,
+		menuLabel(ctx, "请回复所需内容，或点击下方按钮。", "Reply with the requested value or use the buttons."), mode == FSMAIConfig)
+	if err != nil {
 		r.states.Cancel(key.user)
 	}
 	return err
+}
+
+func (r *Router) promptMenuInput(ctx context.Context, bot mtproto.Messenger, key menuActor, run menuRun, text string, allowSkip bool) error {
+	run.Token, run.AwaitText, run.FSM = rand.Text(), true, true
+	buttons := []mtproto.InlineButton{
+		{Text: menuLabel(ctx, "取消", "Cancel"), Data: BuildMenuCallback("cancel", run.Token)},
+	}
+	if allowSkip {
+		buttons = append(buttons, mtproto.InlineButton{
+			Text: menuLabel(ctx, "保留当前值", "Keep current value"), Data: BuildMenuCallback("skip", run.Token),
+		})
+	}
+	id, err := bot.SendMessage(ctx, key.chat, text, mtproto.SendOptions{
+		Buttons: [][]mtproto.InlineButton{buttons},
+	})
+	if err != nil {
+		return err
+	}
+	run.MessageID, run.Expires = id, time.Now().Add(menuRunTTL)
+	return r.saveMenu(ctx, key, run, false)
 }

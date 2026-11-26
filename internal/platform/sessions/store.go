@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,7 @@ const (
 	KindSubmissionFSM     = "submission_fsm"
 	KindAppealInput       = "appeal_input"
 	KindImageContext      = "image_context"
+	KindMainBotMenu       = "main_bot_menu"
 	KindChatBindChallenge = "chat_bind_challenge"
 )
 
@@ -323,6 +325,25 @@ func (s *Store) CleanupExpired(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// RunExpiry reclaims expired sessions in the caller's tenant.
+func (s *Store) RunExpiry(ctx context.Context, log *slog.Logger) {
+	timer := time.NewTicker(10 * time.Minute)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			call, cancel := context.WithTimeout(ctx, 3*time.Second)
+			_, err := s.CleanupExpired(call)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				log.Warn("已到期交互会话稍后清理")
+			}
+		}
+	}
 }
 
 func parseTime(raw string) (time.Time, bool) {

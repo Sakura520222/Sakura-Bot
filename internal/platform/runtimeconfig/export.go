@@ -15,7 +15,7 @@ import (
 )
 
 // ExportDeployment prepares a complete legacy rollback directory. Publish it
-// only after all three protected files were written successfully.
+// only after the protected snapshots were written successfully.
 func ExportDeployment(ctx context.Context, cfg *config.Config, db *database.PlatformDB, destination string) error {
 	clean, err := filepath.Abs(destination)
 	if err != nil {
@@ -35,9 +35,15 @@ func ExportDeployment(ctx context.Context, cfg *config.Config, db *database.Plat
 		return err
 	}
 	names := []struct{ namespace, path string }{{runtimeNamespace, "config.json"}, {summaryNamespace, ".last_summary_time.json"}, {pollNamespace, ".poll_regenerations.json"}}
+	var written []string
+	write := func(name string, data []byte) error {
+		path := filepath.Join(tmp, name)
+		written = append(written, path)
+		return os.WriteFile(path, data, 0600)
+	}
 	defer func() {
-		for _, n := range names {
-			_ = os.Remove(filepath.Join(tmp, n.path))
+		for _, path := range written {
+			_ = os.Remove(path)
 		}
 		_ = os.Remove(tmp)
 	}()
@@ -64,7 +70,20 @@ func ExportDeployment(ctx context.Context, cfg *config.Config, db *database.Plat
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(tmp, n.path), []byte(raw), 0600); err != nil {
+		payload := []byte(raw)
+		if n.namespace == runtimeNamespace {
+			var prompts map[string][]byte
+			payload, prompts, err = config.LegacyPromptExport(payload)
+			if err != nil {
+				return err
+			}
+			for name, content := range prompts {
+				if err := write(name, content); err != nil {
+					return err
+				}
+			}
+		}
+		if err := write(n.path, payload); err != nil {
 			return err
 		}
 	}

@@ -61,10 +61,14 @@ func (w *FileWatcher) initBaselineLocked() {
 	if w.initialized {
 		return
 	}
+	if w.cfg.usesSharedPrompts() {
+		w.initialized = true
+		return
+	}
 	if w.cfg.shared.Load() == nil {
 		w.cfgStat = statFileState(w.cfg.ConfigPath())
 	}
-	for _, kind := range []PromptType{PromptSummary, PromptPoll, PromptQA} {
+	for _, kind := range promptTypes {
 		path, err := w.cfg.PromptFilePath(kind)
 		if err == nil {
 			w.promptStats[kind] = statFileState(path)
@@ -107,6 +111,9 @@ func (w *FileWatcher) PollOnce(ctx context.Context) {
 	if w == nil || w.cfg == nil {
 		return
 	}
+	if w.cfg.usesSharedPrompts() {
+		return
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -132,7 +139,7 @@ func (w *FileWatcher) PollOnce(ctx context.Context) {
 		kind PromptType
 		path string
 	}
-	for _, kind := range []PromptType{PromptSummary, PromptPoll, PromptQA} {
+	for _, kind := range promptTypes {
 		path, err := w.cfg.PromptFilePath(kind)
 		if err != nil {
 			continue

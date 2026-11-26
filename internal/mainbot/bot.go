@@ -36,6 +36,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/sessions"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
@@ -333,11 +334,26 @@ func runBot(
 	})
 	defer reloadJobs()
 
+	var sharedMenus *botcmd.SharedMenuSessions
+	if cfg.IsSaaSMode() {
+		botID, ok := tg.BotIDFromToken(botOpts.BotToken)
+		if !ok {
+			return errors.New("invalid main Bot identity for shared command sessions")
+		}
+		keys, err := runtimeconfig.KeyRing(cfg, true)
+		if err != nil {
+			return err
+		}
+		records := sessions.NewStore(manager.ScopedDB(), database.DialectMySQL)
+		sharedMenus = botcmd.NewSharedMenuSessions(records, keys, botID)
+		go records.RunExpiry(tenant.WithContext(ctx, tenant.DefaultSelfHostedContext("bot:main", "")), logger)
+	}
 	router := botcmd.NewRouter(botcmd.Deps{
 		Config: cfg, BotClient: botClient, UserBot: func() botcmd.UserBotController { return user },
 		SummaryService: summaries, TimeManager: timeManager, Scheduler: schedulerControl{tasks},
 		QAManager: assistantControl{assistant}, DB: manager, VectorClearer: vectorIndex, GuardHandler: guardService, WikiHandler: wikiRuntime,
 		TriggerRestart: restart, TriggerReleaseRestart: releaseRestart, TriggerShutdown: stop, WorkDir: ".", Logger: logger,
+		SharedMenus: sharedMenus,
 	})
 
 	botOpts.RPCOnly = cfg.MainWebhookTransport()
