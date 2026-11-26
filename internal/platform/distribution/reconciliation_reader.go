@@ -1,0 +1,96 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package distribution
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+)
+
+type ReconciliationReader interface {
+	FetchChannelChanges(context.Context, int64, string, int64) (mtproto.ChannelChanges, error)
+	FetchChannelSnapshot(context.Context, int64, string, []int64) (mtproto.ChannelSnapshot, error)
+}
+
+func (s *Store) ReadReconciliation(ctx context.Context, reader ReconciliationReader, work ReconciliationWork, name string) (ReconciliationResult, error) {
+	channel := work.Rule.SourceChat
+	if work.Side == ReconcileTarget {
+		channel = work.Rule.TargetChat
+	}
+	if work.Backfill.PTS > 0 {
+		return s.readBackfillPage(ctx, reader, channel, name, work)
+	}
+	delta, err := reader.FetchChannelChanges(ctx, channel, name, work.PTS)
+	if err != nil {
+		return ReconciliationResult{}, err
+	}
+	result := reconciliationDelta(delta)
+	if work.Side == ReconcileSource && work.Rule.External != nil && result.State == ReconciliationCurrent {
+		result.Delay = max(30*time.Second, result.Earliest)
+	}
+	return result, nil
+}
+
+func reconciliationDelta(delta mtproto.ChannelChanges) ReconciliationResult {
+	result := ReconciliationResult{
+		State: ReconciliationCurrent,
+		PTS:   delta.PTS, Delay: max(5*time.Minute, delta.RetryAfter), Earliest: delta.RetryAfter,
+	}
+	switch {
+	case delta.GapAnchor != nil:
+		result.State, result.Delay, result.Anchor = ReconciliationBackfill, max(time.Second, delta.RetryAfter), delta.GapAnchor
+		return result
+	case delta.HistoryGap:
+		result.State, result.Delay = ReconciliationGap, max(30*time.Minute, delta.RetryAfter)
+	case !delta.Final:
+		result.State, result.Delay = ReconciliationPaging, max(time.Second, delta.RetryAfter)
+	}
+	result.Changes = reconciliationMessages(delta.Messages, delta.SnapshotPTS)
+	for _, id := range delta.Deleted {
+		result.Changes = append(result.Changes, ReconciliationChange{Content: Content{ID: int64(id)}, Deleted: true})
+	}
+	return result
+}
+
+func (s *Store) readBackfillPage(ctx context.Context, reader ReconciliationReader, channel int64, name string, claim ReconciliationWork) (ReconciliationResult, error) {
+	ids, err := s.BackfillIDs(ctx, claim)
+	if err != nil {
+		return ReconciliationResult{}, err
+	}
+	result := ReconciliationResult{
+		State: ReconciliationBackfill, Delay: time.Second, Backfill: &BackfillPage{IDs: ids},
+	}
+	if len(ids) == 0 {
+		return result, nil
+	}
+	snapshot, err := reader.FetchChannelSnapshot(ctx, channel, name, ids)
+	if err != nil {
+		return ReconciliationResult{}, err
+	}
+	if snapshot.PTS < claim.Backfill.PTS {
+		return ReconciliationResult{}, errors.New("Telegram snapshot predates the history anchor")
+	}
+	result.Backfill.SnapshotPTS = snapshot.PTS
+	result.Changes = reconciliationMessages(snapshot.Messages, snapshot.PTS)
+	for _, id := range snapshot.Missing {
+		result.Changes = append(result.Changes, ReconciliationChange{Content: Content{ID: id}, Unreadable: true})
+	}
+	return result, nil
+}
+
+func reconciliationMessages(messages []*mtproto.IncomingMessage, pts int64) []ReconciliationChange {
+	var changes []ReconciliationChange
+	for _, message := range messages {
+		if message == nil {
+			continue
+		}
+		if content, ok := FromMTProto(message, message.EditDate != nil); ok {
+			content.SourcePTS = pts
+			changes = append(changes, ReconciliationChange{Content: content})
+		}
+	}
+	return changes
+}

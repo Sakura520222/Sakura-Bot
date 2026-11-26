@@ -94,6 +94,15 @@ func (s *Store) Dispatch(ctx context.Context, b Batch, pre Outcome, deliver Deli
 			return err
 		}
 		o := pre
+		if b.Rule.External != nil && !b.Items[0].Deleted && o.Status == "" {
+			allowed, err := s.externalAccount(ctx, tx, b.Rule.Tenant, b.Rule.External.UserBot, "")
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				o = Outcome{Status: "blocked", Code: "source_account_inactive"}
+			}
+		}
 		if b.Rule.Mode == "smart" && !b.Items[0].Deleted && o.Status == "" {
 			if err := s.smartAuthorized(ctx, tx, b.Rule); errors.Is(err, ErrSmartConsent) {
 				o = Outcome{Status: "blocked", Code: "smart_authorization"}

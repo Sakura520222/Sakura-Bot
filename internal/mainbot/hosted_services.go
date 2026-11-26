@@ -43,8 +43,9 @@ func attachHostedArchive(cfg *config.Config, db *database.PlatformDB, service *b
 }
 
 type hostedAccounts struct {
-	main, assistant *botingress.Runtime
-	externalQA      bool
+	main, assistant  *botingress.Runtime
+	userbotTransport userbotpool.Telegram
+	externalQA       bool
 }
 
 func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *webapi.Deps, inPlace bool) (hostedAccounts, error) {
@@ -54,6 +55,13 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 	}
 	if err := cfg.ValidateQATransport(); err != nil {
 		return accounts, err
+	}
+	if inPlace && deps.HostedUserBots != nil {
+		transport, err := userbotpool.TelegramFromConfig(cfg)
+		if err != nil {
+			return accounts, err
+		}
+		accounts.userbotTransport = transport
 	}
 	life, err := webapi.OpenTenantLifecycle(cfg, db, deps.PrivateKnowledge)
 	if err != nil {
@@ -106,6 +114,8 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 		deps.ManagedGuard = main.ManagedGuard()
 		deps.Distribution = main.Distribution()
 		deps.CheckDistribution = main.CheckDistribution
+		deps.CheckDistributionTarget = main.CheckDistributionTarget
+		deps.ResolveDistributionSource = main.ResolveDistributionSource
 		deps.WebhookQueue = main
 		if !inPlace || cfg.MainWebhookTransport() {
 			deps.WebhookHandler = main.Handler
@@ -138,6 +148,9 @@ func (a hostedAccounts) start(ctx context.Context, g *errgroup.Group, deps webap
 	}
 	if deps.CustomBots != nil {
 		g.Go(func() error { return deps.CustomBots.Run(ctx) })
+	}
+	if a.userbotTransport.AppID > 0 {
+		g.Go(func() error { return deps.HostedUserBots.Run(ctx, a.userbotTransport, deps.Logger) })
 	}
 	if r := a.assistant; r != nil {
 		r.UseAssistantEngine(server)

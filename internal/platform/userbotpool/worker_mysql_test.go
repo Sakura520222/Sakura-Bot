@@ -67,7 +67,25 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 	}
 	defer db.Close()
 	ctx := t.Context()
-	migration, e := database.NewMigrationRunner(tenantstore.P0Migrations()...)
+	all := tenantstore.P0Migrations()
+	var baseline []database.Migration
+	for _, migration := range all {
+		if migration.Version < 51 {
+			baseline = append(baseline, migration)
+		}
+	}
+	before, e := database.NewMigrationRunner(baseline...)
+	if e != nil {
+		t.Fatal(e)
+	}
+	before.LockName = name
+	if _, e = before.Apply(ctx, db); e != nil {
+		t.Fatal(e)
+	}
+	pdb := database.NewPlatformDB(db)
+	repo := tenantstore.NewRepository(pdb)
+	checkLegacyRule := seedLegacyForwarding(t, db, repo)
+	migration, e := database.NewMigrationRunner(all...)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -78,13 +96,13 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 	if again, e := migration.Apply(ctx, db); e != nil || len(again.Applied) > 0 {
 		t.Fatalf("repeat %+v %v", again, e)
 	}
+	checkLegacyRule()
 	dir := t.TempDir()
 	env := filepath.Join(dir, ".env")
-	if e = os.WriteFile(env, []byte("SAKURA_DEPLOY_MODE=saas\nSAKURA_HOSTED_USERBOTS=true\nSAKURA_MASTER_KEK=v1:synthetic-userbot-test-key-value\n"), 0600); e != nil {
+	if e = os.WriteFile(env, []byte("SAKURA_DEPLOY_MODE=saas\nSAKURA_HOSTED_USERBOTS=true\nSAKURA_MASTER_KEK=v1:synthetic-userbot-test-key-value\nTELEGRAM_BOT_TOKEN=81:test\nTELEGRAM_WEBHOOK_SECRET=test-secret\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
 	cfg := config.New(env, filepath.Join(dir, "config.json"))
-	pdb := database.NewPlatformDB(db)
 	s, e := Open(cfg, pdb, database.DialectMySQL)
 	if e != nil || s == nil {
 		t.Fatalf("open worker: %v", e)
@@ -94,7 +112,6 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 		t.Fatal(e)
 	}
 	ident := identity.NewService(pdb, database.DialectMySQL)
-	repo := tenantstore.NewRepository(pdb)
 	register := func(name string, tg int64) (context.Context, string) {
 		code := "TEST-" + name
 		if _, e := ident.CreateInviteCode(ctx, "", code, 1, time.Hour); e != nil {
@@ -226,6 +243,7 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	exerciseHostedForwarding(t, db, cfg, s, worker2, a, b, com, id, *chat, rawSession)
 	if _, e := s.StartHistory(a, id, com, chat.ID, 4, 10, true, ""); !errors.Is(e, ErrNotFound) {
 		t.Fatalf("disabled archive %v", e)
 	}
@@ -304,6 +322,10 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 	if e := s.Disable(a, id); e != nil {
 		t.Fatal(e)
 	}
+	var cachedSources int
+	if e := db.QueryRow(`SELECT COUNT(*) FROM userbot_external_peer_cache WHERE account_id=?`, id).Scan(&cachedSources); e != nil || cachedSources != 0 {
+		t.Fatalf("external peer retained after revocation: %d %v", cachedSources, e)
+	}
 	if _, e := s.StartHistory(a, id, com, chat.ID, 4, 10, true, ""); !errors.Is(e, ErrNotFound) {
 		t.Fatalf("disabled account admitted work %v", e)
 	}
@@ -326,5 +348,35 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 	var count int
 	if e := db.QueryRow(`SELECT COUNT(*) FROM userbot_peer_cache WHERE account_id=?`, id).Scan(&count); e != nil || count != 0 {
 		t.Fatal("peer cache retained")
+	}
+}
+
+func seedLegacyForwarding(t *testing.T, db *sql.DB, repo *tenantstore.Repository) func() {
+	t.Helper()
+	tc, community, err := repo.CreateTenant(t.Context(), "legacy-rule", "Legacy distribution", "en-US", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := tenant.WithContext(t.Context(), tenant.Context{TenantID: tc.ID, CommunityID: community.ID, ActorID: "fixture"})
+	bind := func(chat int64) string {
+		asset, err := repo.BindManagedChat(ctx, community.ID, chat, tenant.ChatTypeChannel, "Legacy channel", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return asset.ID
+	}
+	source, target := bind(-1001234567007), bind(-1001234567008)
+	id := database.NewUUIDv7Hex()
+	if _, err := db.Exec(`INSERT INTO forwarding_rules(id,tenant_id,community_id,source_asset,target_asset,mode,sync_edits,delete_policy,enabled,enabled_since,revision,created_by,updated_by)
+ VALUES(?,?,?,?,?,'copy',TRUE,'mark',FALSE,100,7,'fixture','fixture')`, id, tc.ID, community.ID, source, target); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		var present int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM forwarding_rules
+ WHERE id=? AND source_asset=? AND target_asset=? AND external_source IS NULL AND source_userbot IS NULL AND revision=7 AND enabled=FALSE`,
+			id, source, target).Scan(&present); err != nil || present != 1 {
+			t.Fatalf("V51 changed an existing managed-channel rule: %d %v", present, err)
+		}
 	}
 }

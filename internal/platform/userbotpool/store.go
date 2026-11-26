@@ -15,8 +15,11 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 )
 
 var (
@@ -35,17 +38,17 @@ const (
 	leaseTTL = 45 * time.Second
 	PageSize = 40
 )
-const ownerEligible = `EXISTS (SELECT 1 FROM tenant_members m JOIN platform_users u ON u.id=m.user_id JOIN user_identities i ON i.user_id=u.id
-	WHERE m.tenant_id=a.tenant_id AND m.user_id=a.owner_id AND m.status='active' AND m.role IN ('tenant_owner','tenant_admin') AND u.status='active'
-	AND i.provider='telegram_oidc' AND HEX(i.subject)=HEX(CAST(a.telegram_user_id AS CHAR)))`
+const ownerEligible = tenantstore.AuthorizedUserBotOwnerSQL
 const tenantActive = `EXISTS(SELECT 1 FROM tenants t WHERE t.id=a.tenant_id AND t.status='active')`
 
 type Store struct {
-	db      *database.PlatformDB
-	dialect database.Dialect
-	keys    *crypto.KeyRing
-	bill    *billing.Service
-	archive *knowledgearchive.Store
+	db           *database.PlatformDB
+	dialect      database.Dialect
+	keys         *crypto.KeyRing
+	bill         *billing.Service
+	archive      *knowledgearchive.Store
+	distribution *distribution.Store
+	senderBotID  int64
 }
 
 func Open(cfg *config.Config, db *database.PlatformDB, dialect database.Dialect) (*Store, error) {
@@ -56,7 +59,12 @@ func Open(cfg *config.Config, db *database.PlatformDB, dialect database.Dialect)
 	if err != nil {
 		return nil, errors.New("hosted UserBots need SAKURA_MASTER_KEK")
 	}
-	return &Store{db: db, dialect: dialect, keys: kr, bill: billing.NewService(db, dialect), archive: knowledgearchive.NewStore(db.Scoped(), dialect).WithPauseHook(CancelOnPause)}, nil
+	pool := &Store{db: db, dialect: dialect, keys: kr, bill: billing.NewService(db, dialect), archive: knowledgearchive.NewStore(db.Scoped(), dialect).WithPauseHook(CancelOnPause)}
+	if id, ok := tg.BotIDFromToken(cfg.TelegramBotToken()); ok {
+		pool.distribution = distribution.New(db, dialect, nil)
+		pool.senderBotID = id
+	}
+	return pool, nil
 }
 func (s *Store) lock() string {
 	if s.dialect == database.DialectMySQL {
@@ -197,7 +205,7 @@ func (s *Store) Enroll(ctx context.Context, consent bool) (string, error) {
 		return "", err
 	}
 	if oldState != "" {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM userbot_peer_cache WHERE tenant_id=? AND account_id=?`, tc.TenantID, id); err != nil {
+		if err = forgetUserBotPeers(ctx, tx, tc.TenantID, id); err != nil {
 			return "", err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE userbot_history_jobs SET state='cancelled',invite_box=NULL WHERE tenant_id=? AND account_id=? AND state='queued'`, tc.TenantID, id); err != nil {
@@ -338,8 +346,16 @@ func (s *Store) Disable(ctx context.Context, id string) error {
 	if _, err = tx.ExecContext(ctx, `UPDATE userbot_history_jobs SET state='cancelled',invite_box=NULL WHERE tenant_id=? AND account_id=? AND state='queued'`, tc.TenantID, id); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM userbot_peer_cache WHERE tenant_id=? AND account_id=?`, tc.TenantID, id); err != nil {
+	if err = forgetUserBotPeers(ctx, tx, tc.TenantID, id); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func forgetUserBotPeers(ctx context.Context, tx *sql.Tx, tenantID, account string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM userbot_peer_cache WHERE tenant_id=? AND account_id=?`, tenantID, account); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM userbot_external_peer_cache WHERE tenant_id=? AND account_id=?`, tenantID, account)
+	return err
 }

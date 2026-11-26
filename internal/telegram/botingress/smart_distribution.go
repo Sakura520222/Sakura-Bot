@@ -40,7 +40,7 @@ func (r *Runtime) prepareSmart(ctx context.Context, b *distribution.Batch) distr
 	defer cancel()
 	err := r.distribution.PrepareSmart(work, b, func(c context.Context, rule distribution.Rule, source distribution.Content, key string, verify func(context.Context) error) (string, error) {
 		return r.smartRewrite(c, rule, source, key, func(call context.Context) error {
-			if err := r.checkDistribution(call, rule.SourceChat, rule.TargetChat, false); err != nil {
+			if err := r.checkRuleDistribution(call, rule, false); err != nil {
 				return err
 			}
 			return verify(call)

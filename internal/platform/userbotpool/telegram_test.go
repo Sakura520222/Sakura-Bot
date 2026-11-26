@@ -7,11 +7,70 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tg"
 )
+
+func TestPublicForwardingIdentityAndHistoryBound(t *testing.T) {
+	const raw int64 = 1234567891
+	peer := &tg.PeerChannel{ChannelID: raw}
+	channel := &tg.Channel{ID: raw, Username: "publicfixture", Left: true, Broadcast: true}
+	channel.SetAccessHash(81)
+	resolveID, verified := raw, 0
+	api := tg.NewClient(telegram.InvokeFunc(func(_ context.Context, in bin.Encoder, out bin.Decoder) error {
+		switch req := in.(type) {
+		case *tg.ContactsResolveUsernameRequest:
+			if req.Username != "publicfixture" {
+				t.Fatal("unexpected username")
+			}
+			result := out.(*tg.ContactsResolvedPeer)
+			result.Peer = &tg.PeerChannel{ChannelID: resolveID}
+			result.Chats = []tg.ChatClass{channel}
+		case *tg.ChannelsGetChannelsRequest:
+			verified++
+			out.(*tg.MessagesChatsBox).Chats = &tg.MessagesChats{Chats: []tg.ChatClass{channel}}
+		case *tg.MessagesGetHistoryRequest:
+			if req.Peer.(*tg.InputPeerChannel).ChannelID != raw || req.Limit != 1 {
+				t.Fatal("history bound escaped the configured public channel")
+			}
+			id, date := 101, 301
+			if req.OffsetDate == 300 {
+				id, date = 100, 299
+			}
+			out.(*tg.MessagesMessagesBox).Messages = &tg.MessagesChannelMessages{Pts: 100, Messages: []tg.MessageClass{
+				&tg.Message{ID: id, Date: date, PeerID: peer},
+			}}
+		default:
+			t.Fatalf("unexpected RPC %T", in)
+		}
+		return nil
+	}))
+	source := distribution.ExternalSource{ChatID: mtproto.ChannelMarkedID(raw), Username: "publicfixture"}
+	_, name, p, err := verifiedPublicChannel(t.Context(), api, source, Peer{})
+	if err != nil || name != "publicfixture" || p != (Peer{ID: raw, Hash: 81}) {
+		t.Fatalf("public nonmember channel was not resolved: %s %+v %v", name, p, err)
+	}
+	window, err := initialForwardingRange(t.Context(), api, p, 300)
+	if err != nil || window.Anchor == nil || window.Anchor.PTS != 100 || window.Anchor.TopMessageID != 101 || window.StartAfterID != 100 {
+		t.Fatalf("window %+v %v", window, err)
+	}
+	resolveID++
+	if _, _, _, err := verifiedPublicChannel(t.Context(), api, source, Peer{}); !errors.Is(err, ErrProtected) || verified != 1 {
+		t.Fatalf("reassigned public alias reached the wrong peer: %v", err)
+	}
+	channel.Noforwards = true
+	if _, _, _, err := verifiedPublicChannel(t.Context(), api, source, p); !errors.Is(err, ErrProtected) {
+		t.Fatalf("protected cached peer remained usable: %v", err)
+	}
+	channel.Noforwards, channel.Username = false, ""
+	if _, _, _, err := verifiedPublicChannel(t.Context(), api, source, p); !errors.Is(err, ErrProtected) {
+		t.Fatalf("private cached peer remained usable: %v", err)
+	}
+}
 
 func TestTelegramReadHonorsChannelAndMessageProtection(t *testing.T) {
 	for _, tc := range []struct {

@@ -29,7 +29,7 @@ import (
 func TestInPlaceServesLegacyAndTenantRoutesTogether(t *testing.T) {
 	tmp := t.TempDir()
 	en := filepath.Join(tmp, ".env")
-	if e := os.WriteFile(en, []byte("TELEGRAM_BOT_TOKEN=123:fixture\nQA_BOT_TOKEN=456:fixture\nQA_BOT_ENABLED=true\nSAKURA_DEPLOY_MODE=saas\nSAKURA_IN_PLACE=true\nSAKURA_MULTI_REPLICA=false\nSAKURA_HOSTED_USERBOTS=true\nSAKURA_EDGE_RELAY=true\nSAKURA_MASTER_KEK=v1:fixture-long-enough-key\nCUSTOM_BOT_WEBHOOK_ORIGIN=https://fixture.test\n"), 0600); e != nil {
+	if e := os.WriteFile(en, []byte("TELEGRAM_BOT_TOKEN=123:fixture\nTELEGRAM_API_ID=987654\nTELEGRAM_API_HASH=fixture-api-hash\nQA_BOT_TOKEN=456:fixture\nQA_BOT_ENABLED=true\nSAKURA_DEPLOY_MODE=saas\nSAKURA_IN_PLACE=true\nSAKURA_MULTI_REPLICA=false\nSAKURA_HOSTED_USERBOTS=true\nSAKURA_EDGE_RELAY=true\nSAKURA_MASTER_KEK=v1:fixture-long-enough-key\nCUSTOM_BOT_WEBHOOK_ORIGIN=https://fixture.test\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
 	cfg := config.New(en, filepath.Join(tmp, "config.json"))
@@ -57,6 +57,9 @@ func TestInPlaceServesLegacyAndTenantRoutesTogether(t *testing.T) {
 	}
 	if accounts.main.Handler != nil || deps.HostedAssistant.Handler != nil {
 		t.Fatal("main or polling QA registered a second receiver")
+	}
+	if accounts.userbotTransport.AppID != 987654 || deps.ResolveDistributionSource == nil || deps.CheckDistributionTarget == nil {
+		t.Fatal("original task role cannot collect external channels")
 	}
 	srv := webapi.New(deps)
 	token, e := webapi.CreateAccessToken("admin", cfg.TelegramBotToken(), time.Now().UTC())

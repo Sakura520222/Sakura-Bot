@@ -65,6 +65,7 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 	}
 	var data any
 	code := 200
+	externalReady := s.deps.HostedUserBots != nil && s.deps.ResolveDistributionSource != nil && s.deps.CheckDistributionTarget != nil
 	switch {
 	case r.Method == "GET" && id == "":
 		var items []distribution.Rule
@@ -74,7 +75,7 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 				items[i].Smart = nil
 			}
 		}
-		data = map[string]any{"items": items, "sender_ready": s.deps.CheckDistribution != nil}
+		data = map[string]any{"items": items, "sender_ready": s.deps.CheckDistribution != nil, "external_source_ready": externalReady}
 	case r.Method == "GET":
 		var items []distribution.Mapping
 		items, err = svc.Mappings(r.Context(), c, id)
@@ -97,15 +98,16 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 		err = svc.ScheduleReconciliation(r.Context(), c, id)
 	default:
 		var input struct {
-			Source   string                    `json:"source_asset"`
-			Target   string                    `json:"target_asset"`
-			Mode     string                    `json:"mode"`
-			Edits    bool                      `json:"sync_edits"`
-			Delete   string                    `json:"delete_policy"`
-			Enabled  bool                      `json:"enabled"`
-			Revision int64                     `json:"revision"`
-			Smart    *distribution.SmartPolicy `json:"smart"`
-			Consent  bool                      `json:"consent"`
+			Source   string                     `json:"source_asset"`
+			External *externalDistributionInput `json:"external_source"`
+			Target   string                     `json:"target_asset"`
+			Mode     string                     `json:"mode"`
+			Edits    bool                       `json:"sync_edits"`
+			Delete   string                     `json:"delete_policy"`
+			Enabled  bool                       `json:"enabled"`
+			Revision int64                      `json:"revision"`
+			Smart    *distribution.SmartPolicy  `json:"smart"`
+			Consent  bool                       `json:"consent"`
 		}
 		if readJSONStrict(r, &input, 4096) != nil {
 			err = distribution.ErrRule
@@ -113,6 +115,31 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 		}
 		rule := distribution.Rule{ID: id, Source: input.Source, Target: input.Target, Mode: input.Mode, Edits: input.Edits, Delete: input.Delete, Enabled: input.Enabled, Revision: input.Revision}
 		rule.Smart, rule.Consent = input.Smart, input.Consent
+		if input.External != nil {
+			if rule.Source != "" {
+				err = distribution.ErrRule
+				break
+			}
+			if (id == "" || rule.Enabled) && !externalReady {
+				writeV1Error(w, 409, "DISTRIBUTION_USERBOT_REQUIRED", "公开来源需要已启用的云端 UserBot", nil)
+				return
+			}
+			if id == "" {
+				target, targetErr := s.tenantRepo.GetManagedChat(r.Context(), rule.Target)
+				if targetErr != nil {
+					err = targetErr
+					break
+				}
+				if !target.Enabled || target.CommunityID != c || target.ChatType != tenant.ChatTypeChannel {
+					err = distribution.ErrMissing
+					break
+				}
+			}
+			rule.External, err = s.distributionExternalSource(r, c, id, *input.External)
+			if err != nil {
+				break
+			}
+		}
 		if rule.Mode == "smart" && rule.Enabled {
 			if rbac.Authorize(s.rbacSubject(r), rbac.PermBillingManage, rbac.Resource{TenantID: tc.TenantID}) != nil {
 				writeV1Error(w, 403, "FORBIDDEN", "启用自动付费改写需要租户所有者授权", nil)
@@ -124,12 +151,16 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if rule.Enabled {
-			if s.deps.CheckDistribution == nil {
+			if rule.External == nil && s.deps.CheckDistribution == nil {
 				writeV1Error(w, 409, "MAIN_WEBHOOK_REQUIRED", "请启用主 Bot 的频道分发服务", nil)
 				return
 			}
+			assets := []string{rule.Target}
+			if rule.External == nil {
+				assets = append(assets, rule.Source)
+			}
 			var chats []int64
-			for _, asset := range []string{rule.Source, rule.Target} {
+			for _, asset := range assets {
 				m, e := s.tenantRepo.GetManagedChat(r.Context(), asset)
 				if e != nil {
 					err = e
@@ -144,7 +175,12 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				break
 			}
-			if err = s.deps.CheckDistribution(r.Context(), chats[0], chats[1]); err != nil {
+			if rule.External != nil {
+				err = s.deps.CheckDistributionTarget(r.Context(), chats[0])
+			} else {
+				err = s.deps.CheckDistribution(r.Context(), chats[1], chats[0])
+			}
+			if err != nil {
 				break
 			}
 		}
@@ -165,4 +201,35 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 		s.recordAudit(r, "distribution."+r.Method, id, "community="+c, true, "已更新频道分发任务或规则", 0)
 	}
 	writeV1OK(w, code, data, "")
+}
+
+type externalDistributionInput struct {
+	Username string `json:"username"`
+	UserBot  string `json:"userbot_id"`
+}
+
+func (s *Server) distributionExternalSource(r *http.Request, community, ruleID string, input externalDistributionInput) (*distribution.ExternalSource, error) {
+	if ruleID != "" {
+		current, err := s.deps.Distribution.Get(r.Context(), community, ruleID)
+		if err != nil {
+			return nil, err
+		}
+		if current.External == nil || input.UserBot != current.External.UserBot {
+			return nil, distribution.ErrRule
+		}
+		return current.External, nil
+	}
+	name := distribution.PublicChannelUsername(input.Username)
+	if name == "" || input.UserBot == "" {
+		return nil, distribution.ErrRule
+	}
+	if err := s.deps.Distribution.CheckCollectorAccount(r.Context(), input.UserBot); err != nil {
+		return nil, err
+	}
+	source, err := s.deps.ResolveDistributionSource(r.Context(), name)
+	if err != nil {
+		return nil, err
+	}
+	source.UserBot = input.UserBot
+	return &source, nil
 }

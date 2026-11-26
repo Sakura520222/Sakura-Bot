@@ -115,6 +115,9 @@ type Deps struct {
 	ConsumeLegacyLoginReplay func(context.Context, string, time.Time) (bool, error)
 	Logger                   *slog.Logger
 	StaticDir                string
+
+	CheckDistributionTarget   func(context.Context, int64) error
+	ResolveDistributionSource func(context.Context, string) (distribution.ExternalSource, error)
 }
 
 type Server struct {

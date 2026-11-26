@@ -40,6 +40,7 @@ type Rule struct {
 	Tenant               string                `json:"-"`
 	Community            string                `json:"community_id"`
 	Source               string                `json:"source_asset"`
+	External             *ExternalSource       `json:"external_source,omitempty"`
 	Target               string                `json:"target_asset"`
 	Mode                 string                `json:"mode"`
 	Edits                bool                  `json:"sync_edits"`
@@ -56,19 +57,26 @@ type Rule struct {
 	Consent              bool                  `json:"-"`
 }
 
-const ruleSelect = `SELECT r.id,r.tenant_id,r.community_id,r.source_asset,r.target_asset,r.mode,r.sync_edits,r.delete_policy,r.enabled,r.enabled_since,r.revision,
- s.telegram_chat_id,t.telegram_chat_id,(SELECT co.locale FROM communities co WHERE co.tenant_id=r.tenant_id AND co.id=r.community_id),
- COALESCE((SELECT p.policy_json FROM forward_smart_policies p WHERE p.tenant_id=r.tenant_id AND p.rule_id=r.id),'') FROM forwarding_rules r
- JOIN managed_chats s ON s.id=r.source_asset AND s.tenant_id=r.tenant_id AND s.community_id=r.community_id AND s.enabled=TRUE AND s.chat_type='channel'
+const ruleSelect = `SELECT r.id,r.tenant_id,r.community_id,COALESCE(r.source_asset,''),r.target_asset,r.mode,r.sync_edits,r.delete_policy,r.enabled,r.enabled_since,r.revision,
+ COALESCE(src.telegram_chat_id,ext.telegram_chat_id),t.telegram_chat_id,(SELECT co.locale FROM communities co WHERE co.tenant_id=r.tenant_id AND co.id=r.community_id),
+ COALESCE((SELECT p.policy_json FROM forward_smart_policies p WHERE p.tenant_id=r.tenant_id AND p.rule_id=r.id),''),
+ COALESCE(ext.id,''),COALESCE(ext.username,''),COALESCE(ext.title,''),COALESCE(r.source_userbot,'')
+ FROM forwarding_rules r` + sourceJoins + `
  JOIN managed_chats t ON t.id=r.target_asset AND t.tenant_id=r.tenant_id AND t.community_id=r.community_id AND t.enabled=TRUE AND t.chat_type='channel'
- AND EXISTS (SELECT 1 FROM tenants tn WHERE tn.id=r.tenant_id AND tn.status='active') `
+ AND EXISTS (SELECT 1 FROM tenants tn WHERE tn.id=r.tenant_id AND tn.status='active') AND ` + usableSource
 
 type scanner interface{ Scan(...any) error }
 
 func scanRule(row scanner) (Rule, error) {
 	var r Rule
+	var ext ExternalSource
 	var policy string
-	err := row.Scan(&r.ID, &r.Tenant, &r.Community, &r.Source, &r.Target, &r.Mode, &r.Edits, &r.Delete, &r.Enabled, &r.Since, &r.Revision, &r.SourceChat, &r.TargetChat, &r.Locale, &policy)
+	err := row.Scan(&r.ID, &r.Tenant, &r.Community, &r.Source, &r.Target, &r.Mode, &r.Edits, &r.Delete, &r.Enabled, &r.Since, &r.Revision,
+		&r.SourceChat, &r.TargetChat, &r.Locale, &policy, &ext.ID, &ext.Username, &ext.Title, &ext.UserBot)
+	if ext.ID != "" {
+		ext.ChatID = r.SourceChat
+		r.External = &ext
+	}
 	if err == nil && policy != "" {
 		err = json.Unmarshal([]byte(policy), &r.Smart)
 	}
@@ -80,6 +88,17 @@ func scanRule(row scanner) (Rule, error) {
 func (s *Store) locked(ctx context.Context, tx *database.TenantTx, c, id string) (Rule, error) {
 	tid, _ := tenant.RequireTenantID(ctx)
 	row, err := tx.QueryRowContext(ctx, ruleSelect+" WHERE r.tenant_id=? AND r.community_id=? AND r.id=?"+s.lockSuffix(), tid, c, id)
+	if err != nil {
+		return Rule{}, err
+	}
+	return scanRule(row)
+}
+func (s *Store) Get(ctx context.Context, c, id string) (Rule, error) {
+	tid, err := tenant.RequireTenantID(ctx)
+	if err != nil {
+		return Rule{}, err
+	}
+	row, err := s.scoped.QueryRowContext(ctx, ruleSelect+" WHERE r.tenant_id=? AND r.community_id=? AND r.id=?", tid, c, id)
 	if err != nil {
 		return Rule{}, err
 	}
@@ -117,7 +136,15 @@ func (s *Store) List(ctx context.Context, c string) ([]Rule, error) {
 	return out, nil
 }
 func valid(r Rule) bool {
-	return (r.Mode == "smart" || (r.Mode == "copy" || r.Mode == "native") && r.Smart == nil) && (r.Delete == "mark" || r.Delete == "delete" || r.Delete == "keep") && r.Source != "" && r.Target != "" && r.Source != r.Target
+	mode := r.Mode == "smart" || (r.Mode == "copy" || r.Mode == "native") && r.Smart == nil
+	policy := r.Delete == "mark" || r.Delete == "delete" || r.Delete == "keep"
+	if !mode || !policy || r.Target == "" {
+		return false
+	}
+	if r.External != nil {
+		return r.Source == "" && r.Mode != "native" && validExternal(*r.External)
+	}
+	return r.Source != "" && r.Source != r.Target
 }
 func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 	tc, err := tenant.RequireContext(ctx)
@@ -136,23 +163,28 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 			if err := s.admit(ctx, tx); err != nil {
 				return err
 			}
-			row, err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM managed_chats WHERE tenant_id=? AND community_id=? AND id IN (?,?) AND enabled=TRUE AND chat_type='channel'`, tc.TenantID, c, r.Source, r.Target)
+			target, err := routeChannel(ctx, tx, tc.TenantID, c, r.Target)
 			if err != nil {
 				return err
 			}
-			var available int
-			if err = row.Scan(&available); err != nil {
+			var source int64
+			var external, account string
+			if r.External != nil {
+				info := *r.External
+				if err = s.saveExternalSource(ctx, tx, tc, c, &info); err != nil {
+					return err
+				}
+				source, external, account = info.ChatID, info.ID, info.UserBot
+			} else if source, err = routeChannel(ctx, tx, tc.TenantID, c, r.Source); err != nil {
 				return err
 			}
-			if available != 2 {
-				return ErrMissing
-			}
-			if err = checkRoute(ctx, tx, tc.TenantID, c, r.Source, r.Target); err != nil {
+			if err = checkRoute(ctx, tx, tc.TenantID, c, source, target); err != nil {
 				return err
 			}
 			r.ID = database.NewUUIDv7Hex()
-			_, err = tx.ExecContext(ctx, `INSERT INTO forwarding_rules(id,tenant_id,community_id,source_asset,target_asset,mode,sync_edits,delete_policy,enabled,enabled_since,revision,created_by,updated_by)
-        VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?)`, r.ID, tc.TenantID, c, r.Source, r.Target, r.Mode, r.Edits, r.Delete, r.Enabled, s.now().Unix(), tc.ActorID, tc.ActorID)
+			_, err = tx.ExecContext(ctx, `INSERT INTO forwarding_rules(id,tenant_id,community_id,source_asset,external_source,source_userbot,target_asset,mode,sync_edits,delete_policy,enabled,enabled_since,revision,created_by,updated_by)
+        VALUES(?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,?,?,?,?,?,1,?,?)`,
+				r.ID, tc.TenantID, c, r.Source, external, account, r.Target, r.Mode, r.Edits, r.Delete, r.Enabled, s.now().Unix(), tc.ActorID, tc.ActorID)
 			if err != nil {
 				return err
 			}
@@ -164,8 +196,17 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 			if r.Revision != current.Revision {
 				return ErrConflict
 			}
-			if r.Source != current.Source || r.Target != current.Target || r.Mode != current.Mode {
+			if r.Source != current.Source || r.Target != current.Target || r.Mode != current.Mode || !sameExternalSource(r.External, current.External) {
 				return ErrRule
+			}
+			if current.External != nil && r.Enabled && !current.Enabled {
+				allowed, err := s.externalAccount(ctx, tx, tc.TenantID, current.External.UserBot, tc.ActorID)
+				if err != nil {
+					return err
+				}
+				if !allowed {
+					return ErrMissing
+				}
 			}
 			since := current.Since
 			if r.Enabled && !current.Enabled {
@@ -213,15 +254,44 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 	})
 	return r, err
 }
-func checkRoute(ctx context.Context, tx *database.TenantTx, tid, c, src, dst string) error {
-	rows, err := tx.QueryContext(ctx, `SELECT source_asset,target_asset FROM forwarding_rules WHERE tenant_id=? AND community_id=?`, tid, c)
+func sameExternalSource(a, b *ExternalSource) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.ID == b.ID && a.UserBot == b.UserBot && a.ChatID == b.ChatID
+}
+
+func routeChannel(ctx context.Context, tx *database.TenantTx, tid, community, id string) (int64, error) {
+	row, err := tx.QueryRowContext(ctx, `SELECT telegram_chat_id FROM managed_chats
+ WHERE tenant_id=? AND community_id=? AND id=? AND enabled=TRUE AND chat_type='channel'`, tid, community, id)
+	if err != nil {
+		return 0, err
+	}
+	var chat int64
+	err = row.Scan(&chat)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrMissing
+	}
+	return chat, err
+}
+
+func checkRoute(ctx context.Context, tx *database.TenantTx, tid, c string, src, dst int64) error {
+	if src == dst {
+		return ErrCycle
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT COALESCE(src.telegram_chat_id,ext.telegram_chat_id),t.telegram_chat_id
+ FROM forwarding_rules r
+ LEFT JOIN managed_chats src ON src.id=r.source_asset AND src.tenant_id=r.tenant_id AND src.community_id=r.community_id
+ LEFT JOIN external_source_chats ext ON ext.id=r.external_source AND ext.tenant_id=r.tenant_id AND ext.community_id=r.community_id
+ JOIN managed_chats t ON t.id=r.target_asset AND t.tenant_id=r.tenant_id AND t.community_id=r.community_id
+ WHERE r.tenant_id=? AND r.community_id=? AND (src.id IS NOT NULL OR ext.telegram_chat_id IS NOT NULL)`, tid, c)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	edges := map[string][]string{}
+	edges := map[int64][]int64{}
 	for rows.Next() {
-		var a, b string
+		var a, b int64
 		if err := rows.Scan(&a, &b); err != nil {
 			return err
 		}
@@ -233,8 +303,8 @@ func checkRoute(ctx context.Context, tx *database.TenantTx, tid, c, src, dst str
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	queue := []string{dst}
-	seen := map[string]bool{}
+	queue := []int64{dst}
+	seen := map[int64]bool{}
 	for len(queue) > 0 {
 		at := queue[0]
 		queue = queue[1:]

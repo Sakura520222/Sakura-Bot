@@ -43,6 +43,15 @@ func (s *Store) smartAuthorized(ctx context.Context, tx *database.TenantTx, r Ru
 	if p == nil || !p.valid() || p.Owner == "" {
 		return ErrSmartConsent
 	}
+	if r.External != nil {
+		allowed, err := s.externalAccount(ctx, tx, r.Tenant, r.External.UserBot, "")
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return ErrSmartConsent
+		}
+	}
 	lock := ""
 	if s.dialect == database.DialectMySQL {
 		lock = " FOR SHARE"

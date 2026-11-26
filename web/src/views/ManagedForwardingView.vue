@@ -6,12 +6,12 @@
       <n-space align="center" justify="space-between">
         <n-select v-model:value="community" :options="communities.map(c => ({ label: c.name, value: c.id }))" :disabled="busy" :placeholder="t('dist.community')" class="community" />
         <n-space><n-button secondary :loading="loading" @click="reload">{{ t("mguard.reload") }}</n-button>
-        <n-button type="primary" :disabled="busy || loading || channels.length < 2" @click="open()">{{ t("dist.new") }}</n-button></n-space>
+        <n-button type="primary" :disabled="busy || loading || !canCreate" @click="open()">{{ t("dist.new") }}</n-button></n-space>
       </n-space>
-      <n-empty v-if="!loading && !rules.length" class="mt-md" :description="t(channels.length < 2 ? 'dist.need_channels' : 'dist.empty')" />
+      <n-empty v-if="!loading && !rules.length" class="mt-md" :description="t(canCreate ? 'dist.empty' : 'dist.need_channels')" />
       <n-list v-else class="mt-md">
         <n-list-item v-for="r in rules" :key="r.id">
-          <strong>{{ channelName(r.source_asset) }} → {{ channelName(r.target_asset) }}</strong>
+          <strong>{{ r.external_source ? '@' + r.external_source.username : channelName(r.source_asset) }} → {{ channelName(r.target_asset) }}</strong>
           <n-space align="center" class="mt-xs">
             <n-tag size="small">{{ t('dist.'+r.mode) }}</n-tag><n-tag size="small" :type="r.enabled?'success':'default'">{{ t(r.enabled?'dist.active':'dist.paused') }}</n-tag>
             <n-tag v-if="r.reconciliation" size="small" :type="r.reconciliation.state === 'current' ? 'success' : 'warning'"
@@ -34,9 +34,21 @@
     </n-card>
     <n-modal v-model:show="editing" preset="card" class="modal-responsive" :title="t('dist.rule')" :closable="!busy" :mask-closable="!busy" :close-on-esc="!busy">
       <n-form label-placement="top" :disabled="busy">
-        <n-form-item :label="t('dist.source')"><n-select v-model:value="draft.source_asset" :options="channelOptions" :disabled="!!draft.id"/></n-form-item>
+        <n-form-item :label="t('dist.source')">
+          <n-select :value="draft.external_source ? externalValue : draft.source_asset || null" :options="sourceOptions" :disabled="!!draft.id" @update:value="selectSource" />
+        </n-form-item>
+        <template v-if="draft.external_source">
+          <n-form-item :label="t('dist.external_channel')">
+            <n-input v-model:value="draft.external_source.username" placeholder="@channel" maxlength="75" :disabled="!!draft.id" />
+          </n-form-item>
+          <n-form-item :label="t('dist.external_userbot')">
+            <n-select v-model:value="draft.external_source.userbot_id" :options="collectorOptions" :disabled="!!draft.id" :placeholder="t('dist.external_userbot')" />
+          </n-form-item>
+          <n-text v-if="!draft.id && !collectors.length" depth="2">{{ t('dist.external_bind') }}</n-text>
+          <n-text depth="2">{{ t('dist.external_text_only') }}</n-text>
+        </template>
         <n-form-item :label="t('dist.target')"><n-select v-model:value="draft.target_asset" :options="channelOptions.filter(o=>o.value!==draft.source_asset)" :disabled="!!draft.id"/></n-form-item>
-        <n-form-item :label="t('dist.mode')"><n-select v-model:value="draft.mode" :options="choices(mayPay || draft.mode==='smart' ? ['copy','native','smart'] : ['copy','native'])" :disabled="!!draft.id"/></n-form-item>
+        <n-form-item :label="t('dist.mode')"><n-select v-model:value="draft.mode" :options="modeOptions" :disabled="!!draft.id"/></n-form-item>
         <template v-if="draft.mode==='smart' && mayPay && draft.enabled">
           <n-form-item :label="t('dist.instruction')"><n-input v-model:value="smart.instruction" type="textarea" maxlength="512" show-count /></n-form-item>
           <n-form-item :label="t('dist.daily_limit')"><n-input-number v-model:value="smart.daily_limit" :min="1" :max="1000" :precision="0"/></n-form-item>
@@ -59,7 +71,7 @@
       <n-list v-else><n-list-item v-for="m in items" :key="m.id">
         <n-space align="center"><strong>#{{ m.source_message_id }} → {{ m.target_message_id ? '#'+m.target_message_id : '—' }}</strong><n-tag size="small">{{ t('dist.state.'+m.status) }}</n-tag></n-space>
         <n-text v-if="m.reason" depth="3">{{ t('dist.reason.'+m.reason) }}</n-text>
-        <n-button v-if="['blocked','failed'].includes(m.status) && !['protected_content','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid'].includes(m.reason) && selected?.enabled" size="tiny" secondary :disabled="busy" @click="retry(m)">{{ t("webhook.retry") }}</n-button>
+        <n-button v-if="['blocked','failed'].includes(m.status) && !['protected_content','external_media_unavailable','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid'].includes(m.reason) && selected?.enabled" size="tiny" secondary :disabled="busy" @click="retry(m)">{{ t("webhook.retry") }}</n-button>
       </n-list-item></n-list>
     </n-modal>
   </div>
@@ -73,11 +85,14 @@ import { useAuthSession } from "@/api/auth";
 import { listCommunities, listManagedChats, type Community, type ManagedChat } from "@/api/onboarding";
 import { useI18n } from "@/i18n";
 import {getPlatformModelPrice, listBYOKCredentials,formatMicrosUSD,type PlatformModelPrice,type BYOKCredentialItem} from "@/api/billing";
+import { hostedBots, type HostedBot } from "@/api/hosted-userbots";
 interface SmartPolicy {model:string;price_version:string;credential_id:string;instruction:string;daily_limit:number|null}
+interface ExternalSource { username: string; userbot_id: string }
 interface Rule {
   id: string;
   revision: number;
   source_asset: string;
+  external_source?: ExternalSource;
   target_asset: string;
   mode: string;
   delete_policy: string;
@@ -103,6 +118,8 @@ const communities = ref<Community[]>([]);
 const community = ref("");
 const roles = ref<Record<string, string>>({});
 const channels = ref<ManagedChat[]>([]);
+const externalReady = ref(false);
+const collectors = ref<HostedBot[]>([]);
 const rules = ref<Rule[]>([]);
 const editing = ref(false);
 const viewing = ref(false);
@@ -150,10 +167,39 @@ const channelOptions = computed(() => channels.value.map(c => ({
   label: c.title || String(c.telegram_chat_id), value: c.id,
 })));
 const channelName = (id: string) => channelOptions.value.find(c => c.value === id)?.label ?? id;
-const valid = computed(() => !!draft.value.source_asset && !!draft.value.target_asset
-  && draft.value.source_asset !== draft.value.target_asset
+const externalValue = "external-public-channel";
+const canCreate = computed(() => channels.value.length >= (externalReady.value ? 1 : 2));
+const sourceOptions = computed(() => externalReady.value || draft.value.external_source
+  ? [...channelOptions.value, { label: t("dist.external_option"), value: externalValue }]
+  : channelOptions.value);
+const collectorOptions = computed(() => {
+  const options = collectors.value.map(c => ({ label: c.telegram_id || t("dist.external_userbot"), value: c.id }));
+  const current = draft.value.id && draft.value.external_source?.userbot_id;
+  if (current && !options.some(c => c.value === current)) options.push({ label: t("dist.external_userbot"), value: current });
+  return options;
+});
+const modeOptions = computed(() => {
+  const modes = draft.value.external_source ? ["copy"] : ["copy", "native"];
+  if (mayPay.value || draft.value.mode === "smart") modes.push("smart");
+  return choices(modes);
+});
+const valid = computed(() => !!draft.value.target_asset
+  && (draft.value.external_source
+    ? !!draft.value.external_source.username.trim() && !!draft.value.external_source.userbot_id
+    : !!draft.value.source_asset && draft.value.source_asset !== draft.value.target_asset)
   && (draft.value.mode!=="smart" || !draft.value.enabled || (mayPay.value && consent.value && smart.value.instruction.trim() && smart.value.daily_limit && modelReady.value)));
 const choices = (keys: string[]) => keys.map(value => ({ label: t("dist." + value), value }));
+
+function selectSource(value: string) {
+  draft.value.source_asset = value === externalValue ? "" : value;
+  if (value === externalValue) {
+    draft.value.external_source ??= { username: "", userbot_id: collectors.value.length === 1 ? collectors.value[0].id : "" };
+    if (draft.value.mode === "native") draft.value.mode = "copy";
+  } else {
+    draft.value.external_source = undefined;
+    if (value === draft.value.target_asset) draft.value.target_asset = "";
+  }
+}
 
 function problem(e: unknown) {
   const code = isAxiosError(e) ? e.response?.data?.code : "";
@@ -163,6 +209,7 @@ function problem(e: unknown) {
     DISTRIBUTION_PROTECTED: "dist.reason.protected_content",
     DISTRIBUTION_RIGHTS: "dist.reason.bot_rights",
     DISTRIBUTION_QUOTA: "dist.quota",
+    DISTRIBUTION_USERBOT_REQUIRED: "dist.external_bind",
     MAIN_WEBHOOK_REQUIRED: "dist.sender_offline",
     FORBIDDEN: "dist.permission",
     SMART_AUTHORIZATION:"dist.reason.smart_authorization",
@@ -183,6 +230,7 @@ async function reload() {
     if (key !== sequence) return;
     channels.value = assets.filter(c => c.chat_type === "channel");
     rules.value = res.data.data.items;
+    externalReady.value = res.data.data.external_source_ready === true;
   } catch (e) {
     if (key === sequence) problem(e);
   } finally {
@@ -205,33 +253,43 @@ watch(community, () => {
   editing.value = false;
   viewing.value = false;
   channels.value = [];
+  externalReady.value = false;
   rules.value = [];
   void reload();
 });
 
 async function open(rule?: Rule) {
-  draft.value = rule ? { ...rule } : defaults();
+  draft.value = rule ? { ...rule, external_source: rule.external_source && { username: rule.external_source.username, userbot_id: rule.external_source.userbot_id } } : defaults();
+  collectors.value = [];
+  if (!rule && externalReady.value && channels.value.length === 1) selectSource(externalValue);
   smart.value={...smartDefaults(),...rule?.smart};
   consent.value=false;
   error.value = "";
   editing.value = true;
-  if(!mayPay.value)return;
   const key=sequence;
+  const loadCollectors = externalReady.value ? hostedBots().then(result => {
+    if (key !== sequence || !editing.value) return;
+    collectors.value = (result.items ?? []).filter(c => c.owned && c.state === "ready");
+    const source = draft.value.external_source;
+    if (!draft.value.id && source && !source.userbot_id && collectors.value.length === 1) source.userbot_id = collectors.value[0].id;
+  }).catch(() => {}) : Promise.resolve();
+  if(!mayPay.value){await loadCollectors;return;}
   price.value=null;
   credentials.value=[];
   const [p,creds]=await Promise.allSettled([getPlatformModelPrice(),listBYOKCredentials()]);
   if(key!==sequence || !editing.value)return;
   if(p.status==="fulfilled")price.value=p.value;
   if(creds.status==="fulfilled")credentials.value=creds.value.items.filter(c=>c.enabled);
+  await loadCollectors;
 }
 
 async function save() {
   if (!valid.value || busy.value) return;
   busy.value = true;
   error.value = "";
-  const { id, revision, source_asset, target_asset, mode, delete_policy, sync_edits, enabled } = draft.value;
+  const { id, revision, source_asset, external_source, target_asset, mode, delete_policy, sync_edits, enabled } = draft.value;
   const policy=mode==="smart" && enabled ? {...smart.value,model:smart.value.credential_id?smart.value.model:price.value?.model,price_version:smart.value.credential_id?"":price.value?.price_version} : undefined;
-  const body = { revision, source_asset, target_asset, mode, delete_policy, sync_edits, enabled,smart:policy,consent:!!policy && consent.value };
+  const body = { revision, source_asset, external_source, target_asset, mode, delete_policy, sync_edits, enabled,smart:policy,consent:!!policy && consent.value };
   try {
     if (id) await api.put(base.value + "/" + id, body);
     else await api.post(base.value, body);

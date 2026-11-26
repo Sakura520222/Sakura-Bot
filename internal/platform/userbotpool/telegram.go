@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
@@ -29,6 +30,14 @@ import (
 type Telegram struct {
 	AppID   int
 	AppHash string
+}
+
+func TelegramFromConfig(cfg *config.Config) (Telegram, error) {
+	id, err := cfg.TelegramAPIID()
+	if err != nil || id <= 0 || cfg.TelegramAPIHash() == "" {
+		return Telegram{}, errors.New("configure TELEGRAM_API_ID and TELEGRAM_API_HASH")
+	}
+	return Telegram{AppID: id, AppHash: cfg.TelegramAPIHash()}, nil
 }
 
 func (t Telegram) client(mem *session.StorageMemory, handler telegram.UpdateHandler, guard func(context.Context) error) *telegram.Client {

@@ -52,35 +52,51 @@ type ReconciliationChange struct {
 }
 
 type ReconciliationResult struct {
-	State    string
-	PTS      int64
-	Delay    time.Duration
-	Earliest time.Duration
-	Changes  []ReconciliationChange
-	Anchor   *mtproto.ChannelHistoryAnchor
-	Backfill *BackfillPage
+	State        string
+	PTS          int64
+	Delay        time.Duration
+	Earliest     time.Duration
+	Changes      []ReconciliationChange
+	Anchor       *mtproto.ChannelHistoryAnchor
+	StartAfterID int64
+	Backfill     *BackfillPage
 }
 
 // The platform scan routes IDs only. The tenant transaction rechecks the live
 // bindings and takes the same rule lock used by saves and distribution claims.
 func (s *Store) ClaimReconciliation(ctx context.Context, botID int64, selected ReconciliationSide) (*ReconciliationWork, error) {
+	return s.claimReconciliation(ctx, botID, selected, "", "")
+}
+
+func (s *Store) ClaimUserBotReconciliation(ctx context.Context, botID int64, account string) (*ReconciliationWork, error) {
+	tid, err := tenant.RequireTenantID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if account == "" || botID <= 0 {
+		return nil, ErrRule
+	}
+	return s.claimReconciliation(ctx, botID, ReconcileSource, tid, account)
+}
+
+func (s *Store) claimReconciliation(ctx context.Context, botID int64, selected ReconciliationSide, tenantID, account string) (*ReconciliationWork, error) {
 	now := s.now().UnixMilli()
 	var tid, community, id string
 	var side ReconciliationSide
 	err := s.db.Raw().QueryRowContext(ctx, `SELECT r.tenant_id,r.community_id,r.id,side_list.side FROM forwarding_rules r
- JOIN tenants tn ON tn.id=r.tenant_id AND tn.status='active'
- JOIN managed_chats src ON src.id=r.source_asset AND src.tenant_id=r.tenant_id AND src.community_id=r.community_id AND src.enabled=TRUE AND src.chat_type='channel'
+ JOIN tenants tn ON tn.id=r.tenant_id AND tn.status='active'`+sourceJoins+`
  JOIN managed_chats dst ON dst.id=r.target_asset AND dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.enabled=TRUE AND dst.chat_type='channel'
  CROSS JOIN (SELECT 'source' AS side UNION ALL SELECT 'target') side_list
  LEFT JOIN forward_reconciliation f ON f.rule_id=r.id AND f.tenant_id=r.tenant_id AND f.community_id=r.community_id AND f.side=side_list.side
- WHERE r.enabled=TRUE AND (?='' OR side_list.side=?)
+ WHERE r.enabled=TRUE AND `+usableSource+` AND (?='' OR side_list.side=?) AND (?='' OR r.tenant_id=?)
+ AND ((?='' AND (side_list.side='target' OR r.source_asset IS NOT NULL)) OR r.source_userbot=?)
  AND (f.rule_id IS NULL OR f.bot_id<>? OR (f.due_at<=? AND f.lease_until<=?))
  AND (side_list.side='source' OR f.backfill_pts>0 OR f.status='catching_up' OR EXISTS (
    SELECT 1 FROM forward_message_mappings m WHERE m.tenant_id=r.tenant_id AND m.community_id=r.community_id AND m.rule_id=r.id
      AND m.bot_id=? AND m.target_chat_id=dst.telegram_chat_id AND m.target_message_id>0 AND m.applied_hash<>''
      AND m.sync_status IN ('sent','pending','working','failed','blocked')))
  ORDER BY COALESCE(f.due_at,r.enabled_since*1000),r.id,side_list.side LIMIT 1`,
-		selected, selected, botID, now, now, botID).Scan(&tid, &community, &id, &side)
+		selected, selected, tenantID, tenantID, account, account, botID, now, now, botID).Scan(&tid, &community, &id, &side)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -96,6 +112,9 @@ func (s *Store) ClaimReconciliation(ctx context.Context, botID int64, selected R
 		}
 		if err != nil {
 			return err
+		}
+		if side == ReconcileSource && (rule.External != nil && rule.External.UserBot != account || rule.External == nil && account != "") {
+			return nil
 		}
 		row, err := tx.QueryRowContext(ctx, `SELECT bot_id,pts,due_at,lease_until,
  backfill_pts,backfill_top_id,backfill_before_id,backfill_through_id,backfill_mappings FROM forward_reconciliation
@@ -135,6 +154,22 @@ func (s *Store) ClaimReconciliation(ctx context.Context, botID int64, selected R
 // FinishReconciliation commits the replayed messages and the upstream cursor
 // together. A late result from a replaced lease or edited rule cannot advance it.
 func (s *Store) FinishReconciliation(ctx context.Context, work ReconciliationWork, result ReconciliationResult) error {
+	if work.Side == ReconcileSource && work.Rule.External != nil {
+		return ErrConflict
+	}
+	return s.finishReconciliation(ctx, work, result, nil)
+}
+
+// FinishCollected commits only while the worker still holds its collection
+// lease. The account guard runs inside the same transaction as the rule.
+func (s *Store) FinishCollected(ctx context.Context, work ReconciliationWork, result ReconciliationResult, guard func(context.Context, *database.TenantTx) error) error {
+	if guard == nil || work.Side != ReconcileSource || work.Rule.External == nil {
+		return ErrConflict
+	}
+	return s.finishReconciliation(ctx, work, result, guard)
+}
+
+func (s *Store) finishReconciliation(ctx context.Context, work ReconciliationWork, result ReconciliationResult, guard func(context.Context, *database.TenantTx) error) error {
 	rule := work.Rule
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: rule.Tenant, CommunityID: rule.Community})
 	return s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
@@ -161,7 +196,7 @@ func (s *Store) FinishReconciliation(ctx context.Context, work ReconciliationWor
 		} else if err != nil {
 			return err
 		}
-		if current.Revision != rule.Revision || current.SourceChat != rule.SourceChat || current.TargetChat != rule.TargetChat {
+		if current.Revision != rule.Revision || current.SourceChat != rule.SourceChat || current.TargetChat != rule.TargetChat || !sameExternalSource(rule.External, current.External) {
 			_, err = tx.ExecContext(ctx, `UPDATE forward_reconciliation SET lease_id='',lease_until=0
  WHERE tenant_id=? AND community_id=? AND rule_id=? AND side=?`, rule.Tenant, rule.Community, rule.ID, work.Side)
 			return err
@@ -169,6 +204,11 @@ func (s *Store) FinishReconciliation(ctx context.Context, work ReconciliationWor
 		nextState, nextPTS := result.State, pts
 		if history != work.Backfill || pts != work.PTS {
 			return ErrConflict
+		}
+		if guard != nil {
+			if err = guard(ctx, tx); err != nil {
+				return err
+			}
 		}
 		switch nextState {
 		case ReconciliationBackfill:

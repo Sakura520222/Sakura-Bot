@@ -33,6 +33,54 @@ var ErrDistributionRights = errors.New("insufficient Bot channel rights")
 func (r *Runtime) CheckDistribution(ctx context.Context, source, target int64) error {
 	return r.checkDistribution(ctx, source, target, false)
 }
+
+func (r *Runtime) CheckDistributionTarget(ctx context.Context, target int64) error {
+	m, err := r.api.GetChatMember(ctx, r.token, target, r.botID)
+	if err != nil {
+		return err
+	}
+	if !channelAdmin(m, r.botID, true) {
+		return ErrDistributionRights
+	}
+	return nil
+}
+
+func (r *Runtime) ResolveDistributionSource(ctx context.Context, name string) (distribution.ExternalSource, error) {
+	if name == "" || distribution.PublicChannelUsername(name) != name {
+		return distribution.ExternalSource{}, distribution.ErrRule
+	}
+	chat, err := r.api.GetChat(ctx, r.token, "@"+name)
+	if err != nil {
+		return distribution.ExternalSource{}, err
+	}
+	if chat == nil || chat.Type != models.ChatTypeChannel || chat.ID >= 0 {
+		return distribution.ExternalSource{}, distribution.ErrMissing
+	}
+	if chat.HasProtectedContent {
+		return distribution.ExternalSource{}, ErrProtectedChannel
+	}
+	if current := distribution.PublicChannelUsername(chat.Username); current != "" {
+		name = current
+	}
+	return distribution.ExternalSource{ChatID: chat.ID, Username: name, Title: chat.Title}, nil
+}
+
+func (r *Runtime) checkRuleDistribution(ctx context.Context, rule distribution.Rule, deleted bool) error {
+	if rule.External == nil {
+		return r.checkDistribution(ctx, rule.SourceChat, rule.TargetChat, deleted && rule.Delete == "delete")
+	}
+	if !deleted {
+		confirmed, err := r.ResolveDistributionSource(ctx, rule.External.Username)
+		if err != nil {
+			return err
+		}
+		if confirmed.ChatID != rule.SourceChat {
+			return ErrDistributionRights
+		}
+	}
+	return r.CheckDistributionTarget(ctx, rule.TargetChat)
+}
+
 func (r *Runtime) checkDistribution(ctx context.Context, source, target int64, removing bool) error {
 	_, err := r.checkDistributionAccess(ctx, source, target, removing)
 	return err
@@ -94,12 +142,15 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 	if !m.Deleted && m.Desired.Kind == "" {
 		pre = distribution.Outcome{Status: "blocked", Code: "protected_content"}
 	}
+	if pre.Status == "" && b.Rule.External != nil && !m.Deleted && m.Desired.Kind != "text" {
+		pre = distribution.Outcome{Status: "blocked", Code: "external_media_unavailable"}
+	}
 	smart := b.Rule.Mode == "smart" && !m.Deleted
 	if pre.Status == "" && !smart {
 		pre = r.reserveDistribution(work, *b)
 	}
 	if pre.Status == "" {
-		if err := r.checkDistribution(work, b.Rule.SourceChat, b.Rule.TargetChat, m.Deleted && b.Rule.Delete == "delete"); err != nil {
+		if err := r.checkRuleDistribution(work, b.Rule, m.Deleted); err != nil {
 			pre = distributionRightsOutcome(err, m.Attempts)
 		}
 	}
@@ -122,8 +173,8 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 	err = r.distribution.Dispatch(ctx, *b, pre, func(c context.Context, current distribution.Batch) distribution.Outcome {
 		call, stop := context.WithTimeout(c, 8*time.Second)
 		defer stop()
-		if current.Rule.Mode == "smart" && !current.Items[0].Deleted {
-			if err := r.checkDistribution(call, current.Rule.SourceChat, current.Rule.TargetChat, false); err != nil {
+		if (current.Rule.Mode == "smart" || current.Rule.External != nil) && !current.Items[0].Deleted {
+			if err := r.checkRuleDistribution(call, current.Rule, false); err != nil {
 				out := distributionRightsOutcome(err, m.Attempts)
 				if out.Code == "telegram_429" {
 					flood = out.Delay
@@ -172,6 +223,9 @@ func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distributio
 	m := b.Items[0]
 	rule := b.Rule
 	if b.Publish {
+		if rule.External != nil {
+			return r.publishExternalText(ctx, b)
+		}
 		if rule.Mode == "smart" {
 			return r.publishSmart(ctx, b)
 		}
@@ -284,4 +338,22 @@ func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distributio
 		return distribution.Outcome{Status: "pending", Code: "invalid_receipt", CountFailure: true, Delay: time.Second}
 	}
 	return distribution.Outcome{Status: status, Applied: []distribution.Content{c}}
+}
+
+func (r *Runtime) publishExternalText(ctx context.Context, b distribution.Batch) distribution.Outcome {
+	m := b.Items[0]
+	args := map[string]any{
+		"chat_id": b.Rule.TargetChat, "text": m.Desired.Text, "entities": m.Desired.Entities,
+		"link_preview_options": map[string]bool{"is_disabled": true},
+	}
+	if b.ReplyTarget > 0 {
+		args["reply_parameters"] = map[string]any{"message_id": b.ReplyTarget, "allow_sending_without_reply": true}
+	}
+	var res struct {
+		ID int64 `json:"message_id"`
+	}
+	if err := r.api.CallMethodOnce(ctx, r.token, "sendMessage", args, &res); err != nil {
+		return distError(err, true, m.Attempts)
+	}
+	return distribution.Outcome{Status: "sent", IDs: []int64{res.ID}}
 }

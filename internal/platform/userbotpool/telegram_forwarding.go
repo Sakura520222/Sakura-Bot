@@ -1,0 +1,160 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package userbotpool
+
+import (
+	"context"
+	"errors"
+	"math"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+)
+
+func (t Telegram) ReadForwarding(ctx context.Context, access Access, work distribution.ReconciliationWork, cached Peer, read replayForwarding) (forwardPage, error) {
+	if work.Rule.External == nil || read == nil {
+		return forwardPage{}, ErrInput
+	}
+	call, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	var page forwardPage
+	origin := work.Rule.External
+	next, err := t.run(call, access, func(c context.Context, api *tg.Client) error {
+		channel, name, peer, err := verifiedPublicChannel(c, api, *origin, cached)
+		if err != nil {
+			return err
+		}
+		page.peer, page.name = peer, name
+		if work.PTS == 0 && work.Backfill.PTS == 0 {
+			page.result, err = initialForwardingRange(c, api, peer, work.Rule.Since)
+		} else {
+			client := mtproto.NewClientFromTG(api, mtproto.WithSelf(access.Expected, ""))
+			client.Peers().ApplyUsersChats(nil, []tg.ChatClass{channel})
+			page.result, err = read(c, client, name)
+		}
+		if err == nil {
+			_, page.name, page.peer, err = verifiedPublicChannel(c, api, *origin, peer)
+		}
+		return err
+	})
+	page.next = next
+	return page, err
+}
+
+func verifiedPublicChannel(ctx context.Context, api *tg.Client, origin distribution.ExternalSource, cached Peer) (*tg.Channel, string, Peer, error) {
+	kind, rawID := mtproto.ParseMarkedPeerID(origin.ChatID)
+	if kind != mtproto.PeerKindChannel || rawID <= 0 {
+		return nil, "", Peer{}, ErrProtected
+	}
+	peer := cached
+	if peer.ID != rawID || peer.Hash == 0 {
+		resolved, err := api.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: origin.Username})
+		if tgerr.Is(err, "USERNAME_NOT_OCCUPIED", "USERNAME_INVALID") {
+			return nil, "", Peer{}, ErrProtected
+		}
+		if err != nil {
+			return nil, "", Peer{}, err
+		}
+		if mtproto.PeerMarkedID(resolved.Peer) != origin.ChatID {
+			return nil, "", Peer{}, ErrProtected
+		}
+		peer = Peer{}
+		for _, v := range resolved.Chats {
+			if ch, ok := v.(*tg.Channel); ok && ch.ID == rawID && !ch.Min {
+				h, _ := ch.GetAccessHash()
+				peer = Peer{ID: rawID, Hash: h}
+				break
+			}
+		}
+	}
+	if peer.Hash == 0 {
+		return nil, "", Peer{}, ErrProtected
+	}
+	res, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{&tg.InputChannel{ChannelID: rawID, AccessHash: peer.Hash}})
+	if err != nil {
+		return nil, "", Peer{}, err
+	}
+	for _, v := range res.GetChats() {
+		ch, ok := v.(*tg.Channel)
+		if !ok || ch.ID != rawID {
+			continue
+		}
+		name := distribution.PublicChannelUsername(ch.Username)
+		if name == "" {
+			for _, alias := range ch.Usernames {
+				if alias.Active {
+					name = distribution.PublicChannelUsername(alias.Username)
+					if name != "" {
+						break
+					}
+				}
+			}
+		}
+		if ch.Min || !ch.Broadcast || ch.Noforwards || ch.Restricted || name == "" {
+			break
+		}
+		if h, ok := ch.GetAccessHash(); ok {
+			peer.Hash = h
+		} else {
+			ch.SetAccessHash(peer.Hash)
+		}
+		return ch, name, peer, nil
+	}
+	return nil, "", Peer{}, ErrProtected
+}
+
+func initialForwardingRange(ctx context.Context, api *tg.Client, peer Peer, since int64) (distribution.ReconciliationResult, error) {
+	if since <= 0 || since > math.MaxInt32 {
+		return distribution.ReconciliationResult{}, distribution.ErrRule
+	}
+	latest, pts, err := publicHistoryBound(ctx, api, peer, 0)
+	if err != nil {
+		return distribution.ReconciliationResult{}, err
+	}
+	var older int64
+	if latest > 0 {
+		older, _, err = publicHistoryBound(ctx, api, peer, int(since))
+		if err != nil {
+			return distribution.ReconciliationResult{}, err
+		}
+	}
+	return distribution.ReconciliationResult{
+		State: distribution.ReconciliationBackfill, Delay: time.Second,
+		Anchor:       &mtproto.ChannelHistoryAnchor{PTS: pts, TopMessageID: latest},
+		StartAfterID: min(older, latest),
+	}, nil
+}
+
+func publicHistoryBound(ctx context.Context, api *tg.Client, peer Peer, before int) (int64, int64, error) {
+	res, err := api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
+		Peer: &tg.InputPeerChannel{ChannelID: peer.ID, AccessHash: peer.Hash}, Limit: 1, OffsetDate: before,
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	page, ok := res.(*tg.MessagesChannelMessages)
+	if !ok || page.Pts <= 0 || len(page.Messages) > 1 {
+		return 0, 0, errors.New("Telegram did not return a public channel history bound")
+	}
+	if len(page.Messages) == 0 {
+		return 0, int64(page.Pts), nil
+	}
+	var id, date int
+	var chat tg.PeerClass
+	switch m := page.Messages[0].(type) {
+	case *tg.Message:
+		id, date, chat = m.ID, m.Date, m.PeerID
+	case *tg.MessageService:
+		id, date, chat = m.ID, m.Date, m.PeerID
+	}
+	if id <= 0 || id > math.MaxInt32 || mtproto.PeerMarkedID(chat) != mtproto.ChannelMarkedID(peer.ID) {
+		return 0, 0, errors.New("Telegram history bound did not match the configured channel")
+	}
+	if before > 0 && (date <= 0 || date >= before) {
+		return 0, int64(page.Pts), nil
+	}
+	return int64(id), int64(page.Pts), nil
+}

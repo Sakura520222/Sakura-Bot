@@ -39,7 +39,7 @@ func RunControlPlane(ctx context.Context, cfg *config.Config) error {
 	return runHostedRole(ctx, cfg, true, !external)
 }
 
-// RunPlatformWorker runs the distributed job consumers without a Web listener or a Telegram session.
+// RunPlatformWorker runs the distributed job consumers for the platform.
 func RunPlatformWorker(ctx context.Context, cfg *config.Config) error {
 	return runHostedRole(ctx, cfg, false, true)
 }

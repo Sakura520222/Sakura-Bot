@@ -78,6 +78,13 @@ func (s *Store) finishBackfill(ctx context.Context, tx *database.TenantTx, work 
 			a.PTS <= work.PTS || a.PTS >= historyIDEnd || a.TopMessageID < 0 || a.TopMessageID >= historyIDEnd {
 			return "", 0, b, ErrConflict
 		}
+		if result.StartAfterID != 0 {
+			if work.PTS != 0 || work.Side != ReconcileSource || work.Rule.External == nil ||
+				result.StartAfterID < 0 || result.StartAfterID > a.TopMessageID {
+				return "", 0, b, ErrConflict
+			}
+			b.ThroughID = result.StartAfterID
+		}
 		b.PTS, b.TopID, b.BeforeID = a.PTS, a.TopMessageID, a.TopMessageID+1
 		if work.Side == ReconcileTarget || b.TopID <= b.ThroughID {
 			b.Mappings, b.BeforeID = true, historyIDEnd

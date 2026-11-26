@@ -9,6 +9,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,10 +26,19 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 	raw.SetMaxOpenConns(1)
 	_, err = raw.Exec(`CREATE TABLE tenants(id TEXT,status TEXT);INSERT INTO tenants VALUES('a','active'),('b','active');
  CREATE TABLE communities(id TEXT,tenant_id TEXT,locale TEXT);INSERT INTO communities VALUES('c','a','en-US'),('other','b','en-US');
+ CREATE TABLE tenant_userbots(id TEXT,tenant_id TEXT,owner_id TEXT,telegram_user_id INTEGER,state TEXT);
+ CREATE TABLE platform_users(id TEXT,status TEXT);
+ CREATE TABLE tenant_members(tenant_id TEXT,user_id TEXT,status TEXT,role TEXT);
+ CREATE TABLE user_identities(user_id TEXT,provider TEXT,subject TEXT);
+ INSERT INTO tenant_userbots VALUES('collector','a','u',777,'ready'),('foreign-collector','b','v',666,'ready');
+ INSERT INTO platform_users VALUES('u','active'),('v','active');
+ INSERT INTO tenant_members VALUES('a','u','active','tenant_owner'),('b','v','active','tenant_owner');
+ INSERT INTO user_identities VALUES('u','telegram_oidc','777'),('v','telegram_oidc','666');
  CREATE TABLE forward_smart_policies(rule_id TEXT PRIMARY KEY,tenant_id TEXT,policy_json TEXT);
  CREATE TABLE managed_chats(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,telegram_chat_id INTEGER,chat_type TEXT,title TEXT,username TEXT,enabled INTEGER);
  INSERT INTO managed_chats VALUES('src','a','c',-1001,'channel','source','',TRUE),('dst','a','c',-1002,'channel','target','',TRUE),('foreign','b','other',-1003,'channel','foreign','',TRUE);
- CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT,target_asset TEXT,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT);
+ CREATE TABLE external_source_chats(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,community_id TEXT NOT NULL,telegram_chat_id INTEGER,username TEXT,source_ref TEXT,title TEXT DEFAULT '',UNIQUE(tenant_id,community_id,source_ref));
+ CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT,external_source TEXT,source_userbot TEXT,target_asset TEXT,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT);
  CREATE TABLE forward_message_mappings(tenant_id TEXT,community_id TEXT,rule_id TEXT,bot_id INTEGER,target_chat_id INTEGER,target_message_id INTEGER,applied_hash TEXT,sync_status TEXT);
  CREATE TABLE forward_reconciliation(rule_id TEXT NOT NULL,tenant_id TEXT,community_id TEXT,bot_id INTEGER,pts INTEGER DEFAULT 0,status TEXT DEFAULT '',checked_at INTEGER DEFAULT 0,due_at INTEGER DEFAULT 0,earliest_at INTEGER DEFAULT 0,lease_id TEXT DEFAULT '',lease_until INTEGER DEFAULT 0,side TEXT NOT NULL DEFAULT 'source',backfill_pts INTEGER NOT NULL DEFAULT 0,backfill_top_id INTEGER NOT NULL DEFAULT 0,backfill_before_id INTEGER NOT NULL DEFAULT 0,backfill_through_id INTEGER NOT NULL DEFAULT 0,backfill_mappings BOOLEAN NOT NULL DEFAULT FALSE,PRIMARY KEY(rule_id,side));`)
 	if err != nil {
@@ -84,5 +94,41 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 	req("c", tenant.RoleOperator, "POST", "", 200)
 	if checks != 1 {
 		t.Fatal("the manual action should only schedule the authorized background check")
+	}
+
+	url = "/api/v1/communities/c/forwarding/rules"
+	s.deps.HostedUserBots = new(userbotpool.Store)
+	resolutions, targetChecks := 0, 0
+	s.deps.ResolveDistributionSource = func(_ context.Context, name string) (distribution.ExternalSource, error) {
+		resolutions++
+		if name != "publicfixture" {
+			t.Fatalf("incorrect normalized public source %s", name)
+		}
+		return distribution.ExternalSource{ChatID: -1001234567891, Username: name, Title: "Fixture"}, nil
+	}
+	s.deps.CheckDistributionTarget = func(_ context.Context, target int64) error {
+		targetChecks++
+		if target != -1002 {
+			t.Fatalf("incorrect managed target %d", target)
+		}
+		return nil
+	}
+	ext := `{"external_source":{"username":"https://t.me/PublicFixture","userbot_id":"collector"},"target_asset":"dst","mode":"copy","sync_edits":true,"delete_policy":"mark","enabled":true}`
+	req("c", tenant.RoleOperator, "POST", strings.Replace(ext, "dst", "foreign", 1), 404)
+	req("c", tenant.RoleOperator, "POST", strings.Replace(ext, `:"collector"`, `:"foreign-collector"`, 1), 404)
+	req("c", tenant.RoleOperator, "POST", strings.Replace(ext, "https://t.me/PublicFixture", "https://t.me/+private", 1), 400)
+	if resolutions != 0 || targetChecks != 0 {
+		t.Fatal("ineligible public rules reached Telegram")
+	}
+	req("c", tenant.RoleOperator, "POST", ext, 201)
+	if resolutions != 1 || targetChecks != 1 || checks != 1 {
+		t.Fatal("public route did not use only public identity and target rights")
+	}
+	var sources, assets int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM external_source_chats WHERE tenant_id='a' AND telegram_chat_id=-1001234567891`).Scan(&sources); err != nil || sources != 1 {
+		t.Fatalf("public source was not registered: %d %v", sources, err)
+	}
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM managed_chats WHERE telegram_chat_id=-1001234567891`).Scan(&assets); err != nil || assets != 0 {
+		t.Fatalf("public source claimed managed asset ownership: %d %v", assets, err)
 	}
 }

@@ -43,7 +43,12 @@ func (s *Store) clockSQL() string {
 	return "CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)"
 }
 func (s *Store) eligible() string {
-	return tenantActive + " AND " + ownerEligible + ` AND (a.state='authorizing' AND a.deadline_ms>` + s.clockSQL() + ` OR a.state='revoking' OR (a.state='ready' AND EXISTS(SELECT 1 FROM userbot_history_jobs j WHERE j.tenant_id=a.tenant_id AND j.account_id=a.id AND j.state='queued')))`
+	jobs := `EXISTS(SELECT 1 FROM userbot_history_jobs j WHERE j.tenant_id=a.tenant_id AND j.account_id=a.id AND j.state='queued')`
+	if s.distribution != nil {
+		jobs += s.forwardingDue()
+	}
+	return tenantActive + " AND " + ownerEligible + ` AND (a.state='authorizing' AND a.deadline_ms>` + s.clockSQL() +
+		` OR a.state='revoking' OR (a.state='ready' AND ( ` + jobs + ` )))`
 }
 
 func (s *Store) take(ctx context.Context) (lease, bool, error) {
@@ -181,6 +186,10 @@ func (s *Store) cleanup(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
+	_, e = s.db.Raw().ExecContext(ctx, `DELETE FROM userbot_external_peer_cache WHERE EXISTS(SELECT 1 FROM tenant_userbots a WHERE a.tenant_id=userbot_external_peer_cache.tenant_id AND a.id=userbot_external_peer_cache.account_id AND a.state='disabled')`)
+	if e != nil {
+		return e
+	}
 	_, e = s.db.Raw().ExecContext(ctx, `UPDATE userbot_history_jobs SET state='cancelled',invite_box=NULL WHERE state='queued' AND NOT EXISTS(
 		SELECT 1 FROM tenant_userbots a JOIN managed_chats c ON c.tenant_id=a.tenant_id JOIN private_knowledge_archives ar ON ar.tenant_id=c.tenant_id AND ar.community_id=c.community_id AND ar.managed_chat_id=c.id
 		WHERE a.tenant_id=userbot_history_jobs.tenant_id AND a.id=userbot_history_jobs.account_id AND a.generation=userbot_history_jobs.generation AND a.state='ready' AND c.enabled=TRUE AND c.id=userbot_history_jobs.managed_chat_id AND ar.enabled=TRUE)`)
@@ -264,6 +273,13 @@ func (s *Store) work(ctx context.Context, l lease, api Transport) error {
 			return s.failure(ctx, l, "", e)
 		}
 		return s.update(ctx, l, "state='disabled',session_box=NULL,last_error='',deadline_ms=0")
+	}
+	if s.distribution != nil {
+		if collector, ok := api.(forwardingTransport); ok {
+			if handled, err := s.collectForwarding(ctx, l, acc, collector); handled || err != nil {
+				return err
+			}
+		}
 	}
 	j, chat, peer, e := s.nextJob(ctx, l)
 	if errors.Is(e, sql.ErrNoRows) {

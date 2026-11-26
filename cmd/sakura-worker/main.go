@@ -60,9 +60,9 @@ func main() {
 }
 func run(ctx context.Context) error {
 	cfg := config.Default()
-	id, e := cfg.TelegramAPIID()
-	if e != nil || id <= 0 || cfg.TelegramAPIHash() == "" {
-		return fmt.Errorf("configure TELEGRAM_API_ID and TELEGRAM_API_HASH")
+	transport, e := userbotpool.TelegramFromConfig(cfg)
+	if e != nil {
+		return e
 	}
 	manager := db.NewMain(cfg)
 	if e := manager.OpenMain(ctx); e != nil {
@@ -79,5 +79,5 @@ func run(ctx context.Context) error {
 	if pool == nil {
 		return fmt.Errorf("worker requires SAKURA_DEPLOY_MODE=saas and SAKURA_HOSTED_USERBOTS=true")
 	}
-	return pool.Run(ctx, userbotpool.Telegram{AppID: id, AppHash: cfg.TelegramAPIHash()}, slog.Default())
+	return pool.Run(ctx, transport, slog.Default())
 }

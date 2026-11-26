@@ -314,10 +314,9 @@ func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
 	var msg int64
 	// Platform routing only selects IDs. Content and both assets are then locked at tenant scope.
 	err := s.db.Raw().QueryRowContext(ctx, `SELECT m.tenant_id,m.community_id,m.rule_id,m.source_message_id FROM forward_message_mappings m JOIN forwarding_rules r ON r.id=m.rule_id AND r.tenant_id=m.tenant_id
-      JOIN tenants tn ON tn.id=r.tenant_id AND tn.status='active'
-      JOIN managed_chats src ON src.id=r.source_asset AND src.tenant_id=r.tenant_id AND src.community_id=r.community_id AND src.enabled=TRUE AND src.chat_type='channel'
+      JOIN tenants tn ON tn.id=r.tenant_id AND tn.status='active'`+sourceJoins+`
       JOIN managed_chats dst ON dst.id=r.target_asset AND dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.enabled=TRUE AND dst.chat_type='channel'
-      WHERE m.bot_id=? AND (r.enabled=TRUE OR m.sync_status='sending') AND m.sync_status IN ('pending','working','sending') AND m.due_at<=?
+      WHERE `+usableSource+` AND m.bot_id=? AND (r.enabled=TRUE OR m.sync_status='sending') AND m.sync_status IN ('pending','working','sending') AND m.due_at<=?
       AND (m.sync_status='sending' OR m.target_message_id>0 OR m.source_deleted=TRUE OR NOT EXISTS (
        SELECT 1 FROM forward_reconciliation f WHERE f.tenant_id=m.tenant_id AND f.rule_id=m.rule_id AND f.bot_id=m.bot_id AND f.side='source' AND (f.status='catching_up' OR f.backfill_pts>0)))
       AND NOT EXISTS (SELECT 1 FROM forward_message_mappings prev WHERE prev.tenant_id=m.tenant_id AND prev.rule_id=m.rule_id AND prev.bot_id=m.bot_id
