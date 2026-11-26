@@ -114,6 +114,10 @@ func (s *Store) guardForwardingAccount(ctx context.Context, tx *database.TenantT
 	if rule.Tenant != l.tid || rule.External == nil || rule.External.UserBot != l.id {
 		return ErrLease
 	}
+	return s.guardAccountLease(ctx, tx, l)
+}
+
+func (s *Store) guardAccountLease(ctx context.Context, tx *database.TenantTx, l lease) error {
 	row, err := tx.QueryRowContext(ctx, `SELECT a.id FROM tenant_userbots a WHERE a.tenant_id=? AND `+s.fenceWhere()+s.lock(), l.args()...)
 	if err != nil {
 		return err

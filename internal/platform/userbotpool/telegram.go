@@ -30,6 +30,7 @@ import (
 type Telegram struct {
 	AppID   int
 	AppHash string
+	live    *telegramLiveSession
 }
 
 func TelegramFromConfig(cfg *config.Config) (Telegram, error) {
@@ -133,6 +134,18 @@ func (t Telegram) run(ctx context.Context, a Access, fn func(context.Context, *t
 	return t.runClient(ctx, a, func(c context.Context, client *telegram.Client) error { return fn(c, client.API()) })
 }
 func (t Telegram) runClient(ctx context.Context, a Access, fn func(context.Context, *telegram.Client) error) ([]byte, error) {
+	if live := t.live; live != nil {
+		if live.expected != a.Expected {
+			return nil, ErrMismatch
+		}
+		if err := a.Guard(ctx); err != nil {
+			return nil, err
+		}
+		if err := fn(context.WithValue(ctx, telegramOperationGuard{}, a.Guard), live.client); err != nil {
+			return nil, classify(err)
+		}
+		return live.storage.Bytes(nil)
+	}
 	var mem session.StorageMemory
 	if e := mem.StoreSession(ctx, a.Session); e != nil {
 		return nil, e

@@ -38,6 +38,17 @@ func (t Telegram) ReadForwarding(ctx context.Context, access Access, work distri
 		if err == nil {
 			_, page.name, page.peer, err = verifiedPublicChannel(c, api, *origin, peer)
 		}
+		if err == nil && t.live != nil {
+			switch page.result.State {
+			case distribution.ReconciliationCurrent:
+				if t.live.shortPoll[work.Rule.ID] {
+					page.result.Delay = max(time.Second, page.result.Earliest)
+				}
+				page.result.Earliest = 0
+			case distribution.ReconciliationPaging, distribution.ReconciliationBackfill:
+				page.result.Earliest = 0
+			}
+		}
 		return err
 	})
 	page.next = next

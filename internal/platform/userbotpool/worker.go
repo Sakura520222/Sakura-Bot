@@ -43,21 +43,24 @@ func (s *Store) clockSQL() string {
 	}
 	return "CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)"
 }
-func (s *Store) eligible() string {
+func (s *Store) eligible(online bool) string {
 	jobs := `EXISTS(SELECT 1 FROM userbot_history_jobs j WHERE j.tenant_id=a.tenant_id AND j.account_id=a.id AND j.state='queued')`
 	if s.distribution != nil {
 		jobs += s.forwardingDue()
 		jobs += s.forwardingMediaDue()
 		jobs += distribution.NativeWorkerDue(s.senderBotID, s.clockSQL())
+		if online {
+			jobs += liveSourcesDue
+		}
 	}
 	return tenantActive + " AND " + ownerEligible + ` AND (a.state='authorizing' AND a.deadline_ms>` + s.clockSQL() +
 		` OR a.state='revoking' OR (a.state='ready' AND ( ` + jobs + ` )))`
 }
 
-func (s *Store) take(ctx context.Context) (lease, bool, error) {
+func (s *Store) take(ctx context.Context, online bool) (lease, bool, error) {
 	var l lease
 	// Platform worker discovers only eligible account IDs and scopes all subsequent use to that account, tenant, generation and random fence.
-	q := `SELECT a.id,a.tenant_id,a.owner_id,a.telegram_user_id,a.generation,a.state,a.deadline_ms FROM tenant_userbots a WHERE a.next_ms<=` + s.clockSQL() + " AND a.lease_until<=" + s.clockSQL() + " AND " + s.eligible() + " ORDER BY a.next_ms,a.consented_ms,a.id LIMIT 1"
+	q := `SELECT a.id,a.tenant_id,a.owner_id,a.telegram_user_id,a.generation,a.state,a.deadline_ms FROM tenant_userbots a WHERE a.next_ms<=` + s.clockSQL() + " AND a.lease_until<=" + s.clockSQL() + " AND " + s.eligible(online) + " ORDER BY a.next_ms,a.consented_ms,a.id LIMIT 1"
 	e := s.db.Raw().QueryRowContext(ctx, q).Scan(&l.id, &l.tid, &l.owner, &l.tgID, &l.generation, &l.kind, &l.deadline)
 	if errors.Is(e, sql.ErrNoRows) {
 		return l, false, nil
@@ -67,7 +70,8 @@ func (s *Store) take(ctx context.Context) (lease, bool, error) {
 	}
 	l.key = database.NewUUIDv7Hex()
 	q = fmt.Sprintf(`UPDATE tenant_userbots AS a SET fence=?, lease_until=%s+45000, prompt_box=NULL,proof_box=NULL,prompt_kind='',prompt_nonce='',prompt_until=0
-		WHERE a.tenant_id=? AND a.id=? AND a.generation=? AND a.state=? AND a.lease_until<=%s AND %s`, s.clockSQL(), s.clockSQL(), s.eligible())
+		WHERE a.tenant_id=? AND a.id=? AND a.generation=? AND a.state=? AND a.next_ms<=%s AND a.lease_until<=%s AND %s`,
+		s.clockSQL(), s.clockSQL(), s.clockSQL(), s.eligible(online))
 	res, e := s.db.Raw().ExecContext(ctx, q, l.key, l.tid, l.id, l.generation, l.kind)
 	if e != nil {
 		return l, false, e
@@ -277,52 +281,79 @@ func (s *Store) work(ctx context.Context, l lease, api Transport) error {
 		}
 		return s.update(ctx, l, "state='disabled',session_box=NULL,last_error='',deadline_ms=0")
 	}
-	if s.distribution != nil {
-		if collector, ok := api.(forwardingTransport); ok {
-			if handled, err := s.collectForwarding(ctx, l, acc, collector); handled || err != nil {
-				return err
-			}
-		}
-		if sender, ok := api.(nativeForwardingTransport); ok {
-			if handled, err := s.publishNativeForward(ctx, l, acc, sender); handled || err != nil {
-				return err
-			}
-		}
-		if collector, ok := api.(forwardingMediaTransport); ok {
-			if handled, err := s.collectForwardingMedia(ctx, l, acc, collector); handled || err != nil {
-				return err
-			}
+	if live, ok := api.(liveForwardingTransport); ok && s.distribution != nil {
+		if handled, err := s.workLiveForwarding(ctx, l, acc, live); handled || err != nil {
+			return err
 		}
 	}
+	_, _, e = s.readyWork(ctx, l, acc, api, 0)
+	return e
+}
+
+// A live account alternates reconciliation, delivery, media and archive work.
+// Single-operation sessions retain their original ordering.
+func (s *Store) readyWork(ctx context.Context, l lease, acc Access, api Transport, start int) (int, bool, error) {
+	const kinds = 4
+	for i := range kinds {
+		kind := (start + i) % kinds
+		var handled bool
+		var err error
+		if kind == 3 {
+			handled, err = s.readHistoryWork(ctx, l, acc, api)
+		} else if s.distribution != nil {
+			switch kind {
+			case 0:
+				if collector, ok := api.(forwardingTransport); ok {
+					handled, err = s.collectForwarding(ctx, l, acc, collector)
+				}
+			case 1:
+				if sender, ok := api.(nativeForwardingTransport); ok {
+					handled, err = s.publishNativeForward(ctx, l, acc, sender)
+				}
+			case 2:
+				if collector, ok := api.(forwardingMediaTransport); ok {
+					handled, err = s.collectForwardingMedia(ctx, l, acc, collector)
+				}
+			}
+		}
+		if handled || err != nil {
+			return (kind + 1) % kinds, handled, err
+		}
+	}
+	return start, false, nil
+}
+
+func (s *Store) readHistoryWork(ctx context.Context, l lease, acc Access, api Transport) (bool, error) {
 	j, chat, peer, e := s.nextJob(ctx, l)
 	if errors.Is(e, sql.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if e != nil {
-		return e
+		return false, e
 	}
 	if e := s.bill.CheckResourceEntitlement(l.ctx(ctx), "userbots", 1); e != nil {
 		if !errors.Is(e, billing.ErrEntitlementExceeded) && !errors.Is(e, billing.ErrSubscriptionReadOnly) {
-			return e
+			return true, e
 		}
 		_, err := s.db.Raw().ExecContext(ctx, `UPDATE userbot_history_jobs SET state='failed',invite_box=NULL,last_error='plan_limit' WHERE tenant_id=? AND id=? AND account_id=? AND state='queued' AND EXISTS(SELECT 1 FROM tenant_userbots a WHERE a.tenant_id=userbot_history_jobs.tenant_id AND a.id=userbot_history_jobs.account_id AND a.fence=?)`, l.tid, j.ID, l.id, l.key)
-		return err
+		return true, err
 	}
 	acc.Guard = func(c context.Context) error { return s.guard(c, l, j.ID) }
 	if e = acc.Guard(ctx); e != nil {
-		return e
+		return true, e
 	}
 	page, next, e := api.Read(ctx, acc, chat, peer, j)
 	if e == nil {
 		e = s.finishPage(ctx, l, j, chat, page, next)
 	}
 	if e != nil {
-		return s.failure(ctx, l, j.ID, e)
+		return true, s.failure(ctx, l, j.ID, e)
 	}
-	return nil
+	return true, nil
 }
 func (s *Store) Step(ctx context.Context, api Transport) (bool, error) {
-	l, ok, e := s.take(ctx)
+	_, online := api.(liveForwardingTransport)
+	l, ok, e := s.take(ctx, online)
 	if e != nil || !ok {
 		return ok, e
 	}

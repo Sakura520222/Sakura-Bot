@@ -36,13 +36,14 @@ type ReconciliationStatus struct {
 }
 
 type ReconciliationWork struct {
-	Rule      Rule
-	BotID     int64
-	PTS       int64
-	Side      ReconciliationSide
-	Backfill  BackfillCursor
-	lease     string
-	claimedAt int64
+	Rule         Rule
+	BotID        int64
+	PTS          int64
+	Side         ReconciliationSide
+	Backfill     BackfillCursor
+	lease        string
+	claimedAt    int64
+	wakeRevision int64
 }
 
 type ReconciliationChange struct {
@@ -116,23 +117,23 @@ func (s *Store) claimReconciliation(ctx context.Context, botID int64, selected R
 		if side == ReconcileSource && (rule.External != nil && rule.External.UserBot != account || rule.External == nil && account != "") {
 			return nil
 		}
-		row, err := tx.QueryRowContext(ctx, `SELECT bot_id,pts,due_at,lease_until,
+		row, err := tx.QueryRowContext(ctx, `SELECT bot_id,pts,due_at,lease_until,wake_revision,
  backfill_pts,backfill_top_id,backfill_before_id,backfill_through_id,backfill_mappings FROM forward_reconciliation
  WHERE tenant_id=? AND community_id=? AND rule_id=? AND side=?`+s.lockSuffix(), tid, community, id, side)
 		if err != nil {
 			return err
 		}
-		var owner, pts, due, until int64
+		var owner, pts, due, until, wakeRevision int64
 		var history BackfillCursor
-		switch err = row.Scan(&owner, &pts, &due, &until, &history.PTS, &history.TopID, &history.BeforeID, &history.ThroughID, &history.Mappings); {
+		switch err = row.Scan(&owner, &pts, &due, &until, &wakeRevision, &history.PTS, &history.TopID, &history.BeforeID, &history.ThroughID, &history.Mappings); {
 		case errors.Is(err, sql.ErrNoRows):
 			_, err = tx.ExecContext(ctx, `INSERT INTO forward_reconciliation(rule_id,tenant_id,community_id,bot_id,side)
  VALUES(?,?,?,?,?)`, id, tid, community, botID, side)
 		case err == nil && owner != botID:
-			_, err = tx.ExecContext(ctx, `UPDATE forward_reconciliation SET bot_id=?,pts=0,status='',checked_at=0,due_at=0,earliest_at=0,lease_id='',lease_until=0
+			_, err = tx.ExecContext(ctx, `UPDATE forward_reconciliation SET bot_id=?,pts=0,status='',checked_at=0,due_at=0,earliest_at=0,lease_id='',lease_until=0,wake_revision=0
  ,backfill_pts=0,backfill_top_id=0,backfill_before_id=0,backfill_through_id=0,backfill_mappings=FALSE
  WHERE tenant_id=? AND community_id=? AND rule_id=? AND side=?`, botID, tid, community, id, side)
-			pts = 0
+			pts, wakeRevision = 0, 0
 			history = BackfillCursor{}
 		case err == nil && (due > now || until > now):
 			return nil
@@ -144,7 +145,7 @@ func (s *Store) claimReconciliation(ctx context.Context, botID int64, selected R
 		_, err = tx.ExecContext(ctx, `UPDATE forward_reconciliation SET lease_id=?,lease_until=?
  WHERE tenant_id=? AND community_id=? AND rule_id=? AND bot_id=? AND side=?`, lease, now+time.Minute.Milliseconds(), tid, community, id, botID, side)
 		if err == nil {
-			work = &ReconciliationWork{Rule: rule, BotID: botID, PTS: pts, Side: side, Backfill: history, lease: lease, claimedAt: now}
+			work = &ReconciliationWork{Rule: rule, BotID: botID, PTS: pts, Side: side, Backfill: history, lease: lease, claimedAt: now, wakeRevision: wakeRevision}
 		}
 		return err
 	})
@@ -181,17 +182,17 @@ func (s *Store) finishReconciliation(ctx context.Context, work ReconciliationWor
 			return err
 		}
 		now := s.now().UnixMilli()
-		row, err := tx.QueryRowContext(ctx, `SELECT pts,status,
+		row, err := tx.QueryRowContext(ctx, `SELECT pts,status,wake_revision,
  backfill_pts,backfill_top_id,backfill_before_id,backfill_through_id,backfill_mappings FROM forward_reconciliation
  WHERE tenant_id=? AND community_id=? AND rule_id=? AND bot_id=? AND side=? AND lease_id=? AND lease_until>?`+s.lockSuffix(),
 			rule.Tenant, rule.Community, rule.ID, work.BotID, work.Side, work.lease, now)
 		if err != nil {
 			return err
 		}
-		var pts int64
+		var pts, wakeRevision int64
 		var state string
 		var history BackfillCursor
-		if err = row.Scan(&pts, &state, &history.PTS, &history.TopID, &history.BeforeID, &history.ThroughID, &history.Mappings); errors.Is(err, sql.ErrNoRows) {
+		if err = row.Scan(&pts, &state, &wakeRevision, &history.PTS, &history.TopID, &history.BeforeID, &history.ThroughID, &history.Mappings); errors.Is(err, sql.ErrNoRows) {
 			return nil
 		} else if err != nil {
 			return err
@@ -254,10 +255,17 @@ func (s *Store) finishReconciliation(ctx context.Context, work ReconciliationWor
 		default:
 			return ErrConflict
 		}
+		due, earliest := now+result.Delay.Milliseconds(), now+result.Earliest.Milliseconds()
+		// A wake arriving during a Telegram request needs one more pass after
+		// the current result commits. Failed reads retain their backoff.
+		if wakeRevision > work.wakeRevision &&
+			(result.State == ReconciliationCurrent || result.State == ReconciliationPaging || result.State == ReconciliationBackfill) {
+			due = min(due, earliest)
+		}
 		_, err = tx.ExecContext(ctx, `UPDATE forward_reconciliation SET pts=?,status=?,checked_at=?,due_at=?,earliest_at=?,lease_id='',lease_until=0
  ,backfill_pts=?,backfill_top_id=?,backfill_before_id=?,backfill_through_id=?,backfill_mappings=?
  WHERE tenant_id=? AND community_id=? AND rule_id=? AND side=?`,
-			nextPTS, nextState, now, now+result.Delay.Milliseconds(), now+result.Earliest.Milliseconds(),
+			nextPTS, nextState, now, due, earliest,
 			history.PTS, history.TopID, history.BeforeID, history.ThroughID, history.Mappings,
 			rule.Tenant, rule.Community, rule.ID, work.Side)
 		return err
