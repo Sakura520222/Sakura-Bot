@@ -230,8 +230,29 @@ export async function getPublishedModelPrices() {
   return res.data.data;
 }
 
-export async function publishModelPrice(price: PublishedModelPrice) {
-  await apiClient.post("/v1/admin/model-prices", price);
+export interface ConfiguredPriceModel {
+  model: string;
+  sources: string[];
+  purposes: string[];
+}
+
+export async function getConfiguredPriceModels(): Promise<ConfiguredPriceModel[]> {
+  const res = await apiClient.get<V1Envelope<{items:ConfiguredPriceModel[]}>>("/v1/admin/model-prices/catalog");
+  if (!res.data.data) throw new Error(res.data.message);
+  return res.data.data.items;
+}
+
+export type ModelPriceInput = Omit<PublishedModelPrice, "price_version">;
+export async function publishModelPrice(price: ModelPriceInput, key: string, current?: PublishedModelPrice) {
+  const headers = current ? { "If-Match": '"'+current.price_version+'"' } : { "If-None-Match":"*" };
+  const res=await apiClient.post<V1Envelope<PublishedModelPrice>>("/v1/admin/model-prices",price,{headers:{"Idempotency-Key":key,...headers}});
+  return res.data.data;
+}
+export interface ReviewPrice extends PublishedModelPrice { created_at:string }
+export async function getInferenceReviewPrices(id:string):Promise<ReviewPrice[]> {
+  const res=await apiClient.get<V1Envelope<{items:ReviewPrice[]}>>("/v1/admin/inference-reviews/"+encodeURIComponent(id)+"/prices");
+  if(!res.data.data)throw new Error(res.data.message);
+  return res.data.data.items;
 }
 
 export interface InferenceReview {

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -347,11 +348,34 @@ func migrateAIProvidersInternal(doc map[string]any, env *Env) (aiProfiles, error
 	}
 
 	defAPIKey, defBaseURL, defModel := legacyEnvAIDefaults(env)
+	// Surface the original deployment's actual default in the same provider
+	// pool as its named profiles. A blank deployment has no model to price.
+	defaultKey, defaultURL, defaultModel := stringField(doc, "api_key"), stringField(doc, "base_url"), stringField(doc, "model")
+	if defaultKey == "" {
+		defaultKey = defAPIKey
+	}
+	if defaultURL == "" {
+		defaultURL = defBaseURL
+	}
+	if defaultModel == "" {
+		defaultModel = defModel
+	}
+	haveDefault := defaultKey != "" || stringField(doc, "model") != "" || env != nil && env.Get(KeyLLMModel) != ""
+	var reviewModel string
+	if !haveDefault && len(parsed.profiles) == 0 && env != nil {
+		if model := strings.TrimSpace(env.Get("SAKURA_PLATFORM_AI_MODEL")); model != "" {
+			defaultKey = strings.TrimSpace(env.Get("SAKURA_PLATFORM_AI_API_KEY"))
+			defaultURL = strings.TrimSpace(env.Get("SAKURA_PLATFORM_AI_BASE_URL"))
+			defaultModel = model
+			reviewModel = strings.TrimSpace(env.Get("SAKURA_PLATFORM_WIKI_REVIEW_MODEL"))
+			haveDefault = true
+		}
+	}
 
 	routing := make(map[string]aiRoute, len(AIPurposes))
 	for _, purpose := range AIPurposes {
 		route := parsed.routing[purpose]
-		if route.profileID == "" && route.model == "" {
+		if route.profileID == "" && route.model == "" && (!haveDefault || inheritsNamedPurpose(parsed.routing, purpose)) {
 			routing[purpose] = aiRoute{supportsVision: cloneBoolPtr(route.supportsVision), reasoningEffort: route.reasoningEffort}
 			continue
 		}
@@ -372,26 +396,18 @@ func migrateAIProvidersInternal(doc map[string]any, env *Env) (aiProfiles, error
 			provID = defaultID
 			modelID = route.model
 			if modelID == "" {
-				modelID = stringField(doc, "model")
-				if modelID == "" {
-					modelID = defModel
+				modelID = defaultModel
+				if purpose == "wiki_review" && reviewModel != "" {
+					modelID = reviewModel
 				}
 			}
 			vision = false
 			if _, exists := providers[defaultID]; !exists {
-				baseURL := stringField(doc, "base_url")
-				if baseURL == "" {
-					baseURL = defBaseURL
-				}
-				apiKey := stringField(doc, "api_key")
-				if apiKey == "" {
-					apiKey = defAPIKey
-				}
 				providers[defaultID] = aiProvider{
 					name:     "默认服务（迁移）",
 					provider: "openai",
-					apiKey:   apiKey,
-					baseURL:  baseURL,
+					apiKey:   defaultKey,
+					baseURL:  defaultURL,
 					models:   make(map[string]aiModel),
 				}
 			}
@@ -674,6 +690,10 @@ func resolveEffectiveFromDoc(doc map[string]any, env *Env, purpose string) contr
 	if err != nil {
 		return contracts.AIConf{}
 	}
+	return resolveEffectiveFromProfiles(profiles, doc, env, purpose)
+}
+
+func resolveEffectiveFromProfiles(profiles aiProfiles, doc map[string]any, env *Env, purpose string) contracts.AIConf {
 	route := profiles.routing[purpose]
 	if route.providerID == "" && route.profileID == "" && route.model == "" {
 		switch purpose {

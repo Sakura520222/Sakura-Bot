@@ -238,7 +238,7 @@ func (s *Server) handleSharedQuestion(w http.ResponseWriter, r *http.Request) {
 		return ok && current.TenantID == old.TenantID && current.ActorID == old.ActorID && current.HasRole(tenant.RoleTenantOwner, tenant.RoleTenantAdmin)
 	}
 	var hits []knowledgearchive.SharedEvidence
-	res, err := s.billingSvc.CompleteShared(r.Context(), s.byokStore, s.platformModel(), b.CompletionRequest, r.Header.Get("Idempotency-Key"), func(ctx context.Context) ([]llm.Message, error) {
+	res, err := s.billingSvc.CompleteShared(r.Context(), s.byokStore, s.platformModel("assistant"), b.CompletionRequest, r.Header.Get("Idempotency-Key"), func(ctx context.Context) ([]llm.Message, error) {
 		var err error
 		hits, err = svc.Search(ctx, b.Sources, b.Prompt, 6)
 		if err != nil {

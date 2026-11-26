@@ -30,7 +30,7 @@ func agentPlanner(cfg *config.Config, ledger *billing.Service, vault *billing.BY
 			return agentruntime.PlanResult{}, agentruntime.ErrUnavailable
 		}
 		req := billing.CompletionRequest{Prompt: in.Run.Instruction, Model: in.Policy.Model, CredentialID: in.Policy.CredentialID, PriceVersion: in.Run.PriceVersion}
-		res, err := ledger.CompleteAgent(ctx, vault, operatorModel(cfg), req, in.Key, in.Run.CommunityID, in.Run.AssetID, in.Tools, func(ctx context.Context) ([]llm.Message, error) {
+		res, err := ledger.CompleteAgent(ctx, vault, operatorModel(cfg, "assistant"), req, in.Key, in.Run.CommunityID, in.Run.AssetID, in.Tools, func(ctx context.Context) ([]llm.Message, error) {
 			if err := in.Authorize(ctx); err != nil {
 				return nil, err
 			}
@@ -84,7 +84,7 @@ func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var price *billing.ModelPrice
-	cfg := s.platformModel()
+	cfg := s.platformModel("assistant")
 	if s.billingSvc != nil && cfg.APIKey != "" && cfg.Model != "" && cfg.BaseURL != "" {
 		p, e := s.billingSvc.ActiveModelPrice(r.Context(), "platform", cfg.Model)
 		if e == nil {
@@ -137,7 +137,7 @@ func (s *Server) agentPolicy(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
-			cfg := s.platformModel()
+			cfg := s.platformModel("assistant")
 			if s.billingSvc == nil || cfg.Model == "" || cfg.Model != b.Model || cfg.APIKey == "" || cfg.BaseURL == "" {
 				s.tenantAIError(w, billing.ErrInferenceConfig)
 				return

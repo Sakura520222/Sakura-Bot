@@ -71,7 +71,7 @@ const error = ref("");
 const quote = computed(() => {
   const p=setting.value?.platform_price;
   if (!p) return t("assistant.enable_ai");
-  return t("assistant.quote",{version:p.price_version,input:p.input_micros_per_1m/1000000,output:p.output_micros_per_1m/1000000});
+  return t("assistant.quote",{model:p.model,input:p.input_micros_per_1m/1000000,output:p.output_micros_per_1m/1000000});
 });
 const valid = computed(() => setting.value?.archive_enabled && (setting.value.byok || setting.value.platform_price)
   && /^[a-z][a-z0-9_-]{0,31}$/.test(alias.value) && consent.value

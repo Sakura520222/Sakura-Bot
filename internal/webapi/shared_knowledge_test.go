@@ -58,7 +58,7 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 	}))
 	defer up.Close()
 	var rawDB *sql.DB
-	env := "SAKURA_DEPLOY_MODE=saas\nSAKURA_SHARED_EMBEDDING_API_KEY=shared-key\nSAKURA_SHARED_EMBEDDING_BASE_URL=" + up.URL + "\nSAKURA_SHARED_EMBEDDING_MODEL=shared-fixture\nSAKURA_SHARED_EMBEDDING_DIMENSION=2\nSAKURA_PLATFORM_AI_MODEL=chat\nSAKURA_PLATFORM_AI_API_KEY=chat-key\nSAKURA_PLATFORM_AI_BASE_URL=" + up.URL + "\n"
+	env := "SAKURA_DEPLOY_MODE=saas\nSAKURA_SHARED_EMBEDDING_API_KEY=shared-key\nSAKURA_SHARED_EMBEDDING_BASE_URL=" + up.URL + "\nSAKURA_SHARED_EMBEDDING_MODEL=shared-fixture\nSAKURA_SHARED_EMBEDDING_DIMENSION=2\n"
 	s := openP1WrapupServer(t, env, nil, nil, func(db *sql.DB) {
 		rawDB = db
 		ddl, err := os.ReadFile(filepath.Join("..", "platform", "knowledgearchive", "testdata", "shared_sqlite.sql"))
@@ -74,6 +74,7 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 	s.byokStore = fin.byokStore
 	local := vectorstore.NewLocal(t.TempDir())
 	defer local.Close()
+	setTestPurposePool(t, s.deps.Config, up.URL, "chat-key", map[string]string{"assistant": "chat", "summary": "alternate-summary"})
 	sharing := OpenSharedKnowledge(s.deps.Config, database.NewPlatformDB(rawDB), s.deps.KnowledgeArchive, &privateKnowledge{store: local})
 	s.deps.SharedKnowledge = sharing
 	type person struct {

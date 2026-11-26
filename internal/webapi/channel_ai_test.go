@@ -46,8 +46,9 @@ func TestChannelAIHTTP(t *testing.T) {
 		fmt.Fprintln(w, "data: [DONE]")
 	}))
 	defer up.Close()
-	env := "VECTOR_DB_PATH=" + filepath.ToSlash(t.TempDir()) + "\nEMBEDDING_MODEL=fixture\nEMBEDDING_DIMENSION=2\nEMBEDDING_API_KEY=embedding\nEMBEDDING_API_BASE=" + up.URL + "\nSAKURA_PLATFORM_AI_BASE_URL=" + up.URL + "\nSAKURA_PLATFORM_AI_API_KEY=platform-key\nSAKURA_PLATFORM_AI_MODEL=fixture-chat\n"
+	env := "VECTOR_DB_PATH=" + filepath.ToSlash(t.TempDir()) + "\nEMBEDDING_MODEL=fixture\nEMBEDDING_DIMENSION=2\nEMBEDDING_API_KEY=embedding\nEMBEDDING_API_BASE=" + up.URL + "\n"
 	s := openP1WrapupServer(t, env, nil, nil)
+	setTestPurposePool(t, s.deps.Config, up.URL, "platform-key", map[string]string{"summary": "fixture-chat", "assistant": "different-default"})
 	t.Cleanup(s.ClosePrivateKnowledge)
 	finance, _ := openP2BillingServer(t, netpolicy.DeployModeSelfHosted)
 	s.billingSvc = finance.billingSvc

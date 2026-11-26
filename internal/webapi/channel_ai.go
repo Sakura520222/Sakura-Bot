@@ -40,6 +40,19 @@ func tenantAIManager(ctx context.Context) bool {
 	return ok && tc.HasRole(tenant.RoleTenantOwner, tenant.RoleTenantAdmin)
 }
 
+// A channel grants one external model to both operations. A different default
+// route may select its own model for a new grant, never for an existing one.
+func (s *Server) channelPlatformModel(model string, question bool) llm.AIConfig {
+	primary, secondary := "summary", "assistant"
+	if question {
+		primary, secondary = secondary, primary
+	}
+	if model == "" {
+		return s.platformModel(primary)
+	}
+	return operatorModelForID(s.deps.Config, model, primary, secondary)
+}
+
 func (s *Server) writeChannelAIState(w http.ResponseWriter, r *http.Request, p knowledgearchive.ChannelAISettings) {
 	byok := p.CredentialID != ""
 	canManage := tenantAIManager(r.Context())
@@ -47,7 +60,23 @@ func (s *Server) writeChannelAIState(w http.ResponseWriter, r *http.Request, p k
 		p.CredentialID = ""
 	}
 	var price *billing.ModelPrice
-	cfg := s.platformModel()
+	model := p.Model
+	if byok {
+		model = ""
+	}
+	question := p.Assistant && !p.Summary
+	switch r.URL.Query().Get("purpose") {
+	case "assistant":
+		question = true
+	case "summary":
+		question = false
+	}
+	cfg := s.channelPlatformModel(model, question)
+	// Offer a current quote for explicit reauthorization if the old model
+	// disappeared. The saved contract and paid execution still pin p.Model.
+	if model != "" && cfg.Model == "" {
+		cfg = s.channelPlatformModel("", question)
+	}
 	if s.billingSvc != nil && cfg.APIKey != "" && cfg.Model != "" && cfg.BaseURL != "" {
 		active, err := s.billingSvc.ActiveModelPrice(r.Context(), "platform", cfg.Model)
 		if err == nil {
@@ -105,11 +134,16 @@ func (s *Server) handleChannelAISettings(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		if p.CredentialID == "" {
-			cfg := s.platformModel()
-			if cfg.Model == "" || cfg.APIKey == "" || cfg.BaseURL == "" || p.Model != cfg.Model {
+			cfg := s.channelPlatformModel(p.Model, p.Assistant && !p.Summary)
+			if p.Model != "" && p.Model != cfg.Model {
+				s.tenantAIError(w, billing.ErrPriceChanged)
+				return
+			}
+			if cfg.Model == "" || cfg.APIKey == "" || cfg.BaseURL == "" {
 				s.tenantAIError(w, billing.ErrInferenceConfig)
 				return
 			}
+			p.Model = cfg.Model
 			if _, err := s.billingSvc.ActiveModelPrice(r.Context(), "platform", p.Model); err != nil {
 				s.tenantAIError(w, err)
 				return
@@ -233,7 +267,14 @@ func (s *Server) completeAuthorizedChannel(ctx context.Context, c tenant.Managed
 	req := billing.CompletionRequest{Prompt: prompt, CredentialID: p.CredentialID, Model: p.Model, PriceVersion: price}
 	var sources []knowledgearchive.Source
 	var method string
-	result, err := s.billingSvc.CompleteChannel(ctx, s.byokStore, s.platformModel(), req, key, c, feature, func(call context.Context) ([]llm.Message, error) {
+	var model llm.AIConfig
+	if p.CredentialID == "" {
+		model = s.channelPlatformModel(p.Model, question)
+		if p.Model == "" || model.Model != p.Model {
+			return nil, nil, "", billing.ErrPriceChanged
+		}
+	}
+	result, err := s.billingSvc.CompleteChannel(ctx, s.byokStore, model, req, key, c, feature, func(call context.Context) ([]llm.Message, error) {
 		if err := authorize(call); err != nil {
 			return nil, err
 		}

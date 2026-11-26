@@ -8,7 +8,7 @@
         </p>
       </div>
       <n-button
-        v-if="legacyAccess"
+        v-if="canManageProfiles"
         type="primary"
         :loading="profilesPanel?.saving"
         :disabled="!profilesPanel || profilesPanel.busy || !profilesPanel.dirty"
@@ -17,6 +17,8 @@
         保存厂商、模型与用途
       </n-button>
     </header>
+
+    <AIProfilesPanel v-if="canManageProfiles" ref="profilesPanel" class="mt-md" />
 
     <template v-if="firstLoading">
       <n-card class="mt-md"><n-skeleton text :repeat="6" /></n-card>
@@ -32,7 +34,6 @@
     </n-card>
 
     <template v-else>
-      <AIProfilesPanel v-if="legacyAccess" ref="profilesPanel" class="mt-md" />
 
       <!-- BYOK 加密凭据托管（RFC §8.2 / §11.3：AES-256-GCM 信封加密 + 分模式 SSRF 防护，零平台 Token 收费） -->
       <n-card title="BYOK 自有密钥托管" class="mt-md">
@@ -141,6 +142,9 @@ import { saveError } from "@/composables/autosave";
 const message = useMessage();
 const { session } = useAuthSession();
 const legacyAccess = computed(() => session.value?.legacy_admin_access === true);
+const canManageProfiles = computed(() => session.value?.deploy_mode === "saas"
+  ? session.value?.is_platform_owner === true : legacyAccess.value);
+
 
 const firstLoading = ref(true);
 const loadError = ref("");

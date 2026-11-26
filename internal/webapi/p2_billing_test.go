@@ -101,6 +101,10 @@ func openP2BillingServer(t *testing.T, deployMode netpolicy.DeployMode, setup ..
 			reasoning_micros_per_1m INTEGER, min_reserve_micros INTEGER, context_window INTEGER, active BOOLEAN,
 			created_at TEXT NOT NULL, UNIQUE(provider, model, price_version)
 		)`,
+		`CREATE TABLE model_price_saves (
+			provider TEXT NOT NULL, model TEXT NOT NULL, save_key TEXT NOT NULL,
+			snapshot_id TEXT REFERENCES model_prices(id), PRIMARY KEY (provider,model,save_key)
+		)`,
 		`CREATE TABLE billing_inference_calls (
 			feature_code TEXT NOT NULL DEFAULT 'ai_completion',community_id TEXT NOT NULL DEFAULT '',managed_chat_id TEXT NOT NULL DEFAULT '',
 			id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor_id TEXT NOT NULL, billing_mode TEXT NOT NULL,

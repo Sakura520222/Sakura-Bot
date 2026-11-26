@@ -120,7 +120,7 @@ const modelReady=computed(()=>smart.value.credential_id
 const quote=computed(()=>{
   const p=price.value;
   if(!p)return t("dist.no_price");
-  return [p.model,p.price_version,t("dist.input_price")+" "+formatMicrosUSD(p.input_micros_per_1m),
+  return [p.model,t("dist.input_price")+" "+formatMicrosUSD(p.input_micros_per_1m),
     t("dist.output_price")+" "+formatMicrosUSD(p.output_micros_per_1m),
     t("ai.pricing.cache_read")+" "+formatMicrosUSD(p.cache_read_micros_per_1m || Math.floor(p.input_micros_per_1m/4)),
     t("ai.pricing.cache_write")+" "+formatMicrosUSD(p.cache_write_micros_per_1m || p.input_micros_per_1m),

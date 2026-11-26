@@ -320,6 +320,7 @@ func (s *Server) routes() *http.ServeMux {
 	s.registerV1Routes(mux)
 	if s.deps.ControlPlane {
 		mux.HandleFunc("GET /api/health", s.handleHealth)
+		s.registerModelPoolRoutes(mux)
 		mux.HandleFunc("GET /api/wiki/account/callback", s.wikiAccountCallback)
 		mux.HandleFunc("/", s.serveStatic)
 		return mux

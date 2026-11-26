@@ -382,7 +382,7 @@ SAKURA_BOT_IMAGE=sakura-bot:saas-3.0-bind-prev-6e313d7a5de2 docker compose up -d
 ## 5.10 控制台身份、租户模型调用、钱包充值及私有索引（2026-11-26）
 
 - **控制台登录**沿用已在 Telegram 登记的 HTTPS Origin 和 Wiki OIDC 回调。登录、关联本地账户、公开 Wiki 阅读各自绑定到一次性授权意图。新租户用邀请进入自己的社区，已有本地用户用有效平台会话、当前密码和 Telegram 授权关联账户。托管模式下运营方使用 `PLATFORM_OWNER_TELEGRAM_IDS` 明确指定可通过 Telegram 获得平台所有者身份的账号。新签发的平台访问会话有效期 15 分钟，刷新期为 14 天。
-- **模型试用与定价**在现有账单页和平台运维页 `/admin/pricing` 提供。运营方配置 `SAKURA_PLATFORM_AI_BASE_URL`、`SAKURA_PLATFORM_AI_API_KEY`、`SAKURA_PLATFORM_AI_MODEL` 并发布价格版本后，租户可开启 AI，按展示的报价进行一次真实调用。`POST /api/v1/ai/completions` 也支持使用本租户保存的 BYOK 凭据。默认租户的旧模型配置继续供原业务使用。当前接入新账本的范围是这一推理入口，旧 Telegram QA、总结、Wiki 的费用归集以及模型调用期间进程崩溃后的结算恢复仍待接入。
+- **模型试用与定价**在现有账单页和平台运维页 `/admin/pricing` 提供。本节记录 V9 最初的环境变量配置方式。当前模型池与定价流程见 §5.19。租户可开启 AI，按展示的报价进行一次真实调用。`POST /api/v1/ai/completions` 也支持使用本租户保存的 BYOK 凭据。V9 当时保留了原业务的单独模型配置。当时接入新账本的范围是这一推理入口，旧 Telegram QA、总结、Wiki 的费用归集以及模型调用期间进程崩溃后的结算恢复仍待接入。
 - **托管受管频道配额**在最终确认绑定的同一数据库事务内按租户串行核验。套餐在宽限期内沿用原额度，超期按免费额度限制新增。重复确认已完成的 Challenge 返回已绑定资产。自部署保留原有接入方式。
 - **钱包充值**在租户所有者的账单页使用原生 Stripe Checkout。`STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET`、`STRIPE_RETURN_URL` 配置完整后显示支付按钮。返回地址填写本实例的 HTTPS 账单页。Webhook 路径为 `/api/v1/payments/webhook/stripe`，订阅 `checkout.session.completed` 和 `checkout.session.async_payment_succeeded`。服务器创建 USD 报价，按已付款会话 ID 匹配本地订单。金额、币种一致后，在同一事务中核销渠道事件、追加钱包流水并推进订单状态。签名、重复事件、并发确认和失败回滚使用模拟回调验收。真实商户清算、退款争议、自动扣费与订阅续费仍需单独验收。[Stripe Checkout](https://docs.stripe.com/checkout/fulfillment)
 - **现有自建支付中转**使用已配置的 `PAYMENT_WEBHOOK_SECRET_*` 校验 HMAC。中转方需先由租户经 `POST /api/v1/billing/checkout` 下单，携带 `Idempotency-Key` 和 `{"provider":"paddle","amount_cents":500}`，再使用返回的 `external_order_id` 对接实际付款。签名回调提供 `external_order_id`、`external_event_id`、`amount_micros`、`currency`。应计租户和 Credits 取自订单。运营者现有手动入账入口继续可用。
@@ -537,6 +537,12 @@ V38 按租户、社区和实际用户分隔 QA 钱包、积分流水、签到、
 2026-11-26 已将 `e26ff9a` 部署至原 Compose 项目 `sakura-bot-go`，继续使用原 `8081` 和 `sakura_bot`。六张 QA 原表均已完成在线回填；四张 Guard 原表复制了 486 条记录。十张原表与租户表在同一数据库快照中的逐行字段比对差异均为 0。既有登录会话指纹相同，公网登录、6 个公开 Wiki 频道和原主/助手进程关系通过复核。
 
 首次切换的进程检查因 `docker top` 缺少 PID 列而触发镜像回切。改用 `pid,ppid,comm` 校验父子关系并重试后通过。发布脚本、切换前的完整库备份、原镜像及配置位于 `/root/Sakura-Bot/backups/saas-guard-QxE4knlc/`。托管部署的 Telegram 启动通知可使用 `SAKURA_NOTIFY_STARTUP` 显式启用。
+
+## 5.19 模型池与平台定价
+
+「模型与提示词」中的厂商、已添加模型及用途绑定同时供原业务和平台推理使用。平台所有者可从已保存模型进入 `/admin/pricing`，也可在运维页直接选择已配置模型。多个厂商提供同名上游模型时，共用该模型的平台对外售价；实际调用的厂商和凭据由用途绑定决定。
+
+保存价格时服务端自动保存计费快照。已受理的请求按原价结算，页面只要求填写价格。历史请求缺少快照时，核对队列按请求受理时间查找可核对的价格。租户 BYOK 继续单独管理租户自己的凭据。只部署过旧平台环境变量的实例可在原模型池看到原有模型及 Wiki 审校配置。
 
 ## 6. 验证命令速查（供接手者复核）
 

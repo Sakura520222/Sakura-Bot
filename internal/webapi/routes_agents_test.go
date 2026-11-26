@@ -62,7 +62,8 @@ func TestTenantAgentHTTPWithBilling(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	s.deps.Config = newTestConfigWithEnv(t, "SAKURA_DEPLOY_MODE=saas\nTELEGRAM_BOT_TOKEN=123456:tok\nSESSION_SIGNING_KEY=p2-sign\nSAKURA_PLATFORM_AI_BASE_URL="+up.URL+"\nSAKURA_PLATFORM_AI_API_KEY=synthetic-agent\nSAKURA_PLATFORM_AI_MODEL=fixture\n")
+	s.deps.Config = newTestConfigWithEnv(t, "SAKURA_DEPLOY_MODE=saas\nTELEGRAM_BOT_TOKEN=123456:tok\nSESSION_SIGNING_KEY=p2-sign\n")
+	setTestPurposePool(t, s.deps.Config, up.URL, "synthetic-agent", map[string]string{"assistant": "fixture", "summary": "not-agent"})
 	s.deps.Agents = agentruntime.New(database.NewPlatformDB(raw), database.DialectSQLite, agentPlanner(s.deps.Config, s.billingSvc, s.byokStore))
 	tid, cid, asset, uid := database.NewUUIDv7Hex(), database.NewUUIDv7Hex(), database.NewUUIDv7Hex(), database.NewUUIDv7Hex()
 	must := func(q string, args ...any) {

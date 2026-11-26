@@ -17,7 +17,7 @@ func (s *Server) smartModelReady(p *distribution.SmartPolicy) bool {
 	if p.CredentialID != "" {
 		return s.byokStore != nil
 	}
-	cfg := s.platformModel()
+	cfg := s.platformModel("summary")
 	return cfg.Model != "" && cfg.Model == p.Model && cfg.APIKey != "" && cfg.BaseURL != ""
 }
 
@@ -32,7 +32,7 @@ func (s *Server) RewriteDistribution(ctx context.Context, r distribution.Rule, s
 	grant := r.Smart
 	chat := tenant.ManagedChat{ID: r.Source, TenantID: r.Tenant, CommunityID: r.Community, Enabled: true, ChatType: tenant.ChatTypeChannel}
 	req := billing.CompletionRequest{Model: grant.Model, CredentialID: grant.CredentialID, PriceVersion: grant.PriceVersion, Prompt: grant.Instruction}
-	res, err := s.billingSvc.CompleteChannel(ctx, s.byokStore, s.platformModel(), req, key, chat, billing.SmartForward, func(c context.Context) ([]llm.Message, error) {
+	res, err := s.billingSvc.CompleteChannel(ctx, s.byokStore, s.platformModel("summary"), req, key, chat, billing.SmartForward, func(c context.Context) ([]llm.Message, error) {
 		if err := verify(c); err != nil {
 			return nil, err
 		}

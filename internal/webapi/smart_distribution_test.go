@@ -116,7 +116,8 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 		}
 	}))
 	defer remote.Close()
-	settings := newTestConfigWithEnv(t, "TELEGRAM_BOT_TOKEN=81:test\nTELEGRAM_WEBHOOK_SECRET=smart-test\nSAKURA_PLATFORM_AI_MODEL=editor\nSAKURA_PLATFORM_AI_API_KEY=model-test\nSAKURA_PLATFORM_AI_BASE_URL="+remote.URL+"\n")
+	settings := newTestConfigWithEnv(t, "TELEGRAM_BOT_TOKEN=81:test\nTELEGRAM_WEBHOOK_SECRET=smart-test\n")
+	setTestPurposePool(t, settings, remote.URL, "model-test", map[string]string{"summary": "editor", "assistant": "other-chat"})
 	pdb := database.NewPlatformDB(db)
 	repo := tenantstore.NewRepository(pdb)
 	svc := billing.NewService(pdb, dialect)

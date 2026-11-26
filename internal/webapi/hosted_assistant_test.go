@@ -103,7 +103,8 @@ func testMySQLAssistantBilling(t *testing.T, polling bool) {
 	if polling {
 		transport = "SAKURA_DEPLOY_MODE=saas\nSAKURA_IN_PLACE=true\nSAKURA_MULTI_REPLICA=false\nQA_BOT_TOKEN=102:assistant\n"
 	}
-	settings := newTestConfigWithEnv(t, "TELEGRAM_BOT_TOKEN=101:main\nTELEGRAM_WEBHOOK_SECRET=main-test\n"+transport+"SAKURA_PLATFORM_AI_BASE_URL="+up.URL+"\nSAKURA_PLATFORM_AI_API_KEY=MODEL_FIXTURE\nSAKURA_PLATFORM_AI_MODEL=test-chat\n")
+	settings := newTestConfigWithEnv(t, "TELEGRAM_BOT_TOKEN=101:main\nTELEGRAM_WEBHOOK_SECRET=main-test\n"+transport)
+	setTestPurposePool(t, settings, up.URL, "MODEL_FIXTURE", map[string]string{"assistant": "test-chat", "summary": "other-summary"})
 	pdb := database.NewPlatformDB(db)
 	repo := tenantstore.NewRepository(pdb)
 	archive := knowledgearchive.NewStore(pdb.Scoped(), database.DialectMySQL)

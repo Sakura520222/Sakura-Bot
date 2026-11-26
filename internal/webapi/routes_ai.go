@@ -30,17 +30,12 @@ import (
 )
 
 func (s *Server) registerAIRoutes(mux *http.ServeMux) {
+	s.registerModelPoolRoutes(mux)
 	// v1 AI Profiles（/api/ai/profiles*）
 	mux.HandleFunc("GET /api/ai/profiles", s.handleGetAIProfiles)
 	mux.HandleFunc("PUT /api/ai/profiles", s.handlePutAIProfiles)
 	mux.HandleFunc("POST /api/ai/profiles/{profile_id}/models", s.handlePostAIProfileModels)
 	mux.HandleFunc("POST /api/ai/profiles/{profile_id}/test", s.handlePostAIProfileTest)
-
-	// v2 AI Providers（/api/ai/providers*）
-	mux.HandleFunc("GET /api/ai/providers", s.handleGetAIProviders)
-	mux.HandleFunc("PUT /api/ai/providers", s.handlePutAIProviders)
-	mux.HandleFunc("POST /api/ai/providers/{provider_id}/models", s.handlePostAIProviderModels)
-	mux.HandleFunc("POST /api/ai/providers/{provider_id}/test", s.handlePostAIProviderTest)
 
 	// QA Assistant（/api/ai/assistant*）
 	mux.HandleFunc("GET /api/ai/assistant", s.handleGetAssistantConfig)
@@ -57,6 +52,13 @@ func (s *Server) registerAIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/ai/prompts/{prompt_type}", s.handleGetPromptByType)
 	mux.HandleFunc("PUT /api/ai/prompts/{prompt_type}", s.handlePutPromptByType)
 	mux.HandleFunc("POST /api/ai/prompts/{prompt_type}/reset", s.handleResetPromptByType)
+}
+
+func (s *Server) registerModelPoolRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/ai/providers", s.handleGetAIProviders)
+	mux.HandleFunc("PUT /api/ai/providers", s.handlePutAIProviders)
+	mux.HandleFunc("POST /api/ai/providers/{provider_id}/models", s.handlePostAIProviderModels)
+	mux.HandleFunc("POST /api/ai/providers/{provider_id}/test", s.handlePostAIProviderTest)
 }
 
 // ────────────────────────────── v1 Profiles & v2 Providers ──────────────────────────────

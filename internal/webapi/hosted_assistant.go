@@ -167,6 +167,11 @@ func (s *Server) assistantGrants(w http.ResponseWriter, r *http.Request) {
 				s.tenantAIError(w, billing.ErrInferenceConfig)
 				return
 			}
+			model := s.channelPlatformModel(p.Model, g.Ask)
+			if p.Model == "" || model.Model != p.Model || model.APIKey == "" || model.BaseURL == "" {
+				s.tenantAIError(w, billing.ErrPriceChanged)
+				return
+			}
 			price, err := s.billingSvc.ActiveModelPrice(r.Context(), "platform", p.Model)
 			if err != nil {
 				s.tenantAIError(w, err)

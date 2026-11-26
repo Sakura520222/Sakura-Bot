@@ -612,6 +612,7 @@ func P0Migrations() []database.Migration {
 		qaTenantBillingMigration(),
 		workflowSignalsMigration(),
 		guardStateMigration(),
+		modelPriceSavesMigration(),
 	}
 }
 

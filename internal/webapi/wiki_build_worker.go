@@ -5,16 +5,14 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/wikibuild"
-	"strings"
 )
 
 func wikiBuildModels(cfg *config.Config) wikibuild.Models {
 	return func(stage string) llm.AIConfig {
-		model := operatorModel(cfg)
-		if stage == "review" && cfg != nil && cfg.Env != nil {
-			model.Model = strings.TrimSpace(cfg.Env.Get("SAKURA_PLATFORM_WIKI_REVIEW_MODEL"))
+		if stage == "review" {
+			return operatorModel(cfg, "wiki_review")
 		}
-		return model
+		return operatorModel(cfg, "wiki")
 	}
 }
 func (s *Server) RunWikiBuilds(ctx context.Context) error {

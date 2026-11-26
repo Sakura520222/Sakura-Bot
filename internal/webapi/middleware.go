@@ -441,7 +441,14 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// 2.x 遗留管理接口（非 /api/v1/）是单租户时代的全量运维面：它们直接读写默认租户的数据，
 		// 且没有逐接口的租户/角色校验。只有默认租户的所有者/管理员（或迁移期管理 Token 身份）才能进入；
 		// 受邀租户的会话必须走 /api/v1/* 的租户隔离路径，否则会越权读写平台所有者的数据。
-		if !strings.HasPrefix(path, "/api/v1/") && !s.canAccessLegacyAdminAPI(user, tc) {
+		modelPool := path == "/api/ai/providers" || strings.HasPrefix(path, "/api/ai/providers/")
+		oldModelSettings := path == "/api/ai/config" || path == "/api/ai/profiles" || strings.HasPrefix(path, "/api/ai/profiles/")
+		if s.deployMode() == deployModeSaaS && (modelPool || oldModelSettings) && !user.IsPlatformOwner {
+			writeHTTPError(w, http.StatusForbidden, "平台模型配置仅限平台所有者")
+			return
+		}
+		poolOwner := modelPool && s.deployMode() == deployModeSaaS && user.IsPlatformOwner
+		if !strings.HasPrefix(path, "/api/v1/") && !s.canAccessLegacyAdminAPI(user, tc) && !poolOwner {
 			writeHTTPError(w, http.StatusForbidden, "当前账号无权访问该管理接口（仅限默认租户所有者或管理员）")
 			return
 		}

@@ -17,9 +17,16 @@
           <n-input v-model:value="reference" :maxlength="128" placeholder="INV-2026-001" />
         </n-form-item>
         <template v-if="action === 'settle'">
-          <n-form-item v-if="selected.needs_price_version" :label="t('ai.pricing.version')" required>
-            <n-input v-model:value="version" :maxlength="32" />
-          </n-form-item>
+          <template v-if="selected.needs_price_version">
+            <n-form-item :label="t('ai.review.applicable_price')" required>
+              <n-select v-model:value="version" :options="quoteOptions" :loading="quoteLoading" :disabled="!quoteOptions.length || quoteLoading"
+                :placeholder="t('ai.review.choose_price')" />
+            </n-form-item>
+            <n-alert v-if="quoteFailed" type="error">
+              {{ t("ai.review.quote_error") }} <n-button text @click="loadQuotes">{{ t("ai.completion.reload") }}</n-button>
+            </n-alert>
+            <n-text v-else-if="!quoteLoading && !quoteOptions.length" depth="3">{{ t("ai.review.no_quote") }}</n-text>
+          </template>
           <n-text depth="3">{{ t("ai.review.usage") }}</n-text>
           <div class="counts">
             <n-form-item v-for="key in usageKeys" :key="key" :label="t('ai.review.' + key)" :required="key === 'input' || key === 'output'">
@@ -38,9 +45,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref } from "vue";
+import { computed, h, onMounted, reactive, ref, watch } from "vue";
 import { NButton, useMessage, type DataTableColumns } from "naive-ui";
-import { getInferenceReviews, reconcileInference, type InferenceReview, type Reconciliation } from "@/api/billing";
+import { getInferenceReviews, getInferenceReviewPrices, formatMicrosUSD, reconcileInference, type ReviewPrice, type InferenceReview, type Reconciliation } from "@/api/billing";
 import { saveError } from "@/composables/autosave";
 import { useI18n } from "@/i18n";
 
@@ -56,12 +63,28 @@ const selected = ref<InferenceReview | null>(null);
 const next = ref("");
 const action = ref<Reconciliation["action"] | null>(null);
 const reference = ref("");
-const version = ref("");
+const version = ref<string | null>(null);
+const quotes = ref<ReviewPrice[]>([]);
+const quoteFailed=ref(false),quoteLoading=ref(false);
+let quoteRequest=0;
+const quoteOptions=computed(()=>quotes.value.map(p=>({
+ value:p.price_version,
+ label:p.model+" · "+p.created_at+" UTC · "+t("ai.completion.rate",{input:formatMicrosUSD(p.input_micros_per_1m),output:formatMicrosUSD(p.output_micros_per_1m)}),
+})));
+async function loadQuotes(){
+ const request=++quoteRequest,item=selected.value;
+ quotes.value=[];version.value=null;quoteFailed.value=false;quoteLoading.value=false;
+ if(!item?.needs_price_version || action.value!=="settle")return;
+ quoteLoading.value=true;
+ try{const result=await getInferenceReviewPrices(item.id);if(request===quoteRequest)quotes.value=result}
+ catch{if(request===quoteRequest)quoteFailed.value=true}finally{if(request===quoteRequest)quoteLoading.value=false}
+}
+watch([()=>selected.value?.id,action],loadQuotes);
 const usageKeys = ["input", "output", "cache_read", "cache_write", "reasoning", "image", "audio"] as const;
 const counts = reactive<Record<typeof usageKeys[number],number | null>>({input: null, output: null, cache_read: 0, cache_write: 0, reasoning: 0, image: 0, audio: 0});
 const options = computed(() => ["waive", "settle"].map(value => ({value, label: t("ai.review." + value)})));
 const valid = computed(() => selected.value && /^[a-zA-Z0-9][a-zA-Z0-9._/:-]{0,127}$/.test(reference.value.trim()) && (action.value === "waive" ||
-  (action.value === "settle" && counts.input !== null && counts.output !== null && counts.input + counts.output > 0 && (!selected.value.needs_price_version || version.value.trim()))));
+  (action.value === "settle" && counts.input !== null && counts.output !== null && counts.input + counts.output > 0 && (!selected.value.needs_price_version || quotes.value.some(p=>p.price_version===version.value)))));
 const columns = computed<DataTableColumns<InferenceReview>>(() => [
   { title: t("ai.review.id"), key: "id", ellipsis: {tooltip: true} },
   { title: t("ai.review.tenant"), key: "tenant_id", ellipsis: {tooltip:true} },
@@ -86,7 +109,8 @@ async function load(append: boolean) {
 }
 function open(item: InferenceReview) {
   selected.value = item;
-  error.value = reference.value = version.value = "";
+  error.value = reference.value = "";
+  version.value = null;
   action.value = null;
   for (const key of usageKeys) counts[key] = key === "input" || key === "output" ? null : 0;
 }
@@ -101,7 +125,7 @@ async function submit() {
     const body: Reconciliation = {action: action.value, evidence_ref: reference.value.trim()};
     if (body.action === "settle") {
       body.usage = Object.fromEntries(usageKeys.map(key => [key+"_tokens", counts[key] ?? 0]));
-      if (selected.value.needs_price_version) body.price_version = version.value.trim();
+      if (selected.value.needs_price_version && version.value) body.price_version = version.value;
     }
     await reconcileInference(selected.value.id, body);
     selected.value = null;

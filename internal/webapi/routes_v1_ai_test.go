@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ func TestTenantAICompletionHTTP(t *testing.T) {
 	var count atomic.Int32
 	sent := make(chan struct{})
 	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		count.Add(1)
 		raw, _ := io.ReadAll(r.Body)
@@ -52,6 +54,7 @@ func TestTenantAICompletionHTTP(t *testing.T) {
 		fmt.Fprintln(w, "data: [DONE]")
 	}))
 	defer up.Close()
+	defer release()
 	s, _ := openP2BillingServer(t, netpolicy.DeployModeSelfHosted)
 	s.deps.Config = newTestConfigWithEnv(t, "TELEGRAM_BOT_TOKEN=123456:tok\nSESSION_SIGNING_KEY=p2-sign\nSAKURA_PLATFORM_AI_MODEL=example\nSAKURA_PLATFORM_AI_API_KEY=fixture\nSAKURA_PLATFORM_AI_BASE_URL="+up.URL+"/v1\n")
 	cookies := saasOwnerCookies(t, s, "123456:tok")
@@ -97,6 +100,10 @@ func TestTenantAICompletionHTTP(t *testing.T) {
 		strings.Contains(priceList.Body.String(), "fixture") || strings.Contains(priceList.Body.String(), "tenant_id") {
 		t.Fatalf("unexpected platform price metadata: %s", priceList.Body.String())
 	}
+	initialPrice := list.Data.Items[0].PriceVersion
+	if !inferenceID.MatchString(initialPrice) || initialPrice == "v1" {
+		t.Fatal("the supplied compatibility key became the stored price version")
+	}
 	nonOwner := tenant.WithContext(context.Background(), tenant.Context{TenantID: "tenant", ActorID: "member", Roles: []string{tenant.RoleTenantOwner}})
 	nonOwner = ContextWithUser(nonOwner, WebUIUser{UserID: "member"})
 	for _, handler := range []http.HandlerFunc{s.handleV1PublishedPrices, s.handleV1PublishPrice, s.handleInferenceReviews, s.handleInferenceDecision} {
@@ -128,8 +135,10 @@ func TestTenantAICompletionHTTP(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("provider not reached")
 	}
+	const newPrice = `{"model":"example","input_micros_per_1m":3000000,"output_micros_per_1m":2000000,"min_reserve_micros":5000}`
+	check(request("/api/v1/admin/model-prices", "change-after-admission", newPrice), 200)
 	replay := request(route, "one", example)
-	close(resume)
+	release()
 	check(replay, 409)
 	w := <-first
 	check(w, 200)
@@ -158,7 +167,7 @@ func TestTenantAICompletionHTTP(t *testing.T) {
 		t.Fatalf("usage records %+v, %v", rows, err)
 	}
 	if rows[0].BillingMode != "byok" || rows[0].TotalCostMicros != 0 || rows[1].UsageSource != llm.UsageSourceEstimated || rows[1].TotalCostMicros <= 0 ||
-		rows[2].PriceVersion != "v1" || rows[2].CommunityID != "" {
+		rows[2].PriceVersion != initialPrice || rows[1].PriceVersion == initialPrice || rows[2].CommunityID != "" {
 		t.Fatalf("unexpected ledger usage %+v", rows)
 	}
 	acc, err := s.billingSvc.GetAccount(ctx)
@@ -193,7 +202,7 @@ func TestTenantAICompletionHTTP(t *testing.T) {
 	check(request(decisionPath, "", `{"action":"waive","evidence_ref":"different"}`), 409)
 	check(request(route, "uncertain", example), 409)
 	after, err := s.billingSvc.GetAccount(ctx)
-	if err != nil || after.AvailableBalanceMicros != acc.AvailableBalanceMicros-20 || after.ReservedExposureMicros != 0 || count.Load() != 5 {
+	if err != nil || after.AvailableBalanceMicros != acc.AvailableBalanceMicros-40 || after.ReservedExposureMicros != 0 || count.Load() != 5 {
 		t.Fatal(after, err)
 	}
 }

@@ -54,7 +54,7 @@ docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d --no-deps
 | 主 Bot 接入 | `TELEGRAM_BOT_TOKEN`、`TELEGRAM_WEBHOOK_SECRET`。提供 `TELEGRAM_WEBHOOK_PUBLIC_URL=https://<域名>/webhooks/telegram/bot/main` 时，控制台消费服务向 Telegram 注册 Webhook。应为同时运行的独立部署配置不同 Bot |
 | 租户自有 Bot | `CUSTOM_BOT_WEBHOOK_ORIGIN` 指向本实例的公开 HTTPS 来源。租户管理员在 Telegram 账号页接入、轮换或停用自己的 Bot |
 | 租户 BYOK | 用稳定的 32 字节 `SAKURA_MASTER_KEK` 加密保存。保留密钥及其版本用于恢复备份 |
-| 平台 AI | 设置 `SAKURA_PLATFORM_AI_BASE_URL`、`SAKURA_PLATFORM_AI_API_KEY`、`SAKURA_PLATFORM_AI_MODEL`，由平台所有者在 `/admin/pricing` 发布价格版本 |
+| 平台 AI | 在「模型与提示词」保存厂商、模型和用途绑定。平台所有者在已添加模型旁选择「定价」，修改每百万 Token 单价后保存。请求自动沿用受理时的价格 |
 | Stripe 钱包充值 | `STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET` 和 `STRIPE_RETURN_URL=https://<域名>/billing`。在 Stripe 配置 `/api/v1/payments/webhook/stripe`，订阅 `checkout.session.completed` 和 `checkout.session.async_payment_succeeded` |
 
 升级前备份 MySQL、Qdrant 数据和部署密钥，记录正在运行的镜像。使用候选镜像的 `sakura-main --migrate-platform` 在恢复副本上执行迁移。回切应用时使用已记录的旧镜像，保留兼容的新增表。功能交付范围与真实环境验收记录见 [3.0 交接文档](../docs/saas-3.0-handoff.md)。
@@ -62,7 +62,7 @@ docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d --no-deps
 
 ## 空间 Wiki 的生成与审校
 
-空间 Wiki 支持由租户所有者或租户管理员提交 AI 生成任务。平台模式用 `SAKURA_PLATFORM_AI_MODEL` 写草稿，同一平台端点上的独立模型 `SAKURA_PLATFORM_WIKI_REVIEW_MODEL` 逐段审校。先在定价页为两个模型分别发布价格并让租户启用 AI。租户也可以选用自己的 BYOK 凭据和两个不同的模型。构建与审校按真实 Token 各自记账。
+空间 Wiki 支持由租户所有者或租户管理员提交 AI 生成任务。平台模式分别使用现有模型池中的「Wiki 生成」和「Wiki 审校」用途。为两种用途绑定不同的模型，在模型列表中保存对应价格，然后由租户启用 AI。租户也可以选用自己的 BYOK 凭据和两个不同的模型。构建与审校按真实 Token 各自记账。
 
 原地 SaaS 主进程和独立控制面均消费 MySQL 任务队列。构建只写待人工审批的修订，来源编辑、保护状态、授权或发起者权限变化都会重新校验。工单显示 `uncertain` 时，先在推理账单核对供应商回执；需要重新生成时由管理员单独提交任务。相同请求键会返回原有任务。
 

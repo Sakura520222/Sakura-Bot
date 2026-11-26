@@ -52,6 +52,10 @@
               <n-switch v-model:value="model.supports_vision" :disabled="busy" />
               <n-text>{{ model.supports_vision ? '支持图片输入' : '仅文本' }} · 仅对此模型生效</n-text>
               <n-button size="small" :disabled="busy" :loading="testLoading === id" @click="runTest('call', id)">测试模型调用</n-button>
+              <n-button v-if="pricingSession?.is_platform_owner" size="small" secondary
+                :disabled="busy || !saved?.providers[selectedId]?.models[id]"
+                :title="saved?.providers[selectedId]?.models[id] ? undefined : t('ai.pricing.save_model_first')"
+                @click="pricingRouter.push({ name: 'AdminPricing', query: { model: id } })">{{ t("ai.pricing.edit") }}</n-button>
               <n-popconfirm :disabled="busy || !!assignments(id).length" @positive-click="removeModel(id)">
                 <template #trigger><n-button size="small" type="error" quaternary :disabled="busy || !!assignments(id).length">移除模型</n-button></template>
                 移除此模型？保存后生效。
@@ -104,7 +108,9 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { onBeforeRouteLeave } from "vue-router";
+import { onBeforeRouteLeave, useRouter } from "vue-router";
+import { useAuthSession } from "@/api/auth";
+import { useI18n } from "@/i18n";
 import { useDialog, useMessage } from "naive-ui";
 import { getAIProviders, updateAIProviders, getAIProviderModels, testAIProvider } from "@/api/modules";
 import type { AIProvidersConfig, AIPurpose, AIReasoningEffort } from "@/api/modules";
@@ -113,6 +119,9 @@ import { addProviderModels, createProviderId, createProvidersDraft, modelAssignm
 import type { AIProvidersDraft } from "@/composables/ai-providers-form";
 import { saveError } from "@/composables/autosave";
 
+const pricingRouter=useRouter();
+const {session:pricingSession}=useAuthSession();
+const {t}=useI18n();
 const props = defineProps<{ legacyRevision?: number }>();
 const message = useMessage(), dialog = useDialog();
 const loading = ref(false), saving = ref(false), modelLoading = ref(false), testLoading = ref("");

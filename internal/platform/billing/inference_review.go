@@ -7,6 +7,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -19,6 +20,46 @@ type InferenceReview struct {
 	Model             string `json:"model,omitempty"`
 	NeedsPriceVersion bool   `json:"needs_price_version"`
 	CreatedAt         string `json:"created_at"`
+}
+
+type ReviewPrice struct {
+	ModelPrice
+	CreatedAt string `json:"created_at"`
+}
+
+// ReviewPrices supplies the price that was in force when an old call was
+// accepted. New calls already carry their price snapshot.
+func (s *Service) ReviewPrices(ctx context.Context, id string) ([]ReviewPrice, error) {
+	var state, mode, model, acceptedAt string
+	var snapshotMissing bool
+	err := s.platform.Raw().QueryRowContext(ctx, `SELECT state,billing_mode,model,price_json IS NULL,CAST(created_at AS CHAR)
+		FROM billing_inference_calls WHERE id=?`, id).Scan(&state, &mode, &model, &snapshotMissing, &acceptedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrCallNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if state != "review" {
+		return nil, ErrCallState
+	}
+	if mode != BillingModePlatform || !snapshotMissing || model == "" {
+		return []ReviewPrice{}, nil
+	}
+	var item ReviewPrice
+	err = s.platform.Raw().QueryRowContext(ctx, "SELECT "+priceColumns+",CAST(created_at AS CHAR) FROM model_prices WHERE provider='platform' AND "+
+		s.priceModelKey()+`=? AND active=TRUE AND created_at<=?
+		ORDER BY created_at DESC,id DESC LIMIT 1`, model, acceptedAt).Scan(append(item.scanColumns(), &item.CreatedAt)...)
+	if errors.Is(err, sql.ErrNoRows) {
+		return []ReviewPrice{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if when, ok := parseDBTime(item.CreatedAt); ok {
+		item.CreatedAt = when.Format(time.DateTime)
+	}
+	return []ReviewPrice{item}, nil
 }
 
 // Reviews returns the financial exception queue. Tenant actor IDs, idempotency keys,
@@ -121,14 +162,14 @@ func (s *Service) ResolveInference(ctx context.Context, id, reviewer string, d R
 	}
 	price := c.request.Price
 	if next == "ready" && c.request.BillingMode == BillingModePlatform && !c.hasPrice {
-		// An orphan from V9 has no snapshot. Require the historical version from the evidence.
-		price, err = readPrice(s.platform.Raw().QueryRowContext(ctx, selectPrice+` WHERE provider='platform' AND model=? AND price_version=?`, c.request.Model, d.PriceVersion))
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrEvidence
-		}
+		prices, err := s.ReviewPrices(ctx, id)
 		if err != nil {
 			return err
 		}
+		if len(prices) != 1 || prices[0].PriceVersion != d.PriceVersion {
+			return ErrEvidence
+		}
+		price = prices[0].ModelPrice
 	} else if d.PriceVersion != "" && d.PriceVersion != price.PriceVersion {
 		return ErrEvidence
 	}
