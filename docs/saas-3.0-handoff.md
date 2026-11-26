@@ -534,6 +534,10 @@ V38 按租户、社区和实际用户分隔 QA 钱包、积分流水、签到、
 
 在原实例执行 `docker exec sakura-bot sakura-main --backfill-guard-state` 可把历史记录分批复制到租户表。每批 64 行，主键游标随该批提交。再次执行可校准由旧版写入的原始数据。旧表保留，单行导入不会覆盖其他租户的数据。
 
+2026-11-26 已将 `e26ff9a` 部署至原 Compose 项目 `sakura-bot-go`，继续使用原 `8081` 和 `sakura_bot`。六张 QA 原表均已完成在线回填；四张 Guard 原表复制了 486 条记录。十张原表与租户表在同一数据库快照中的逐行字段比对差异均为 0。既有登录会话指纹相同，公网登录、6 个公开 Wiki 频道和原主/助手进程关系通过复核。
+
+首次切换的进程检查因 `docker top` 缺少 PID 列而触发镜像回切。改用 `pid,ppid,comm` 校验父子关系并重试后通过。发布脚本、切换前的完整库备份、原镜像及配置位于 `/root/Sakura-Bot/backups/saas-guard-QxE4knlc/`。托管部署的 Telegram 启动通知可使用 `SAKURA_NOTIFY_STARTUP` 显式启用。
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash
