@@ -19,6 +19,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"strings"
@@ -561,9 +562,13 @@ func (c *Commands) Clear(ctx context.Context, upd *models.Update) {
 	if c.pool != nil {
 		c.pool.CancelInContext(ctx, user.ID, engine.Scope(ctx))
 	}
+	scope := mediaScope(ctx, user.ID, msg)
+	if err := c.images.ClearScopeContext(ctx, scope); err != nil {
+		c.replyPlain(ctx, msg, "暂时无法清除图片上下文，请稍后重试。")
+		return
+	}
 	deletedCount := c.sessions.ClearUserHistory(ctx, user.ID, "")
-	c.images.ClearScope(mediaScope(ctx, user.ID, msg))
-	c.albums.clearScope(mediaScope(ctx, user.ID, msg))
+	c.albums.clearScope(scope)
 	message := fmt.Sprintf("🗑️ **对话记忆已清除**\n\n已清除 **%d** 条对话记录。\n\n现在，我们的对话是全新的开始。有什么可以帮你的吗？", deletedCount)
 	c.replyMarkdown(ctx, msg, message)
 }
@@ -775,9 +780,14 @@ func (c *Commands) HandleMessage(ctx context.Context, upd *models.Update) {
 			c.answerMessage(ctx, upd, query)
 			return
 		}
-		added, first, err := c.images.Add(mediaScope(ctx, user.ID, msg), *ref)
+		added, first, err := c.images.AddContext(ctx, mediaScope(ctx, user.ID, msg), *ref)
 		if err != nil {
-			c.replyPlain(ctx, msg, err.Error())
+			message := "暂时无法保存图片，请稍后重试。"
+			var input media.InputError
+			if errors.As(err, &input) {
+				message = input.Error()
+			}
+			c.replyPlain(ctx, msg, message)
 			return
 		}
 		if !added {

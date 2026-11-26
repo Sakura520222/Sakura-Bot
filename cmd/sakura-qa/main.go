@@ -321,6 +321,11 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 	appealHandler.IsAdmin = cfg.IsAdmin
 
 	// 投稿 FSM（ConversationHandler 移植）。
+	imageTTL, err := time.ParseDuration(cfg.Env.GetDefault("QA_IMAGE_CONTEXT_TTL_SECONDS", "300") + "s")
+	if err != nil {
+		imageTTL = 5 * time.Minute
+	}
+	imageStore := media.NewStore(imageTTL)
 	var drafts *handlers.SubmissionDrafts
 	if cfg.InPlaceSaaS() || cfg.QAUsesWebhook() {
 		keys, keyErr := runtimeconfig.KeyRing(cfg, true)
@@ -328,7 +333,9 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 			logger.Error("原 QA 草稿密钥不可用", "error", keyErr)
 			return 1
 		}
-		drafts = handlers.NewSubmissionDrafts(sessions.NewStore(dbMgr.ScopedDB(), database.DialectMySQL), keys, accountID)
+		records := sessions.NewStore(dbMgr.ScopedDB(), database.DialectMySQL)
+		drafts = handlers.NewSubmissionDrafts(records, keys, accountID)
+		imageStore = media.NewSharedStore(imageTTL, records, keys, accountID)
 		go drafts.RunExpiry(ctx, logger)
 	}
 	submissionHandler := handlers.NewSubmissionHandler(handlers.Deps{
@@ -344,11 +351,6 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 	appealHandler.SubmissionActive = submissionHandler.GetUserState
 
 	// 组 0：命令 / 菜单 / 游离按钮 / 普通文本 AI 问答。
-	imageTTL, err := time.ParseDuration(cfg.Env.GetDefault("QA_IMAGE_CONTEXT_TTL_SECONDS", "300") + "s")
-	if err != nil {
-		imageTTL = 5 * time.Minute
-	}
-	imageStore := media.NewStore(imageTTL)
 	poolConfig, err := cfg.AIPoolConfig()
 	if err != nil {
 		logger.Error("AI 并发配置无效", "error", err)

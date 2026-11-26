@@ -303,11 +303,15 @@ func (e *Engine) run(ctx context.Context, send func(Chunk) bool, query string, u
 	sessionID, isNew := e.conversations.GetOrCreateScopedSessionContext(ctx, userID, Scope(ctx))
 	imageSuccess := false
 	if request := media.RequestFrom(ctx); request != nil {
-		lease, err := request.Store.Begin(request.Scope, sessionID, query, request.Reply)
+		lease, err := request.Store.BeginContext(ctx, request.Scope, sessionID, query, request.Reply)
 		if err != nil {
 			return err
 		}
-		defer func() { request.Store.Finish(lease, imageSuccess) }()
+		defer func() {
+			if err := request.Store.FinishContext(ctx, lease, imageSuccess); err != nil {
+				e.log.Warn("未能保存图片上下文")
+			}
+		}()
 		if lease == nil && request.RequireImages {
 			return media.InputError("图片上下文已清除或过期，请重新发送图片。")
 		}

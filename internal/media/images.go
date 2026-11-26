@@ -41,6 +41,8 @@ type Lease struct {
 	state    *state
 	Refs     []Ref
 	consumed bool
+	tenantID string
+	claimID  string
 }
 type Store struct {
 	mu      sync.Mutex
@@ -48,6 +50,7 @@ type Store struct {
 	ttl     time.Duration
 	now     func() time.Time
 	expired map[Scope]expiry
+	shared  *sharedImages
 }
 type expiry struct {
 	at      time.Time
@@ -94,7 +97,7 @@ func (s *Store) cleanupLocked() {
 		}
 	}
 	for key, value := range s.expired {
-		if s.now().Sub(value.at) > time.Minute {
+		if s.now().Sub(value.at) > imageExpiryNotice {
 			delete(s.expired, key)
 		}
 	}
@@ -109,6 +112,10 @@ func (s *Store) cleanupLocked() {
 }
 func (s *Store) Cleanup() { s.mu.Lock(); defer s.mu.Unlock(); s.cleanupLocked() }
 func (s *Store) Run(ctx context.Context) {
+	if s.shared != nil {
+		// The original QA session maintenance also reclaims expired images.
+		return
+	}
 	timer := time.NewTicker(30 * time.Second)
 	defer timer.Stop()
 	for {
@@ -123,6 +130,13 @@ func (s *Store) Run(ctx context.Context) {
 
 // Add deduplicates Telegram message IDs and orders albums by message ID.
 func (s *Store) Add(scope Scope, ref Ref) (added, first bool, err error) {
+	return s.AddContext(context.Background(), scope, ref)
+}
+
+func (s *Store) AddContext(ctx context.Context, scope Scope, ref Ref) (added, first bool, err error) {
+	if s.shared != nil {
+		return s.shared.add(ctx, scope, ref, s.ttl, s.now())
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupLocked()
@@ -154,6 +168,13 @@ func (s *Store) Add(scope Scope, ref Ref) (added, first bool, err error) {
 var followup = regexp.MustCompile(`(?i)它|这张|那张|上图|图中|图片|照片|\b(it|its|image|photo|picture)\b`)
 
 func (s *Store) Begin(scope Scope, session, query string, reply bool) (*Lease, error) {
+	return s.BeginContext(context.Background(), scope, session, query, reply)
+}
+
+func (s *Store) BeginContext(ctx context.Context, scope Scope, session, query string, reply bool) (*Lease, error) {
+	if s.shared != nil {
+		return s.shared.begin(ctx, scope, session, query, reply, s.ttl, s.now())
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupLocked()
@@ -186,22 +207,34 @@ func (s *Store) Begin(scope Scope, session, query string, reply bool) (*Lease, e
 	return &Lease{scope: scope, state: st, Refs: append([]Ref(nil), st.active...), consumed: consumed}, nil
 }
 func (s *Store) Finish(lease *Lease, success bool) {
+	_ = s.FinishContext(context.Background(), lease, success)
+}
+
+func (s *Store) FinishContext(ctx context.Context, lease *Lease, success bool) error {
 	if lease == nil {
-		return
+		return nil
+	}
+	if s.shared != nil {
+		return s.shared.finish(ctx, lease, success, s.ttl, s.now())
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.states[lease.scope]
 	if st != lease.state {
-		return
+		return nil
 	}
 	st.busy = false
 	if !success && lease.consumed && len(st.pending) == 0 {
 		st.pending = append([]Ref(nil), lease.Refs...)
 	}
 	s.cleanupLocked()
+	return nil
 }
 func (s *Store) ClearUser(userID int64) {
+	if s.shared != nil {
+		_ = s.shared.clearUser(userID)
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for key := range s.states {
@@ -232,8 +265,16 @@ func WithRequest(ctx context.Context, r *Request) context.Context {
 func RequestFrom(ctx context.Context) *Request { r, _ := ctx.Value(requestKey{}).(*Request); return r }
 
 func (s *Store) ClearScope(scope Scope) {
+	_ = s.ClearScopeContext(context.Background(), scope)
+}
+
+func (s *Store) ClearScopeContext(ctx context.Context, scope Scope) error {
+	if s.shared != nil {
+		return s.shared.clear(ctx, scope)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.states, scope)
 	delete(s.expired, scope)
+	return nil
 }

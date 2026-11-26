@@ -274,6 +274,28 @@ func (s *Store) Delete(ctx context.Context, kind string, actorID int64, stateKey
 	return err
 }
 
+// DeleteActorSessions removes one actor's sessions with keys in the given prefix.
+func (s *Store) DeleteActorSessions(ctx context.Context, kind string, actorID int64, prefix string) error {
+	tenantID, err := tenant.RequireTenantID(ctx)
+	if err != nil {
+		return err
+	}
+	if s.scoped == nil {
+		s.memMu.Lock()
+		defer s.memMu.Unlock()
+		for key, record := range s.mem {
+			if record.TenantID == tenantID && record.SessionKind == kind && record.ActorID == actorID && strings.HasPrefix(record.StateKey, prefix) {
+				delete(s.mem, key)
+			}
+		}
+		return nil
+	}
+	pattern := strings.NewReplacer("=", "==", "%", "=%", "_", "=_").Replace(prefix) + "%"
+	_, err = s.scoped.ExecContext(ctx, `DELETE FROM interactive_sessions
+		WHERE tenant_id=? AND session_kind=? AND actor_id=? AND state_key LIKE ? ESCAPE '='`, tenantID, kind, actorID, pattern)
+	return err
+}
+
 // CleanupExpired 清理当前租户下已过期的交互态记录。
 func (s *Store) CleanupExpired(ctx context.Context) (int64, error) {
 	tenantID, err := tenant.RequireTenantID(ctx)

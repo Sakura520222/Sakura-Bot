@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -151,7 +152,17 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 	envtext := "SAKURA_DEPLOY_MODE=saas\nQA_BOT_TRANSPORT=webhook\nQA_BOT_EXEC_MODE=external\nQA_BOT_ENABLED=true\nTELEGRAM_BOT_TOKEN=82:main\nQA_BOT_TOKEN=81:fixture\nHOSTED_ASSISTANT_BOT_TOKEN=81:fixture\nASSISTANT_WEBHOOK_SECRET=qa-fixture-secret\nTELEGRAM_WEBHOOK_SECRET=separate-main\nASSISTANT_WEBHOOK_PUBLIC_URL=https://wiki.example.com/webhooks/telegram/bot/assistant\nINTERNAL_SERVICE_SECRET=independent-fixture\nSAKURA_MASTER_KEK=" + strings.Repeat("17", 32) + "\nWIKI_ASSISTANT_ENABLED=true\nWEBUI_ENABLED=false\nWIKI_ASSISTANT_BIND=" + internal + "\nWIKI_RESEARCH_URL=" + remote.URL + "\nREDIS_URL=\nMYSQL_HOST=" + host + "\nMYSQL_PORT=" + port + "\nMYSQL_DATABASE=" + name + "\nMYSQL_USER=" + cfgSQL.User + "\n"
 	envtext += "WIKI_LOGIN_ENABLED=true\nWIKI_LOGIN_ORIGIN=https://wiki.example.com\nWIKI_TELEGRAM_CLIENT_SECRET=client-fixture\nLLM_BASE_URL=" + remote.URL + "\nLLM_API_KEY=fixture\nDEEPSEEK_API_KEY=\nEMBEDDING_API_KEY=\nRERANKER_API_KEY=\n"
 	must(os.WriteFile(envfile, []byte(envtext), 0600))
-	must(os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{}`), 0600))
+	rawConfig, e := json.Marshal(map[string]any{
+		"ai_profiles": map[string]any{
+			"vision-fixture": map[string]any{
+				"name": "Vision", "provider": "openai", "api_key": "fixture",
+				"base_url": remote.URL, "model": "fixture-chat", "supports_vision": true,
+			},
+		},
+		"ai_routing": map[string]any{"assistant": map[string]any{"profile_id": "vision-fixture"}},
+	})
+	must(e)
+	must(os.WriteFile(filepath.Join(dir, "config.json"), rawConfig, 0600))
 	cfg := config.New(envfile, filepath.Join(dir, "config.json"))
 	if login := wiki.LoginConfigFrom(cfg); login == nil || login.ClientID != "81" {
 		t.Fatal("central OIDC did not keep original QA identity")
@@ -164,6 +175,16 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 	defer web.ClosePrivateKnowledge()
 	intake := httptest.NewServer(web)
 	defer intake.Close()
+	postJSON := func(raw, secret string) int {
+		t.Helper()
+		req, e := http.NewRequestWithContext(ctx, "POST", intake.URL+config.QAWebhookPath, strings.NewReader(raw))
+		must(e)
+		req.Header.Set(botapi.HeaderSecretToken, secret)
+		res, e := intake.Client().Do(req)
+		must(e)
+		defer res.Body.Close()
+		return res.StatusCode
+	}
 	post := func(id, chat, user int64, text, secret string) int {
 		t.Helper()
 		typ := "private"
@@ -176,13 +197,7 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 			entities = fmt.Sprintf(`,"entities":[{"type":"bot_command","offset":0,"length":%d}]`, len(word))
 		}
 		raw := fmt.Sprintf(`{"update_id":%d,"message":{"message_id":%d,"date":%d,"chat":{"id":%d,"type":%q},"from":{"id":%d,"is_bot":false,"first_name":"fixture"},"text":%q%s}}`, id, id, time.Now().Unix(), chat, typ, user, text, entities)
-		req, e := http.NewRequestWithContext(ctx, "POST", intake.URL+config.QAWebhookPath, strings.NewReader(raw))
-		must(e)
-		req.Header.Set(botapi.HeaderSecretToken, secret)
-		res, e := intake.Client().Do(req)
-		must(e)
-		defer res.Body.Close()
-		return res.StatusCode
+		return postJSON(raw, secret)
 	}
 	if code := post(50, 729, 729, "/start", "wrong"); code != 401 {
 		t.Fatal("invalid webhook secret", code)
@@ -314,12 +329,26 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 	if code := post(51, 729, 729, "/start", "qa-fixture-secret"); code != 200 {
 		t.Fatal(code)
 	}
+	photo := fmt.Sprintf(`{"update_id":54,"message":{"message_id":54,"date":%d,"chat":{"id":729,"type":"private"},"from":{"id":729,"is_bot":false,"first_name":"fixture"},"photo":[{"file_id":"synth-photo-private","file_unique_id":"synth-photo","width":42,"height":42}]}}`, time.Now().Unix())
+	if code := postJSON(photo, "qa-fixture-secret"); code != 200 {
+		t.Fatal("photo intake", code)
+	}
+	waitFor(func() bool { return state(54) == "done" })
+	imageRow := func() *sql.Row {
+		return db.QueryRow("SELECT CAST(payload AS CHAR) FROM interactive_sessions WHERE tenant_id=? AND session_kind='image_context' AND actor_id=729", tenant.DefaultTenantID)
+	}
+	var imagePayload string
+	must(imageRow().Scan(&imagePayload))
+	var sealed string
+	if e := json.Unmarshal([]byte(imagePayload), &sealed); e != nil || sealed == "" || strings.Contains(imagePayload, "synth-photo-private") {
+		t.Fatal("image reference was not stored in its protected session")
+	}
 	flood.Store(true)
-	if post(54, 729, 729, "/submit", "qa-fixture-secret") != 200 || post(55, 729, 729, "synthetic submission title", "qa-fixture-secret") != 200 {
+	if post(55, 729, 729, "/submit", "qa-fixture-secret") != 200 || post(56, 729, 729, "synthetic submission title", "qa-fixture-secret") != 200 {
 		t.Fatal("submission intake")
 	}
-	waitFor(func() bool { return state(54) == "done" && state(55) == "done" })
-	if !titleSeen.Load() || sent.Load() != 3 {
+	waitFor(func() bool { return state(55) == "done" && state(56) == "done" })
+	if !titleSeen.Load() || sent.Load() != 4 {
 		t.Fatal("original submission FSM or 429 handling", titleSeen.Load(), sent.Load())
 	}
 	must(db.QueryRow("SELECT CAST(payload AS CHAR) FROM interactive_sessions WHERE tenant_id=? AND session_kind='submission_fsm' AND actor_id=729 AND state_key='qa:81'", tenant.DefaultTenantID).Scan(&payload))
@@ -328,21 +357,21 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 	}
 	stopChild(child)
 	child = startChild()
-	if post(56, 729, 729, "synthetic restarted body", "qa-fixture-secret") != 200 ||
-		post(57, 729, 729, "👤 署名投稿", "qa-fixture-secret") != 200 ||
-		post(58, 729, 729, "/skip", "qa-fixture-secret") != 200 {
+	if post(57, 729, 729, "synthetic restarted body", "qa-fixture-secret") != 200 ||
+		post(58, 729, 729, "👤 署名投稿", "qa-fixture-secret") != 200 ||
+		post(59, 729, 729, "/skip", "qa-fixture-secret") != 200 {
 		t.Fatal("restored submission intake")
 	}
-	waitFor(func() bool { return state(56) == "done" && state(57) == "done" && state(58) == "done" })
+	waitFor(func() bool { return state(57) == "done" && state(58) == "done" && state(59) == "done" })
 	lost.Store(true)
-	if post(59, 729, 729, "/confirm", "qa-fixture-secret") != 200 {
+	if post(60, 729, 729, "/confirm", "qa-fixture-secret") != 200 {
 		t.Fatal("confirmation intake")
 	}
-	waitFor(func() bool { return state(59) == "unknown" })
-	if post(59, 729, 729, "/confirm", "qa-fixture-secret") != 200 {
+	waitFor(func() bool { return state(60) == "unknown" })
+	if post(60, 729, 729, "/confirm", "qa-fixture-secret") != 200 {
 		t.Fatal("duplicate unknown intake")
 	}
-	if retried, e := rt.RetryFailed(ctx, 59); e != nil || retried {
+	if retried, e := rt.RetryFailed(ctx, 60); e != nil || retried {
 		t.Fatal("replayed unconfirmed legacy effects", retried, e)
 	}
 	must(db.QueryRow("SELECT COUNT(*) FROM submissions WHERE tenant_id=? AND community_id=? AND submitter_id=729 AND title='synthetic submission title' AND content='synthetic restarted body' AND status='pending'", tenant.DefaultTenantID, tenant.DefaultCommunityID).Scan(&count))
@@ -352,6 +381,17 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 	must(db.QueryRow("SELECT COUNT(*) FROM interactive_sessions WHERE tenant_id=? AND session_kind='submission_fsm' AND actor_id=729 AND state_key='qa:81'", tenant.DefaultTenantID).Scan(&count))
 	if count != 0 {
 		t.Fatal("confirmed draft was not consumed")
+	}
+	must(imageRow().Scan(&payload))
+	if payload != imagePayload {
+		t.Fatal("image session changed after restarting the QA process")
+	}
+	if code := post(61, 729, 729, "/clear", "qa-fixture-secret"); code != 200 {
+		t.Fatal("clear intake", code)
+	}
+	waitFor(func() bool { return state(61) == "done" })
+	if e := imageRow().Scan(&payload); e != sql.ErrNoRows {
+		t.Fatal("restarted process did not clear the image session", e)
 	}
 	// Check the actual internal server and its independent service key over TCP.
 	internalReq, e := http.NewRequest("GET", "http://"+internal+"/status", nil)
@@ -371,7 +411,7 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 	if res.StatusCode != 401 || !strings.Contains(string(data), "Wiki") {
 		t.Fatal("Wiki session verification missing", res.StatusCode, string(data))
 	}
-	if polls.Load() != 0 || registered.Load() != 0 || sent.Load() != 7 {
+	if polls.Load() != 0 || registered.Load() != 0 || sent.Load() != 9 {
 		t.Fatal("duplicate receiver or effects", polls.Load(), registered.Load(), sent.Load())
 	}
 	outstanding.Store(2)
