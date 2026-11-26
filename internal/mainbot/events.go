@@ -57,6 +57,12 @@ func newEventQueue(ctx context.Context, group *errgroup.Group, logger *slog.Logg
 // submit preserves event order within a peer and applies backpressure to the
 // Telegram transport when a shard is full.
 func (q *eventQueue) submit(eventCtx context.Context, peerID int64, job func(context.Context)) {
+	if mtproto.IsWebhookDelivery(eventCtx) {
+		if eventCtx.Err() == nil && q.ctx.Err() == nil {
+			job(eventCtx)
+		}
+		return
+	}
 	select {
 	case q.lanes[uint64(peerID)%eventShards] <- job:
 	case <-q.ctx.Done():
@@ -102,6 +108,9 @@ func bindMessages(
 			}
 			router.HandleMessage(ctx, msg)
 			welcomes.HandleDiscussionMessage(ctx, msg)
+			if mtproto.IsWebhookDelivery(ctx) && msg.IsBroadcast {
+				wikiRuntime.HandleMessage(ctx, msg)
+			}
 			if userClient() == nil {
 				ragHandler.HandleIncomingMessage(ctx, msg)
 				forward.HandleIncomingMessage(ctx, msg)
@@ -111,8 +120,13 @@ func bindMessages(
 	bot.OnMessageEdited(func(ctx context.Context, msg *mtproto.IncomingMessage) {
 		if msg != nil {
 			queue.submit(ctx, msg.ChatID, func(ctx context.Context) {
-				if knowledge.message(ctx, msg, true, true) && userClient() == nil {
-					ragHandler.HandleIncomingMessage(ctx, msg)
+				if knowledge.message(ctx, msg, true, true) {
+					if mtproto.IsWebhookDelivery(ctx) && msg.IsBroadcast {
+						wikiRuntime.HandleMessage(ctx, msg)
+					}
+					if userClient() == nil {
+						ragHandler.HandleIncomingMessage(ctx, msg)
+					}
 				}
 			})
 		}

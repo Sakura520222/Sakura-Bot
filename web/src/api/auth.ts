@@ -11,6 +11,7 @@ export interface AuthSessionData {
   roles?: string[];
   is_platform_owner?: boolean;
   legacy_admin_access?: boolean;
+  original_wiki_admin_access?:boolean;
   csrf_token?: string;
   https: boolean;
   deploy_mode: string;

@@ -159,6 +159,7 @@ func (r *Router) HandleMessage(ctx context.Context, msg *mtproto.IncomingMessage
 
 	ctx = r.menuContext(ctx, msg.SenderID)
 	if err := r.openMenuCommand(ctx, bot, msg, canonical, rawArgs); err != nil {
+		mtproto.NoteWebhookError(ctx, err)
 		r.deps.Logger.Warn("主 Bot 命令面板发送失败", "command", canonical, "chat", msg.ChatID, "error", err)
 	}
 	return true

@@ -337,6 +337,26 @@ func (e *Env) InPlaceSaaS() bool {
 
 func (c *Config) InPlaceSaaS() bool { return c != nil && c.Env.InPlaceSaaS() }
 
+// MainWebhookTransport explicitly moves the original Bot receiver to the hosted Webhook.
+func (c *Config) MainWebhookTransport() bool {
+	return c != nil && c.Env != nil && c.IsSaaSMode() && strings.EqualFold(strings.TrimSpace(c.Env.Get("SAKURA_MAIN_TRANSPORT")), "webhook")
+}
+
+// ExternalPlatformWorkers moves durable platform task consumers out of the Web process.
+func (c *Config) ExternalPlatformWorkers() (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(c.Env.Get("SAKURA_WORKER_MODE"))) {
+	case "", "embedded":
+		return false, nil
+	case "external":
+		if !c.IsSaaSMode() {
+			return false, fmt.Errorf("external platform workers require SaaS mode")
+		}
+		return true, nil
+	default:
+		return false, fmt.Errorf("SAKURA_WORKER_MODE must be embedded or external")
+	}
+}
+
 // MultiReplicaEnabled 判断是否启用无状态多副本模式（跳过单机租约锁）。
 func (e *Env) MultiReplicaEnabled() bool {
 	if e == nil {

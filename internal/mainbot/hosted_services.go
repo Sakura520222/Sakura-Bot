@@ -5,6 +5,8 @@ package mainbot
 
 import (
 	"context"
+	"errors"
+	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"log/slog"
 	"strings"
 	"time"
@@ -42,17 +44,23 @@ func attachHostedArchive(cfg *config.Config, db *database.PlatformDB, service *b
 
 type hostedAccounts struct {
 	main, assistant *botingress.Runtime
-	pollingQA       bool
+	externalQA      bool
 }
 
 func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *webapi.Deps, inPlace bool) (hostedAccounts, error) {
 	var accounts hostedAccounts
+	if err := cfg.ValidateMainTransport(); err != nil {
+		return accounts, err
+	}
+	if err := cfg.ValidateQATransport(); err != nil {
+		return accounts, err
+	}
 	life, err := webapi.OpenTenantLifecycle(cfg, db, deps.PrivateKnowledge)
 	if err != nil {
 		return accounts, err
 	}
 	deps.TenantLifecycle = life
-	if inPlace {
+	if inPlace && !cfg.MainWebhookTransport() {
 		accounts.main, err = botingress.NewNativeMain(cfg, db, database.DialectMySQL, deps.DirectBotAPI, deps.Logger)
 	} else {
 		accounts.main, err = botingress.NewMain(cfg, db, database.DialectMySQL, deps.DirectBotAPI, deps.Logger)
@@ -60,8 +68,11 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 	if err != nil {
 		return accounts, err
 	}
-	if inPlace {
-		accounts.pollingQA = true
+	if cfg.QAUsesWebhook() {
+		accounts.externalQA = true // The dedicated QA process owns both legacy and hosted consumers.
+		accounts.assistant, err = botingress.NewQAWebhookAssistant(cfg, db, database.DialectMySQL, deps.DirectBotAPI, deps.Logger)
+	} else if inPlace {
+		accounts.externalQA = true
 		if cfg.QABotEnabled() && cfg.QABotToken() != "" {
 			accounts.assistant, err = botingress.NewPollingAssistant(cfg, db, database.DialectMySQL, deps.DirectBotAPI, deps.Logger)
 		}
@@ -77,6 +88,13 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 	}
 	deps.CustomBots, deps.HostedAssistant = custom, accounts.assistant
 	if main := accounts.main; main != nil {
+		if cfg.MainWebhookTransport() {
+			botID, ok := tg.BotIDFromToken(cfg.TelegramBotToken())
+			if !ok {
+				return accounts, errors.New("invalid original Bot identity")
+			}
+			main.UseOriginalQueue(originalQueue(cfg, db, botID, newLegacyOwnership(cfg, deps.TenantRepo, db.Raw(), nil), deps.DirectBotAPI))
+		}
 		main.UseRedis(deps.Cache.Client())
 		main.UseArchive(deps.KnowledgeArchive)
 		main.UseAgentApprovals(deps.Agents)
@@ -85,16 +103,20 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 		deps.Distribution = main.Distribution()
 		deps.CheckDistribution = main.CheckDistribution
 		deps.WebhookQueue = main
-		if !inPlace {
+		if !inPlace || cfg.MainWebhookTransport() {
 			deps.WebhookHandler = main.Handler
 			deps.BindingBotIdentity = main.Identity
 		}
 	}
 	if custom != nil {
+		// Custom Bot accounts retain their own receiver and credentials.
 		custom.UseRedis(deps.Cache.Client())
 	}
 	if accounts.assistant != nil {
 		accounts.assistant.UseRedis(deps.Cache.Client())
+	}
+	if cfg.MainWebhookTransport() && accounts.main == nil {
+		return accounts, errors.New("SAKURA_MAIN_TRANSPORT=webhook requires a configured TELEGRAM_WEBHOOK_SECRET")
 	}
 	return accounts, nil
 }
@@ -115,7 +137,7 @@ func (a hostedAccounts) start(ctx context.Context, g *errgroup.Group, deps webap
 	}
 	if r := a.assistant; r != nil {
 		r.UseAssistantEngine(server)
-		if !a.pollingQA {
+		if !a.externalQA {
 			g.Go(func() error { return r.RunAssistant(ctx) })
 		}
 	}

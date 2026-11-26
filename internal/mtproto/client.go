@@ -35,6 +35,7 @@ import (
 
 // BotOptions 配置主 Bot 或问答辅助 Bot 的 MTProto 启动参数。
 type BotOptions struct {
+	RPCOnly     bool // Authenticate the original Bot for RPC without subscribing to updates or running gaps.
 	APIID       int
 	APIHash     string
 	BotToken    string
@@ -383,11 +384,17 @@ func (c *Client) runBotOnce(
 	expectedBotID int64,
 	allowReset bool,
 ) error {
-	gaps := updateManager(sessionStore.BasePath(), disp, c.log)
+	var gaps *updates.Manager
+	var handler telegram.UpdateHandler
+	if !opts.RPCOnly {
+		gaps = updateManager(sessionStore.BasePath(), disp, c.log)
+		handler = gaps
+	}
 
 	tgClient := telegram.NewClient(opts.APIID, opts.APIHash, telegram.Options{
 		SessionStorage: sessionStore,
-		UpdateHandler:  gaps,
+		UpdateHandler:  handler,
+		NoUpdates:      opts.RPCOnly,
 		OnConnectionState: func(state telegram.ConnectionState) {
 			if state == telegram.ConnectionStateDisconnected {
 				c.connected.Store(false)
@@ -454,6 +461,10 @@ func (c *Client) runBotOnce(
 			opts.OnReady(runCtx, &prof)
 		}
 
+		if opts.RPCOnly {
+			<-runCtx.Done()
+			return runCtx.Err()
+		}
 		return gaps.Run(runCtx, tgClient.API(), self.ID, updates.AuthOptions{
 			IsBot: true,
 		})

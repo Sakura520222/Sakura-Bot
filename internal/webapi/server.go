@@ -118,6 +118,7 @@ type Deps struct {
 }
 
 type Server struct {
+	wikiExchange    func(context.Context, wiki.LoginConfig, string, string, string) (*wiki.TelegramIdentity, error)
 	ops             operationsStats
 	edgeRL          *IPRateLimiter
 	mediaIO         chan struct{}
@@ -234,7 +235,7 @@ func New(deps Deps) *Server {
 			return sec, true, nil
 		}, nil)
 	}
-	s := &Server{edgeRL: NewIPRateLimiter(360, time.Minute, 4096), mediaIO: make(chan struct{}, 4),
+	s := &Server{wikiExchange: wiki.ExchangeCode, edgeRL: NewIPRateLimiter(360, time.Minute, 4096), mediaIO: make(chan struct{}, 4),
 		deps:            deps,
 		logger:          deps.Logger,
 		startedAt:       deps.StartedAt,
@@ -321,7 +322,11 @@ func (s *Server) routes() *http.ServeMux {
 	if s.deps.ControlPlane {
 		mux.HandleFunc("GET /api/health", s.handleHealth)
 		s.registerModelPoolRoutes(mux)
-		mux.HandleFunc("GET /api/wiki/account/callback", s.wikiAccountCallback)
+		if s.deps.Wiki != nil {
+			s.registerOriginalWiki(mux)
+		} else {
+			mux.HandleFunc("GET /api/wiki/account/callback", s.wikiAccountCallback)
+		}
 		mux.HandleFunc("/", s.serveStatic)
 		return mux
 	}
@@ -330,12 +335,7 @@ func (s *Server) routes() *http.ServeMux {
 	s.registerAIRoutes(mux)
 	s.registerDatabaseRoutes(mux)
 	s.registerForwardingRoutes(mux)
-	s.registerPublicWikiRoutes(mux)
-	s.registerWikiAccountRoutes(mux)
-	s.registerWikiAssistantRoutes(mux)
-	s.registerWikiCommunityRoutes(mux)
-	s.registerWikiResearchRoutes(mux)
-	s.registerWikiAdminRoutes(mux)
+	s.registerOriginalWiki(mux)
 	s.registerSystemRoutes(mux)
 	s.registerStatsRoutes(mux)
 	s.registerScheduleRoutes(mux)
@@ -345,6 +345,15 @@ func (s *Server) routes() *http.ServeMux {
 	s.registerGuardRoutes(mux)
 	mux.HandleFunc("/", s.serveStatic)
 	return mux
+}
+
+func (s *Server) registerOriginalWiki(mux *http.ServeMux) {
+	s.registerPublicWikiRoutes(mux)
+	s.registerWikiAccountRoutes(mux)
+	s.registerWikiAssistantRoutes(mux)
+	s.registerWikiCommunityRoutes(mux)
+	s.registerWikiResearchRoutes(mux)
+	s.registerWikiAdminRoutes(mux)
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {

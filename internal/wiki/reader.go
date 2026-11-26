@@ -460,7 +460,7 @@ func NewPublicReader(store *Store) *PublicReader {
 
 func (r *PublicReader) isChannelVisible(ctx context.Context, channelID string) bool {
 	var id string
-	q := "SELECT c.id FROM wiki_channels c WHERE c.id=? AND " + ChannelVisibleSQL("c")
+	q := "SELECT c.id FROM wiki_channels c WHERE c.id=? AND " + (ChannelVisibleSQL("c") + r.store.originalScope("c"))
 	err := r.store.exec(ctx).QueryRowContext(ctx, q, channelID).Scan(&id)
 	return err == nil && id != ""
 }
@@ -472,7 +472,7 @@ func (r *PublicReader) Visibility(ctx context.Context) (map[string]string, error
 		FROM wiki_channels c
 		LEFT JOIN wiki_channel_covers cover ON cover.channel_id=c.id
 		WHERE %s ORDER BY c.id
-	`, ChannelVisibleSQL("c"))
+	`, (ChannelVisibleSQL("c") + r.store.originalScope("c")))
 	rows, err := r.store.exec(ctx).QueryContext(ctx, q)
 	if err != nil {
 		return nil, err
@@ -502,7 +502,7 @@ func (r *PublicReader) Bookmarks(ctx context.Context, pageIDs []string) ([]map[s
 	err := r.store.WithSnapshot(ctx, func(sCtx context.Context, tx *sql.Tx) error {
 		marks, args := stringPlaceholders(ordered)
 		q := fmt.Sprintf("SELECT %s, %s %s WHERE p.id IN (%s) AND %s",
-			cardFieldsSQL, evidenceCountSQL, pageJoinSQL, marks, VisibleSQL("c", "r", "p"))
+			cardFieldsSQL, evidenceCountSQL, pageJoinSQL, marks, (VisibleSQL("c", "r", "p") + r.store.originalScope("c")))
 		rows, err := QueryRowsMap(sCtx, tx, q, args...)
 		if err != nil {
 			return err
@@ -587,7 +587,7 @@ func (r *PublicReader) readChannelsState(ctx context.Context) (channelsState, er
 	if r.store == nil || r.store.DB == nil {
 		return channelsState{}, errors.New("wiki database pool is not initialized")
 	}
-	return queryChannelsState(ctx, r.store.DB, "UTC_TIMESTAMP(6)")
+	return queryChannelsState(ctx, r.store.DB, r.store.originalScope("c"), "UTC_TIMESTAMP(6)")
 }
 
 func (r *PublicReader) loadChannelsSnapshot(ctx context.Context) (channelsState, []map[string]any, error) {
@@ -611,7 +611,7 @@ func (r *PublicReader) loadChannelsSnapshot(ctx context.Context) (channelsState,
 
 		// 在同一 REPEATABLE READ 快照与同一 MySQL 时钟刻点下读取版本与聚合结果，
 		// 保证缓存结果严格绑定到对应的快照版本。
-		st, err := queryChannelsState(sCtx, tx, "?", nowArg)
+		st, err := queryChannelsState(sCtx, tx, r.store.originalScope("c"), "?", nowArg)
 		if err != nil {
 			return err
 		}
@@ -620,7 +620,7 @@ func (r *PublicReader) loadChannelsSnapshot(ctx context.Context) (channelsState,
 			out = []map[string]any{}
 			return nil
 		}
-		rows, err := queryChannelsRows(sCtx, tx, channelsJoinSQL, "?", nowArg)
+		rows, err := queryScopedChannelsRows(sCtx, tx, channelsJoinSQL, r.store.originalScope("c"), "?", nowArg)
 		if err != nil {
 			return err
 		}
@@ -637,7 +637,7 @@ func (r *PublicReader) queryChannelsDirect(ctx context.Context) ([]map[string]an
 	}
 	var out []map[string]any
 	err := r.store.WithSnapshot(ctx, func(sCtx context.Context, tx *sql.Tx) error {
-		rows, err := queryChannelsRows(sCtx, tx, channelsJoinSQL, "UTC_TIMESTAMP(6)")
+		rows, err := queryScopedChannelsRows(sCtx, tx, channelsJoinSQL, r.store.originalScope("c"), "UTC_TIMESTAMP(6)")
 		if err != nil {
 			return err
 		}
@@ -647,7 +647,7 @@ func (r *PublicReader) queryChannelsDirect(ctx context.Context) ([]map[string]an
 	return out, err
 }
 
-func queryChannelsState(ctx context.Context, exec sqlExecutor, nowExpr string, args ...any) (channelsState, error) {
+func queryChannelsState(ctx context.Context, exec sqlExecutor, scope, nowExpr string, args ...any) (channelsState, error) {
 	q := fmt.Sprintf(`
 		SELECT c.id, c.title, c.username, c.coverage, c.updated_at,
 		       c.published_revision, c.source_generation,
@@ -655,7 +655,7 @@ func queryChannelsState(ctx context.Context, exec sqlExecutor, nowExpr string, a
 		FROM wiki_channels c
 		WHERE %s
 		ORDER BY c.updated_at DESC, c.id ASC
-	`, channelVisibleAtExpr("c", nowExpr))
+	`, channelVisibleAtExpr("c", nowExpr)+scope)
 	rows, err := exec.QueryContext(ctx, q, args...)
 	if err != nil {
 		return channelsState{}, err
@@ -733,6 +733,9 @@ func writeStateBytes(h interface{ Write([]byte) (int, error) }, v []byte) {
 }
 
 func buildChannelsQuerySQL(joinSQL, nowExpr string) string {
+	return buildScopedChannelsQuerySQL(joinSQL, nowExpr, "")
+}
+func buildScopedChannelsQuerySQL(joinSQL, nowExpr, scope string) string {
 	return fmt.Sprintf(`
 			SELECT c.id, c.title, c.username, c.coverage, c.updated_at,
 			       c.published_revision, COUNT(p.id) AS page_count
@@ -740,11 +743,14 @@ func buildChannelsQuerySQL(joinSQL, nowExpr string) string {
 			GROUP BY c.id
 			ORDER BY c.updated_at DESC
 			LIMIT 200
-		`, joinSQL, visibleAtExpr("c", "r", "p", nowExpr))
+		`, joinSQL, visibleAtExpr("c", "r", "p", nowExpr)+scope)
 }
 
 func queryChannelsRows(ctx context.Context, exec sqlExecutor, joinSQL, nowExpr string, args ...any) ([]map[string]any, error) {
-	q := buildChannelsQuerySQL(joinSQL, nowExpr)
+	return queryScopedChannelsRows(ctx, exec, joinSQL, "", nowExpr, args...)
+}
+func queryScopedChannelsRows(ctx context.Context, exec sqlExecutor, joinSQL, scope, nowExpr string, args ...any) ([]map[string]any, error) {
+	q := buildScopedChannelsQuerySQL(joinSQL, nowExpr, scope)
 	rows, err := QueryRowsMap(ctx, exec, q, args...)
 	if err != nil {
 		return nil, err
@@ -805,7 +811,7 @@ func (r *PublicReader) Channel(ctx context.Context, channel string, summary bool
 		}
 		if summary {
 			var total int
-			qCount := fmt.Sprintf("SELECT COUNT(*) %s WHERE c.id=? AND %s", publicationFeedJoinSQL, VisibleSQL("c", "r", "p"))
+			qCount := fmt.Sprintf("SELECT COUNT(*) %s WHERE c.id=? AND %s", publicationFeedJoinSQL, (VisibleSQL("c", "r", "p") + r.store.originalScope("c")))
 			if err := tx.QueryRowContext(sCtx, qCount, ch.ID).Scan(&total); err != nil {
 				return err
 			}
@@ -813,7 +819,7 @@ func (r *PublicReader) Channel(ctx context.Context, channel string, summary bool
 				SELECT p.topic, COUNT(*) AS total %s
 				WHERE c.id=? AND %s
 				GROUP BY p.topic ORDER BY total DESC, p.topic LIMIT 8
-			`, publicationFeedJoinSQL, VisibleSQL("c", "r", "p"))
+			`, publicationFeedJoinSQL, (VisibleSQL("c", "r", "p") + r.store.originalScope("c")))
 			tRows, err := tx.QueryContext(sCtx, qTopics, ch.ID)
 			if err != nil {
 				return err
@@ -848,7 +854,7 @@ func (r *PublicReader) Channel(ctx context.Context, channel string, summary bool
 func (r *PublicReader) buildPageFilters(q, resolvedChannelID, kind, topic string, after, before *time.Time, hasChannel bool) (
 	conditions []string, params []any, terms []string, ranking string, rankParams []any,
 ) {
-	conditions = []string{VisibleSQL("c", "r", "p")}
+	conditions = []string{(VisibleSQL("c", "r", "p") + r.store.originalScope("c"))}
 	if hasChannel {
 		if resolvedChannelID == "" {
 			conditions = append(conditions, "FALSE")
@@ -1115,7 +1121,7 @@ func (r *PublicReader) Page(ctx context.Context, channel, slug string, opts Page
 				SELECT 1 FROM wiki_slug_aliases sa WHERE sa.channel_id=c.id AND sa.page_id=p.id AND sa.slug=?
 			)) AND %s
 			LIMIT 1
-		`, pageJoinSQL, VisibleSQL("c", "r", "p"))
+		`, pageJoinSQL, (VisibleSQL("c", "r", "p") + r.store.originalScope("c")))
 		rows, err := QueryRowsMap(sCtx, tx, q, ch.ID, slug, slug, slug)
 		if err != nil || len(rows) == 0 {
 			return err
@@ -1346,7 +1352,7 @@ func (r *PublicReader) Page(ctx context.Context, channel, slug string, opts Page
 		// 结束读取前在同一快照内二次复核频道与发布可见性
 		var validID string
 		recheckQ := fmt.Sprintf("SELECT r.id %s WHERE c.id=? AND c.published_revision=? AND r.id=? AND %s",
-			pageJoinSQL, VisibleSQL("c", "r", "p"))
+			pageJoinSQL, (VisibleSQL("c", "r", "p") + r.store.originalScope("c")))
 		if err := tx.QueryRowContext(sCtx, recheckQ, ch.ID, row["published_revision"], currentRevision).Scan(&validID); err != nil || validID == "" {
 			return nil
 		}
@@ -1571,7 +1577,7 @@ func (r *PublicReader) Related(ctx context.Context, channel, slug string) (map[s
 			WHERE c.id=? AND (p.slug=? OR p.id=? OR EXISTS (
 				SELECT 1 FROM wiki_slug_aliases a WHERE a.channel_id=c.id AND a.page_id=p.id AND a.slug=?
 			)) AND %s LIMIT 1
-		`, pageJoinSQL, VisibleSQL("c", "r", "p"))
+		`, pageJoinSQL, (VisibleSQL("c", "r", "p") + r.store.originalScope("c")))
 		curRows, err := QueryRowsMap(sCtx, tx, qCur, ch.ID, slug, slug, slug)
 		if err != nil || len(curRows) == 0 {
 			return err
@@ -1593,7 +1599,7 @@ func (r *PublicReader) Related(ctx context.Context, channel, slug string) (map[s
 				WHERE c.id=? AND p.topic=? AND %s
 				  AND (r.created_at, p.id) %s (?, ?)
 				ORDER BY r.created_at %s, p.id %s LIMIT 1
-			`, nodeFieldsSQL, pageJoinSQL, VisibleSQL("c", "r", "p"), spec.op, spec.sortDir, spec.sortDir)
+			`, nodeFieldsSQL, pageJoinSQL, (VisibleSQL("c", "r", "p") + r.store.originalScope("c")), spec.op, spec.sortDir, spec.sortDir)
 			adjRows, err := QueryRowsMap(sCtx, tx, qAdj, ch.ID, topic, curCreated, curID)
 			if err != nil {
 				return err
@@ -1628,7 +1634,7 @@ func (r *PublicReader) Revisions(ctx context.Context, channel, slug string, page
 			WHERE c.id=? AND (p.slug=? OR p.id=? OR EXISTS (
 				SELECT 1 FROM wiki_slug_aliases a WHERE a.channel_id=c.id AND a.page_id=p.id AND a.slug=?
 			)) AND %s LIMIT 1
-		`, pageJoinSQL, VisibleSQL("c", "r", "p"))
+		`, pageJoinSQL, (VisibleSQL("c", "r", "p") + r.store.originalScope("c")))
 		if err := tx.QueryRowContext(sCtx, qPage, ch.ID, slug, slug, slug).Scan(&pageID, &currentRev); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
@@ -1664,7 +1670,7 @@ func (r *PublicReader) Revisions(ctx context.Context, channel, slug string, page
 func (r *PublicReader) Contributors(ctx context.Context, opts ContributorsOptions) ([]map[string]any, error) {
 	var out []map[string]any
 	err := r.store.WithSnapshot(ctx, func(sCtx context.Context, tx *sql.Tx) error {
-		conds := []string{VisibleSQL("c", "r", "p"), "u.blocked=FALSE", "u.anonymous_contributions=FALSE"}
+		conds := []string{(VisibleSQL("c", "r", "p") + r.store.originalScope("c")), "u.blocked=FALSE", "u.anonymous_contributions=FALSE"}
 		var args []any
 		if opts.Channel != "" {
 			conds = append(conds, "e.channel_id=?")
@@ -1738,7 +1744,7 @@ func (r *PublicReader) Profile(ctx context.Context, channel string) (map[string]
 			FROM wiki_channels c
 			JOIN wiki_publications pub ON pub.id=c.published_revision
 			WHERE c.id=? AND %s
-		`, ChannelVisibleSQL("c"))
+		`, (ChannelVisibleSQL("c") + r.store.originalScope("c")))
 		if err := tx.QueryRowContext(sCtx, q, ch.ID).Scan(&profRaw, &covRaw, &pubID, &pubCreated); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
@@ -1814,7 +1820,7 @@ func (r *PublicReader) Timeline(ctx context.Context, channel string, opts Timeli
 
 		join := pageJoinSQL + " JOIN wiki_revision_claims wc ON wc.revision_id=r.id "
 		eventTime := "COALESCE(wc.occurred_at, wc.source_created_at)"
-		where := fmt.Sprintf("c.id=? AND %s", VisibleSQL("c", "r", "p"))
+		where := fmt.Sprintf("c.id=? AND %s", (VisibleSQL("c", "r", "p") + r.store.originalScope("c")))
 		params := []any{ch.ID}
 
 		var (
@@ -2000,7 +2006,7 @@ func (r *PublicReader) BrowseGraph(ctx context.Context, channel string, opts Gra
 
 		var rootRow map[string]any
 		if opts.NodeID != "" {
-			rRows, err := QueryRowsMap(sCtx, tx, fmt.Sprintf("SELECT %s %s WHERE c.id=? AND p.id=? AND %s", nodeFieldsSQL, pageJoinSQL, VisibleSQL("c", "r", "p")), ch.ID, opts.NodeID)
+			rRows, err := QueryRowsMap(sCtx, tx, fmt.Sprintf("SELECT %s %s WHERE c.id=? AND p.id=? AND %s", nodeFieldsSQL, pageJoinSQL, (VisibleSQL("c", "r", "p")+r.store.originalScope("c"))), ch.ID, opts.NodeID)
 			if err != nil || len(rRows) == 0 {
 				return err
 			}
@@ -2148,7 +2154,7 @@ func (r *PublicReader) Graph(ctx context.Context, channel string, opts GraphOpti
 				WHERE c.id=? AND (p.id=? OR p.slug=? OR EXISTS (
 					SELECT 1 FROM wiki_slug_aliases a WHERE a.channel_id=c.id AND a.page_id=p.id AND a.slug=?
 				)) AND %s LIMIT 1
-			`, nodeFieldsSQL, pageJoinSQL, VisibleSQL("c", "r", "p")), ch.ID, opts.NodeID, opts.NodeID, opts.NodeID)
+			`, nodeFieldsSQL, pageJoinSQL, (VisibleSQL("c", "r", "p")+r.store.originalScope("c"))), ch.ID, opts.NodeID, opts.NodeID, opts.NodeID)
 			if err != nil || len(rRows) == 0 {
 				return err
 			}

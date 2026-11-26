@@ -165,7 +165,7 @@ async function afterLogin() {
   const s = await fetchSession();
   const proposal = route.query.wiki_proposal;
   return router.push(
-    s.legacy_admin_access !== false && typeof proposal === "string" && /^[a-f0-9]{32}$/.test(proposal)
+    (s.legacy_admin_access !== false || s.original_wiki_admin_access===true) && typeof proposal === "string" && /^[a-f0-9]{32}$/.test(proposal)
       ? { name: "WikiAdmin", query: { proposal } }
       : s.legacy_admin_access === false ? "/communities" : "/",
   );

@@ -38,7 +38,10 @@ func (r *Runtime) reserveSend(ctx context.Context, tenantID string, chatID int64
 		tenantBurst = max(1, tenantBurst-1)
 		chatBurst = max(1, chatBurst-1)
 	}
-	buckets = append(buckets, sendBucket{"tenant:" + tenantID, cfg.GlobalRatePerSec * cfg.TenantFairShareRatio, tenantBurst, 0}, sendBucket{"chat:" + strconv.FormatInt(chatID, 10), cfg.ChatRatePerMin / 60, chatBurst, 0})
+	buckets = append(buckets, sendBucket{"tenant:" + tenantID, cfg.GlobalRatePerSec * cfg.TenantFairShareRatio, tenantBurst, 0})
+	if chatID != 0 {
+		buckets = append(buckets, sendBucket{"chat:" + strconv.FormatInt(chatID, 10), cfg.ChatRatePerMin / 60, chatBurst, 0})
+	}
 	units = max(1, min(10, units))
 	if r.redisClient != nil {
 		return r.redisReserve(ctx, buckets, units)

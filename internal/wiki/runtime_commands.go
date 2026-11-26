@@ -132,13 +132,21 @@ func (r *Runtime) NotifyProposal(ctx context.Context, proposalID string) {
 	if bot == nil || r.cfg == nil || !reHex32.MatchString(proposalID) {
 		return
 	}
+	for _, admin := range r.cfg.AdminIDs() {
+		if admin > 0 {
+			if e := r.sendOriginalProposal(ctx, proposalID, admin); e != nil && ctx.Err() == nil {
+				r.logger.Info("Wiki 投稿通知发送失败", "proposal", proposalID, "admin", admin)
+			}
+		}
+	}
+}
+func (r *Runtime) sendOriginalProposal(ctx context.Context, proposalID string, admin int64) error {
 	proposals, err := r.Community.ListProposals(ctx, ProposalQueryOptions{ProposalID: proposalID, Review: true})
 	if err != nil {
-		r.logger.Info("Wiki 投稿通知读取失败", "proposal", proposalID)
-		return
+		return err
 	}
-	if len(proposals) == 0 {
-		return
+	if len(proposals) == 0 || proposals[0]["status"] != "pending" {
+		return nil
 	}
 	buttons := []mtproto.InlineButton{
 		{Text: "批准", Data: "wpr:a:" + proposalID},
@@ -148,21 +156,14 @@ func (r *Runtime) NotifyProposal(ctx context.Context, proposalID string) {
 		buttons = append(buttons, detail[0]...)
 	}
 	text := ProposalSummary(proposals[0])
-	for _, admin := range r.cfg.AdminIDs() {
-		if admin <= 0 {
-			continue
-		}
-		sendCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		_, err := bot.SendMessage(sendCtx, admin, text, mtproto.SendOptions{
-			ParseMode: "plain",
-			Buttons:   [][]mtproto.InlineButton{buttons},
-			NoWebpage: true,
-		})
-		cancel()
-		if err != nil && ctx.Err() == nil {
-			r.logger.Info("Wiki 投稿通知发送失败", "proposal", proposalID, "admin", admin)
-		}
-	}
+	sendCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	_, err = r.bot().SendMessage(sendCtx, admin, text, mtproto.SendOptions{
+		ParseMode: "plain",
+		Buttons:   [][]mtproto.InlineButton{buttons},
+		NoWebpage: true,
+	})
+	cancel()
+	return err
 }
 
 // HandleCallback consumes and authorizes Telegram proposal review callbacks.

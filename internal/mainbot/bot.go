@@ -54,9 +54,23 @@ import (
 func runBot(
 	ctx context.Context, stop context.CancelFunc, restart func(string), releaseRestart func(string, string, string),
 	cfg *config.Config, logger *slog.Logger,
-	botOpts mtproto.BotOptions, userOpts mtproto.UserBotOptions,
+	botOpts mtproto.BotOptions, userOpts mtproto.UserBotOptions, originalWorker bool,
 ) error {
 	startedAt := time.Now()
+	manager := db.NewMain(cfg)
+	if err := manager.OpenMain(ctx); err != nil {
+		return fmt.Errorf("连接 MySQL: %w", err)
+	}
+	defer manager.Close()
+	if !originalWorker && cfg.MultiReplicaEnabled() && !cfg.InPlaceSaaS() {
+		logger.Info("多副本无状态模式运行：已跳过单机主 Bot 租约锁")
+	} else {
+		release, err := acquireOriginalLease(ctx, manager, stop, originalWorker)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	vectorLock, err := lockVectorDirectory(ctx, cfg.VectorDBPath())
 	if err != nil {
 		return err
@@ -64,20 +78,6 @@ func runBot(
 	defer vectorLock.Close()
 	if err := checkLegacyVectorIndex(cfg.VectorDBPath()); err != nil {
 		return err
-	}
-	manager := db.NewMain(cfg)
-	if err := manager.OpenMain(ctx); err != nil {
-		return fmt.Errorf("连接 MySQL: %w", err)
-	}
-	defer manager.Close()
-	if cfg.MultiReplicaEnabled() && !cfg.InPlaceSaaS() {
-		logger.Info("多副本无状态模式运行：已跳过单机主 Bot 租约锁")
-	} else {
-		release, err := manager.HoldMainBotLease(ctx, stop)
-		if err != nil {
-			return err
-		}
-		defer release()
 	}
 	if err := manager.InitMainDatabase(ctx); err != nil {
 		return fmt.Errorf("初始化 MySQL: %w", err)
@@ -338,15 +338,25 @@ func runBot(
 	})
 
 	group, runCtx := errgroup.WithContext(ctx)
+	externalWorkers, err := cfg.ExternalPlatformWorkers()
+	if err != nil {
+		return err
+	}
+	embeddedTasks := !originalWorker && !externalWorkers
+	platformTask := func(task func() error) {
+		if embeddedTasks {
+			group.Go(task)
+		}
+	}
 	if mediaStore != nil {
-		group.Go(func() error { return mediaStore.Run(runCtx) })
-		group.Go(func() error { return store.RunWikiMedia(runCtx, logger) })
+		platformTask(func() error { return mediaStore.Run(runCtx) })
+		platformTask(func() error { return store.RunWikiMedia(runCtx, logger) })
 	}
 	billingSvc := billing.NewService(manager.PlatformDB(), database.DialectMySQL)
-	group.Go(func() error { billingSvc.RunInferenceRecovery(runCtx, logger); return nil })
-	group.Go(func() error { billingSvc.RunPlanGrants(runCtx, logger); return nil })
+	platformTask(func() error { billingSvc.RunInferenceRecovery(runCtx, logger); return nil })
+	platformTask(func() error { billingSvc.RunPlanGrants(runCtx, logger); return nil })
 	payments := webapi.OpenPaymentRouter(cfg, billingSvc)
-	group.Go(func() error { payments.RunRecurring(runCtx, logger); return nil })
+	platformTask(func() error { payments.RunRecurring(runCtx, logger); return nil })
 	events := newEventQueue(runCtx, group, logger)
 	var onboarding *chatOnboarding
 	tenantRepo := tenantstore.NewRepository(manager.PlatformDB())
@@ -359,10 +369,10 @@ func runBot(
 		guardRepo.WorkflowSignal = workflows.LegacyGuardSignal
 	}
 	agents := webapi.OpenAgentRuntime(cfg, manager.PlatformDB(), billingSvc)
-	group.Go(func() error { agents.RunWorker(runCtx, logger); return nil })
-	group.Go(func() error { workflows.Run(runCtx, logger); return nil })
+	platformTask(func() error { agents.RunWorker(runCtx, logger); return nil })
+	platformTask(func() error { workflows.Run(runCtx, logger); return nil })
 	external := webapi.OpenIntegrations(cfg, manager.PlatformDB())
-	group.Go(func() error { external.Run(runCtx, logger); return nil })
+	platformTask(func() error { external.Run(runCtx, logger); return nil })
 	archive := knowledgearchive.NewStore(manager.ScopedDB(), database.DialectMySQL).WithChangeHook(workflows.ArchiveChanged).WithChangeHook(external.ArchiveChanged)
 	platformDeps := webapi.Deps{Config: cfg, DB: manager, Cache: cache, RateGate: sharedcache.RateGate(cache, manager.DB, cfg.IsSaaSMode() || cfg.MultiReplicaEnabled()),
 		Context: runCtx, TenantRepo: tenantRepo, DirectBotAPI: directBot, Integrations: external, Workflows: workflows, Agents: agents, Billing: billingSvc, Payments: payments,
@@ -379,12 +389,12 @@ func runBot(
 	}
 	if privateIndex != nil {
 		defer privateIndex.Close()
-		group.Go(func() error { privateIndex.RunArchiveWorker(runCtx, logger); return nil })
+		platformTask(func() error { privateIndex.RunArchiveWorker(runCtx, logger); return nil })
 	}
 	sharedKnowledge := webapi.OpenSharedKnowledge(cfg, manager.PlatformDB(), archive, privateIndex)
-	group.Go(func() error { sharedKnowledge.Run(runCtx, logger); return nil })
+	platformTask(func() error { sharedKnowledge.Run(runCtx, logger); return nil })
 	channelKnowledge := channelKnowledgeEvents{
-		legacy:  legacy,
+		legacy: legacy, webhookOriginal: cfg.MainWebhookTransport(),
 		resolve: tenantRepo.ResolveChatOwner, apply: archive.Apply, saas: cfg.IsSaaSMode(), logger: logger,
 	}
 	if botID, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
@@ -394,10 +404,10 @@ func runBot(
 		}
 	}
 	var onboardingSvc *tenantstore.OnboardingService
-	if cfg.WebUIEnabled() {
+	if cfg.WebUIEnabled() || originalWorker {
 		if botID, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
 			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo).WithChatBinding(workflows.ChatBound).WithChatBinding(external.ChatBound)
-			if cfg.InPlaceSaaS() || cfg.Env.Get("TELEGRAM_BINDING_TRANSPORT") != "webhook" {
+			if !cfg.MainWebhookTransport() && (cfg.InPlaceSaaS() || cfg.Env.Get("TELEGRAM_BINDING_TRANSPORT") != "webhook") {
 				onboarding = &chatOnboarding{
 					store: onboardingSvc, botID: botID, token: botOpts.BotToken,
 					api: directBot, locale: cfg.Language, logger: logger,
@@ -442,7 +452,7 @@ func runBot(
 			return nil
 		})
 	}
-	if cfg.WebUIEnabled() {
+	if cfg.WebUIEnabled() || originalWorker {
 		deps := platformDeps
 		deps.BotClient, deps.UserBot, deps.CommandRouter = bot, user, router
 		deps.Scheduler, deps.SummaryService, deps.TimeManager, deps.PollRegenerations = tasks, summaries, timeManager, polls.RegenStore()
@@ -456,19 +466,29 @@ func runBot(
 			if err != nil {
 				return err
 			}
-			bindNative(events, botOpts.Dispatcher, bot, accounts.main, func(chat int64) bool { return guardService.Group(chat).Enabled }, logger)
+			if !cfg.MainWebhookTransport() {
+				bindNative(events, botOpts.Dispatcher, bot, accounts.main, func(chat int64) bool { return guardService.Group(chat).Enabled }, logger)
+			}
 		}
 		server := webapi.New(deps)
-		if cfg.InPlaceSaaS() {
+		if cfg.InPlaceSaaS() && embeddedTasks {
 			accounts.start(runCtx, group, deps, server)
 		}
-		group.Go(func() error {
-			defer server.StopSummaryJobs()
-			return serveWeb(runCtx, cfg, logger, server)
-		})
+		defer server.StopSummaryJobs()
+		if !originalWorker {
+			group.Go(func() error { return serveWeb(runCtx, cfg, logger, server) })
+		}
+		if originalWorker {
+			group.Go(func() error { return wikiRuntime.RunHostedWebTasks(runCtx) })
+		}
 	}
 
 	ready := make(chan struct{}, 1)
+	botOpts.RPCOnly = cfg.MainWebhookTransport()
+	original, transportErr := prepareOriginalReceiver(runCtx, cfg, manager.PlatformDB(), legacy, directBot)
+	if transportErr != nil {
+		return transportErr
+	}
 	botOpts.OnReady = func(context.Context, *mtproto.ProfileSummary) {
 		select {
 		case ready <- struct{}{}:
@@ -493,8 +513,20 @@ func runBot(
 		if err := guardService.Start(runCtx); err != nil {
 			return fmt.Errorf("启动 Sakura Guard: %w", err)
 		}
+		if original != nil {
+			if err := original.Activate(runCtx, "webhook", nil); err != nil {
+				return err
+			}
+			// Separate peer workers prevent a long-running original command from
+			// blocking its reply or forwarded discussion message on another peer.
+			for range 4 {
+				group.Go(func() error {
+					return original.Run(runCtx, originalDelivery(bot, botOpts.Dispatcher, directBot, botOpts.BotToken), logger)
+				})
+			}
+		}
 		tasks.Start(runCtx)
-		if cfg.QABotExternal() {
+		if originalWorker || cfg.QABotExternal() {
 			logger.Info("问答 Bot 运行于外部独立服务模式（QA_BOT_EXEC_MODE=external），跳过本地子进程拉起")
 		} else if cfg.QABotEnabled() && cfg.QABotToken() != "" {
 			if result := assistant.Start(); !result.Success {

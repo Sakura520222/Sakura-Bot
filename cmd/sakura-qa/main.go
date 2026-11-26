@@ -35,8 +35,10 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
 
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -57,6 +59,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/qauser"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/Sakura520222/Sakura-Bot/internal/vectors"
 )
@@ -76,9 +79,12 @@ func run() int {
 	// 信号：SIGTERM（主进程 stop）/ SIGINT（Ctrl-C）→ ctx 取消。
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	return runQA(ctx, stop, config.Default(), tg.NewDirectBotAPI(), nil)
+}
+
+func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, direct *tg.DirectBotAPI, extra []bot.Option) int {
 
 	// ── 1. 配置快照（Python import 期：core/config.py 加载 .env + config.json）。
-	cfg := config.Default()
 	if err := cfg.InitForService(); err != nil {
 		// 日志系统尚未就绪，走默认 stderr logger；失败即启动失败
 		//（对齐 Python import 崩溃 → 健康拉起重试）。
@@ -110,6 +116,10 @@ func run() int {
 	if !cfg.QABotEnabled() {
 		logger.Warn("问答Bot未启用 (QA_BOT_ENABLED=False)")
 		return 0
+	}
+	if err := cfg.ValidateQATransport(); err != nil {
+		logger.Error("QA 接收配置无效", "error", err)
+		return 1
 	}
 
 	// ── 5. Go 运行时内存上限（README 硬规则 5；Python 无此步骤）。
@@ -173,17 +183,31 @@ func run() int {
 		return 1
 	}
 	var releaseBilling func()
-	if cfg.MultiReplicaEnabled() {
-		logger.Info("多副本 QA 计费：按实例登记活跃预约")
-		releaseBilling, err = dbMgr.HoldQABillingRuntime(ctx, stop)
-	} else {
-		releaseBilling, err = dbMgr.HoldAssistantLease(ctx, stop)
-	}
+	// Original submissions, appeal delivery and Wiki streams share state in
+	// one QA process. The database lease also excludes an overlapping poller.
+	releaseBilling, err = dbMgr.HoldAssistantLease(ctx, stop)
 	if err != nil {
 		logger.Error("无法注册 QA 计费进程", "error", err)
 		return 1
 	}
 	defer releaseBilling()
+	accountID, ok := tg.BotIDFromToken(token)
+	if !ok {
+		logger.Error("QA_BOT_TOKEN 身份无效")
+		return 1
+	}
+	if !cfg.QAUsesWebhook() {
+		if err := checkPollingWebhook(ctx, direct, token); err != nil {
+			logger.Error("QA 长轮询无法取得接收权", "error", err)
+			return 1
+		}
+	}
+	if err := botingress.SelectQATransport(ctx, dbMgr.PlatformDB(), accountID, cfg.QAUsesWebhook()); err != nil {
+		if cfg.UsesDatabaseConfig() || !botingress.QAModeTableMissing(err) {
+			logger.Error("无法持久化 QA 接收模式", "error", err)
+			return 1
+		}
+	}
 	if !cfg.MultiReplicaEnabled() {
 		if err := dbMgr.RecoverReservations(ctx); err != nil {
 			logger.Error("恢复消息计费失败", "error", err)
@@ -192,6 +216,10 @@ func run() int {
 	}
 	if _, err := dbMgr.RecoverAbandonedQA(ctx); err != nil {
 		logger.Error("无法恢复已退出的 QA 进程预约", "error", err)
+		return 1
+	}
+	if err := dbMgr.RecoverNotificationDeliveries(ctx); err != nil {
+		logger.Error("无法恢复原 QA 通知投递", "error", err)
 		return 1
 	}
 	maintenance, stopMaintenance := context.WithCancel(ctx)
@@ -213,19 +241,19 @@ func run() int {
 	logger.Info("问答Bot初始化完成（向量检索、Wiki、会话与用户系统）")
 
 	// ── 8/9. Bot 构造 + 分发链注册。
-	var polling *qaPolling
-	if cfg.InPlaceSaaS() {
+	var account *qaAccount
+	if cfg.InPlaceSaaS() || cfg.QAUsesWebhook() {
 		var err error
-		polling, err = openInPlaceQA(cfg, dbMgr.PlatformDB(), shared, logger)
+		account, err = openSharedQA(cfg, dbMgr.PlatformDB(), shared, direct, logger)
 		if err != nil {
 			logger.Error("QA 同账号租户路由装配失败", "error", err)
 			return 1
 		}
-		defer polling.close()
+		defer account.close()
 	}
 	disp := tg.NewDispatcher(slogBridge{logger})
 	workers := cfg.QABotWorkers()
-	if polling != nil {
+	if account != nil {
 		workers = 1
 	}
 	botOpts := []bot.Option{
@@ -247,12 +275,20 @@ func run() int {
 	if workers > 1 {
 		logger.Warn(fmt.Sprintf("QA_BOT_WORKERS=%d 为实验性并发：不同 update 将被并行处理，处理器链按串行分发编写，请确认共享状态可安全并发", workers))
 	}
+	if cfg.QAUsesWebhook() {
+		client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("unexpected Telegram API redirect") }}
+		botOpts = append(botOpts, bot.WithHTTPClient(0, client))
+	}
+	botOpts = append(botOpts, extra...)
 	qaBot, err := bot.New(token, botOpts...)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Bot 初始化失败: %v", err))
+		logger.Error("QA Bot 初始化失败", "type", fmt.Sprintf("%T", err))
 		return 1
 	}
 	tgClient := tg.NewClient(qaBot, slogBridge{logger}, tg.DefaultAPITimeout)
+	if cfg.QAUsesWebhook() {
+		tgClient.UseSendGate(account.runtime)
+	}
 	me, err := tgClient.GetMe(ctx)
 	if err == nil && me != nil && me.ID > 0 && me.Username != "" {
 		disp.Verification = handlers.NewVerificationHandler(guardRepo, tgClient, me.ID, me.Username)
@@ -306,12 +342,15 @@ func run() int {
 		internalSecret = token
 	}
 	queryStream := withResearch(internalSecret, cfg.WikiResearchURL(), qaEngine.ProcessQueryStream)
-	if webui, assistant := cfg.Env.Get("WEBUI_ENABLED"), cfg.Env.Get("WIKI_ASSISTANT_ENABLED"); strings.EqualFold(webui, "true") || webui == "1" || strings.EqualFold(assistant, "true") || assistant == "1" {
+	if webui, assistant := cfg.Env.Get("WEBUI_ENABLED"), cfg.Env.Get("WIKI_ASSISTANT_ENABLED"); cfg.QAUsesWebhook() || strings.EqualFold(webui, "true") || webui == "1" || strings.EqualFold(assistant, "true") || assistant == "1" {
 		address := cfg.WikiAssistantBind()
 		closeWeb, err := startWikiWeb(ctx, address, internalSecret, cfg.InternalServiceSecret() != "", &wikiWeb{quota: quota, pool: aiPool,
 			stream: queryStream, subscription: community.WebSubscription, log: logger})
 		if err != nil {
 			logger.Error("Wiki 助手桥接未启动", "error", err)
+			if cfg.QAUsesWebhook() {
+				return 1
+			}
 		} else {
 			defer closeWeb()
 		}
@@ -350,11 +389,17 @@ func run() int {
 
 	// ── 10. 长轮询主循环（阻塞至 ctx 取消；workers=1 保证在途 handler
 	// 完成或随 ctx 中止后 Start 才返回）。
-	logger.Info("问答Bot已启动，等待消息...")
+	logger.Info("问答Bot已启动，等待消息...", "webhook_consumer", cfg.QAUsesWebhook())
 	botDone := make(chan struct{})
 	go func() {
-		if polling != nil {
-			polling.run(ctx, disp.HandleUpdate, logger)
+		if cfg.QAUsesWebhook() {
+			account.runtime.UseLegacyQA(disp.HandleWebhookUpdate)
+			if err := account.runtime.RunQAWebhook(ctx); err != nil && ctx.Err() == nil {
+				logger.Error("QA Webhook 消费者停止", "error", err)
+				stop()
+			}
+		} else if account != nil {
+			account.run(ctx, disp.HandleUpdate, logger)
 		} else {
 			qaBot.Start(ctx)
 		}

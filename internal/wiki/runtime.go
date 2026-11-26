@@ -26,6 +26,7 @@ const (
 
 // Runtime owns Wiki background jobs, the live event outbox and publication access checks.
 type Runtime struct {
+	hostedHTTP        bool
 	legacyChatAllowed func(context.Context, string) bool
 	Store             *Store
 	Collector         *Collector

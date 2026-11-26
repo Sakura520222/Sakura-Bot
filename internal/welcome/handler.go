@@ -258,7 +258,21 @@ func (h *Handler) HandleDiscussionMessage(ctx context.Context, msg *mtproto.Inco
 	running := h.running
 	q := h.queue
 	h.mu.Unlock()
-	if running && q != nil {
+	if mtproto.IsWebhookDelivery(ctx) && running {
+		// A volatile hand-off here would acknowledge the persistent receipt
+		// before the welcome card reached Telegram.
+		delay := h.randomDelay()
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		h.sendWelcomeTask(ctx, welcomeTask{discussionID: msg.ChatID, forwardMsgID: msg.ID, channelID: matchedChannelKey, channelMsgID: msg.FwdFrom.ChannelPost})
+	} else if running && q != nil {
 		select {
 		case q <- welcomeTask{
 			discussionID: msg.ChatID,
@@ -423,12 +437,13 @@ func (h *Handler) sendWelcomeTask(ctx context.Context, task welcomeTask) {
 				return
 			case <-timer.C:
 			}
-			_, _ = botCli.SendMessage(ctx, task.discussionID, msgText, mtproto.SendOptions{
+			_, err = botCli.SendMessage(ctx, task.discussionID, msgText, mtproto.SendOptions{
 				ReplyToMsgID: task.forwardMsgID,
 				Buttons:      btnRows,
 			})
 		}
 	}
+	mtproto.NoteWebhookError(ctx, err)
 }
 
 func (h *Handler) buildWelcomeContent(channelID string, channelMsgID int) (string, [][]mtproto.InlineButton) {

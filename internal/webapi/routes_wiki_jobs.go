@@ -4,92 +4,34 @@
 package webapi
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
 )
 
 func (s *Server) wikiRefreshExclusions(w http.ResponseWriter, r *http.Request, service *wiki.Runtime, channel *wiki.ChannelRecord) {
-	ctx := r.Context()
-	actor := wikiActor(r)
-	active := channel.ActiveJob
-	if active != "" {
-		var status string
-		err := service.Store.DB.QueryRowContext(ctx, "SELECT status FROM wiki_jobs WHERE id=? AND channel_id=?", active, channel.ID).Scan(&status)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if service.IsHostedHTTP() {
+		task, err := service.QueueRepair(r.Context(), channel.ID, wikiActor(r))
+		if err != nil {
 			s.wikiResponse(w, nil, err, false)
 			return
 		}
-		if errors.Is(err, sql.ErrNoRows) {
-			active = ""
-		}
-		if status == "running" || status == "pending" || status == "partial" {
-			if err := service.Store.ControlJob(ctx, channel.ID, active, "pause", actor); err != nil {
-				s.wikiProposalError(w, err)
-				return
-			}
-			defer func() {
-				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-				defer cancel()
-				if err := service.Store.ControlJob(cleanup, channel.ID, active, "resume", actor); err != nil {
-					s.logger.Warn("恢复 Wiki 任务失败", "job_id", active, "error", err)
-				}
-				service.Wake()
-			}()
-		}
-	}
-	restored, err := service.Collector.RepairExclusions(ctx, channel)
-	if err != nil {
-		s.wikiResponse(w, nil, err, false)
+		writeJSON(w, http.StatusAccepted, task)
 		return
 	}
-	if restored == nil {
-		restored = []int64{}
-	}
-	err = service.Store.WithTx(ctx, func(tx *sql.Tx) error {
-		var channelID string
-		err := tx.QueryRowContext(ctx, "SELECT id FROM wiki_channels WHERE id=? FOR UPDATE", channel.ID).Scan(&channelID)
-		if err != nil {
-			return err
-		}
-		if len(restored) > 0 {
-			if active != "" {
-				var cursorRaw, progressRaw []byte
-				query := "SELECT `cursor`,progress FROM wiki_jobs WHERE id=? AND channel_id=? FOR UPDATE"
-				if err := tx.QueryRowContext(ctx, query, active, channel.ID).Scan(&cursorRaw, &progressRaw); err != nil {
-					return err
-				}
-				cursor, progress := decodeWikiObject(cursorRaw), decodeWikiObject(progressRaw)
-				if _, ok := cursor["batch_pipeline"]; ok {
-					cursor["source_after"] = ""
-					cursor["processed_count"] = 0
-					delete(cursor, "page_after")
-					cursor["revisions"] = map[string]any{}
-					delete(cursor, "dropped_pages")
-					progress["processed"] = 0
-					progress["processed_chunks"] = 0
-					progress["generation_complete"] = false
-					progress["review_complete"] = false
-					if _, err := tx.ExecContext(ctx, "UPDATE wiki_jobs SET phase='extract',`cursor`=?,progress=? WHERE id=?",
-						wiki.EncodeJSON(cursor), wiki.EncodeJSON(progress), active); err != nil {
-						return err
-					}
-				}
-			} else if channel.Enabled {
-				if _, err := service.Store.EnqueueJob(ctx, tx, channel.ID, "reindex", actor, "", false); err != nil {
-					return err
-				}
-			}
-		}
-		return service.Store.Audit(ctx, tx, channel.ID, "repair_exclusions", channel.ID, actor, map[string]any{"restored_message_ids": restored})
-	})
-	service.Wake()
+	restored, err := service.RepairOriginalExclusions(r.Context(), channel, wikiActor(r), "")
 	s.wikiResponse(w, map[string]any{"restored": len(restored), "message_ids": restored}, err, true)
+}
+func (s *Server) wikiRepairStatus(w http.ResponseWriter, r *http.Request, service *wiki.Runtime, c *wiki.ChannelRecord) {
+	if !service.IsHostedHTTP() {
+		writeJSON(w, 200, map[string]string{"state": "none"})
+		return
+	}
+	v, e := service.RepairStatus(r.Context(), c.ID)
+	s.wikiResponse(w, v, e, true)
 }
 
 var errNoFailedWikiReview = errors.New("没有可重试的审校结果")

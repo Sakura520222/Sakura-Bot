@@ -15,6 +15,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/edgeclient"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/mainbot"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
 )
@@ -31,6 +32,7 @@ func main() {
 		return
 	}
 	show := flag.Bool("version", false, "show version")
+	role := flag.String("role", "userbots", "worker role: platform, original, service-group or userbots")
 	flag.Parse()
 	if *show {
 		fmt.Println(version.Version)
@@ -38,8 +40,21 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if e := run(ctx); e != nil {
-		slog.Error("UserBot worker 启动失败", "error", e)
+	var e error
+	switch *role {
+	case "service-group":
+		e = superviseOriginal(ctx, config.Default())
+	case "platform":
+		e = mainbot.RunPlatformWorker(ctx, config.Default())
+	case "original":
+		e = mainbot.Run(ctx, mainbot.Options{OriginalWorker: true})
+	case "userbots":
+		e = run(ctx)
+	default:
+		e = fmt.Errorf("unknown worker role %q", *role)
+	}
+	if e != nil {
+		slog.Error("Worker 启动失败", "role", *role, "error", e)
 		os.Exit(1)
 	}
 }

@@ -2063,6 +2063,11 @@ func (h *AppealHandler) sendResultText(ctx context.Context, chatID int64, text s
 // 按 file_id 转发媒体；直连底层 Bot，补 25s 超时与 429（RetryAfter≤60s）
 // 单次睡眠重试语义（对齐 tg 包统一行为）。
 func (h *AppealHandler) sendMedia(ctx context.Context, chatID int64, kind, fileID string) error {
+	if sender, ok := h.tg.(interface {
+		SendAppealMedia(context.Context, int64, string, string) error
+	}); ok {
+		return sender.SendAppealMedia(ctx, chatID, kind, fileID)
+	}
 	if h.raw == nil {
 		return errors.New("媒体发送客户端未装配")
 	}

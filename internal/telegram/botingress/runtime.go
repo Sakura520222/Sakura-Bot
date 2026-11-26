@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/automation"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/originalwebhook"
 	"github.com/redis/go-redis/v9"
 	"log/slog"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
@@ -33,11 +35,15 @@ import (
 )
 
 type Runtime struct {
+	standaloneMain                    bool
+	original                          *originalwebhook.Queue
 	flows                             *automation.Store
 	redisClient                       *redis.Client
 	assistantEngine                   AssistantEngine
 	smartRewrite                      distribution.Rewrite
 	pollingAssistant                  bool
+	qaWebhookKeys                     *crypto.KeyRing
+	qaLegacy                          LegacyQADispatch
 	agents                            agentApprovalService
 	distribution                      *distribution.Store
 	guard                             *managedguard.Store
@@ -59,6 +65,8 @@ type Runtime struct {
 	botUsername                       string
 	identityUntil                     time.Time
 }
+
+func (r *Runtime) UseOriginalQueue(q *originalwebhook.Queue) { r.original = q }
 
 func (r *Runtime) Identity(ctx context.Context) (int64, string) {
 	r.identityMu.Lock()
@@ -85,6 +93,12 @@ var secretPattern = regexp.MustCompile("^[A-Za-z0-9_-]{1,256}$")
 func (r *Runtime) UseArchive(archive *knowledgearchive.Store) { r.archive = archive }
 
 func NewMain(cfg *config.Config, db *database.PlatformDB, dialect database.Dialect, api *tg.DirectBotAPI, logger *slog.Logger) (*Runtime, error) {
+	if e := cfg.ValidateMainTransport(); e != nil {
+		return nil, e
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.Env.Get("SAKURA_MAIN_TRANSPORT")), "mtproto") {
+		return nil, nil
+	}
 	secret := cfg.TelegramWebhookSecret()
 	endpoint := strings.TrimSpace(cfg.Env.Get("TELEGRAM_WEBHOOK_PUBLIC_URL"))
 	if secret == "" && endpoint == "" {
@@ -120,7 +134,7 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 		logger = slog.Default()
 	}
 	repo := tenantstore.NewRepository(db)
-	r := &Runtime{account: account, token: token, botID: botID, secret: secret, publicURL: endpoint, db: db, dialect: dialect,
+	r := &Runtime{standaloneMain: account == "main" && cfg.IsSaaSMode() && dialect == database.DialectMySQL, account: account, token: token, botID: botID, secret: secret, publicURL: endpoint, db: db, dialect: dialect,
 		distribution: distribution.New(db, dialect, billing.NewService(db, dialect).AdmitForwardingRule),
 		guard:        managedguard.New(db.Scoped(), dialect),
 		archive:      knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
@@ -169,6 +183,7 @@ type message struct {
 }
 
 type update struct {
+	pin           *originalwebhook.Pin
 	ChatMember    *memberTransition `json:"chat_member"`
 	Callback      *agentCallback    `json:"callback_query"`
 	raw           json.RawMessage
@@ -182,6 +197,7 @@ type update struct {
 // Only the fields used by the consumer enter storage. In particular, neither a
 // raw start token nor a full Telegram profile is retained.
 type task struct {
+	QAUpdate     *crypto.Envelope           `json:"qa_update,omitempty"`
 	Members      []int64                    `json:"members,omitempty"`
 	Occurred     int64                      `json:"occurred,omitempty"`
 	CommandID    int64                      `json:"command_id,omitempty"`
@@ -277,7 +293,7 @@ func (r *Runtime) route(ctx context.Context, u update) (string, string, task, er
 	if err != nil {
 		return "", "", task{}, err
 	}
-	if !chat.Enabled || chat.ChatType != tenant.ChatTypeChannel {
+	if !chat.Enabled || chat.ChatType != tenant.ChatTypeChannel || u.pin != nil && (u.pin.Chat != m.Chat.ID || u.pin.Tenant != chat.TenantID || u.pin.Asset != chat.ID || u.pin.Community != chat.CommunityID) {
 		return "", "", task{}, nil
 	}
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: chat.TenantID, CommunityID: chat.CommunityID})
@@ -322,6 +338,38 @@ func (r *Runtime) route(ctx context.Context, u update) (string, string, task, er
 }
 
 func (r *Runtime) enqueue(ctx context.Context, account string, updateID int64, raw json.RawMessage) error {
+	if r.original == nil && r.standaloneMain {
+		var mode string
+		e := r.db.Raw().QueryRowContext(ctx, "SELECT mode FROM main_bot_transport WHERE bot_id=?", r.botID).Scan(&mode)
+		if e == nil {
+			return errors.New("original receiver already owns this Bot")
+		}
+		if !errors.Is(e, sql.ErrNoRows) {
+			return e
+		}
+	}
+	return r.acceptUpdate(ctx, account, updateID, raw)
+}
+func (r *Runtime) withStandaloneMain(ctx context.Context, operation func(context.Context) error) error {
+	tx, e := r.db.Raw().BeginTx(ctx, nil)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	var mode string
+	e = tx.QueryRowContext(ctx, "SELECT mode FROM main_bot_transport WHERE bot_id=? FOR SHARE", r.botID).Scan(&mode)
+	if e == nil {
+		return errors.New("main Bot has an original receiver; align SAKURA_MAIN_TRANSPORT on all hosted roles")
+	}
+	if !errors.Is(e, sql.ErrNoRows) {
+		return e
+	}
+	if e = operation(ctx); e != nil {
+		return e
+	}
+	return tx.Commit()
+}
+func (r *Runtime) acceptUpdate(ctx context.Context, account string, updateID int64, raw json.RawMessage) error {
 	if account != r.account || updateID <= 0 {
 		return errors.New("incorrect bot account or update ID")
 	}
@@ -330,6 +378,15 @@ func (r *Runtime) enqueue(ctx context.Context, account string, updateID int64, r
 		return botapi.ErrInvalidUpdate
 	}
 	u.raw = raw
+	var pin originalwebhook.Pin
+	if r.original != nil {
+		var e error
+		pin, e = r.original.Capture(ctx, updateID, raw)
+		if e != nil {
+			return e
+		}
+		u.pin = &pin
+	}
 	var present int
 	err := r.db.Raw().QueryRowContext(ctx, `SELECT 1 FROM telegram_webhook_inbox WHERE account_id=? AND bot_id=? AND update_id=?`, account, r.botID, updateID).Scan(&present)
 	if err == nil {
@@ -341,6 +398,9 @@ func (r *Runtime) enqueue(ctx context.Context, account string, updateID int64, r
 	kind, tenantID, job, err := r.route(ctx, u)
 	if err != nil {
 		return err
+	}
+	if r.original != nil && pin.Chat < 0 && kind != "" && (pin.Tenant != tenantID || pin.Asset == "" || job.Asset != pin.Asset || job.Community != pin.Community || pin.OldGuard && (kind == "guard" || kind == "guard_review" || kind == "guard_report")) {
+		kind, tenantID, job = "", "", task{}
 	}
 	return r.enqueueTask(ctx, account, updateID, kind, tenantID, job)
 }
@@ -360,7 +420,9 @@ func (r *Runtime) enqueueTask(ctx context.Context, account string, updateID int6
 		payload = string(data)
 	}
 	partition := ""
-	if kind == "archive" || kind == "guard" || kind == "workflow_join" || kind == "guard_report" {
+	if kind == "qa_legacy" {
+		partition = "qa:" + strconv.FormatInt(job.ChatID, 10)
+	} else if kind == "archive" || kind == "guard" || kind == "workflow_join" || kind == "guard_report" {
 		partition = "asset:" + job.Asset
 	} else if kind != "" {
 		partition = "user:" + strconv.FormatInt(job.User, 10)
@@ -376,8 +438,24 @@ func (r *Runtime) enqueueTask(ctx context.Context, account string, updateID int6
 	if kind == "assistant" {
 		return r.enqueueAsk(ctx, updateID, tenantID, query, job, payload)
 	}
-	if _, err := r.db.Raw().ExecContext(ctx, query, account, r.botID, updateID, tenantID, partition, kind, payload, state, now, now); err != nil {
-		return err
+	args := []any{account, r.botID, updateID, tenantID, partition, kind, payload, state, now, now}
+	if r.qaWebhookKeys != nil {
+		tx, e := r.db.Raw().BeginTx(ctx, nil)
+		if e != nil {
+			return e
+		}
+		defer tx.Rollback()
+		if e = r.lockQAReceiver(ctx, tx); e != nil {
+			return e
+		}
+		if _, e = tx.ExecContext(ctx, query, args...); e != nil {
+			return e
+		}
+		if e = tx.Commit(); e != nil {
+			return e
+		}
+	} else if _, e := r.db.Raw().ExecContext(ctx, query, args...); e != nil {
+		return e
 	}
 	if kind != "" {
 		select {
@@ -403,10 +481,22 @@ func (r *Runtime) register(ctx context.Context) error {
 	if r.customOwner != "" || r.account == "assistant" {
 		allowed = []string{"message"}
 	}
-	err := r.api.CallMethod(ctx, r.token, "setWebhook", map[string]any{"url": r.publicURL, "secret_token": r.secret,
-		"allowed_updates": allowed, "drop_pending_updates": false}, &ok)
-	if err != nil || !ok {
-		return errors.New("Telegram rejected webhook registration or did not respond")
+	if r.original != nil {
+		allowed = []string{"message", "edited_message", "channel_post", "edited_channel_post", "callback_query", "chat_member", "my_chat_member", "chat_join_request"}
 	}
-	return nil
+	send := func(ctx context.Context) error {
+		err := r.api.CallMethod(ctx, r.token, "setWebhook", map[string]any{"url": r.publicURL, "secret_token": r.secret,
+			"allowed_updates": allowed, "drop_pending_updates": false}, &ok)
+		if err != nil || !ok {
+			return errors.New("Telegram rejected webhook registration or did not respond")
+		}
+		return nil
+	}
+	if r.original != nil {
+		return r.original.Register(ctx, send)
+	}
+	if r.standaloneMain {
+		return r.withStandaloneMain(ctx, send)
+	}
+	return send(ctx)
 }

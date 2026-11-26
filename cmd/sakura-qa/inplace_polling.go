@@ -19,15 +19,18 @@ import (
 
 type qaFetch func(context.Context, int64) ([]json.RawMessage, error)
 type qaTenantRoute func(context.Context, json.RawMessage) (bool, error)
-type qaPolling struct {
+type qaAccount struct {
 	runtime *botingress.Runtime
 	fetch   qaFetch
 	close   func()
 }
 
-func openInPlaceQA(cfg *config.Config, db *database.PlatformDB, cache *sharedcache.Store, log *slog.Logger) (*qaPolling, error) {
-	api := tg.NewDirectBotAPI()
-	rt, err := botingress.NewPollingAssistant(cfg, db, database.DialectMySQL, api, log)
+func openSharedQA(cfg *config.Config, db *database.PlatformDB, cache *sharedcache.Store, api *tg.DirectBotAPI, log *slog.Logger) (*qaAccount, error) {
+	build := botingress.NewPollingAssistant
+	if cfg.QAUsesWebhook() {
+		build = botingress.NewQAWebhookAssistant
+	}
+	rt, err := build(cfg, db, database.DialectMySQL, api, log)
 	if err != nil {
 		return nil, err
 	}
@@ -37,16 +40,19 @@ func openInPlaceQA(cfg *config.Config, db *database.PlatformDB, cache *sharedcac
 	}
 	rt.UseAssistantEngine(engine)
 	rt.UseRedis(cache.Client())
+	if cfg.QAUsesWebhook() {
+		return &qaAccount{runtime: rt, close: closeEngine}, nil
+	}
 	token := cfg.QABotToken()
 	pollAPI := tg.NewDirectBotAPI(tg.WithDirectTimeout(35 * time.Second))
-	return &qaPolling{runtime: rt, close: closeEngine, fetch: func(ctx context.Context, offset int64) ([]json.RawMessage, error) {
+	return &qaAccount{runtime: rt, close: closeEngine, fetch: func(ctx context.Context, offset int64) ([]json.RawMessage, error) {
 		var batch []json.RawMessage
 		err := pollAPI.CallMethod(ctx, token, "getUpdates", map[string]any{"offset": offset, "timeout": 25, "limit": 20, "allowed_updates": allUpdateTypes}, &batch)
 		return batch, err
 	}}, nil
 }
 
-func (p *qaPolling) run(ctx context.Context, legacy func(context.Context, *models.Update), log *slog.Logger) {
+func (p *qaAccount) run(ctx context.Context, legacy func(context.Context, *models.Update), log *slog.Logger) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -119,4 +125,17 @@ func pollQA(ctx context.Context, fetch qaFetch, route qaTenantRoute, legacy func
 		}
 		delay = min(30*time.Second, delay*2)
 	}
+}
+
+func checkPollingWebhook(ctx context.Context, api *tg.DirectBotAPI, token string) error {
+	var info struct {
+		URL string `json:"url"`
+	}
+	if err := api.CallMethod(ctx, token, "getWebhookInfo", map[string]any{}, &info); err != nil {
+		return errors.New("unable to confirm the existing QA receiver with getWebhookInfo")
+	}
+	if info.URL != "" {
+		return errors.New("QA Bot already has a Telegram webhook; select webhook mode or remove the webhook explicitly before polling")
+	}
+	return nil
 }

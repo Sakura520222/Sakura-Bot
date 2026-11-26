@@ -1,4 +1,9 @@
 {
+  "webhook.status.original_pending": "旧メイン Bot 待機中",
+  "webhook.status.original_dispatching": "旧メイン Bot 処理中",
+  "webhook.status.original_delivered": "旧ハンドラーへ配信済み",
+  "webhook.status.original_uncertain": "旧メイン Bot 結果未確認",
+  "webhook.status.original_discarded": "旧イベント破棄",
   "flows.trigger_member_joined": "メンバー参加",
   "flows.trigger_guard_report": "Guard 通報を受信",
   "flows.trigger_ai_classified": "AI 分類完了",

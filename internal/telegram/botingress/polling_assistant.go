@@ -21,14 +21,17 @@ import (
 // NewPollingAssistant shares the existing QA identity. The main console can use
 // this handle to manage grants; only sakura-qa runs the inbox consumer.
 func NewPollingAssistant(cfg *config.Config, pdb *database.PlatformDB, d database.Dialect, api *tg.DirectBotAPI, logger *slog.Logger) (*Runtime, error) {
+	if cfg.QAUsesWebhook() || cfg.MultiReplicaEnabled() {
+		return nil, errors.New("in-place QA polling requires a single polling receiver")
+	}
+	return sharedQAAccount(cfg, pdb, d, api, logger)
+}
+func sharedQAAccount(cfg *config.Config, pdb *database.PlatformDB, d database.Dialect, api *tg.DirectBotAPI, logger *slog.Logger) (*Runtime, error) {
 	token := cfg.QABotToken()
 	id, valid := tg.BotIDFromToken(token)
 	main, ok := tg.BotIDFromToken(cfg.TelegramBotToken())
 	if !ok || !valid || id == main {
 		return nil, errors.New("in-place polling requires distinct existing main and QA Bot identities")
-	}
-	if cfg.MultiReplicaEnabled() {
-		return nil, errors.New("in-place QA polling requires a single receiver")
 	}
 	var taken int
 	//nolint:tenantsql // Refuse any tenant Custom Bot using the deployment's QA identity.
@@ -146,6 +149,12 @@ func (r *Runtime) RoutePollingAssistant(ctx context.Context, raw json.RawMessage
 	if !errors.Is(err, sql.ErrNoRows) {
 		return true, err
 	}
+	return r.routeSharedQA(ctx, raw, u, func(kind, tid string, job task) error { return r.enqueueTask(ctx, r.account, u.ID, kind, tid, job) })
+}
+
+// The webhook consumer uses the same eligibility checks immediately before
+// a legacy dispatch. It must never transfer an old update to a different owner.
+func (r *Runtime) routeSharedQA(ctx context.Context, raw json.RawMessage, u update, record func(string, string, task) error) (bool, error) {
 	chat, actor, err := pollingSource(raw)
 	if err != nil {
 		return true, botapi.ErrInvalidUpdate
@@ -178,20 +187,20 @@ func (r *Runtime) RoutePollingAssistant(ctx context.Context, raw json.RawMessage
 					return true, err
 				}
 				if kind != "" && (tid != owner.TenantID || job.Asset != owner.ID) {
-					return true, r.enqueueTask(ctx, r.account, u.ID, "", "", task{})
+					return true, record("", "", task{})
 				}
 				if kind != "" && tid == owner.TenantID && job.Asset == owner.ID &&
 					(kind == "guard_review" || owner.TenantID != tenant.DefaultTenantID || job.Command != "help" || dmTarget != 0) {
-					return true, r.enqueueTask(ctx, r.account, u.ID, kind, tid, job)
+					return true, record(kind, tid, job)
 				}
 			}
 			if !owner.Enabled || owner.TenantID != tenant.DefaultTenantID || dmTarget != 0 {
-				return true, r.enqueueTask(ctx, r.account, u.ID, "", owner.TenantID, task{})
+				return true, record("", owner.TenantID, task{})
 			}
 			return false, nil
 		}
 		if dmTarget != 0 {
-			return true, r.enqueueTask(ctx, r.account, u.ID, "", "", task{})
+			return true, record("", "", task{})
 		}
 		// Unbound legacy groups retain their existing verification, subscription
 		// and configured discussion-group admission checks inside the old dispatcher.
@@ -201,7 +210,7 @@ func (r *Runtime) RoutePollingAssistant(ctx context.Context, raw json.RawMessage
 				return true, err
 			}
 			if !allowed {
-				return true, r.enqueueTask(ctx, r.account, u.ID, "", "", task{})
+				return true, record("", "", task{})
 			}
 		}
 		return false, nil
@@ -212,7 +221,7 @@ func (r *Runtime) RoutePollingAssistant(ctx context.Context, raw json.RawMessage
 			return true, err
 		}
 		if !allowed {
-			return true, r.enqueueTask(ctx, r.account, u.ID, "", "", task{})
+			return true, record("", "", task{})
 		}
 	}
 	return false, nil

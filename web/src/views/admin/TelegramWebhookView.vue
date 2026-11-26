@@ -42,7 +42,7 @@ const loading = ref(true);
 const disabled = ref(false);
 const busy = ref<number | null>(null);
 const error = ref("");
-const statuses = computed(() => ["pending", "working", "sending", "done", "failed", "unknown", "limited", "ignored", "rejected", "invalid", "expired"]
+const statuses = computed(() => ["pending", "working", "sending", "done", "failed", "unknown", "limited", "ignored", "rejected", "invalid", "expired","original_pending","original_dispatching","original_delivered","original_uncertain","original_discarded"]
   .filter(key => ["pending", "failed", "unknown"].includes(key) || (state.value?.counts[key] ?? 0) > 0));
 const columns = computed<DataTableColumns<Issue>>(() => [
   { title: "Update ID", key: "update_id" },

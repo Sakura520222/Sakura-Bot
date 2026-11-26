@@ -185,6 +185,11 @@ func (r *Runtime) enqueueAsk(ctx context.Context, update int64, tid, query strin
 		return err
 	}
 	defer tx.Rollback()
+	if r.qaWebhookKeys != nil {
+		if e := r.lockQAReceiver(ctx, tx); e != nil {
+			return e
+		}
+	}
 	suffix := ""
 	if r.dialect == database.DialectMySQL {
 		suffix = " FOR UPDATE"

@@ -77,6 +77,16 @@ type PushStore interface {
 type PushSender interface {
 	SendMessage(ctx context.Context, params *bot.SendMessageParams) (*models.Message, error)
 }
+type notificationFence interface {
+	BeginNotificationDelivery(context.Context, int64) (bool, error)
+	FinishNotificationDelivery(context.Context, int64, string) error
+}
+
+func rejectedNotification(e error) bool {
+	var limited *bot.TooManyRequestsError
+	var moved *bot.MigrateError
+	return errors.As(e, &limited) || errors.As(e, &moved) || errors.Is(e, bot.ErrorForbidden) || errors.Is(e, bot.ErrorBadRequest) || errors.Is(e, bot.ErrorUnauthorized) || errors.Is(e, bot.ErrorNotFound) || errors.Is(e, bot.ErrorConflict)
+}
 
 // PushJob 跨进程通知轮询任务（对齐 MainBotPushHandler.process_pending_notifications）。
 type PushJob struct {
@@ -290,7 +300,37 @@ func (j *PushJob) processOne(ctx context.Context, notification db.Notification) 
 		Text:      message,
 		ParseMode: parseMode,
 	}
-	if _, err := j.sender.SendMessage(ctx, params); err != nil {
+	fence, durable := j.store.(notificationFence)
+	if durable {
+		claimed, e := fence.BeginNotificationDelivery(ctx, notificationID)
+		if e != nil {
+			j.log.Errorf("无法取得通知投递记录 %d: %T", notificationID, e)
+		}
+		if !claimed || e != nil {
+			return false
+		}
+	}
+	receipt, sendErr := j.sender.SendMessage(ctx, params)
+	if durable {
+		state := "sent"
+		switch {
+		case sendErr != nil && rejectedNotification(sendErr):
+			state = "failed"
+		case sendErr != nil || receipt == nil || receipt.ID <= 0:
+			state = "unknown"
+		}
+		save, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer stop()
+		if e := fence.FinishNotificationDelivery(save, notificationID, state); e != nil {
+			j.log.Errorf("通知回执待核对 %d: %T", notificationID, e)
+			return false
+		}
+		if state != "sent" {
+			j.log.Warningf("通知投递 %d: %s", notificationID, state)
+		}
+		return state == "sent"
+	}
+	if err := sendErr; err != nil {
 		// BotAPIError 分支（mainbot_push_handler.py:196-208）：
 		// blocked / deactivated / chat not found / 其他，均标 failed 不重试。
 		errorMsg := err.Error()

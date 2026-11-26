@@ -347,6 +347,10 @@ func parseCommand(msg *models.Message) (cmd string, args []string, ok bool) {
 func (c *Commands) Route(ctx context.Context, upd *models.Update) {
 	defer func() {
 		if r := recover(); r != nil {
+			if tg.MarkWebhookDispatchUncertain(ctx) {
+				c.log.Errorf("原 QA Webhook 处理失败: %T", r)
+				return
+			}
 			c.log.Errorf("处理更新失败: %T: %v", r, r)
 		}
 	}()

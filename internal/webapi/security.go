@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -197,6 +198,16 @@ func (s *Server) canAccessLegacyAdminAPI(u WebUIUser, tc tenant.Context) bool {
 	return tc.HasRole(tenant.RoleTenantOwner, tenant.RoleTenantAdmin)
 }
 
+// Original Wiki administration is a separate capability from the legacy WebUI.
+// A platform owner who switched to another tenant must switch back first.
+func (s *Server) canManageOriginalWiki(u WebUIUser, tc tenant.Context) bool {
+	if s.deps.Wiki == nil || tc.TenantID != tenant.DefaultTenantID || !tc.HasRole(tenant.RoleTenantOwner, tenant.RoleTenantAdmin) {
+		return false
+	}
+	id, _ := strconv.ParseInt(u.UserID, 10, 64)
+	return u.IsPlatformOwner || u.IsDev || u.UserID == "admin" || (id > 0 && s.deps.Config != nil && s.deps.Config.IsAdmin(id))
+}
+
 // isPlatformOperationRequest 判断请求是否属于平台运维后台能力（宿主机进程/日志/清库与裸表编辑）。
 // 只读的运行状态探针除外，它由工作台总览展示给默认租户管理者。
 func (s *Server) isPlatformOperationRequest(r *http.Request) bool {
@@ -343,6 +354,9 @@ func (s *Server) internalServiceSecret() string {
 	if s.deps.Config != nil {
 		if sec := s.deps.Config.InternalServiceSecret(); sec != "" {
 			return sec
+		}
+		if s.deps.ControlPlane {
+			return ""
 		}
 		return s.deps.Config.QABotToken()
 	}

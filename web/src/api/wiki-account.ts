@@ -88,13 +88,14 @@ export async function updateAccountBookmarks(update: { add?: string[]; remove?: 
 }
 
 export async function canManageWiki() {
+  // Cookie sessions also work on the hosted original Wiki. Old self-hosted
+  // installations may still have a migration credential in this browser.
   const token = localStorage.getItem("sakura_bot_token");
-  if (!token) return false;
   try {
     const response = await fetch("/api/wiki/admin/status", {
       credentials: "same-origin",
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       cache: "no-store",
-      headers: { Authorization: `Bearer ${token}` },
     });
     return response.ok && (await response.json()).admin === true;
   } catch {

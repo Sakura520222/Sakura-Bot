@@ -1,0 +1,320 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
+	"github.com/Sakura520222/Sakura-Bot/internal/tg"
+	"github.com/Sakura520222/Sakura-Bot/internal/webapi"
+	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
+	"github.com/go-sql-driver/mysql"
+	"github.com/go-telegram/bot"
+)
+
+func TestSharedQAWebhookChild(t *testing.T) {
+	dir := os.Getenv("SAKURA_TEST_QA_WORKER")
+	if dir == "" {
+		t.Skip("child of TestMySQLOriginalQAWebhookProcesses")
+	}
+	upstream := os.Getenv("SAKURA_TEST_QA_API")
+	if !strings.HasPrefix(upstream, "http://127.0.0.1:") {
+		t.Fatal("fake Telegram server required")
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	go func() {
+		timer := time.NewTicker(30 * time.Millisecond)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				if _, e := os.Stat(filepath.Join(dir, "stop")); e == nil {
+					stop()
+					return
+				}
+			}
+		}
+	}()
+	cfg := config.New(filepath.Join(dir, "service.env"), filepath.Join(dir, "config.json"))
+	if code := runQA(ctx, stop, cfg, tg.NewDirectBotAPI(tg.WithDirectBaseURL(upstream)), []bot.Option{bot.WithServerURL(upstream)}); code != 0 {
+		t.Fatalf("QA exit code %d", code)
+	}
+}
+func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
+	db := isolatedQABillingDB(t)
+	ctx := t.Context()
+	must := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	cfgSQL, e := mysql.ParseDSN(os.Getenv("MYSQL_TEST_DSN"))
+	must(e)
+	host, port, e := net.SplitHostPort(cfgSQL.Addr)
+	must(e)
+	var name string
+	must(db.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&name))
+	if !strings.HasPrefix(name, "sakura_qa_entry_") {
+		t.Fatal("disposable schema required")
+	}
+	mig, e := database.NewMigrationRunner(tenantstore.P0Migrations()...)
+	must(e)
+	mig.LockName = "qa-web-" + database.NewUUIDv7Hex()
+	_, e = mig.Apply(ctx, db)
+	must(e)
+	dir := t.TempDir()
+	envfile := filepath.Join(dir, "service.env")
+	listener, e := net.Listen("tcp", "127.0.0.1:0")
+	must(e)
+	internal := listener.Addr().String()
+	must(listener.Close())
+	var sent, polls, registered atomic.Int32
+	var flood, lost, titleSeen atomic.Bool
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/bot81:fixture/getMe":
+			fmt.Fprint(w, `{"ok":true,"result":{"id":81,"is_bot":true,"first_name":"QA","username":"synthetic_qa_bot"}}`)
+		case "/bot81:fixture/setMyCommands":
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case "/bot81:fixture/sendMessage":
+			if e := r.ParseMultipartForm(2 << 20); e != nil {
+				t.Error(e)
+			}
+			if r.FormValue("chat_id") != "729" || r.FormValue("text") == "" {
+				t.Error("unexpected legacy message target or body")
+			}
+			if flood.Swap(false) {
+				w.WriteHeader(429)
+				fmt.Fprint(w, `{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":1}}`)
+				return
+			}
+			if strings.Contains(r.FormValue("text"), "synthetic submission title") {
+				titleSeen.Store(true)
+			}
+			sent.Add(1)
+			if lost.Swap(false) {
+				fmt.Fprint(w, "lost telegram receipt")
+				return
+			}
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":51,"date":100,"chat":{"id":729,"type":"private"}}}`)
+		case "/bot81:fixture/getUpdates":
+			polls.Add(1)
+			fmt.Fprint(w, `{"ok":true,"result":[]}`)
+		case "/bot81:fixture/setWebhook", "/bot81:fixture/deleteWebhook":
+			registered.Add(1)
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		default:
+			t.Errorf("unexpected call to fixture %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer remote.Close()
+	envtext := "SAKURA_DEPLOY_MODE=saas\nQA_BOT_TRANSPORT=webhook\nQA_BOT_EXEC_MODE=external\nQA_BOT_ENABLED=true\nTELEGRAM_BOT_TOKEN=82:main\nQA_BOT_TOKEN=81:fixture\nHOSTED_ASSISTANT_BOT_TOKEN=81:fixture\nASSISTANT_WEBHOOK_SECRET=qa-fixture-secret\nTELEGRAM_WEBHOOK_SECRET=separate-main\nASSISTANT_WEBHOOK_PUBLIC_URL=https://wiki.example.com/webhooks/telegram/bot/assistant\nINTERNAL_SERVICE_SECRET=independent-fixture\nSAKURA_MASTER_KEK=" + strings.Repeat("17", 32) + "\nWIKI_ASSISTANT_ENABLED=true\nWEBUI_ENABLED=false\nWIKI_ASSISTANT_BIND=" + internal + "\nWIKI_RESEARCH_URL=" + remote.URL + "\nREDIS_URL=\nMYSQL_HOST=" + host + "\nMYSQL_PORT=" + port + "\nMYSQL_DATABASE=" + name + "\nMYSQL_USER=" + cfgSQL.User + "\n"
+	envtext += "WIKI_LOGIN_ENABLED=true\nWIKI_LOGIN_ORIGIN=https://wiki.example.com\nWIKI_TELEGRAM_CLIENT_SECRET=client-fixture\nLLM_BASE_URL=" + remote.URL + "\nLLM_API_KEY=fixture\nDEEPSEEK_API_KEY=\nEMBEDDING_API_KEY=\nRERANKER_API_KEY=\n"
+	must(os.WriteFile(envfile, []byte(envtext), 0600))
+	must(os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{}`), 0600))
+	cfg := config.New(envfile, filepath.Join(dir, "config.json"))
+	if login := wiki.LoginConfigFrom(cfg); login == nil || login.ClientID != "81" {
+		t.Fatal("central OIDC did not keep original QA identity")
+	}
+	pdb := database.NewPlatformDB(db)
+	api := tg.NewDirectBotAPI(tg.WithDirectBaseURL(remote.URL))
+	rt, e := botingress.NewQAWebhookAssistant(cfg, pdb, database.DialectMySQL, api, nil)
+	must(e)
+	web := webapi.New(webapi.Deps{Config: cfg, HostedAssistant: rt, DirectBotAPI: api, TenantRepo: tenantstore.NewRepository(pdb), ControlPlane: true})
+	defer web.ClosePrivateKnowledge()
+	intake := httptest.NewServer(web)
+	defer intake.Close()
+	post := func(id, chat, user int64, text, secret string) int {
+		t.Helper()
+		typ := "private"
+		if chat < 0 {
+			typ = "supergroup"
+		}
+		entities := ""
+		if strings.HasPrefix(text, "/") {
+			word := strings.Fields(text)[0]
+			entities = fmt.Sprintf(`,"entities":[{"type":"bot_command","offset":0,"length":%d}]`, len(word))
+		}
+		raw := fmt.Sprintf(`{"update_id":%d,"message":{"message_id":%d,"date":%d,"chat":{"id":%d,"type":%q},"from":{"id":%d,"is_bot":false,"first_name":"fixture"},"text":%q%s}}`, id, id, time.Now().Unix(), chat, typ, user, text, entities)
+		req, e := http.NewRequestWithContext(ctx, "POST", intake.URL+config.QAWebhookPath, strings.NewReader(raw))
+		must(e)
+		req.Header.Set(botapi.HeaderSecretToken, secret)
+		res, e := intake.Client().Do(req)
+		must(e)
+		defer res.Body.Close()
+		return res.StatusCode
+	}
+	if code := post(50, 729, 729, "/start", "wrong"); code != 401 {
+		t.Fatal("invalid webhook secret", code)
+	}
+	// Polling ownership rejects an old WebUI without accepting or deleting data.
+	must(botingress.SelectQATransport(ctx, pdb, 81, false))
+	if code := post(51, 729, 729, "/start", "qa-fixture-secret"); code != 503 {
+		t.Fatal("overlapping receiver", code)
+	}
+	must(botingress.SelectQATransport(ctx, pdb, 81, true))
+	for range 2 {
+		if code := post(51, 729, 729, "/start", "qa-fixture-secret"); code != 200 {
+			t.Fatal("webhook intake", code)
+		}
+	}
+	var payload string
+	var count int
+	must(db.QueryRow(`SELECT COUNT(*),COALESCE(MAX(payload),'') FROM telegram_webhook_inbox WHERE account_id='assistant' AND bot_id=81 AND update_id=51 AND kind='qa_legacy' AND status='pending'`).Scan(&count, &payload))
+	if count != 1 || !strings.Contains(payload, "qa_update") || strings.Contains(payload, "/start") || strings.Contains(payload, "first_name") {
+		t.Fatal("lost or plaintext original update")
+	}
+	if err := botingress.SelectQATransport(ctx, pdb, 81, false); err == nil {
+		t.Fatal("polling cutover abandoned a pending webhook")
+	}
+	// A formerly unbound source cannot be handed to the legacy dispatcher after it changes owners.
+	if code := post(52, -1001222333, 730, "/help", "qa-fixture-secret"); code != 200 {
+		t.Fatal(code)
+	}
+	repo := tenantstore.NewRepository(pdb)
+	tn, cm, e := repo.CreateTenant(ctx, "external", "External", "en-US", "UTC")
+	must(e)
+	actor := tenant.WithContext(ctx, tenant.Context{TenantID: tn.ID, CommunityID: cm.ID, ActorID: "fixture"})
+	_, e = repo.BindManagedChat(actor, cm.ID, -1001222333, tenant.ChatTypeSupergroup, "owned", "")
+	must(e)
+	if code := post(53, -1001222333, 730, "secret foreign payload", "qa-fixture-secret"); code != 200 {
+		t.Fatal(code)
+	}
+	must(db.QueryRow(`SELECT status,payload FROM telegram_webhook_inbox WHERE account_id='assistant' AND bot_id=81 AND update_id=53`).Scan(new(string), &payload))
+	if payload != "" {
+		t.Fatal("foreign content retained")
+	}
+	binary, e := os.Executable()
+	must(e)
+	childCtx, abort := context.WithTimeout(context.Background(), 65*time.Second)
+	cmd := exec.CommandContext(childCtx, binary, "-test.run=^TestSharedQAWebhookChild$", "-test.v")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "SAKURA_TEST_QA_WORKER="+dir, "SAKURA_TEST_QA_API="+remote.URL, "MYSQL_PASSWORD="+cfgSQL.Passwd)
+	var logs bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &logs, &logs
+	must(cmd.Start())
+	exited := make(chan struct{})
+	var childErr error
+	go func() { childErr = cmd.Wait(); close(exited) }()
+	t.Cleanup(func() {
+		defer abort()
+		_ = os.WriteFile(filepath.Join(dir, "stop"), nil, 0600)
+		select {
+		case <-exited:
+		case <-time.After(8 * time.Second):
+			abort()
+			<-exited
+		}
+		if childErr != nil {
+			t.Errorf("QA process: %v\n%s", childErr, logs.String())
+		}
+	})
+	waitFor := func(f func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(42 * time.Second)
+		for time.Now().Before(deadline) {
+			if f() {
+				return
+			}
+			select {
+			case <-exited:
+				t.Fatalf("consumer exited: %v\n%s", childErr, logs.String())
+			case <-time.After(75 * time.Millisecond):
+			}
+		}
+		t.Fatal("timed out waiting for QA process")
+	}
+	state := func(id int64) string {
+		var st string
+		_ = db.QueryRow(`SELECT status FROM telegram_webhook_inbox WHERE account_id='assistant' AND bot_id=81 AND update_id=?`, id).Scan(&st)
+		return st
+	}
+	waitFor(func() bool { return state(51) == "done" && state(52) == "expired" })
+	if sent.Load() != 1 || state(53) != "ignored" {
+		t.Fatal("dispatch or ownership", sent.Load(), state(53))
+	}
+	must(db.QueryRow("SELECT COUNT(*) FROM users WHERE user_id=729").Scan(&count))
+	if count != 1 {
+		t.Fatal("/start did not register original private user")
+	}
+	must(db.QueryRow(`SELECT payload FROM telegram_webhook_inbox WHERE account_id='assistant' AND bot_id=81 AND update_id=51`).Scan(&payload))
+	if payload != "" {
+		t.Fatal("completed input retained")
+	}
+	if code := post(51, 729, 729, "/start", "qa-fixture-secret"); code != 200 {
+		t.Fatal(code)
+	}
+	flood.Store(true)
+	if post(54, 729, 729, "/submit", "qa-fixture-secret") != 200 || post(55, 729, 729, "synthetic submission title", "qa-fixture-secret") != 200 {
+		t.Fatal("submission intake")
+	}
+	waitFor(func() bool { return state(54) == "done" && state(55) == "done" })
+	if !titleSeen.Load() || sent.Load() != 3 {
+		t.Fatal("original submission FSM or 429 handling", titleSeen.Load(), sent.Load())
+	}
+	lost.Store(true)
+	if post(56, 729, 729, "/cancel_submit", "qa-fixture-secret") != 200 {
+		t.Fatal("cancel intake")
+	}
+	waitFor(func() bool { return state(56) == "unknown" })
+	if post(56, 729, 729, "/cancel_submit", "qa-fixture-secret") != 200 {
+		t.Fatal("duplicate unknown intake")
+	}
+	if retried, e := rt.RetryFailed(ctx, 56); e != nil || retried {
+		t.Fatal("replayed unconfirmed legacy effects", retried, e)
+	}
+	// Check the actual internal server and its independent service key over TCP.
+	internalReq, e := http.NewRequest("GET", "http://"+internal+"/status", nil)
+	must(e)
+	res, e := http.DefaultClient.Do(internalReq)
+	must(e)
+	_ = res.Body.Close()
+	if res.StatusCode != 403 && res.StatusCode != 401 {
+		t.Fatal("unprotected internal Wiki", res.StatusCode)
+	}
+	key := sha256.Sum256([]byte("sakura-wiki-assistant:v1:independent-fixture"))
+	internalReq.Header.Set("Authorization", "Bearer "+hex.EncodeToString(key[:]))
+	res, e = http.DefaultClient.Do(internalReq)
+	must(e)
+	data, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if res.StatusCode != 401 || !strings.Contains(string(data), "Wiki") {
+		t.Fatal("Wiki session verification missing", res.StatusCode, string(data))
+	}
+	if polls.Load() != 0 || registered.Load() != 0 || sent.Load() != 4 {
+		t.Fatal("duplicate receiver or effects", polls.Load(), registered.Load(), sent.Load())
+	}
+	// Do not cancel before the child has handled the explicit graceful stop.
+	must(os.WriteFile(filepath.Join(dir, "stop"), nil, 0600))
+	select {
+	case <-exited:
+	case <-time.After(8 * time.Second):
+		t.Fatal("consumer failed to stop")
+	}
+	must(childErr)
+}

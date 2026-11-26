@@ -204,6 +204,10 @@ func (m *Manager) UpdateRequestStatus(ctx context.Context, id int64, status stri
 // EnqueueNotification 将通知写入 notification_queue 供 QA Bot 轮询投递
 // （对齐 mysql.py:1995-2023 create_notification 与 internal/handlers/push_job.go）。
 func (m *Manager) EnqueueNotification(ctx context.Context, in NotificationInsert) (int64, error) {
+	tid, e := queueTenant(ctx)
+	if e != nil {
+		return 0, e
+	}
 	var contentArg any
 	if len(in.Content) > 0 {
 		encoded, err := EncodeJSON(in.Content)
@@ -216,9 +220,9 @@ func (m *Manager) EnqueueNotification(ctx context.Context, in NotificationInsert
 
 	res, err := m.DB.ExecContext(ctx, `
 		INSERT INTO notification_queue
-		(user_id, notification_type, content)
-		VALUES (?, ?, ?)
-	`, in.UserID, in.NotificationType, contentArg)
+		(tenant_id,user_id, notification_type, content)
+		VALUES (?, ?, ?,?)
+	`, tid, in.UserID, in.NotificationType, contentArg)
 	if err != nil {
 		slog.Error(fmt.Sprintf("创建通知失败: %T: %s", err, err))
 		return 0, err

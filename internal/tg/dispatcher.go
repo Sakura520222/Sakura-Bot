@@ -35,6 +35,7 @@ package tg
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -109,11 +110,40 @@ func IsAppealCallbackData(data string) bool {
 // HandleUpdate 单条 update 的分发链入口（注册为 bot 的 default handler）。
 // 顶层 recover 保证单个 handler panic 不杀进程（B-4，README 硬规则 1）。
 func (d *Dispatcher) HandleUpdate(ctx context.Context, upd *models.Update) {
+	_ = d.dispatch(ctx, upd, false)
+}
+
+type webhookDispatchKey struct{}
+
+func MarkWebhookDispatchUncertain(ctx context.Context) bool {
+	state, ok := ctx.Value(webhookDispatchKey{}).(*atomic.Bool)
+	if ok {
+		state.Store(true)
+	}
+	return ok
+}
+func (d *Dispatcher) HandleWebhookUpdate(ctx context.Context, upd *models.Update) error {
+	var uncertain atomic.Bool
+	ctx = context.WithValue(ctx, webhookDispatchKey{}, &uncertain)
+	if err := d.dispatch(ctx, upd, true); err != nil {
+		return err
+	}
+	if uncertain.Load() {
+		return errors.New("legacy QA dispatch has unconfirmed effects")
+	}
+	return nil
+}
+func (d *Dispatcher) dispatch(ctx context.Context, upd *models.Update, durable bool) (out error) {
 	d.inFlight.Add(1)
 	defer d.inFlight.Add(-1)
 	verification := false
 	defer func() {
 		if r := recover(); r != nil {
+			if durable {
+				out = fmt.Errorf("legacy QA handler panic: %T", r)
+				d.Log.Errorf("Webhook QA 更新处理异常: %T", r)
+				return
+			}
 			if verification {
 				d.Log.Errorf("入群验证更新处理失败: %T", r)
 				return
@@ -162,6 +192,7 @@ func (d *Dispatcher) HandleUpdate(ctx context.Context, upd *models.Update) {
 	if d.Commands != nil {
 		d.Commands.Route(ctx, upd)
 	}
+	return nil
 }
 
 // UpdateJSONSummary 生成 update 的 JSON 摘要（panic 日志用）：序列化失败

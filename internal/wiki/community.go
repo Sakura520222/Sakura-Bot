@@ -214,8 +214,9 @@ type ProposalQueryOptions struct {
 
 // CommunityService 管理全部 7 类社区投稿的提交、24h 限流、审批、修订合并审批、撤回与队列派发（对齐 core/wiki/community.py）。
 type CommunityService struct {
-	store     *Store
-	knowledge *Knowledge
+	enqueueNotification func(context.Context, *sql.Tx, string, string) error
+	store               *Store
+	knowledge           *Knowledge
 }
 
 // NewCommunityService 创建社区协作服务。
@@ -272,7 +273,7 @@ func (c *CommunityService) Submit(ctx context.Context, userID, channelID, pageID
 			JOIN wiki_pages p ON p.id=pp.page_id
 			JOIN wiki_page_revisions r ON r.id=pp.revision_id
 			WHERE c.id=? AND p.id=? AND r.id=? AND %s
-		`, VisibleSQL("c", "r", "p"))
+		`, VisibleSQL("c", "r", "p")+c.store.originalScope("c"))
 		if err := tx.QueryRowContext(ctx, qVis, channelID, pageID, in.Revision).Scan(&docRaw); err != nil {
 			return errors.New("当前版本已变化或不可读取")
 		}
@@ -338,6 +339,10 @@ func (c *CommunityService) Submit(ctx context.Context, userID, channelID, pageID
 			return err
 		}
 		notify = cfg.ProposalNotifications
+		if notify && c.enqueueNotification != nil {
+			notify = false
+			return c.enqueueNotification(ctx, tx, channelID, proposalID)
+		}
 		return nil
 	})
 	if err != nil {
@@ -766,6 +771,9 @@ func (c *CommunityService) ListProposals(ctx context.Context, opts ProposalQuery
 	reviewFields := ""
 	reviewJoins := ""
 	if opts.Review {
+		if scope := c.store.originalScope("c"); scope != "" {
+			where = append(where, "TRUE "+scope)
+		}
 		reviewFields = `, c.title AS channel_title, j.id AS review_job_id, j.status AS review_job_status,
 			(JSON_EXTRACT(j.progress,'$.review_complete')=TRUE) AS review_complete,
 			(JSON_EXTRACT(j.progress,'$.review_skipped')=TRUE) AS review_skipped,
@@ -783,7 +791,7 @@ func (c *CommunityService) ListProposals(ctx context.Context, opts ProposalQuery
 			JOIN wiki_publication_pages pp ON pp.publication_id=c.published_revision AND pp.page_id=p.id
 			JOIN wiki_page_revisions r ON r.id=pp.revision_id AND r.page_id=p.id AND r.channel_id=c.id
 			WHERE c.id=e.channel_id AND %s AND %s
-		) AS currently_public`, VisibleSQL("c", "r", "p"), inPublishedRevisionSQL)
+		) AS currently_public`, VisibleSQL("c", "r", "p")+c.store.originalScope("c"), inPublishedRevisionSQL)
 	}
 
 	args = append(args, max(0, opts.Offset))

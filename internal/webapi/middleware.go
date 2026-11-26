@@ -448,7 +448,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		poolOwner := modelPool && s.deployMode() == deployModeSaaS && user.IsPlatformOwner
-		if !strings.HasPrefix(path, "/api/v1/") && !s.canAccessLegacyAdminAPI(user, tc) && !poolOwner {
+		wikiAdminRequest := strings.HasPrefix(path, "/api/wiki/admin/") && s.canManageOriginalWiki(user, tc)
+		if !strings.HasPrefix(path, "/api/v1/") && !s.canAccessLegacyAdminAPI(user, tc) && !wikiAdminRequest && !poolOwner {
 			writeHTTPError(w, http.StatusForbidden, "当前账号无权访问该管理接口（仅限默认租户所有者或管理员）")
 			return
 		}

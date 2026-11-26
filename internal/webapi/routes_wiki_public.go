@@ -329,7 +329,22 @@ func (s *Server) publicWikiAvatar(w http.ResponseWriter, r *http.Request) {
 		wikiNotFound(w)
 		return
 	}
-	data, mime, photoID, ok := s.deps.WikiAvatars.Get(r.Context(), id)
+	var data []byte
+	var mime string
+	var photoID int64
+	var ok bool
+	if s.deps.Wiki != nil && s.deps.Wiki.IsHostedHTTP() {
+		data, mime, photoID, ok = s.deps.Wiki.OriginalAvatar(r.Context(), id)
+		if ok {
+			f, e := s.deps.WikiReader.Channel(r.Context(), id, true)
+			if e != nil || f == nil {
+				s.wikiResponse(w, nil, e, false)
+				return
+			}
+		}
+	} else {
+		data, mime, photoID, ok = s.deps.WikiAvatars.Get(r.Context(), id)
+	}
 	if !ok {
 		wikiNotFound(w)
 		return

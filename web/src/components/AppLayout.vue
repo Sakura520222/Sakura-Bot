@@ -283,7 +283,7 @@ const allGroups = computed<MenuGroupDef[]>(() => [
 const menuGroups = computed(() => {
   if (session.value?.legacy_admin_access !== false) return allGroups.value;
   return allGroups.value
-    .map(group => ({ ...group, items: group.items.filter(item => isTenantPage(item.key)) }))
+    .map(group => ({ ...group, items: group.items.filter(item => isTenantPage(item.key) || (item.key==="/wiki/admin" && session.value?.original_wiki_admin_access===true)) }))
     .filter(group => group.items.length > 0);
 });
 

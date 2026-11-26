@@ -35,6 +35,7 @@ func (s *Server) registerWikiAdminRoutes(mux *http.ServeMux) {
 		{"PUT", "/cover", s.wikiSetCover},
 		{"DELETE", "/cover", s.wikiSetCover},
 		{"GET", "/excluded", s.wikiExcludedSources},
+		{"GET", "/excluded/refresh", s.wikiRepairStatus},
 		{"POST", "/excluded/refresh", s.wikiRefreshExclusions},
 		{"GET", "/jobs", s.wikiJobs},
 		{"POST", "/jobs", s.wikiCreateJob},

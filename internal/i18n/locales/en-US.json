@@ -1,4 +1,9 @@
 {
+  "webhook.status.original_pending": "Original Bot queued",
+  "webhook.status.original_dispatching": "Original Bot dispatching",
+  "webhook.status.original_delivered": "Dispatched to original handlers",
+  "webhook.status.original_uncertain": "Original Bot outcome unconfirmed",
+  "webhook.status.original_discarded": "Original delivery discarded",
   "flows.trigger_member_joined": "Member joined",
   "flows.trigger_guard_report": "Guard report received",
   "flows.trigger_ai_classified": "AI classification completed",

@@ -23,4 +23,7 @@ for file in prompt.txt poll_prompt.txt qa_persona.txt; do
     fi
 done
 
+if [ "${SAKURA_ORIGINAL_PROCESS_GROUP:-false}" = "true" ] && [ "$#" -eq 1 ] && [ "${1##*/}" = "sakura-main" ]; then
+    exec sakura-worker --role service-group
+fi
 exec "$@"

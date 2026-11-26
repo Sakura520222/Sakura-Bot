@@ -52,7 +52,7 @@ func TestInPlaceServesLegacyAndTenantRoutesTogether(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if deps.ControlPlane || deps.HostedUserBots == nil || deps.EdgeRelay == nil || deps.CustomBots == nil || deps.TenantLifecycle == nil || deps.ManagedGuard == nil || deps.Distribution == nil || deps.WebhookQueue == nil || deps.HostedAssistant == nil || !accounts.pollingQA {
+	if deps.ControlPlane || deps.HostedUserBots == nil || deps.EdgeRelay == nil || deps.CustomBots == nil || deps.TenantLifecycle == nil || deps.ManagedGuard == nil || deps.Distribution == nil || deps.WebhookQueue == nil || deps.HostedAssistant == nil || !accounts.externalQA {
 		t.Fatal("in-place facilities or transport ownership incomplete")
 	}
 	if accounts.main.Handler != nil || deps.HostedAssistant.Handler != nil {

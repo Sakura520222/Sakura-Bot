@@ -305,6 +305,9 @@ func (m *Manager) InitDatabase(ctx context.Context) error {
 	if e := initSchema(ctx, m.DB); e != nil {
 		return e
 	}
+	if e := m.ensureQueueScope(ctx); e != nil {
+		return e
+	}
 	return m.InitReservations(ctx)
 }
 
@@ -347,6 +350,8 @@ func (m *Manager) EnsureLegacyTenantColumns(ctx context.Context) error {
 
 // HoldMainBotLease 获取主进程单实例 MySQL 命名锁（main_runtime:<db>），
 // 防止双主实例并发运行（对齐 HoldAssistantLease 的心跳守护与释放语义）。
+var ErrMainBotLeaseBusy = errors.New("another main bot runtime holds the database lease")
+
 func (m *Manager) HoldMainBotLease(ctx context.Context, stop context.CancelFunc) (func(), error) {
 	conn, err := m.DB.Conn(ctx)
 	if err != nil {
@@ -365,7 +370,13 @@ func (m *Manager) HoldMainBotLease(ctx context.Context, stop context.CancelFunc)
 			cancel()
 		}
 		_ = conn.Close()
-		return nil, fmt.Errorf("another main bot runtime holds the database lease")
+		if err != nil {
+			return nil, err
+		}
+		if !locked.Valid {
+			return nil, errors.New("MySQL could not acquire the main Bot lease")
+		}
+		return nil, ErrMainBotLeaseBusy
 	}
 	monitor, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})

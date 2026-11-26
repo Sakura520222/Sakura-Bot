@@ -346,7 +346,7 @@ func (s *Service) BindDispatcher(disp *mtproto.Dispatcher) {
 		}),
 		disp.OnCallbackQuery(func(ctx context.Context, ev mtproto.CallbackEvent) {
 			if strings.HasPrefix(ev.DataString(), "sg:") {
-				_ = s.HandleCallback(ctx, &ev)
+				mtproto.NoteWebhookError(ctx, s.HandleCallback(ctx, &ev))
 			}
 		}),
 	)

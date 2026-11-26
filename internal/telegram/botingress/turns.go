@@ -63,6 +63,9 @@ func (r *Runtime) runAdditionalConsumer(ctx context.Context) error {
 	}
 }
 func (r *Runtime) RunAssistant(ctx context.Context) error {
+	if r.qaWebhookKeys != nil {
+		return ErrQATransport
+	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan struct{}, 3)

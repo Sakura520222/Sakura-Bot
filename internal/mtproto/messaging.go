@@ -474,6 +474,12 @@ func (c *Client) SendPoll(ctx context.Context, target any, opts PollSendOptions)
 
 // AnswerCallback 响应内联键盘按钮回调查询。
 func (c *Client) AnswerCallback(ctx context.Context, queryID int64, message string, alert bool) error {
+	if w, ok := ctx.Value(webhookContextKey{}).(webhookDelivery); ok && w.id != "" {
+		if w.handle != queryID || w.answer == nil {
+			return errors.New("callback delivery context mismatch")
+		}
+		return w.answer(ctx, w.id, message, alert)
+	}
 	if c.noEmoji {
 		message = strings.TrimSpace(StripEmoji(message))
 	}

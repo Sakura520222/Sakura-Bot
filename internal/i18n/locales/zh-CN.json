@@ -1,4 +1,9 @@
 {
+  "webhook.status.original_pending": "旧主 Bot 待分发",
+  "webhook.status.original_dispatching": "旧主 Bot 分发中",
+  "webhook.status.original_delivered": "已交给旧处理器",
+  "webhook.status.original_uncertain": "旧主 Bot 结果待核查",
+  "webhook.status.original_discarded": "旧事件已丢弃",
   "flows.trigger_member_joined": "新成员加入",
   "flows.trigger_guard_report": "收到 Guard 举报",
   "flows.trigger_ai_classified": "AI 分类完成",

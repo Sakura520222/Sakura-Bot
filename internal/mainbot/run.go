@@ -26,8 +26,9 @@ import (
 )
 
 type Options struct {
-	WebOnly      bool
-	LoginUserBot bool
+	OriginalWorker bool
+	WebOnly        bool
+	LoginUserBot   bool
 }
 
 func Run(ctx context.Context, opts Options) error {
@@ -41,6 +42,9 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	if err := initialize(); err != nil {
 		return err
+	}
+	if opts.OriginalWorker && (!cfg.InPlaceSaaS() || !cfg.MainWebhookTransport() || cfg.QABotEnabled() && !cfg.QABotExternal()) {
+		return errors.New("original worker requires in-place SaaS, the main webhook transport, and an external QA process when QA is enabled")
 	}
 	logger, _, err := logging.Setup(logging.SetupMainOptionsFromEnv(cfg.Env))
 	if err != nil {
@@ -97,7 +101,7 @@ func Run(ctx context.Context, opts Options) error {
 			APIID: apiID, APIHash: hash, BotToken: token,
 			SessionPath: filepath.Join(cfg.DataDirectory(), "sessions", "bot_session"),
 			Logger:      logger,
-		}, userOpts)
+		}, userOpts, opts.OriginalWorker)
 		stop()
 		if err != nil && !errors.Is(err, context.Canceled) {
 			return err

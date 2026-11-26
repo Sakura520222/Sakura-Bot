@@ -16,6 +16,7 @@ import (
 )
 
 type channelKnowledgeEvents struct {
+	webhookOriginal   bool
 	legacy            *legacyOwnership
 	distributeDeleted func(context.Context, tenant.ManagedChat, []int64) error
 	resolve           func(context.Context, int64) (*tenant.ManagedChat, error)
@@ -61,7 +62,7 @@ func (k channelKnowledgeEvents) deleted(ctx context.Context, ev mtproto.DeletedM
 		return !k.saas || ev.ChatID != 0 && k.legacy != nil && k.legacy.allow(ctx, ev.ChatID)
 	}
 	var changes []knowledgearchive.Mutation
-	if mainBot && ev.ChannelPTS > 0 {
+	if (mainBot || k.webhookOriginal && k.legacy != nil && k.legacy.allow(ctx, ev.ChatID)) && ev.ChannelPTS > 0 {
 		changes = make([]knowledgearchive.Mutation, 0, len(ev.MessageIDs))
 		for _, id := range ev.MessageIDs {
 			if id > 0 {
@@ -69,16 +70,19 @@ func (k channelKnowledgeEvents) deleted(ctx context.Context, ev mtproto.DeletedM
 			}
 		}
 	}
-	return k.route(ctx, ev.ChatID, ev.ChannelPTS, changes)
+	return k.route(ctx, ev.ChatID, ev.ChannelPTS, changes, !mainBot && k.webhookOriginal)
 }
 
-func (k channelKnowledgeEvents) route(ctx context.Context, telegramChatID int64, pts int, changes []knowledgearchive.Mutation) bool {
+func (k channelKnowledgeEvents) route(ctx context.Context, telegramChatID int64, pts int, changes []knowledgearchive.Mutation, onlyOriginal ...bool) bool {
 	chat, err := k.resolve(ctx, telegramChatID)
 	if errors.Is(err, tenantstore.ErrNotFound) {
 		return !k.saas || k.legacy != nil && k.legacy.unbound(ctx, telegramChatID)
 	}
 	if err != nil {
 		k.logger.Warn("查询频道租户归属失败，已跳过该事件", "chat_id", telegramChatID, "error", err)
+		return false
+	}
+	if len(onlyOriginal) > 0 && onlyOriginal[0] && chat.TenantID != tenant.DefaultTenantID {
 		return false
 	}
 	if chat.Enabled && chat.ChatType == tenant.ChatTypeChannel && len(changes) > 0 {

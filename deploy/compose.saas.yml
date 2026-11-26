@@ -17,8 +17,16 @@ services:
       - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:${SAKURA_CONTROL_PORT:-8082}:8080"
-    environment:
+    environment: &platform-environment
       SAKURA_DEPLOY_MODE: saas
+      SAKURA_WORKER_MODE: external
+      SAKURA_MAIN_TRANSPORT: ${SAKURA_MAIN_TRANSPORT:-}
+      QA_BOT_TRANSPORT: ${QA_BOT_TRANSPORT:-polling}
+      QA_BOT_EXEC_MODE: external
+      QA_BOT_ENABLED: ${QA_BOT_ENABLED:-false}
+      WIKI_ASSISTANT_URL: ${WIKI_ASSISTANT_URL:-}
+      WIKI_RESEARCH_URL: ${WIKI_RESEARCH_URL:-}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-}
       TENANT_FINANCIAL_RETENTION_DAYS: ${TENANT_FINANCIAL_RETENTION_DAYS:-0}
       SAKURA_EDGE_RELAY: ${SAKURA_EDGE_RELAY:-false}
       SAKURA_HOSTED_USERBOTS: ${SAKURA_HOSTED_USERBOTS:-false}
@@ -70,6 +78,49 @@ services:
       timeout: 5s
       retries: 3
       start_period: 60s
+  platform-worker:
+    image: ${SAKURA_BOT_IMAGE:-sakura-bot:saas-local}
+    build:
+      context: ..
+    command: ["sakura-worker", "--role", "platform"]
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+    environment: *platform-environment
+  original-worker:
+    profiles: ["original"]
+    image: ${SAKURA_BOT_IMAGE:-sakura-bot:saas-local}
+    command: ["sakura-worker", "--role", "original"]
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - ${SAKURA_ORIGINAL_DATA_DIR:-../data}:/app/data
+    environment:
+      <<: *platform-environment
+      SAKURA_IN_PLACE: "true"
+      SAKURA_MAIN_TRANSPORT: webhook
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+  qa:
+    profiles: ["original"]
+    image: ${SAKURA_BOT_IMAGE:-sakura-bot:saas-local}
+    command: ["sakura-qa"]
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      <<: *platform-environment
+      SAKURA_IN_PLACE: "true"
+      QA_BOT_ENABLED: "true"
+      QA_BOT_TRANSPORT: webhook
+      WIKI_ASSISTANT_BIND: 0.0.0.0:8091
+      WIKI_RESEARCH_URL: http://control-plane:8080
   userbot-worker:
     profiles: ["userbot"]
     image: ${SAKURA_BOT_IMAGE:-sakura-bot:saas-local}

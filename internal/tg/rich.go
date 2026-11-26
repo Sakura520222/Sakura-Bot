@@ -11,10 +11,10 @@ import (
 )
 
 func (c *Client) SendRichMessage(ctx context.Context, p *bot.SendRichMessageParams) (*models.Message, error) {
-	return call(ctx, c.timeout, func(ctx context.Context) (*models.Message, error) { return c.b.SendRichMessage(ctx, p) })
+	return writeCall(ctx, c, c.timeout, p.ChatID, func(ctx context.Context) (*models.Message, error) { return c.b.SendRichMessage(ctx, p) })
 }
 func (c *Client) SendRichMessageDraft(ctx context.Context, p *bot.SendRichMessageDraftParams) (bool, error) {
-	return call(ctx, c.timeout, func(ctx context.Context) (bool, error) { return c.b.SendRichMessageDraft(ctx, p) })
+	return writeCall(ctx, c, c.timeout, p.ChatID, func(ctx context.Context) (bool, error) { return c.b.SendRichMessageDraft(ctx, p) })
 }
 
 // SplitRich keeps ordinary paragraphs, fenced code and table rows intact. Fences
@@ -84,7 +84,7 @@ func (c *Client) StreamRich(ctx context.Context, msg *models.Message, chunks <-c
 		ticker := time.NewTicker(4 * time.Second)
 		defer ticker.Stop()
 		for {
-			_, _ = call(typingCtx, c.timeout, func(ctx context.Context) (bool, error) {
+			_, _ = writeCall(typingCtx, c, c.timeout, msg.Chat.ID, func(ctx context.Context) (bool, error) {
 				return c.b.SendChatAction(ctx, &bot.SendChatActionParams{ChatID: msg.Chat.ID, MessageThreadID: msg.MessageThreadID, Action: models.ChatActionTyping})
 			})
 			select {

@@ -1,0 +1,300 @@
+package botingress
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/botcmd"
+	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/originalwebhook"
+	"github.com/Sakura520222/Sakura-Bot/internal/tg"
+)
+
+type commandRecorder struct {
+	mtproto.Messenger
+	sends int
+	reply string
+}
+
+func (f *commandRecorder) SendMessage(_ context.Context, _ any, s string, _ mtproto.SendOptions) (int, error) {
+	f.sends++
+	f.reply = s
+	return 101, nil
+}
+func (f *commandRecorder) SelfID() int64     { return 139 }
+func (f *commandRecorder) BotID() int64      { return 139 }
+func (f *commandRecorder) IsConnected() bool { return true }
+
+func TestMySQLOriginalWebhookBridge(t *testing.T) { withMySQLIngress(t, testOriginalBridge) }
+func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
+	ctx := t.Context()
+	const botID = int64(139)
+	const dc = int64(-1000000000138)
+	const fc = int64(-1000000000139)
+	var registers, answers atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bot139:synthetic/setWebhook":
+			var b struct {
+				Allowed []string `json:"allowed_updates"`
+				Drop    bool     `json:"drop_pending_updates"`
+				Secret  string   `json:"secret_token"`
+			}
+			if e := json.NewDecoder(r.Body).Decode(&b); e != nil || b.Drop || b.Secret != "synthetic-secret" || !strings.Contains(strings.Join(b.Allowed, ","), "chat_join_request") {
+				t.Fatal("unexpected webhook parameters")
+			}
+			registers.Add(1)
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case "/bot139:synthetic/answerCallbackQuery":
+			var b struct {
+				ID string `json:"callback_query_id"`
+			}
+			if json.NewDecoder(r.Body).Decode(&b) != nil || b.ID != "opaque-fixture-callback" {
+				t.Error("callback id changed")
+			}
+			answers.Add(1)
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		default:
+			t.Error("unexpected fake Telegram call", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer remote.Close()
+	tmp := t.TempDir()
+	env := filepath.Join(tmp, ".env")
+	if e := os.WriteFile(env, []byte("SAKURA_DEPLOY_MODE=saas\nSAKURA_MAIN_TRANSPORT=webhook\nTELEGRAM_BOT_TOKEN=139:synthetic\nTELEGRAM_WEBHOOK_SECRET=synthetic-secret\nTELEGRAM_WEBHOOK_PUBLIC_URL=https://console.example/webhooks/telegram/bot/main\nREPORT_ADMIN_IDS=50\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	cfg := config.New(env, filepath.Join(tmp, "config.json"))
+	pdb := database.NewPlatformDB(db)
+	api := tg.NewDirectBotAPI(tg.WithDirectBaseURL(remote.URL))
+	rt, e := NewMain(cfg, pdb, d, api, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	q := originalwebhook.New(pdb, botID, originalwebhook.Policy{Unbound: func(context.Context, mtproto.WebhookEvent) (bool, error) { return false, nil }})
+	rt.UseOriginalQueue(q)
+	mux := http.NewServeMux()
+	mux.Handle("POST /webhooks/telegram/bot/{account_id}", rt.Handler)
+	send := func(raw string, want int) {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/webhooks/telegram/bot/main", strings.NewReader(raw))
+		r.Header.Set(botapi.HeaderSecretToken, "synthetic-secret")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("webhook got %d want %d", w.Code, want)
+		}
+	}
+	count := func(want int, query string, args ...any) {
+		t.Helper()
+		var n int
+		if e := db.QueryRow(query, args...).Scan(&n); e != nil || n != want {
+			t.Fatalf("count %d want %d: %v", n, want, e)
+		}
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, e := db.Exec(query, args...); e != nil {
+			t.Fatal(e)
+		}
+	}
+	now := time.Now().Unix() + 2
+	dm := fmt.Sprintf(`{"update_id":10,"message":{"date":%d,"message_id":100,"chat":{"type":"private","id":50},"from":{"id":50,"first_name":"synthetic"},"text":"/start"}}`, now)
+	if e = q.Activate(ctx, "mtproto", nil); e != nil {
+		t.Fatal(e)
+	}
+	if e = rt.register(ctx); e == nil || registers.Load() != 0 {
+		t.Fatal("registered alongside MTProto")
+	}
+	send(dm, 503)
+	if e = q.Activate(ctx, "webhook", nil); e != nil {
+		t.Fatal(e)
+	}
+	if e = rt.register(ctx); e != nil {
+		t.Fatal(e)
+	}
+	send(dm, 200)
+	send(dm, 200)
+	norm := mtproto.NewDispatcher(nil, nil)
+	rec := &commandRecorder{}
+	router := botcmd.NewRouter(botcmd.Deps{Config: cfg, BotClient: func() mtproto.Messenger { return rec }})
+	var added, edited, members, requests int
+	norm.OnNewMessage(func(c context.Context, m *mtproto.IncomingMessage) {
+		if !mtproto.IsWebhookDelivery(c) {
+			t.Error("missing delivery context")
+		}
+		if m.IsPrivate {
+			router.HandleMessage(c, m)
+		} else {
+			added++
+		}
+	})
+	norm.OnMessageEdited(func(c context.Context, m *mtproto.IncomingMessage) {
+		edited++
+		if m.Text != "revised" || len(m.Entities) != 1 || m.Entities[0].URL != "https://example.test" {
+			t.Error("edited entity missing")
+		}
+	})
+	norm.OnParticipant(func(_ context.Context, v mtproto.ParticipantEvent) {
+		if v.UserID != 641 || !v.IsPresent {
+			t.Error("incorrect welcome subject")
+		}
+		members++
+	})
+	norm.OnJoinRequest(func(_ context.Context, v mtproto.JoinRequestEvent) {
+		if v.UserID != 645 || v.HasQueryID {
+			t.Error("incorrect join request")
+		}
+		requests++
+	})
+	norm.OnCallbackQuery(func(c context.Context, v mtproto.CallbackEvent) {
+		if v.SenderID != 50 || v.DataString() != "fixture" {
+			t.Error("bad callback")
+		}
+		if e := new(mtproto.Client).AnswerCallback(c, v.QueryID, "checked", false); e != nil {
+			t.Fatal(e)
+		}
+	})
+	deliver := func(c context.Context, v mtproto.WebhookEvent) error {
+		return norm.DispatchWebhook(c, v, func(c context.Context, id, text string, alert bool) error {
+			var ok bool
+			return api.CallMethod(c, "139:synthetic", "answerCallbackQuery", map[string]any{"callback_query_id": id, "text": text, "show_alert": alert}, &ok)
+		})
+	}
+	step := func() {
+		t.Helper()
+		v, e := q.ProcessOne(ctx, deliver)
+		if !v || e != nil {
+			t.Fatal("original worker", v, e)
+		}
+	}
+	if e = q.Activate(ctx, "mtproto", func(context.Context) error { return nil }); e == nil {
+		t.Fatal("unconsumed work lost on rollback")
+	}
+	step()
+	if rec.sends != 1 || rec.reply == "" {
+		t.Fatal("original command not executed", rec.sends)
+	}
+	defaultCtx := tenant.WithContext(ctx, tenant.DefaultSelfHostedContext("fixture", "en-US"))
+	ten, comm, e := rt.repo.CreateTenant(ctx, "other", "Other", "en-US", "UTC")
+	if e != nil {
+		t.Fatal(e)
+	}
+	foreignCtx := tenant.WithContext(ctx, tenant.Context{TenantID: ten.ID, CommunityID: comm.ID})
+	ac, e := rt.repo.BindManagedChat(defaultCtx, tenant.DefaultCommunityID, dc, tenant.ChatTypeChannel, "A", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	bc, e := rt.repo.BindManagedChat(foreignCtx, comm.ID, fc, tenant.ChatTypeChannel, "B", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	gc, e := rt.repo.BindManagedChat(defaultCtx, tenant.DefaultCommunityID, -1000000000140, tenant.ChatTypeSupergroup, "Group", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	arch := knowledgearchive.NewStore(pdb.Scoped(), d)
+	rt.UseArchive(arch)
+	if _, e = arch.SetEnabled(foreignCtx, *bc, true); e != nil {
+		t.Fatal(e)
+	}
+	post := func(up, chat int64, field, text string) string {
+		return fmt.Sprintf(`{"update_id":%d,"%s":{"chat":{"type":"channel","id":%d},"date":%d,"edit_date":%d,"message_id":6,"text":"%s","entities":[{"type":"text_link","offset":0,"length":3,"url":"https://example.test"}]}}`, up, field, chat, now, now+1, text)
+	}
+	send(post(20, fc, "channel_post", "FOREIGN_PRIVATE_FIXTURE"), 200)
+	count(1, "SELECT COUNT(*) FROM original_main_updates WHERE bot_id=? AND update_id=20 AND tenant_id=? AND body IS NULL", botID, ten.ID)
+	worked, e := rt.ProcessOne(ctx)
+	if !worked || e != nil {
+		t.Fatal("tenant consumer", worked, e)
+	}
+	count(1, "SELECT COUNT(*) FROM private_knowledge_sources WHERE tenant_id=? AND content='FOREIGN_PRIVATE_FIXTURE'", ten.ID)
+	send(post(22, dc, "edited_channel_post", "revised"), 200)
+	step()
+	send(post(21, dc, "channel_post", "stale"), 200)
+	step()
+	if edited != 1 || added != 0 {
+		t.Fatal("out-of-order post regression", edited, added)
+	}
+	cb := fmt.Sprintf(`{"update_id":30,"callback_query":{"id":"opaque-fixture-callback","from":{"id":50},"data":"fixture","message":{"message_id":100,"date":%d,"from":{"id":139,"is_bot":true},"chat":{"type":"private","id":50}}}}`, now)
+	send(cb, 200)
+	step()
+	send(strings.Replace(cb, `"update_id":30`, `"update_id":31`, 1), 200)
+	step()
+	if answers.Load() != 1 {
+		t.Fatal("duplicate callback")
+	}
+	group := fmt.Sprintf(`{"id":%d,"type":"supergroup"}`, gc.TelegramChatID)
+	send(fmt.Sprintf(`{"update_id":40,"message":{"message_id":8,"date":%d,"chat":%s,"from":{"id":50},"new_chat_members":[{"id":641}]}}`, now, group), 200)
+	send(fmt.Sprintf(`{"update_id":41,"chat_member":{"date":%d,"chat":%s,"from":{"id":50},"old_chat_member":{"status":"left","user":{"id":641}},"new_chat_member":{"status":"member","user":{"id":641}}}}`, now, group), 200)
+	step()
+	step()
+	send(fmt.Sprintf(`{"update_id":42,"chat_join_request":{"date":%d,"chat":%s,"from":{"id":645},"user_chat_id":450}}`, now, group), 200)
+	step()
+	if members != 1 || requests != 1 {
+		t.Fatal("membership callbacks", members, requests)
+	}
+	// Reassignment after capture fences both the original and the hosted consumer.
+	replay := post(49, dc, "channel_post", "must not enter reassigned archive")
+	if _, e = q.Capture(ctx, 49, []byte(replay)); e != nil {
+		t.Fatal(e)
+	}
+	if e = rt.repo.RemoveManagedChat(defaultCtx, tenant.DefaultCommunityID, ac.ID); e != nil {
+		t.Fatal(e)
+	}
+	rebound, e := rt.repo.BindManagedChat(foreignCtx, comm.ID, dc, tenant.ChatTypeChannel, "replacement", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = arch.SetEnabled(foreignCtx, *rebound, true); e != nil {
+		t.Fatal(e)
+	}
+	send(replay, 200)
+	step()
+	count(1, "SELECT COUNT(*) FROM original_main_updates WHERE update_id=49 AND status='discarded' AND body IS NULL")
+	count(1, "SELECT COUNT(*) FROM telegram_webhook_inbox WHERE update_id=49 AND status='ignored'")
+	// An interrupted dispatch is never re-entered by another process.
+	panicDM := strings.Replace(strings.Replace(dm, `"update_id":10`, `"update_id":88`, 1), `"message_id":100`, `"message_id":108`, 1)
+	send(panicDM, 200)
+	v, e := q.ProcessOne(ctx, func(context.Context, mtproto.WebhookEvent) error { panic("synthetic interrupted effect") })
+	if !v || e != nil {
+		t.Fatal(v, e)
+	}
+	count(1, "SELECT COUNT(*) FROM original_main_updates WHERE update_id=88 AND status='uncertain' AND body IS NULL")
+	if v, e = q.ProcessOne(ctx, deliver); v || e != nil {
+		t.Fatal("replayed uncertain")
+	}
+	uid := database.NewUUIDv7Hex()
+	exec("INSERT INTO platform_users(id,username,display_name) VALUES(?,'foreign-dm','foreign')", uid)
+	exec("INSERT INTO tenant_members(tenant_id,user_id,role,status) VALUES(?,?,'tenant_owner','active')", ten.ID, uid)
+	exec("INSERT INTO user_identities(id,user_id,provider,subject) VALUES(?,?,'telegram_oidc','69')", database.NewUUIDv7Hex(), uid)
+	otherDM := strings.ReplaceAll(strings.ReplaceAll(dm, `"update_id":10`, `"update_id":90`), `"id":50`, `"id":69`)
+	send(otherDM, 200)
+	count(1, "SELECT COUNT(*) FROM original_main_updates WHERE update_id=90 AND body IS NULL AND status='ignored'")
+	if e = q.Activate(ctx, "mtproto", func(context.Context) error { return errors.New("remote webhook active") }); e == nil {
+		t.Fatal("enabled duplicate receiver")
+	}
+	if e = q.Activate(ctx, "mtproto", func(context.Context) error { return nil }); e != nil {
+		t.Fatal(e)
+	}
+	send(dm, 503)
+	if e = rt.register(ctx); e == nil {
+		t.Fatal("registered after rollback")
+	}
+}

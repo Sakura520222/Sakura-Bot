@@ -99,12 +99,16 @@ func (m *Manager) GetRequestStatus(ctx context.Context, requestID int64) (*Reque
 // CleanupOldRequests 清理旧请求记录（mysql.py:1968-1991）：
 // 仅删除 completed/failed 且超过 days 天的行，返回删除行数。
 func (m *Manager) CleanupOldRequests(ctx context.Context, days int) (int64, error) {
+	tid, e := queueTenant(ctx)
+	if e != nil {
+		return 0, e
+	}
 	cutoff := MysqlDatetime(NowUTC().Add(-time.Duration(days) * 24 * time.Hour))
 
 	res, err := m.DB.ExecContext(ctx, `
                         DELETE FROM request_queue
-                        WHERE created_at < ? AND status IN ('completed', 'failed')
-                    `, cutoff)
+                        WHERE tenant_id=? AND created_at < ? AND status IN ('completed', 'failed')
+                    `, tid, cutoff)
 	if err != nil {
 		slog.Error(fmt.Sprintf("清理旧请求失败: %T: %s", err, err))
 		return 0, err

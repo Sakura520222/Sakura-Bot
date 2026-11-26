@@ -137,6 +137,7 @@ var ddlStatements = []string{
 	// 8. 请求队列表（mysql.py:260-274）。
 	`CREATE TABLE IF NOT EXISTS request_queue (
                     id INT AUTO_INCREMENT PRIMARY KEY,
+                    tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '` + tenant.DefaultTenantID + `',
                     request_type VARCHAR(50) NOT NULL,
                     requested_by BIGINT NOT NULL,
                     target_channel VARCHAR(255),
@@ -151,6 +152,7 @@ var ddlStatements = []string{
 	// 9. 通知队列表（mysql.py:277-288）。
 	`CREATE TABLE IF NOT EXISTS notification_queue (
                     id INT AUTO_INCREMENT PRIMARY KEY,
+                    tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '` + tenant.DefaultTenantID + `',
                     user_id BIGINT NOT NULL,
                     notification_type VARCHAR(50) NOT NULL,
                     content JSON,

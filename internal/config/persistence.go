@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -556,7 +557,7 @@ func backupsDirPath(cfgPath string) string {
 func readAndValidateConfigFile(path string) (map[string]any, os.FileInfo, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: 配置文件不可访问", ErrConfigValidation)
+		return nil, nil, fmt.Errorf("%w: 配置文件不可访问: %w", ErrConfigValidation, err)
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -575,7 +576,7 @@ func readAndValidateConfigFile(path string) (map[string]any, os.FileInfo, error)
 	}
 	// 确保文件末尾不存在多余垃圾 token。
 	var trailing any
-	if dec.Decode(&trailing) == nil {
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return nil, nil, fmt.Errorf("%w: JSON 包含多余内容", ErrConfigValidation)
 	}
 	if err := validateNormalizedMap(out); err != nil {

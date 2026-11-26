@@ -68,7 +68,7 @@
   </n-modal>
 </template>
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { onBeforeUnmount, computed, ref, watch } from "vue";
 import { formatDate, wikiAdmin } from "../../api/wiki";
 import { saveError } from "../../composables/autosave";
 const props = defineProps<{ channel: string; count?: number | string }>();
@@ -124,27 +124,36 @@ function open() {
   notice.value = "";
   void load();
 }
-async function repair() {
-  repairing.value = true;
-  error.value = "";
-  notice.value = "";
+type Repair = {state?: string; id?: string; restored: number};
+let poll: ReturnType<typeof setTimeout> | undefined;
+let pollVersion = 0;
+function stopPolling(){ ++pollVersion; clearTimeout(poll); repairing.value=false; }
+async function monitor(seq:number, channel:string) {
+  if(seq!==pollVersion || !show.value || channel!==props.channel) return;
   try {
-    const result = await wikiAdmin<{ restored: number }>(
-      `/channels/${props.channel}/excluded/refresh`,
-      "POST",
-      undefined,
-      { timeout: 120000 },
-    );
-    notice.value = `已重新核对，恢复 ${result.restored} 条原文。`;
-    page.value = 1;
-    await load();
-    emit("refreshed");
-  } catch (err) {
-    error.value = saveError(err);
-  } finally {
-    repairing.value = false;
-  }
+    const result=await wikiAdmin<Repair>(`/channels/${encodeURIComponent(channel)}/excluded/refresh`);
+    if(seq!==pollVersion || channel!==props.channel)return;
+    if(result.state==="queued" || result.state==="running"){
+      repairing.value=true;notice.value="原 Wiki 工作进程正在处理重新核对任务。";
+      poll=setTimeout(()=>void monitor(seq,channel),2000);return;
+    }
+    repairing.value=false;
+    if(result.state==="done"){notice.value=`已重新核对，恢复 ${result.restored} 条原文。`;await load();emit("refreshed")}
+    if(result.state==="failed" || result.state==="ineligible")error.value="重新核对未完成，请检查频道归属和管理员权限后重试。";
+  }catch(err){if(seq===pollVersion){repairing.value=false;error.value=saveError(err)}}
 }
+async function repair() {
+  stopPolling();const seq=pollVersion,channel=props.channel;repairing.value=true;error.value="";notice.value="";
+  try {
+    const result=await wikiAdmin<Repair>(`/channels/${encodeURIComponent(channel)}/excluded/refresh`,"POST",undefined,{timeout:120000});
+    if(seq!==pollVersion||channel!==props.channel)return;
+    if(result.state){ await monitor(seq,channel);return; }
+    notice.value=`已重新核对，恢复 ${result.restored} 条原文。`;page.value=1;await load();emit("refreshed");
+    repairing.value=false;
+  }catch(err){if(seq===pollVersion){error.value=saveError(err);repairing.value=false}}
+}
+watch(show, open=>{stopPolling();if(open)void monitor(pollVersion,props.channel)});
+onBeforeUnmount(stopPolling);
 watch(
   () => props.channel,
   () => {

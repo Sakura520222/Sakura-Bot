@@ -45,6 +45,10 @@ func (s *Server) wikiAdmin(next http.HandlerFunc) http.HandlerFunc {
 			writeHTTPError(w, http.StatusForbidden, "需要管理员权限")
 			return
 		}
+		if id := r.PathValue("identifier"); id != "" && s.deps.Wiki != nil && !s.deps.Wiki.CanReviewOriginal(r.Context(), id) {
+			wikiNotFound(w)
+			return
+		}
 		next(w, r)
 	}
 }
@@ -231,7 +235,7 @@ func (s *Server) wikiAccountCallback(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) wikiFinishAccountLogin(r *http.Request, cfg wiki.LoginConfig, flow *wiki.LoginFlow, code string) (*wiki.SessionTokens, error) {
 	ctx := r.Context()
-	tgIdentity, err := wiki.ExchangeCode(ctx, cfg, code, flow.Verifier, flow.Nonce)
+	tgIdentity, err := s.wikiExchange(ctx, cfg, code, flow.Verifier, flow.Nonce)
 	if err != nil {
 		var failure *wiki.TelegramLoginError
 		if errors.As(err, &failure) {

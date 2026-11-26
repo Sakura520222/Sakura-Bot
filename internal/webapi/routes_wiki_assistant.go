@@ -113,6 +113,10 @@ func (s *Server) wikiAssistant(w http.ResponseWriter, r *http.Request) {
 	}
 	timer := time.AfterFunc(timeout, cancel)
 	defer timer.Stop()
+	if s.deps.ControlPlane && (s.deps.Config.Env.Get("WIKI_ASSISTANT_URL") == "" || s.deps.Config.InternalServiceSecret() == "") {
+		writeHTTPError(w, http.StatusServiceUnavailable, "旧 Wiki 助手尚未配置内部服务")
+		return
+	}
 	upstreamURL := s.deps.Config.WikiAssistantURL() + path
 	req, err := http.NewRequestWithContext(ctx, r.Method, upstreamURL, body)
 	if err != nil {

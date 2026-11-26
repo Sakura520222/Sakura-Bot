@@ -29,7 +29,7 @@ router.beforeEach(async (to) => {
       return "/";
     }
     if (to.meta.requiresSupportOperator && !session.break_glass_operator) return "/communities";
-    if (session.legacy_admin_access === false && !isTenantPage(to.path)) return "/communities";
+    if (session.legacy_admin_access === false && !isTenantPage(to.path) && !(to.name==="WikiAdmin" && session.original_wiki_admin_access)) return "/communities";
     return true;
   } catch {
     return "/login";

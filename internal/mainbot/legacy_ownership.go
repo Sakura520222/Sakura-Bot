@@ -41,7 +41,7 @@ func newLegacyOwnership(cfg *config.Config, repo *tenantstore.Repository, db *sq
 	if !cfg.IsSaaSMode() {
 		return nil
 	}
-	g := &legacyOwnership{requireBinding: !cfg.InPlaceSaaS(), owner: repo.ResolveChatOwner, clients: clients, discussions: map[int64]legacyLink{}}
+	g := &legacyOwnership{requireBinding: !cfg.InPlaceSaaS() && !cfg.MainWebhookTransport(), owner: repo.ResolveChatOwner, clients: clients, discussions: map[int64]legacyLink{}}
 	g.wiki = func(ctx context.Context, id int64) (bool, error) {
 		kind, raw := mtproto.ParseMarkedPeerID(id)
 		if kind != mtproto.PeerKindChannel {

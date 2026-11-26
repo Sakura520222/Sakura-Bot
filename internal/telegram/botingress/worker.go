@@ -31,6 +31,9 @@ type entry struct {
 }
 
 func (r *Runtime) Run(ctx context.Context) error {
+	if r.qaWebhookKeys != nil {
+		return ErrQATransport
+	}
 	return r.consumeInbox(ctx, true)
 }
 func (r *Runtime) consumeInbox(ctx context.Context, allowRegistration bool) error {
@@ -61,7 +64,13 @@ func (r *Runtime) consumeInbox(ctx context.Context, allowRegistration bool) erro
 			}
 			cleanup = now.Add(time.Minute)
 		}
-		worked, err := r.ProcessOne(ctx)
+		var worked bool
+		var err error
+		if r.qaWebhookKeys != nil {
+			worked, err = r.processOne(ctx, " AND i.kind<>'qa_legacy'")
+		} else {
+			worked, err = r.ProcessOne(ctx)
+		}
 		delay := time.Second
 		if err != nil && ctx.Err() == nil {
 			r.logger.Warn("Telegram Webhook 消费暂缓", "account", r.account)
@@ -76,15 +85,21 @@ func (r *Runtime) consumeInbox(ctx context.Context, allowRegistration bool) erro
 // sendMessage is different: Telegram offers no idempotency key. If the
 // response or receipt is lost, keep an 'unknown' receipt and do not resend.
 func (r *Runtime) ProcessOne(ctx context.Context) (bool, error) {
+	if r.qaWebhookKeys != nil && r.qaLegacy == nil {
+		return false, ErrQATransport
+	}
+	return r.processOne(ctx, "")
+}
+func (r *Runtime) processOne(ctx context.Context, kindFilter string) (bool, error) {
 	var e entry
 	now := r.now().UnixMilli()
 	err := r.db.Raw().QueryRowContext(ctx, `SELECT i.update_id,i.status,i.partition_key FROM telegram_webhook_inbox i
         LEFT JOIN telegram_dispatch_turns turn ON turn.account_id=i.account_id AND turn.bot_id=i.bot_id AND turn.tenant_id=i.tenant_id
-        WHERE i.account_id=? AND i.bot_id=? AND i.status IN ('pending','working','sending') AND i.available_at<=?
+        WHERE i.account_id=? AND i.bot_id=? AND i.status IN ('pending','working','sending') AND i.available_at<=?`+kindFilter+`
         AND NOT EXISTS (SELECT 1 FROM telegram_webhook_partitions p WHERE p.account_id=i.account_id AND p.bot_id=i.bot_id AND p.partition_key=i.partition_key AND p.lease_until>?)
         AND NOT EXISTS (SELECT 1 FROM telegram_webhook_inbox prev WHERE prev.account_id=i.account_id AND prev.bot_id=i.bot_id
            AND prev.partition_key=i.partition_key AND prev.update_id<i.update_id AND prev.status IN ('pending','working','sending'))
-        ORDER BY CASE WHEN i.kind='guard' THEN 0 WHEN i.kind IN ('picker','selection','agent_preview','agent_decision','guard_review') THEN 1 WHEN i.kind='assistant' THEN 2 ELSE 3 END,
+        ORDER BY CASE WHEN i.kind='guard' THEN 0 WHEN i.kind IN ('picker','selection','agent_preview','agent_decision','guard_review') THEN 1 WHEN i.kind IN ('assistant','qa_legacy') THEN 2 ELSE 3 END,
           COALESCE(turn.served_at,0),i.available_at,i.update_id LIMIT 1`, r.account, r.botID, now, now).Scan(&e.id, &e.status, &e.partition)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -158,6 +173,9 @@ func (r *Runtime) ProcessOne(ctx context.Context) (bool, error) {
 	}
 	if r.account == "assistant" && e.kind == "assistant" {
 		return true, r.runAssistant(ctx, e)
+	}
+	if r.account == "assistant" && e.kind == "qa_legacy" {
+		return true, r.dispatchLegacyQA(ctx, e)
 	}
 	if e.kind == "guard_review" && (r.account == "main" || r.pollingAssistant) {
 		return true, r.reviewInChat(work, ctx, e)
@@ -375,7 +393,28 @@ func (r *Runtime) Counts(ctx context.Context) (map[string]int64, error) {
 		}
 		counts[state] = count
 	}
-	return counts, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if r.original != nil {
+		extra, e := r.db.Raw().QueryContext(ctx, "SELECT status,COUNT(*) FROM original_main_updates WHERE tenant_id=? AND bot_id=? GROUP BY status", tenant.DefaultTenantID, r.botID)
+		if e != nil {
+			return nil, e
+		}
+		defer extra.Close()
+		for extra.Next() {
+			var state string
+			var n int64
+			if e = extra.Scan(&state, &n); e != nil {
+				return nil, e
+			}
+			counts["original_"+state] = n
+		}
+		if e = extra.Err(); e != nil {
+			return nil, e
+		}
+	}
+	return counts, nil
 }
 
 func (r *Runtime) AccountID() string { return r.account }
@@ -399,5 +438,25 @@ func (r *Runtime) RecentIssues(ctx context.Context) ([]botapi.DeliveryIssue, err
 		v.Retryable = v.Status == "failed" && created >= cutoff
 		out = append(out, v)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if r.original != nil {
+		rows, e := r.db.Raw().QueryContext(ctx, "SELECT update_id FROM original_main_updates WHERE tenant_id=? AND bot_id=? AND status='uncertain' ORDER BY created_ms DESC,update_id DESC LIMIT 25", tenant.DefaultTenantID, r.botID)
+		if e != nil {
+			return nil, e
+		}
+		defer rows.Close()
+		for rows.Next() {
+			v := botapi.DeliveryIssue{Kind: "original_dispatch", Status: "original_uncertain", Attempts: 1, Retryable: false}
+			if e = rows.Scan(&v.UpdateID); e != nil {
+				return nil, e
+			}
+			out = append(out, v)
+		}
+		if e = rows.Err(); e != nil {
+			return nil, e
+		}
+	}
+	return out, nil
 }

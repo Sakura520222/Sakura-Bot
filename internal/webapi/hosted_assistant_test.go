@@ -3,6 +3,7 @@
 package webapi
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
@@ -14,6 +15,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/go-sql-driver/mysql"
+	"github.com/go-telegram/bot/models"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,8 +29,10 @@ import (
 func TestMySQLAssistantBilledWebhook(t *testing.T) {
 	testMySQLAssistantBilling(t, false)
 }
-func TestMySQLAssistantBilledPolling(t *testing.T) { testMySQLAssistantBilling(t, true) }
-func testMySQLAssistantBilling(t *testing.T, polling bool) {
+func TestMySQLAssistantBilledPolling(t *testing.T)         { testMySQLAssistantBilling(t, true) }
+func TestMySQLAssistantBilledSharedQAWebhook(t *testing.T) { testMySQLAssistantBilling(t, false, true) }
+func testMySQLAssistantBilling(t *testing.T, polling bool, sharedMode ...bool) {
+	shared := len(sharedMode) > 0 && sharedMode[0]
 	dsn := os.Getenv("MYSQL_TEST_DSN")
 	if dsn == "" {
 		t.Skip("MYSQL_TEST_DSN not configured")
@@ -103,6 +107,9 @@ func testMySQLAssistantBilling(t *testing.T, polling bool) {
 	if polling {
 		transport = "SAKURA_DEPLOY_MODE=saas\nSAKURA_IN_PLACE=true\nSAKURA_MULTI_REPLICA=false\nQA_BOT_TOKEN=102:assistant\n"
 	}
+	if shared {
+		transport = "SAKURA_DEPLOY_MODE=saas\nQA_BOT_TRANSPORT=webhook\nQA_BOT_EXEC_MODE=external\nQA_BOT_TOKEN=102:assistant\nHOSTED_ASSISTANT_BOT_TOKEN=102:assistant\nINTERNAL_SERVICE_SECRET=internal-fixture\nASSISTANT_WEBHOOK_SECRET=assistant-test\nASSISTANT_WEBHOOK_PUBLIC_URL=https://qa.example.com/webhooks/telegram/bot/assistant\nSAKURA_MASTER_KEK=" + strings.Repeat("12", 32) + "\n"
+	}
 	settings := newTestConfigWithEnv(t, "TELEGRAM_BOT_TOKEN=101:main\nTELEGRAM_WEBHOOK_SECRET=main-test\n"+transport)
 	setTestPurposePool(t, settings, up.URL, "MODEL_FIXTURE", map[string]string{"assistant": "test-chat", "summary": "other-summary"})
 	pdb := database.NewPlatformDB(db)
@@ -113,6 +120,8 @@ func testMySQLAssistantBilling(t *testing.T, polling bool) {
 	newRuntime := botingress.NewAssistant
 	if polling {
 		newRuntime = botingress.NewPollingAssistant
+	} else if shared {
+		newRuntime = botingress.NewQAWebhookAssistant
 	}
 	as, err := newRuntime(settings, pdb, database.DialectMySQL, api, nil)
 	if err != nil {
@@ -212,7 +221,22 @@ func testMySQLAssistantBilling(t *testing.T, polling bool) {
 			t.Fatalf("webhook %d", w.Code)
 		}
 	}
-	if worked, err := as.ProcessOne(t.Context()); !worked || err != nil {
+	worker := as
+	if shared {
+		var e error
+		worker, e = newRuntime(settings, pdb, database.DialectMySQL, api, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		engine, closeEngine, e := OpenPollingAssistantEngine(settings, pdb, api, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer closeEngine()
+		worker.UseAssistantEngine(engine)
+		worker.UseLegacyQA(func(context.Context, *models.Update) error { t.Fatal("hosted request reached original QA"); return nil })
+	}
+	if worked, err := worker.ProcessOne(t.Context()); !worked || err != nil {
 		t.Fatal("worker", worked, err)
 	}
 	var rows int

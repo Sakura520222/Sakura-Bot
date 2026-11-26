@@ -13,6 +13,7 @@ package tg
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,7 +48,15 @@ func IsNotModified(err error) bool {
 
 // Client go-telegram/bot 薄封装：统一 5s 超时（申诉卡片 25s 例外）与
 // 429 RetryAfter<=60s 单次睡眠重试；实现 Editor 供 StreamAndEdit 消费。
+type SendGate interface {
+	WaitQASend(context.Context, int64) error
+	RecordQAFlood(context.Context, int64, time.Duration) error
+}
+
+func (c *Client) UseSendGate(g SendGate) { c.gate = g }
+
 type Client struct {
+	gate    SendGate
 	b       *bot.Bot
 	log     Logger
 	timeout time.Duration
@@ -82,7 +91,10 @@ func (c *Client) FileDownloadLink(file *models.File) string { return c.b.FileDow
 //     （对齐 PTB 对 flood 内错误的单次自动重试，cont-2 §5.4）；
 //   - 其余错误原样返回，由调用方决定静默或降级。
 func call[T any](ctx context.Context, timeout time.Duration, fn func(context.Context) (T, error)) (T, error) {
-	res, err := callOnce(ctx, timeout, fn)
+	return retryTelegram(ctx, func() (T, error) { return callOnce(ctx, timeout, fn) })
+}
+func retryTelegram[T any](ctx context.Context, attempt func() (T, error)) (T, error) {
+	res, err := attempt()
 	if err == nil {
 		return res, nil
 	}
@@ -99,7 +111,7 @@ func call[T any](ctx context.Context, timeout time.Duration, fn func(context.Con
 	case <-time.After(time.Duration(flood.RetryAfter)*time.Second + time.Second):
 	}
 
-	return callOnce(ctx, timeout, fn)
+	return attempt()
 }
 
 // callOnce 带单次调用超时执行 fn。
@@ -107,6 +119,60 @@ func callOnce[T any](ctx context.Context, timeout time.Duration, fn func(context
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return fn(callCtx)
+}
+
+// Rate waiting happens before the transport timeout. Every accepted retry
+// acquires a new slot and writes Telegram's flood observation to shared storage.
+func writeCall[T any](ctx context.Context, c *Client, timeout time.Duration, chat any, fn func(context.Context) (T, error)) (T, error) {
+	if c.gate == nil {
+		return call(ctx, timeout, fn)
+	}
+	var id int64
+	switch v := chat.(type) {
+	case int64:
+		id = v
+	case int:
+		id = int64(v)
+	case string:
+		id, _ = strconv.ParseInt(v, 10, 64)
+	}
+	result, err := retryTelegram(ctx, func() (T, error) {
+		if e := c.gate.WaitQASend(ctx, id); e != nil {
+			var zero T
+			return zero, e
+		}
+		result, e := callOnce(ctx, timeout, fn)
+		var flood *bot.TooManyRequestsError
+		if errors.As(e, &flood) {
+			save, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			err := c.gate.RecordQAFlood(save, id, time.Duration(min(86400, max(1, flood.RetryAfter)))*time.Second)
+			stop()
+			if err != nil {
+				return result, err
+			}
+		}
+		return result, e
+	})
+	if err != nil {
+		MarkWebhookDispatchUncertain(ctx)
+	}
+	return result, err
+}
+func (c *Client) SendAppealMedia(ctx context.Context, chat int64, kind, fileID string) error {
+	_, e := writeCall(ctx, c, AppealCardTimeout, chat, func(cctx context.Context) (*models.Message, error) {
+		f := &models.InputFileString{Data: fileID}
+		switch kind {
+		case "photo":
+			return c.b.SendPhoto(cctx, &bot.SendPhotoParams{ChatID: chat, Photo: f})
+		case "document":
+			return c.b.SendDocument(cctx, &bot.SendDocumentParams{ChatID: chat, Document: f})
+		case "video":
+			return c.b.SendVideo(cctx, &bot.SendVideoParams{ChatID: chat, Video: f})
+		default:
+			return nil, errors.New("unsupported appeal media")
+		}
+	})
+	return e
 }
 
 // parseModeOf 把 EditMode 映射为 Telegram parse_mode；
@@ -120,14 +186,14 @@ func parseModeOf(mode EditMode) models.ParseMode {
 
 // SendMessage 发送消息（统一 5s 超时 + 429 单次重试）。
 func (c *Client) SendMessage(ctx context.Context, params *bot.SendMessageParams) (*models.Message, error) {
-	return call(ctx, c.timeout, func(ctx context.Context) (*models.Message, error) {
+	return writeCall(ctx, c, c.timeout, params.ChatID, func(ctx context.Context) (*models.Message, error) {
 		return c.b.SendMessage(ctx, params)
 	})
 }
 
 // SendMessageWithTimeout 以显式超时发送消息（申诉卡片 25s 例外入口）。
 func (c *Client) SendMessageWithTimeout(ctx context.Context, timeout time.Duration, params *bot.SendMessageParams) (*models.Message, error) {
-	return call(ctx, timeout, func(ctx context.Context) (*models.Message, error) {
+	return writeCall(ctx, c, timeout, params.ChatID, func(ctx context.Context) (*models.Message, error) {
 		return c.b.SendMessage(ctx, params)
 	})
 }
@@ -135,21 +201,21 @@ func (c *Client) SendMessageWithTimeout(ctx context.Context, timeout time.Durati
 // EditMessageText 编辑消息文本（统一 5s 超时 + 429 单次重试）。
 // 调用方通过 IsNotModified 决定是否静默（qa_bot.py:730-731）。
 func (c *Client) EditMessageText(ctx context.Context, params *bot.EditMessageTextParams) (*models.Message, error) {
-	return call(ctx, c.timeout, func(ctx context.Context) (*models.Message, error) {
+	return writeCall(ctx, c, c.timeout, params.ChatID, func(ctx context.Context) (*models.Message, error) {
 		return c.b.EditMessageText(ctx, params)
 	})
 }
 
 // EditMessageTextWithTimeout 以显式超时编辑消息文本（申诉卡片 25s 例外入口）。
 func (c *Client) EditMessageTextWithTimeout(ctx context.Context, timeout time.Duration, params *bot.EditMessageTextParams) (*models.Message, error) {
-	return call(ctx, timeout, func(ctx context.Context) (*models.Message, error) {
+	return writeCall(ctx, c, timeout, params.ChatID, func(ctx context.Context) (*models.Message, error) {
 		return c.b.EditMessageText(ctx, params)
 	})
 }
 
 // AnswerCallbackQuery 应答回调查询（统一 5s 超时 + 429 单次重试）。
 func (c *Client) AnswerCallbackQuery(ctx context.Context, params *bot.AnswerCallbackQueryParams) (bool, error) {
-	return call(ctx, c.timeout, func(ctx context.Context) (bool, error) {
+	return writeCall(ctx, c, c.timeout, int64(0), func(ctx context.Context) (bool, error) {
 		return c.b.AnswerCallbackQuery(ctx, params)
 	})
 }

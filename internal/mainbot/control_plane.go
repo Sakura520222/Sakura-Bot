@@ -27,12 +27,24 @@ import (
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/Sakura520222/Sakura-Bot/internal/webapi"
-	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
 	"golang.org/x/sync/errgroup"
 )
 
 // RunControlPlane serves the tenant console without a Telegram polling or MTProto session.
 func RunControlPlane(ctx context.Context, cfg *config.Config) error {
+	external, err := cfg.ExternalPlatformWorkers()
+	if err != nil {
+		return err
+	}
+	return runHostedRole(ctx, cfg, true, !external)
+}
+
+// RunPlatformWorker runs the distributed job consumers without a Web listener or a Telegram session.
+func RunPlatformWorker(ctx context.Context, cfg *config.Config) error {
+	return runHostedRole(ctx, cfg, false, true)
+}
+
+func runHostedRole(ctx context.Context, cfg *config.Config, serve, tasks bool) error {
 	if !cfg.IsSaaSMode() {
 		return errors.New("--control-plane requires SAKURA_DEPLOY_MODE=saas")
 	}
@@ -76,19 +88,14 @@ func RunControlPlane(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 	archive = deps.KnowledgeArchive
-	var wikiStore *wiki.Store
-	if wiki.LoginConfigFrom(cfg) != nil {
-		store := wiki.NewStore(manager.DB)
-		if err := store.UseMedia(mediaStore, cfg.Env.Get("WIKI_MEDIA_MODE")); err != nil {
-			return err
-		}
-		wikiStore = store
-		deps.WikiMediaStatus = store.MediaProgress
-		if err := store.Initialize(ctx); err != nil {
-			return fmt.Errorf("initialize OIDC store: %w", err)
-		}
-		deps.WikiAccounts = wiki.NewAccountService(store)
+	originalWiki, err := OpenHostedOriginalWiki(ctx, cfg, manager, mediaStore)
+	if err != nil {
+		return fmt.Errorf("initialize original Wiki HTTP: %w", err)
 	}
+	deps.Wiki = originalWiki
+	defer originalWiki.Avatar.Wait()
+	wikiStore := originalWiki.Store
+	deps.WikiMediaStatus = wikiStore.MediaProgress
 	index, err := webapi.OpenArchiveIndex(cfg, manager.PlatformDB(), archive, nil)
 	if err != nil {
 		return err
@@ -100,32 +107,38 @@ func RunControlPlane(ctx context.Context, cfg *config.Config) error {
 	deps.Agents = webapi.OpenAgentRuntime(cfg, manager.PlatformDB(), billingSvc)
 	deps.Billing = billingSvc
 	deps.Payments = webapi.OpenPaymentRouter(cfg, billingSvc)
-	accounts, err := attachHostedAccounts(cfg, manager.PlatformDB(), &deps, false)
+	accounts, err := attachHostedAccounts(cfg, manager.PlatformDB(), &deps, cfg.InPlaceSaaS() && !serve)
 	if err != nil {
 		return err
 	}
 	group, runCtx := errgroup.WithContext(ctx)
 	deps.Context = runCtx
-	group.Go(func() error { deps.Payments.RunRecurring(runCtx, slog.Default()); return nil })
-	if mediaStore != nil {
-		group.Go(func() error { return mediaStore.Run(runCtx) })
-		if wikiStore != nil {
-			group.Go(func() error { return wikiStore.RunWikiMedia(runCtx, slog.Default()) })
-		}
-	}
-	group.Go(func() error { external.Run(runCtx, slog.Default()); return nil })
-	group.Go(func() error { workflows.Run(runCtx, slog.Default()); return nil })
-	group.Go(func() error { billingSvc.RunInferenceRecovery(runCtx, slog.Default()); return nil })
-	group.Go(func() error { billingSvc.RunPlanGrants(runCtx, slog.Default()); return nil })
-	if index != nil {
-		group.Go(func() error { index.RunArchiveWorker(runCtx, slog.Default()); return nil })
-	}
 	deps.SharedKnowledge = webapi.OpenSharedKnowledge(cfg, manager.PlatformDB(), archive, index)
-	group.Go(func() error { deps.Agents.RunWorker(runCtx, slog.Default()); return nil })
-	group.Go(func() error { deps.SharedKnowledge.Run(runCtx, slog.Default()); return nil })
 	server := webapi.New(deps)
-	accounts.start(runCtx, group, deps, server)
-	group.Go(func() error { return serveWeb(runCtx, cfg, slog.Default(), server) })
+	defer server.StopSummaryJobs()
+	if tasks {
+		group.Go(func() error { deps.Payments.RunRecurring(runCtx, slog.Default()); return nil })
+		if mediaStore != nil {
+			group.Go(func() error { return mediaStore.Run(runCtx) })
+			if wikiStore != nil {
+				group.Go(func() error { return wikiStore.RunWikiMedia(runCtx, slog.Default()) })
+			}
+		}
+		group.Go(func() error { external.Run(runCtx, slog.Default()); return nil })
+		group.Go(func() error { workflows.Run(runCtx, slog.Default()); return nil })
+		group.Go(func() error { billingSvc.RunInferenceRecovery(runCtx, slog.Default()); return nil })
+		group.Go(func() error { billingSvc.RunPlanGrants(runCtx, slog.Default()); return nil })
+		if index != nil {
+			group.Go(func() error { index.RunArchiveWorker(runCtx, slog.Default()); return nil })
+		}
+		group.Go(func() error { deps.Agents.RunWorker(runCtx, slog.Default()); return nil })
+		group.Go(func() error { deps.SharedKnowledge.Run(runCtx, slog.Default()); return nil })
+		accounts.start(runCtx, group, deps, server)
+	}
+	if serve {
+		group.Go(func() error { return serveWeb(runCtx, cfg, slog.Default(), server) })
+	}
+
 	return group.Wait()
 }
 

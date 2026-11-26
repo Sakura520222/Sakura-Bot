@@ -613,6 +613,9 @@ func P0Migrations() []database.Migration {
 		workflowSignalsMigration(),
 		guardStateMigration(),
 		modelPriceSavesMigration(),
+		hostedWikiRuntimeMigration(),
+		qaWebhookConsumerMigration(),
+		nativeMainWebhookMigration(),
 	}
 }
 
@@ -631,6 +634,12 @@ func ExpandHighRiskLegacyTables(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("获取扩列数据库连接失败: %w", err)
 	}
 	defer conn.Close() //nolint:errcheck // 归还池连接
+	return expandHighRiskLegacyTables(ctx, conn)
+}
+
+// ExpandLegacyOnConnection lets the original Wiki bootstrap reuse its
+// dedicated schema-lock connection when tables appeared after migration V3.
+func ExpandLegacyOnConnection(ctx context.Context, conn *sql.Conn) error {
 	return expandHighRiskLegacyTables(ctx, conn)
 }
 

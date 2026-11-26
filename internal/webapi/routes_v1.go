@@ -318,6 +318,7 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 		data["business_roles_available"] = s.deps.BusinessRoles != nil && u.CSRFToken != ""
 		data["wiki_spaces_available"] = s.deps.WikiSpaces != nil && u.CSRFToken != ""
 		data["legacy_admin_access"] = s.canAccessLegacyAdminAPI(u, tc)
+		data["original_wiki_admin_access"] = s.canManageOriginalWiki(u, tc)
 		data["can_confirm_channel_mappings"] = s.deps.DB != nil && s.deps.DB.DB != nil && channelidentity.CanConfirm(tc)
 		data["csrf_token"] = u.CSRFToken
 		if s.deps.BreakGlass != nil && u.CSRFToken != "" && extractSessionCookie(r) != "" {

@@ -213,12 +213,13 @@ type JobRecord struct {
 
 // Store 封装全部 34 张 wiki_* 表的持久化、一致性只读快照与租约围栏任务队列。
 type Store struct {
-	objects      *mediaassets.Store
-	mediaMode    string
-	mediaJobs    chan mediaJob
-	mediaMu      sync.Mutex
-	mediaPending map[mediaJob]time.Time
-	DB           *sql.DB
+	hostedOriginal bool
+	objects        *mediaassets.Store
+	mediaMode      string
+	mediaJobs      chan mediaJob
+	mediaMu        sync.Mutex
+	mediaPending   map[mediaJob]time.Time
+	DB             *sql.DB
 }
 
 // NewStore 创建基于 *sql.DB 的 Wiki 仓储实例。
@@ -322,8 +323,11 @@ func (s *Store) Initialize(ctx context.Context) error {
 	if s == nil || s.DB == nil {
 		return errors.New("wiki database pool is not initialized")
 	}
+	return s.initializeSchema(ctx, s.DB)
+}
+func (s *Store) initializeSchema(ctx context.Context, conn sqlExecutor) error {
 	var currentVer sql.NullInt64
-	err := s.DB.QueryRowContext(ctx, "SELECT MAX(version) FROM wiki_schema").Scan(&currentVer)
+	err := conn.QueryRowContext(ctx, "SELECT MAX(version) FROM wiki_schema").Scan(&currentVer)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		var myErr *mysql.MySQLError
 		if !errors.As(err, &myErr) || myErr.Number != 1146 {
@@ -341,12 +345,12 @@ func (s *Store) Initialize(ctx context.Context) error {
 		extraTables = append(extraTables, WikiAccountTables...)
 		extraTables = append(extraTables, WikiCommunityTables...)
 		for _, stmt := range extraTables {
-			if _, execErr := s.DB.ExecContext(ctx, stmt); execErr != nil {
+			if _, execErr := conn.ExecContext(ctx, stmt); execErr != nil {
 				return wrapSchemaError(ExtractTableName(stmt), execErr)
 			}
 		}
 		for _, alter := range AdditiveAlterStatements {
-			if _, alterErr := s.DB.ExecContext(ctx, alter); alterErr != nil && !isIgnorableAlterError(alterErr) {
+			if _, alterErr := conn.ExecContext(ctx, alter); alterErr != nil && !isIgnorableAlterError(alterErr) {
 				return fmt.Errorf("wiki additive migration failed: %w", alterErr)
 			}
 		}
@@ -354,16 +358,16 @@ func (s *Store) Initialize(ctx context.Context) error {
 	}
 
 	for _, stmt := range SchemaStatements {
-		if _, execErr := s.DB.ExecContext(ctx, stmt); execErr != nil {
+		if _, execErr := conn.ExecContext(ctx, stmt); execErr != nil {
 			return wrapSchemaError(ExtractTableName(stmt), execErr)
 		}
 	}
 	for _, alter := range AdditiveAlterStatements {
-		if _, alterErr := s.DB.ExecContext(ctx, alter); alterErr != nil && !isIgnorableAlterError(alterErr) {
+		if _, alterErr := conn.ExecContext(ctx, alter); alterErr != nil && !isIgnorableAlterError(alterErr) {
 			return fmt.Errorf("wiki additive migration failed: %w", alterErr)
 		}
 	}
-	_, err = s.DB.ExecContext(ctx, "INSERT IGNORE INTO wiki_schema (version, applied_at) VALUES (?, UTC_TIMESTAMP(6))", SchemaVersion)
+	_, err = conn.ExecContext(ctx, "INSERT IGNORE INTO wiki_schema (version, applied_at) VALUES (?, UTC_TIMESTAMP(6))", SchemaVersion)
 	return err
 }
 
@@ -421,8 +425,7 @@ func (s *Store) GetChannel(ctx context.Context, key string) (*ChannelRecord, err
 		FROM wiki_channels c
 		JOIN wiki_channel_aliases a ON a.channel_id = c.id
 		LEFT JOIN wiki_channel_covers cover ON cover.channel_id = c.id
-		WHERE a.alias = ?
-	`, alias)
+		WHERE a.alias = ?`+s.originalScope("c"), alias)
 	rec, scanErr := scanChannelRow(row)
 	if errors.Is(scanErr, sql.ErrNoRows) {
 		return nil, nil
@@ -438,7 +441,7 @@ func (s *Store) ListChannels(ctx context.Context) ([]*ChannelRecord, error) {
 		       c.dirty_at, c.scheduled_at, c.reconciled_at, c.updated_at, cover.digest
 		FROM wiki_channels c
 		LEFT JOIN wiki_channel_covers cover ON cover.channel_id = c.id
-		ORDER BY c.title
+		WHERE TRUE `+s.originalScope("c")+` ORDER BY c.title
 	`)
 	if err != nil {
 		return nil, err
@@ -1803,77 +1806,79 @@ func (s *Store) ControlJob(ctx context.Context, channelID, jobID, action, actor 
 	default:
 		return errors.New("Unknown job action")
 	}
-	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		var activeJob sql.NullString
-		if err := tx.QueryRowContext(ctx, "SELECT active_job FROM wiki_channels WHERE id=? FOR UPDATE", channelID).Scan(&activeJob); err != nil {
-			return errors.New("Unknown job")
-		}
-		var kind, status string
-		var progRaw []byte
-		if err := tx.QueryRowContext(ctx, "SELECT kind, status, progress FROM wiki_jobs WHERE id=? AND channel_id=? FOR UPDATE", jobID, channelID).Scan(&kind, &status, &progRaw); err != nil {
-			return errors.New("Unknown job")
-		}
+	return s.WithTx(ctx, func(tx *sql.Tx) error { return s.controlJobTx(ctx, tx, channelID, jobID, action, actor) })
+}
+func (s *Store) controlJobTx(ctx context.Context, tx *sql.Tx, channelID, jobID, action, actor string) error {
+	var activeJob sql.NullString
+	if err := tx.QueryRowContext(ctx, "SELECT active_job FROM wiki_channels WHERE id=? FOR UPDATE", channelID).Scan(&activeJob); err != nil {
+		return errors.New("Unknown job")
+	}
+	var kind, status string
+	var progRaw []byte
+	if err := tx.QueryRowContext(ctx, "SELECT kind, status, progress FROM wiki_jobs WHERE id=? AND channel_id=? FOR UPDATE", jobID, channelID).Scan(&kind, &status, &progRaw); err != nil {
+		return errors.New("Unknown job")
+	}
 
-		isPageEdit := kind == "page_edit"
-		if status == "cancelled" {
-			if action == "cancel" {
-				return nil
-			}
-			return errors.New("该任务已取消，请启动新任务")
-		}
-		if !isPageEdit && activeJob.Valid && activeJob.String != "" && activeJob.String != jobID {
-			return errors.New("本频道已有其他任务")
-		}
-		if status == "completed" || status == "published" {
-			return errors.New("任务已结束，请启动新任务")
-		}
-
-		progress := decodeMapJSON(progRaw)
-		progress["active_requests"] = map[string]any{}
+	isPageEdit := kind == "page_edit"
+	if status == "cancelled" {
 		if action == "cancel" {
-			if isPageEdit || status != "paused" {
-				return errors.New("仅可取消已暂停的频道任务")
-			}
-			progress["activity"] = "已取消"
-			progress["error_detail"] = ""
-			progress["reserved_tokens"] = 0
-			if _, err := tx.ExecContext(ctx, `
+			return nil
+		}
+		return errors.New("该任务已取消，请启动新任务")
+	}
+	if !isPageEdit && activeJob.Valid && activeJob.String != "" && activeJob.String != jobID {
+		return errors.New("本频道已有其他任务")
+	}
+	if status == "completed" || status == "published" {
+		return errors.New("任务已结束，请启动新任务")
+	}
+
+	progress := decodeMapJSON(progRaw)
+	delete(progress, "original_repair_pause")
+	progress["active_requests"] = map[string]any{}
+	if action == "cancel" {
+		if isPageEdit || status != "paused" {
+			return errors.New("仅可取消已暂停的频道任务")
+		}
+		progress["activity"] = "已取消"
+		progress["error_detail"] = ""
+		progress["reserved_tokens"] = 0
+		if _, err := tx.ExecContext(ctx, `
 				UPDATE wiki_jobs
 				SET status='cancelled', lease_token=NULL, lease_until=NULL, error_code=NULL,
 				    updated_at=UTC_TIMESTAMP(6), progress=?
 				WHERE id=?
 			`, EncodeJSON(progress), jobID); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, "UPDATE wiki_channels SET active_job=NULL, scheduled_at=UTC_TIMESTAMP(6) WHERE id=? AND active_job=?", channelID, jobID); err != nil {
-				return err
-			}
-			return s.Audit(ctx, tx, channelID, action, jobID, actor, nil)
+			return err
 		}
+		if _, err := tx.ExecContext(ctx, "UPDATE wiki_channels SET active_job=NULL, scheduled_at=UTC_TIMESTAMP(6) WHERE id=? AND active_job=?", channelID, jobID); err != nil {
+			return err
+		}
+		return s.Audit(ctx, tx, channelID, action, jobID, actor, nil)
+	}
 
-		if action != "pause" {
-			progress["error_detail"] = ""
-			progress["activity"] = "等待后台执行"
-		}
-		newStatus := "pending"
-		if action == "pause" {
-			newStatus = "paused"
-		}
-		if _, err := tx.ExecContext(ctx, `
+	if action != "pause" {
+		progress["error_detail"] = ""
+		progress["activity"] = "等待后台执行"
+	}
+	newStatus := "pending"
+	if action == "pause" {
+		newStatus = "paused"
+	}
+	if _, err := tx.ExecContext(ctx, `
 			UPDATE wiki_jobs
 			SET status=?, lease_token=NULL, lease_until=NULL, attempts=0, error_code=NULL,
 			    next_attempt=UTC_TIMESTAMP(6), updated_at=UTC_TIMESTAMP(6), progress=?
 			WHERE id=?
 		`, newStatus, EncodeJSON(progress), jobID); err != nil {
+		return err
+	}
+	if !isPageEdit {
+		if _, err := tx.ExecContext(ctx, "UPDATE wiki_channels SET active_job=? WHERE id=?", jobID, channelID); err != nil {
 			return err
 		}
-		if !isPageEdit {
-			if _, err := tx.ExecContext(ctx, "UPDATE wiki_channels SET active_job=? WHERE id=?", jobID, channelID); err != nil {
-				return err
-			}
-		}
-		return s.Audit(ctx, tx, channelID, action, jobID, actor, nil)
-	})
+	}
+	return s.Audit(ctx, tx, channelID, action, jobID, actor, nil)
 }
 
 // ListJobs 分页查询频道后台任务列表。
