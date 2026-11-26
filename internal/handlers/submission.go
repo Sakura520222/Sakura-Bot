@@ -14,7 +14,7 @@
 // 对抗评审 B-3b/R11（已裁决进 README）。
 //
 // 与 PTB ConversationHandler 的语义对齐要点：
-//   - 会话按用户维度跟踪（per_message=False 等价），状态仅存内存 map，重启即丢；
+//   - 会话按用户维度跟踪（per_message=False 等价）；托管私聊可使用共享草稿；
 //   - 无活跃会话时才检查入口（/submit、/start submit 深链接、^📝 投稿$）；
 //   - 有活跃会话时按 Python states[fallbacks] 的处理器列表顺序逐个匹配，
 //     全部不命中则本 FSM 放行 update（对齐 PTB "未处理则交给组内其他 handler"），
@@ -172,6 +172,7 @@ type SubmissionRecord struct {
 	MediaJSON     *string
 	TargetChannel *string
 	IsAnonymous   bool
+	Draft         *SubmissionDraftRef
 }
 
 // SubmissionStore 投稿持久化窄接口（消费者包内定义）。
@@ -209,6 +210,8 @@ type Deps struct {
 	Channels func() []string
 	// Log 日志；nil 时用 slog.Default()。
 	Log *slog.Logger
+	// Drafts enables durable private submissions for the original hosted QA.
+	Drafts *SubmissionDrafts
 }
 
 // SubmissionHandler 投稿流程处理器（对齐 SubmissionHandler）。
@@ -218,6 +221,7 @@ type SubmissionHandler struct {
 	registrar UserRegistrar
 	channels  func() []string
 	log       *slog.Logger
+	drafts    *SubmissionDrafts
 
 	// download 媒体字节下载注入点；生产为流式临时文件实现（评审 B-3b）。
 	download func(ctx context.Context, api TelegramAPI, f *models.File) ([]byte, error)
@@ -239,6 +243,7 @@ type subSession struct {
 	isAnonymous   bool
 	mediaFiles    []mediaFile
 	targetChannel string
+	ref           *SubmissionDraftRef
 }
 
 // NewSubmissionHandler 构造投稿处理器。API/Store 缺失属装配错误，立即 panic
@@ -264,6 +269,7 @@ func NewSubmissionHandler(d Deps) *SubmissionHandler {
 		registrar: d.Registrar,
 		channels:  channels,
 		log:       log,
+		drafts:    d.Drafts,
 		download:  downloadViaTempFile,
 		users:     make(map[int64]*subSession),
 	}
@@ -272,6 +278,12 @@ func NewSubmissionHandler(d Deps) *SubmissionHandler {
 // GetUserState 上报用户是否存在进行中的投稿会话
 // （qa_bot.py:985-988 的 submission_active 供申诉层拦截用）。
 func (h *SubmissionHandler) GetUserState(userID int64) bool {
+	if h.drafts != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		scope, _ := originalDraftContext(ctx)
+		return h.drafts.active(scope, userID)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.users[userID] != nil
@@ -279,6 +291,14 @@ func (h *SubmissionHandler) GetUserState(userID int64) bool {
 
 // ClearUserState 清除用户投稿会话（qa_bot.py:551-570 会话外 /cancel_submit 消费）。
 func (h *SubmissionHandler) ClearUserState(userID int64) {
+	if h.drafts != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		scope, _ := originalDraftContext(ctx)
+		if err := h.drafts.save(scope, userID, nil); err != nil {
+			h.log.Warn("无法删除已保存的投稿草稿")
+		}
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.users, userID)
@@ -294,6 +314,10 @@ func (h *SubmissionHandler) getSession(userID int64) *subSession {
 func (h *SubmissionHandler) setSession(userID int64, s *subSession) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if s == nil {
+		delete(h.users, userID)
+		return
+	}
 	h.users[userID] = s
 }
 
@@ -313,6 +337,7 @@ func (h *SubmissionHandler) HandleUpdate(ctx context.Context, u *models.Update) 
 	defer func() {
 		if r := recover(); r != nil {
 			h.log.Error(fmt.Sprintf("投稿处理异常: %v", r))
+			tg.MarkWebhookDispatchUncertain(ctx)
 			handled = true
 		}
 	}()
@@ -321,7 +346,12 @@ func (h *SubmissionHandler) HandleUpdate(ctx context.Context, u *models.Update) 
 	if su == nil {
 		return false
 	}
-
+	if h.drafts != nil && su.chatID == su.userID && su.userID > 0 {
+		return h.handleDurable(ctx, su)
+	}
+	return h.dispatchUpdate(ctx, su)
+}
+func (h *SubmissionHandler) dispatchUpdate(ctx context.Context, su *subUpdate) bool {
 	if h.getSession(su.userID) != nil {
 		return h.dispatchState(ctx, su)
 	}
@@ -662,21 +692,26 @@ func (h *SubmissionHandler) receiveMedia(ctx context.Context, su *subUpdate) sub
 
 // acceptMedia receive_media 的 try 块：下载→base64→追加会话→回复。
 func (h *SubmissionHandler) acceptMedia(ctx context.Context, su *subUpdate, sess *subSession, info mediaFile) error {
-	data, err := h.downloadMediaBytes(ctx, su.msg)
-	if err != nil {
-		// Python _download_media_to_bytes 捕获异常后返回 None → 走"下载失败"分支。
-		h.reply(ctx, su.chatID, "❌ 文件下载失败，请重新发送或跳过。", tg.BuildSubmissionMediaKeyboard())
-		return nil
+	if isDurableSubmission(ctx) {
+		// Telegram file references keep drafts small. The final submission still
+		// contains the media bytes needed by the other Bot that publishes it.
+		file, err := h.api.GetFile(ctx, info.fileID)
+		if err != nil || file == nil || file.FilePath == "" || file.FileSize > maxMediaSize {
+			h.reply(ctx, su.chatID, "❌ 无法读取媒体，请重新发送或跳过。", tg.BuildSubmissionMediaKeyboard())
+			return nil
+		}
+		info.fileSize = file.FileSize
+	} else {
+		data, err := h.downloadMediaBytes(ctx, su.msg)
+		if err != nil || len(data) == 0 {
+			h.reply(ctx, su.chatID, "❌ 文件下载失败，请重新发送或跳过。", tg.BuildSubmissionMediaKeyboard())
+			return nil
+		}
+		info.fileData = base64.StdEncoding.EncodeToString(data)
+		info.fileSize = int64(len(data))
+		data = nil
+		debug.FreeOSMemory()
 	}
-	if len(data) == 0 {
-		h.reply(ctx, su.chatID, "❌ 文件下载失败，请重新发送或跳过。", tg.BuildSubmissionMediaKeyboard())
-		return nil
-	}
-
-	info.fileData = base64.StdEncoding.EncodeToString(data)
-	info.fileSize = int64(len(data))
-	data = nil
-	debug.FreeOSMemory() // 评审 B-3b：媒体缓冲用完立即归还 OS（串行分发下停顿可接受）
 
 	sess.mediaFiles = append(sess.mediaFiles, info)
 	count := len(sess.mediaFiles)
@@ -722,9 +757,7 @@ func (h *SubmissionHandler) goToConfirm(ctx context.Context, su *subUpdate) subS
 func (h *SubmissionHandler) selectChannel(ctx context.Context, su *subUpdate) subState {
 	q := su.query
 	// await query.answer()：失败仅记日志（PTB 交错误通道，流程继续）。
-	if _, err := h.api.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{CallbackQueryID: q.ID}); err != nil {
-		h.log.Error(fmt.Sprintf("应答频道选择回调失败: %s", err))
-	}
+	h.answerSubmissionCallback(ctx, q.ID)
 
 	sess := h.getSession(q.From.ID)
 	if sess == nil {
@@ -798,9 +831,23 @@ func (h *SubmissionHandler) confirmSubmission(ctx context.Context, su *subUpdate
 		Content:       sess.content,
 		TargetChannel: strPtrOrNil(sess.targetChannel),
 		IsAnonymous:   sess.isAnonymous,
+		Draft:         sess.ref,
 	}
-	mediaJSON, jsonErr := mediaFilesJSON(sess.mediaFiles)
+	files := sess.mediaFiles
+	if sess.ref != nil {
+		var err error
+		files, err = h.materializeSubmissionMedia(ctx, files)
+		if err != nil {
+			h.reply(ctx, su.chatID, "❌ 暂时无法读取投稿媒体，请稍后重试或取消投稿。", tg.BuildSubmissionConfirmKeyboard())
+			return subConfirm
+		}
+	}
+	mediaJSON, jsonErr := mediaFilesJSON(files)
 	if jsonErr != nil {
+		if sess.ref != nil {
+			h.reply(ctx, su.chatID, "❌ 暂时无法保存投稿媒体，请重试。", tg.BuildSubmissionConfirmKeyboard())
+			return subConfirm
+		}
 		// 媒体 JSON 序列化失败（理论不可达）：按 repo 捕获异常语义降级为 NULL。
 		h.log.Error(fmt.Sprintf("媒体文件 JSON 序列化失败: %T: %v", jsonErr, jsonErr))
 		mediaJSON = nil
@@ -812,6 +859,23 @@ func (h *SubmissionHandler) confirmSubmission(ctx context.Context, su *subUpdate
 	// 异常后返回 None 的分支；service 的 except 分支在 Python 中不可达（repo
 	// 自吞异常），不复刻。
 	id, err := h.store.CreateSubmission(ctx, rec)
+	if sess.ref != nil {
+		effects, _ := ctx.Value(submissionEffectsKey{}).(*submissionEffects)
+		if errors.Is(err, ErrSubmissionDraftExpired) {
+			effects.storeHandled = true // A newer draft may already own the key.
+			h.reply(ctx, su.chatID, i18n.T("submission.session_expired", nil), tg.BuildQAMainMenuKeyboard())
+			return subEnd
+		}
+		if err != nil {
+			// The server may have committed despite losing the response. Preserve
+			// the repository's outcome rather than writing the draft again.
+			effects.storeHandled = true
+			h.log.Warn("无法提交已保存的投稿")
+			h.reply(ctx, su.chatID, "❌ 投稿暂未确认，请稍后重试。", tg.BuildSubmissionConfirmKeyboard())
+			return subConfirm
+		}
+		effects.storeHandled = true
+	}
 	if err != nil {
 		h.log.Error(fmt.Sprintf("创建投稿记录失败: %T: %v", err, err))
 		id = 0
@@ -1319,6 +1383,9 @@ func truncateRunes(s string, n int) string {
 
 // reply 发送消息；失败仅记日志（PTB 将异常交错误通道，流程继续）。
 func (h *SubmissionHandler) reply(ctx context.Context, chatID int64, text string, markup models.ReplyMarkup) {
+	if deferSubmissionEffect(ctx, func(call context.Context) { h.reply(call, chatID, text, markup) }) {
+		return
+	}
 	if _, err := h.api.SendMessage(ctx, &bot.SendMessageParams{
 		ChatID:      chatID,
 		Text:        text,
@@ -1330,6 +1397,9 @@ func (h *SubmissionHandler) reply(ctx context.Context, chatID int64, text string
 
 // editCallbackMessage query.edit_message_text 等价（聊天消息或内联消息）。
 func (h *SubmissionHandler) editCallbackMessage(ctx context.Context, q *models.CallbackQuery, text string) {
+	if deferSubmissionEffect(ctx, func(call context.Context) { h.editCallbackMessage(call, q, text) }) {
+		return
+	}
 	params := &bot.EditMessageTextParams{Text: text}
 	switch {
 	case q.Message.Message != nil:
@@ -1343,6 +1413,15 @@ func (h *SubmissionHandler) editCallbackMessage(ctx context.Context, q *models.C
 	}
 	if _, err := h.api.EditMessageText(ctx, params); err != nil && !tg.IsNotModified(err) {
 		h.log.Error(fmt.Sprintf("投稿回调消息编辑失败: %s", err))
+	}
+}
+
+func (h *SubmissionHandler) answerSubmissionCallback(ctx context.Context, id string) {
+	if deferSubmissionEffect(ctx, func(call context.Context) { h.answerSubmissionCallback(call, id) }) {
+		return
+	}
+	if _, err := h.api.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{CallbackQueryID: id}); err != nil {
+		h.log.Error(fmt.Sprintf("应答频道选择回调失败: %s", err))
 	}
 }
 

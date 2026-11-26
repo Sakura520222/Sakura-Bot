@@ -58,6 +58,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/sessions"
 	"github.com/Sakura520222/Sakura-Bot/internal/qauser"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
@@ -320,12 +321,23 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 	appealHandler.IsAdmin = cfg.IsAdmin
 
 	// 投稿 FSM（ConversationHandler 移植）。
+	var drafts *handlers.SubmissionDrafts
+	if cfg.InPlaceSaaS() || cfg.QAUsesWebhook() {
+		keys, keyErr := runtimeconfig.KeyRing(cfg, true)
+		if keyErr != nil {
+			logger.Error("原 QA 草稿密钥不可用", "error", keyErr)
+			return 1
+		}
+		drafts = handlers.NewSubmissionDrafts(sessions.NewStore(dbMgr.ScopedDB(), database.DialectMySQL), keys, accountID)
+		go drafts.RunExpiry(ctx, logger)
+	}
 	submissionHandler := handlers.NewSubmissionHandler(handlers.Deps{
 		API:       handlers.TGClientAdapter{Client: tgClient},
 		Store:     &submissionStore{db: dbMgr},
 		Registrar: dbMgr,
 		Channels:  cfg.Channels,
 		Log:       logger,
+		Drafts:    drafts,
 	})
 	// Python submission_active 回调：申诉层据此拦截进入投稿会话的用户
 	//（qa_bot.py:979-981）。

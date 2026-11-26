@@ -230,29 +230,55 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 	}
 	binary, e := os.Executable()
 	must(e)
-	childCtx, abort := context.WithTimeout(context.Background(), 65*time.Second)
-	cmd := exec.CommandContext(childCtx, binary, "-test.run=^TestSharedQAWebhookChild$", "-test.v")
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "SAKURA_TEST_QA_WORKER="+dir, "SAKURA_TEST_QA_API="+remote.URL, "MYSQL_PASSWORD="+cfgSQL.Passwd)
-	var logs bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &logs, &logs
-	must(cmd.Start())
-	exited := make(chan struct{})
-	var childErr error
-	go func() { childErr = cmd.Wait(); close(exited) }()
-	t.Cleanup(func() {
-		defer abort()
-		_ = os.WriteFile(filepath.Join(dir, "stop"), nil, 0600)
+	type qaProcess struct {
+		exited chan struct{}
+		err    error
+		logs   bytes.Buffer
+	}
+	startChild := func() *qaProcess {
+		t.Helper()
+		stopPath := filepath.Join(dir, "stop")
+		if e := os.Remove(stopPath); e != nil && !os.IsNotExist(e) {
+			t.Fatal(e)
+		}
+		childCtx, abort := context.WithTimeout(context.Background(), 65*time.Second)
+		cmd := exec.CommandContext(childCtx, binary, "-test.run=^TestSharedQAWebhookChild$", "-test.v")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "SAKURA_TEST_QA_WORKER="+dir, "SAKURA_TEST_QA_API="+remote.URL, "MYSQL_PASSWORD="+cfgSQL.Passwd)
+		child := &qaProcess{exited: make(chan struct{})}
+		cmd.Stdout, cmd.Stderr = &child.logs, &child.logs
+		must(cmd.Start())
+		go func() { child.err = cmd.Wait(); close(child.exited) }()
+		t.Cleanup(func() {
+			defer abort()
+			select {
+			case <-child.exited:
+			default:
+				_ = os.WriteFile(stopPath, nil, 0600)
+				select {
+				case <-child.exited:
+				case <-time.After(8 * time.Second):
+					abort()
+					<-child.exited
+				}
+			}
+			if child.err != nil {
+				t.Errorf("QA process: %v\n%s", child.err, child.logs.String())
+			}
+		})
+		return child
+	}
+	stopChild := func(child *qaProcess) {
+		t.Helper()
+		must(os.WriteFile(filepath.Join(dir, "stop"), nil, 0600))
 		select {
-		case <-exited:
+		case <-child.exited:
 		case <-time.After(8 * time.Second):
-			abort()
-			<-exited
+			t.Fatal("consumer failed to stop")
 		}
-		if childErr != nil {
-			t.Errorf("QA process: %v\n%s", childErr, logs.String())
-		}
-	})
+		must(child.err)
+	}
+	child := startChild()
 	waitFor := func(f func() bool) {
 		t.Helper()
 		deadline := time.Now().Add(42 * time.Second)
@@ -261,8 +287,8 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 				return
 			}
 			select {
-			case <-exited:
-				t.Fatalf("consumer exited: %v\n%s", childErr, logs.String())
+			case <-child.exited:
+				t.Fatalf("consumer exited: %v\n%s", child.err, child.logs.String())
 			case <-time.After(75 * time.Millisecond):
 			}
 		}
@@ -296,16 +322,36 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 	if !titleSeen.Load() || sent.Load() != 3 {
 		t.Fatal("original submission FSM or 429 handling", titleSeen.Load(), sent.Load())
 	}
-	lost.Store(true)
-	if post(56, 729, 729, "/cancel_submit", "qa-fixture-secret") != 200 {
-		t.Fatal("cancel intake")
+	must(db.QueryRow("SELECT CAST(payload AS CHAR) FROM interactive_sessions WHERE tenant_id=? AND session_kind='submission_fsm' AND actor_id=729 AND state_key='qa:81'", tenant.DefaultTenantID).Scan(&payload))
+	if strings.Contains(payload, "synthetic submission title") {
+		t.Fatal("draft stored private text in cleartext")
 	}
-	waitFor(func() bool { return state(56) == "unknown" })
-	if post(56, 729, 729, "/cancel_submit", "qa-fixture-secret") != 200 {
+	stopChild(child)
+	child = startChild()
+	if post(56, 729, 729, "synthetic restarted body", "qa-fixture-secret") != 200 ||
+		post(57, 729, 729, "👤 署名投稿", "qa-fixture-secret") != 200 ||
+		post(58, 729, 729, "/skip", "qa-fixture-secret") != 200 {
+		t.Fatal("restored submission intake")
+	}
+	waitFor(func() bool { return state(56) == "done" && state(57) == "done" && state(58) == "done" })
+	lost.Store(true)
+	if post(59, 729, 729, "/confirm", "qa-fixture-secret") != 200 {
+		t.Fatal("confirmation intake")
+	}
+	waitFor(func() bool { return state(59) == "unknown" })
+	if post(59, 729, 729, "/confirm", "qa-fixture-secret") != 200 {
 		t.Fatal("duplicate unknown intake")
 	}
-	if retried, e := rt.RetryFailed(ctx, 56); e != nil || retried {
+	if retried, e := rt.RetryFailed(ctx, 59); e != nil || retried {
 		t.Fatal("replayed unconfirmed legacy effects", retried, e)
+	}
+	must(db.QueryRow("SELECT COUNT(*) FROM submissions WHERE tenant_id=? AND community_id=? AND submitter_id=729 AND title='synthetic submission title' AND content='synthetic restarted body' AND status='pending'", tenant.DefaultTenantID, tenant.DefaultCommunityID).Scan(&count))
+	if count != 1 {
+		t.Fatal("the restarted QA did not record exactly one submission")
+	}
+	must(db.QueryRow("SELECT COUNT(*) FROM interactive_sessions WHERE tenant_id=? AND session_kind='submission_fsm' AND actor_id=729 AND state_key='qa:81'", tenant.DefaultTenantID).Scan(&count))
+	if count != 0 {
+		t.Fatal("confirmed draft was not consumed")
 	}
 	// Check the actual internal server and its independent service key over TCP.
 	internalReq, e := http.NewRequest("GET", "http://"+internal+"/status", nil)
@@ -325,7 +371,7 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 	if res.StatusCode != 401 || !strings.Contains(string(data), "Wiki") {
 		t.Fatal("Wiki session verification missing", res.StatusCode, string(data))
 	}
-	if polls.Load() != 0 || registered.Load() != 0 || sent.Load() != 4 {
+	if polls.Load() != 0 || registered.Load() != 0 || sent.Load() != 7 {
 		t.Fatal("duplicate receiver or effects", polls.Load(), registered.Load(), sent.Load())
 	}
 	outstanding.Store(2)
@@ -337,12 +383,5 @@ func TestMySQLOriginalQAWebhookProcesses(t *testing.T) {
 	if registered.Load() != 1 {
 		t.Fatal("successful registration did not contact Telegram once")
 	}
-	// Do not cancel before the child has handled the explicit graceful stop.
-	must(os.WriteFile(filepath.Join(dir, "stop"), nil, 0600))
-	select {
-	case <-exited:
-	case <-time.After(8 * time.Second):
-		t.Fatal("consumer failed to stop")
-	}
-	must(childErr)
+	stopChild(child)
 }

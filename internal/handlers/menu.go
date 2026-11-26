@@ -92,8 +92,7 @@ func (c *Commands) CancelSubmissionOutsideConversation(ctx context.Context, upd 
 }
 
 // clearSubmissionState 复刻 Python 的延迟导入 + try/except：
-// 投稿状态仅存内存 dict，清理失败仅记日志（清理本身不会失败，异常路径
-// 以 recover 兜底）。
+// 异常路径以 recover 兜底，具体状态由投稿处理器清理。
 func (c *Commands) clearSubmissionState(userID int64) {
 	if c.submissions == nil {
 		return

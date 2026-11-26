@@ -34,6 +34,8 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/handlers"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/memory"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/sessions"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/reranker"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/Sakura520222/Sakura-Bot/internal/tools"
@@ -607,6 +609,9 @@ type submissionStore struct{ db *db.Manager }
 // CreateSubmission 实现 SubmissionStore。失败返回非 nil error
 // （对应 Python 捕获异常后返回 None）。
 func (s *submissionStore) CreateSubmission(ctx context.Context, rec *handlers.SubmissionRecord) (int64, error) {
+	if rec.Draft != nil {
+		return s.submitDraft(ctx, rec)
+	}
 	res, err := s.db.DB.ExecContext(ctx, `
                         INSERT INTO submissions
                         (submitter_id, submitter_name, title, content, media_files,
@@ -625,6 +630,47 @@ func (s *submissionStore) CreateSubmission(ctx context.Context, rec *handlers.Su
 	}
 	slog.Info(fmt.Sprintf("创建投稿记录成功: ID=%d, 投稿者=%s", id, rec.SubmitterName))
 	return id, nil
+}
+
+func (s *submissionStore) submitDraft(ctx context.Context, rec *handlers.SubmissionRecord) (int64, error) {
+	scope, err := tenant.RequireContext(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if scope.TenantID != tenant.DefaultTenantID || scope.CommunityID != tenant.DefaultCommunityID {
+		return 0, tenant.ErrCrossTenantAccess
+	}
+	tx, err := s.db.ScopedDB().BeginTenantTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `DELETE FROM interactive_sessions
+	WHERE tenant_id=? AND session_kind=? AND actor_id=? AND state_key=? AND id=? AND expires_at>UTC_TIMESTAMP(6)`,
+		scope.TenantID, sessions.KindSubmissionFSM, rec.SubmitterID, rec.Draft.Key, rec.Draft.ID)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if n != 1 {
+		return 0, handlers.ErrSubmissionDraftExpired
+	}
+	res, err = tx.ExecContext(ctx, `INSERT INTO submissions
+	 (tenant_id,community_id,submitter_id,submitter_name,title,content,media_files,target_channel,is_anonymous,status)
+	 VALUES (?,?,?,?,?,?,?,?,?,'pending')`,
+		scope.TenantID, scope.CommunityID, rec.SubmitterID, rec.SubmitterName, rec.Title,
+		rec.Content, rec.MediaJSON, rec.TargetChannel, rec.IsAnonymous)
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
 }
 
 // 编译期断言：装配产物满足各消费者窄接口。
