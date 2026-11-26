@@ -599,6 +599,8 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 
 2026-11-26，`05bf87d` 已更新原 `sakura-summary-bot` 服务，继续使用原 `8081`、配置、账号和数据库。上线后核对了公网登录、健康检查、QA Webhook、默认租户所有者权限，以及原案件表的 5,092 条记录。主 Bot 继续使用 MTProto，连续接收观察从这次重建重新计时。下次 Webhook 切换以这个运行版本和新的观察窗口为基线。完整数据库和配置备份位于服务器 `/root/Sakura-Bot/backups/original-transport-EqHvUqSQ/guard-bootstrap-05bf87d/rollback-1toKPw/`。
 
+[同镜像交接脚本](../deploy/original-main-webhook.py) 已保存到上述回滚目录的上一级，并使用原 `8081`、V46 数据库和真实 Telegram 接收状态完成只读预检。预检显示待投递更新仍未清空，主 Bot 继续使用 MTProto。积压清空或带积压的连续接收观察达到 24 小时后，可按[原地切换步骤](../deploy/saas-inplace.md)用当前镜像重建原服务。
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash

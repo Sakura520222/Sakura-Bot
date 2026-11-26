@@ -22,3 +22,12 @@
 2. 原 QA 开启 `QA_BOT_EXEC_MODE=external`、`QA_BOT_TRANSPORT=webhook`，并设置 `ASSISTANT_WEBHOOK_PUBLIC_URL` 为 `https://原站点/webhooks/telegram/bot/assistant`。由原 Compose 重建服务，让旧长轮询退出并等待新 QA 启动。使用 `docker exec sakura-bot sakura-qa --register-webhook` 注册。命令检查同一 Bot 是否有可用的 QA 工作进程、当前注册地址和长轮询积压。
 3. 主 Bot 首次进入 Webhook 模式前，先运行包含 V44 回执的 MTProto 版本。Telegram 仍有积压时，等待数据库连续保留至少 24 小时的原接收回执。完成备份和 V46 迁移后，让候选二进制读取用于替换的 `SAKURA_MAIN_TRANSPORT=webhook`、`TELEGRAM_WEBHOOK_SECRET`、`TELEGRAM_WEBHOOK_PUBLIC_URL=https://原站点/webhooks/telegram/bot/main`，并在原 MTProto 接收器仍在线时执行 `sakura-main --prepare-main-webhook`。准备命令核准后，原项目在五分钟内重建同一个服务。替换进程以 MTProto 纯 RPC 模式运行，消费本次交接记录并注册 Webhook。
 4. 回切前核对 Telegram 和数据库中正在投递的更新。调用 `deleteWebhook` 时保留待投递更新，核对返回地址为空。数据库收件队列排空后，在原 Compose 恢复环境并重启原进程组。[Telegram Bot API](https://core.telegram.org/bots/api#deletewebhook)
+
+原 `8081` 已运行 V46 接收交接功能时，可在原 Compose 目录用 [主 Bot 切换脚本](original-main-webhook.py) 执行第 3 步。将这一步的三个主 Bot 配置项放在权限为 `0600` 的独立文件：
+
+```bash
+python3 deploy/original-main-webhook.py --check /path/to/main-webhook.env
+python3 deploy/original-main-webhook.py --apply /path/to/main-webhook.env
+```
+
+`--check` 只读取当前接收状态，返回码 2 表示仍在等待交接条件。通过后运行 `--apply` 会备份原 `data/.env`，用当前镜像替换原 Compose 服务，并核对原端口、主 Bot 与 QA 的 Telegram 接收状态。
