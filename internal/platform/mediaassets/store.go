@@ -139,6 +139,12 @@ func (s *Store) write(ctx context.Context, a Asset, data []byte) error {
 	return err
 }
 func (s *Store) Upload(ctx context.Context, community, id, name string, data []byte) (Asset, error) {
+	return s.UploadWithAuthorization(ctx, community, id, name, data, nil)
+}
+
+// UploadWithAuthorization rechecks a delegated editor inside the same
+// admission transaction that reserves space and creates the staging record.
+func (s *Store) UploadWithAuthorization(ctx context.Context, community, id, name string, data []byte, authorize func(*sql.Tx) error) (Asset, error) {
 	tc, err := tenant.RequireContext(ctx)
 	if err != nil {
 		return Asset{}, err
@@ -165,6 +171,11 @@ func (s *Store) Upload(ctx context.Context, community, id, name string, data []b
 	}
 	if err != nil {
 		return Asset{}, err
+	}
+	if authorize != nil {
+		if err := authorize(tx); err != nil {
+			return Asset{}, err
+		}
 	}
 	prior, err := assetRow(tx.QueryRowContext(ctx, "SELECT "+columns+" FROM media_objects WHERE tenant_id=? AND community_id=? AND module=? AND id=?"+s.lock(), tc.TenantID, community, CommunityMedia, id))
 	switch {

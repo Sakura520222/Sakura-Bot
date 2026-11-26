@@ -12,6 +12,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/rolegrants"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/go-sql-driver/mysql"
 )
@@ -91,13 +92,22 @@ type View struct {
 	Edges       []Edge      `json:"edges"`
 }
 type Store struct {
-	db   *database.PlatformDB
-	d    database.Dialect
-	bill *billing.Service
+	grants *rolegrants.Store
+	db     *database.PlatformDB
+	d      database.Dialect
+	bill   *billing.Service
 }
 
 func New(db *database.PlatformDB, d database.Dialect, bill *billing.Service) *Store {
 	return &Store{db: db, d: d, bill: bill}
+}
+
+// WithBusinessRoles connects only editorial work, keeping publication and
+// domain ownership on their original explicit membership checks.
+func (s *Store) WithBusinessRoles(grants *rolegrants.Store) *Store {
+	clone := *s
+	clone.grants = grants
+	return &clone
 }
 func (s *Store) lock() string {
 	if s.d == database.DialectMySQL {
@@ -151,6 +161,7 @@ type state struct {
 	ctx                   context.Context
 	tid, cid, actor, role string
 	space                 Space
+	editorial             bool
 }
 
 func (q state) row(query string, args ...any) (*sql.Row, error) {
@@ -237,7 +248,23 @@ func (s *Store) with(ctx context.Context, cid, id string, op access, mutation bo
 				return e
 			}
 		}
-		if !permits(role, op) {
+		if !permits(role, op) && s.grants != nil && op != manage {
+			switch op {
+			case edit:
+				q.editorial, e = s.grants.InTenantTx(ctx, tx, cid, rolegrants.WikiEdit, mutation)
+			case review:
+				q.editorial, e = s.grants.InTenantTx(ctx, tx, cid, rolegrants.WikiReview, mutation)
+			case workbench, read:
+				q.editorial, e = s.grants.InTenantTx(ctx, tx, cid, rolegrants.WikiEdit, mutation)
+				if e == nil && !q.editorial {
+					q.editorial, e = s.grants.InTenantTx(ctx, tx, cid, rolegrants.WikiReview, mutation)
+				}
+			}
+			if e != nil {
+				return e
+			}
+		}
+		if !permits(role, op) && !q.editorial {
 			if op != read {
 				return ErrForbidden
 			}
@@ -260,7 +287,7 @@ func (s *Store) List(ctx context.Context, cid string) (out []Space, e error) {
 	e = s.with(ctx, cid, "", read, false, func(q state) error {
 		sql := "SELECT " + spaceCols + " FROM wiki_spaces w WHERE w.tenant_id=? AND w.community_id=? AND w.deleted=FALSE"
 		args := []any{q.tid, cid}
-		if !permits(q.role, read) {
+		if !permits(q.role, read) && !q.editorial {
 			sql += " AND EXISTS (SELECT 1 FROM wiki_space_readers rd WHERE rd.tenant_id=w.tenant_id AND rd.community_id=w.community_id AND rd.space_id=w.id AND rd.user_id=?)"
 			args = append(args, q.actor)
 		}

@@ -216,6 +216,24 @@ func (s *Store) Save(ctx context.Context, cid, id string, expected int, enabled 
 		if !ok {
 			return ErrDenied
 		}
+		if businessKind(d.Trigger) {
+			q := "SELECT id FROM managed_chats WHERE tenant_id=? AND community_id=? AND id=? AND enabled=TRUE"
+			if d.Trigger == MemberJoined || d.Trigger == GuardReport {
+				q += " AND chat_type IN ('group','supergroup')"
+			}
+			r, e := tx.QueryRowContext(ctx, q, tc.TenantID, cid, d.Asset)
+			if e != nil {
+				return e
+			}
+			var asset string
+			e = r.Scan(&asset)
+			if errors.Is(e, sql.ErrNoRows) {
+				return ErrMissing
+			}
+			if e != nil {
+				return e
+			}
+		}
 		if id == "" {
 			_, err = tx.ExecContext(ctx, `INSERT INTO workflows (id,tenant_id,community_id,name,trigger_kind,enabled,version) VALUES (?,?,?,?,?,?,1)`, out.ID, tc.TenantID, cid, strings.TrimSpace(d.Name), d.Trigger, enabled)
 		} else {
@@ -287,8 +305,15 @@ func (s *Store) wakeDisabled(ctx context.Context, tx *database.TenantTx, tid, ci
 }
 
 type source struct {
+	cutoff        int64
 	kind, key     string
 	msg, revision int64
+}
+
+type eventTx interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) (*sql.Row, error)
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
 func (s *Store) ChatBound(ctx context.Context, tx *database.TenantTx, chat *tenant.ManagedChat) error {
@@ -351,9 +376,13 @@ func (s *Store) start(ctx context.Context, cid, id, asset, key, kind string) (st
 	return run, err
 }
 
-func (s *Store) publish(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat, e source, only string) (string, error) {
+func (s *Store) publish(ctx context.Context, tx eventTx, chat tenant.ManagedChat, e source, only string) (string, error) {
 	q := `SELECT id,version FROM workflows WHERE tenant_id=? AND community_id=? AND trigger_kind=? AND enabled=TRUE`
 	args := []any{chat.TenantID, chat.CommunityID, e.kind}
+	if businessKind(e.kind) {
+		q += s.signalFilter()
+		args = append(args, chat.ID, e.cutoff)
+	}
 	if only != "" {
 		q += " AND id=?"
 		args = append(args, only)

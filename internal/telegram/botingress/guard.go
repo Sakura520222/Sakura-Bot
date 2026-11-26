@@ -44,6 +44,15 @@ func (r *Runtime) pruneGuard(ctx context.Context) error {
 			return err
 		}
 	}
+	if r.flows != nil {
+		//nolint:tenantsql // Retain member reports for the same window as their cases and audits.
+		q := "DELETE FROM managed_guard_reports WHERE created_at<?"
+		if r.dialect == database.DialectMySQL {
+			q += " LIMIT 2000"
+		}
+		_, err := r.db.Raw().ExecContext(ctx, q, r.now().Add(-30*24*time.Hour).Unix())
+		return err
+	}
 	return nil
 }
 

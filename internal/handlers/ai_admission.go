@@ -7,6 +7,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/engine"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/go-telegram/bot/models"
 	"time"
@@ -81,7 +82,8 @@ func (c *Commands) submitAI(ctx context.Context, msg *models.Message, user int64
 		c.runStream(ctx, msg, user, query, hint, placeholder, q, errPrefix)
 		return
 	}
-	job, existing, err := c.pool.AcquireScoped(user, scope)
+	tc, scoped := tenant.FromContext(ctx)
+	job, existing, err := c.pool.AcquireInContext(ctx, user, scope)
 	if err != nil {
 		c.replyPlain(ctx, msg, err.Error())
 		return
@@ -121,6 +123,9 @@ func (c *Commands) submitAI(ctx context.Context, msg *models.Message, user int64
 	refresh, _ := ctx.Value(publicRefreshKey{}).(func(context.Context) string)
 	wakeWord := engine.CommentWakeWord(ctx)
 	job.Submit(func(work context.Context) {
+		if scoped {
+			work = tenant.WithContext(work, tc)
+		}
 		work = engine.WithScope(work, scope)
 		work = engine.WithCommentWakeWord(work, wakeWord)
 		work = engine.WithTurn(work, job)
@@ -151,6 +156,9 @@ func (c *Commands) finishBilling(ctx context.Context, msg *models.Message, user 
 	base := context.WithoutCancel(ctx)
 	if job, ok := ctx.Value(jobContextKey{}).(*AIJob); ok {
 		base = job.CleanupContext()
+		if tc, ok := tenant.FromContext(ctx); ok {
+			base = tenant.WithContext(base, tc)
+		}
 	}
 	cleanup, cancel := context.WithTimeout(base, 5*time.Second)
 	defer cancel()

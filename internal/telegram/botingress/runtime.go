@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/automation"
 	"github.com/redis/go-redis/v9"
 	"log/slog"
 	"net/url"
@@ -32,6 +33,7 @@ import (
 )
 
 type Runtime struct {
+	flows                             *automation.Store
 	redisClient                       *redis.Client
 	assistantEngine                   AssistantEngine
 	smartRewrite                      distribution.Rewrite
@@ -130,9 +132,10 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 }
 
 type message struct {
-	Protected bool `json:"has_protected_content"`
-	Thread    int  `json:"message_thread_id"`
-	ReplyTo   *struct {
+	NewMembers []signalUser `json:"new_chat_members"`
+	Protected  bool         `json:"has_protected_content"`
+	Thread     int          `json:"message_thread_id"`
+	ReplyTo    *struct {
 		ID   int64 `json:"message_id"`
 		Chat struct {
 			ID int64 `json:"id"`
@@ -166,7 +169,8 @@ type message struct {
 }
 
 type update struct {
-	Callback      *agentCallback `json:"callback_query"`
+	ChatMember    *memberTransition `json:"chat_member"`
+	Callback      *agentCallback    `json:"callback_query"`
 	raw           json.RawMessage
 	ID            int64    `json:"update_id"`
 	EditedMessage *message `json:"edited_message"`
@@ -178,6 +182,9 @@ type update struct {
 // Only the fields used by the consumer enter storage. In particular, neither a
 // raw start token nor a full Telegram profile is retained.
 type task struct {
+	Members      []int64                    `json:"members,omitempty"`
+	Occurred     int64                      `json:"occurred,omitempty"`
+	CommandID    int64                      `json:"command_id,omitempty"`
 	Command      string                     `json:"command,omitempty"`
 	Alias        string                     `json:"alias,omitempty"`
 	GrantVersion string                     `json:"grant_version,omitempty"`
@@ -202,6 +209,11 @@ type task struct {
 func (r *Runtime) route(ctx context.Context, u update) (string, string, task, error) {
 	if r.account == "assistant" {
 		return r.routeAssistant(ctx, u.Message)
+	}
+	if r.flows != nil && r.customOwner == "" {
+		if matched, kind, tid, t, e := r.routeSignal(ctx, u, nil); matched {
+			return kind, tid, t, e
+		}
 	}
 	if r.agents != nil && r.customOwner == "" {
 		if matched, kind, tid, job, err := r.routeAgent(ctx, u); matched {
@@ -348,7 +360,7 @@ func (r *Runtime) enqueueTask(ctx context.Context, account string, updateID int6
 		payload = string(data)
 	}
 	partition := ""
-	if kind == "archive" || kind == "guard" {
+	if kind == "archive" || kind == "guard" || kind == "workflow_join" || kind == "guard_report" {
 		partition = "asset:" + job.Asset
 	} else if kind != "" {
 		partition = "user:" + strconv.FormatInt(job.User, 10)
@@ -382,6 +394,9 @@ func (r *Runtime) register(ctx context.Context) error {
 	}
 	var ok bool
 	allowed := []string{"message", "edited_message", "channel_post", "edited_channel_post"}
+	if r.flows != nil {
+		allowed = append(allowed, "chat_member")
+	}
 	if r.agents != nil {
 		allowed = append(allowed, "callback_query")
 	}

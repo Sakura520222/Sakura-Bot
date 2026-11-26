@@ -148,31 +148,13 @@ func (q *quotaManager) CheckQuota(ctx context.Context, userID int64) contracts.Q
 		q.log.Error(fmt.Sprintf("配额检查失败: ValidationError: %v", err))
 		return quotaSystemError()
 	}
-	isAdmin := q.cfg.IsAdmin(userID)
+	isAdmin := q.legacyAdmin(ctx, userID)
 
-	// 检查每日总限额（管理员跳过判定，但查询本身无条件执行，对齐 Python 顺序）。
-	// Python get_total_daily_usage 内部吞异常（mysql.py:1067-1069，日志
-	// "获取总使用次数失败: ..."）并返回 0，quota_manager 无感知继续——DB 故障
-	// 下不拒绝（审计 B-1，管理员亦不例外）。
-	totalUsed, err := q.db.GetTotalDailyUsage(ctx, "")
-	if err != nil {
-		q.log.Error(fmt.Sprintf("获取总使用次数失败: Exception: %v", err))
-		totalUsed = 0
+	// One transaction checks the same site counter that paid and free reservations use.
+	res := q.db.CheckFreeQuota(ctx, userID, limits.UserDaily, limits.TotalDaily, isAdmin)
+	if res.SiteLimitReached {
+		return contracts.QuotaCheckResult{Message: fmt.Sprintf("⏰ **今日配额已用完**\n\n系统今日已处理 %d 次查询。\n请在明日配额重置后继续使用。\n\n🌙 **重置时间：每日00:00**", res.SiteUsed)}
 	}
-	if totalUsed >= limits.TotalDaily && !isAdmin {
-		q.log.Warn(fmt.Sprintf("今日总配额已用尽: %d/%d", totalUsed, limits.TotalDaily))
-		return contracts.QuotaCheckResult{
-			Allowed: false,
-			Message: fmt.Sprintf("⏰ **今日配额已用完**\n\n系统今日已处理 %d 次查询。\n请在明日配额重置后继续使用。\n\n🌙 **重置时间：每日00:00**", totalUsed),
-		}
-	}
-
-	// 检查并增加用户配额（管理员直通；非原子 SELECT+UPDATE 保持 Python 现状）。
-	res := q.db.CheckAndIncrementQuota(ctx, userID, limits.UserDaily, isAdmin)
-	// Python check_and_increment_quota 内部吞异常（mysql.py:1006-1008，日志
-	// "配额检查失败: ..."）返回 {"allowed": false, "error": ...}；quota_manager
-	// 不感知异常，与正常超限共用 :91-102 的拒绝文案（used 缺省 0、daily_limit
-	// 取用户限额）——同为 fail-closed，仅文案对齐（审计 B-2）。
 	if res.Error != "" {
 		q.log.Error(fmt.Sprintf("配额检查失败: Exception: %s", res.Error))
 		res.Allowed = false
@@ -193,7 +175,7 @@ func (q *quotaManager) CheckQuota(ctx context.Context, userID int64) contracts.Q
 	if isAdmin {
 		message = "🌟 **管理员权限**\n\n你拥有无限制访问的特权。"
 	} else {
-		totalRemaining := limits.TotalDaily - totalUsed - 1
+		totalRemaining := limits.TotalDaily - res.SiteUsed
 		message = fmt.Sprintf("✅ **查询成功**\n\n💡 今日剩余次数：%d/%d\n📊 系统总剩余：%d次", remaining, limits.UserDaily, totalRemaining)
 	}
 	q.log.Info(fmt.Sprintf("用户 %d 配额检查通过: %d/%d (剩余%d)", userID, res.Used, limits.UserDaily, remaining))
@@ -209,7 +191,7 @@ func (q *quotaManager) CheckQuota(ctx context.Context, userID int64) contracts.Q
 // RefundQuota 回退一次配额占用（quota_manager.py:139-160 refund_quota）：
 // 管理员无操作恒 true；幂等 UPDATE 由 db 层保证（usage_count > 0 条件）。
 func (q *quotaManager) RefundQuota(ctx context.Context, userID int64) bool {
-	if q.cfg.IsAdmin(userID) {
+	if q.legacyAdmin(ctx, userID) {
 		return true
 	}
 	ok, err := q.db.RefundQuota(ctx, userID, "")
@@ -232,7 +214,7 @@ func (q *quotaManager) GetUsageStatus(ctx context.Context, userID int64) handler
 	if err != nil {
 		return handlers.UsageStatus{Err: err.Error()}
 	}
-	isAdmin := q.cfg.IsAdmin(userID)
+	isAdmin := q.legacyAdmin(ctx, userID)
 	settings, err := q.cfg.AssistantSettings()
 	if err != nil {
 		return handlers.UsageStatus{Err: err.Error()}

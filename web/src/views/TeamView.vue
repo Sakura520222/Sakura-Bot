@@ -6,6 +6,7 @@
     <template v-else>
       <TenantLifecyclePanel v-if="session.tenant_lifecycle_available" :key="session.tenant_id" :tenant-id="session.tenant_id ?? ''"/>
       <SupportOwnerPanel v-if="session.break_glass_available && owner && session.tenant_id" :key="'support-'+session.tenant_id" :tenant="session.tenant_id"/>
+      <BusinessRolesPanel v-if="owner && session.business_roles_available && overview" :key="'roles-'+session.tenant_id" :members="overview.members" :communities="communities"/>
       <n-card :title="t('team.account')" size="small">
         <n-space vertical>
           <n-text depth="3">{{ t("team.username") }} · {{ session.username }}</n-text>
@@ -90,6 +91,7 @@ import { computed, onMounted, ref } from "vue";
 import { isAxiosError } from "axios";
 import { useAuthSession } from "@/api/auth";
 import TenantLifecyclePanel from "@/views/team/TenantLifecyclePanel.vue";
+import BusinessRolesPanel from "./team/BusinessRolesPanel.vue";
 import SupportOwnerPanel from "@/views/team/SupportOwnerPanel.vue";
 import { listCommunities, type Community } from "@/api/onboarding";
 import { cancelInvite, changeMember, inviteMember, myTeams, removeMember, respondInvite, saveCommunity, switchTeam, teamOverview, transferTeam, type CommunityEdit, type Invitation, type Member, type Membership, type TeamOverview, type TeamRole } from "@/api/team";

@@ -545,7 +545,7 @@ func (c *Commands) EarlyUpdate(ctx context.Context, upd *models.Update) bool {
 		}
 		return true
 	}
-	active := c.pool != nil && c.pool.ActiveScope(actor.ID, engine.Scope(ctx))
+	active := c.pool != nil && c.pool.ActiveInContext(ctx, actor.ID, engine.Scope(ctx))
 	if !active && !wakeRequested {
 		return true
 	}

@@ -12,6 +12,7 @@ package guard
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	db "github.com/Sakura520222/Sakura-Bot/internal/db"
@@ -68,6 +69,16 @@ func (s *Store) ClaimAIReport(ctx context.Context, caseID, expectedToken string)
 
 // SaveAIReport 按当前持有 token 保存举报 AI 复核状态与载荷（ai_report_repository.py:60-74）。
 func (s *Store) SaveAIReport(ctx context.Context, caseID, token, state string, payload any, delay time.Duration, errStr *string) (bool, error) {
+	eligible := s.workflowSignal != nil && (state == "done" || state == "manual" && errStr != nil && *errStr == "not_actionable")
+	if eligible && s.tx == nil {
+		var saved bool
+		e := s.Atomic(ctx, func(st *Store) error {
+			var inner error
+			saved, inner = st.SaveAIReport(ctx, caseID, token, state, payload, delay, errStr)
+			return inner
+		})
+		return saved && e == nil, e
+	}
 	if payload == nil {
 		payload = map[string]any{}
 	}
@@ -87,6 +98,18 @@ func (s *Store) SaveAIReport(ctx context.Context, caseID, token, state string, p
 		SET status=?,payload=?,error=?,retry_at=?,updated_at=?
 		WHERE case_id=? AND token=?
 	`, state, db.EncodeJSONMust(payload), errArg, retryStr, nowStr, caseID, token)
+	if eligible && err == nil && changed > 0 {
+		var classification struct {
+			Verdict struct {
+				Verdict  string `json:"verdict"`
+				Category string `json:"category"`
+			} `json:"verdict"`
+		}
+		raw, _ := json.Marshal(payload)
+		if json.Unmarshal(raw, &classification) == nil && classification.Verdict.Verdict != "" {
+			err = s.workflowSignal(ctx, s.tx, caseID, classification.Verdict.Verdict, classification.Verdict.Category)
+		}
+	}
 	return changed > 0, err
 }
 

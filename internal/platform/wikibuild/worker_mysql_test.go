@@ -17,6 +17,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/automation"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -201,7 +202,12 @@ func TestMySQLWikiBuildRecovery(t *testing.T) {
 		}
 		return llm.AIConfig{BaseURL: up.URL, APIKey: "fixture-only", Model: m}
 	}
-	newWorker := func() *Service { return New(pdb, spaces, bill, nil, models) }
+	flows := automation.New(pdb, database.DialectMySQL, nil)
+	rule, e := flows.Save(a.context, a.tc.CommunityID, "", 0, true, automation.Definition{Name: "Classified claims", Asset: a.asset, Trigger: automation.AIClassified, Contains: "wiki supported", Then: []automation.Step{{Kind: "notice", Text: "Supported claim"}}, Otherwise: []automation.Step{{Kind: "notice", Text: "Needs review"}}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	newWorker := func() *Service { v := New(pdb, spaces, bill, nil, models); v.UseWorkflowSignals(flows); return v }
 	s := newWorker()
 	for _, m := range []string{"generator", "reviewer"} {
 		if e := bill.PublishModelPrice(a.context, billing.ModelPrice{Provider: "platform", Model: m, PriceVersion: "v1", InputMicrosPer1M: 1000000, OutputMicrosPer1M: 2000000, MinReserveMicros: 5, ContextWindow: 64000}); e != nil {
@@ -288,6 +294,16 @@ func TestMySQLWikiBuildRecovery(t *testing.T) {
 	if gen.Load() != 1 || review.Load() != 1 {
 		t.Fatal("duplicate paid dispatch")
 	}
+	runFlow := func() {
+		t.Helper()
+		v, e := flows.ProcessOne(t.Context())
+		if !v || e != nil {
+			t.Fatal("classification workflow", v, e)
+		}
+	}
+	runFlow()
+	count(1, "SELECT COUNT(*) FROM workflow_actions WHERE tenant_id=? AND detail='Supported claim'", a.tc.TenantID)
+	count(0, "SELECT COUNT(*) FROM workflow_signals WHERE tenant_id=?", b.tc.TenantID)
 	// A slow call can outlive its worker's lease. A second replica must observe
 	// the sending journal and later recover the first replica's single receipt.
 	mode.Store(4)
@@ -327,6 +343,9 @@ func TestMySQLWikiBuildRecovery(t *testing.T) {
 	step()
 	step()
 	check(rejected, "rejected")
+	runFlow()
+	runFlow()
+	count(1, "SELECT COUNT(*) FROM workflow_actions WHERE tenant_id=? AND detail='Needs review'", a.tc.TenantID)
 	count(1, "SELECT COUNT(*) FROM wiki_space_builds WHERE tenant_id=? AND id=? AND JSON_UNQUOTE(JSON_EXTRACT(review_summary,'$.claims[0].status'))='unsupported' AND JSON_UNQUOTE(JSON_EXTRACT(review_summary,'$.model'))='reviewer'", a.tc.TenantID, rejected.ID)
 	jobs, e := s.List(a.context, a.tc.CommunityID, a.space)
 	if e != nil || len(jobs) == 0 {
@@ -346,6 +365,12 @@ func TestMySQLWikiBuildRecovery(t *testing.T) {
 	step()
 	check(unknown, "uncertain")
 	mode.Store(0)
+	// Delay an otherwise eligible workflow until after source withdrawal.
+	queued := add("queued-event")
+	step()
+	step()
+	step()
+	check(queued, "ready")
 	revoked := add("revoked-grant")
 	step()
 	if _, e := spaces.SetGrant(a.context, a.tc.CommunityID, a.space, a.asset, 1, false); e != nil {
@@ -356,12 +381,14 @@ func TestMySQLWikiBuildRecovery(t *testing.T) {
 	}
 	step()
 	check(revoked, "failed")
+	runFlow()
+	count(1, "SELECT COUNT(*) FROM workflow_runs WHERE tenant_id=? AND workflow_id=? AND state='cancelled'", a.tc.TenantID, rule.ID)
 	removed := add("demoted")
 	exec("UPDATE tenant_members SET role='community_member' WHERE tenant_id=? AND user_id=?", a.tc.TenantID, a.tc.ActorID)
 	step()
 	check(removed, "failed")
-	count(2, "SELECT COUNT(*) FROM wiki_space_revisions WHERE tenant_id=?", a.tc.TenantID)
-	if gen.Load() != 6 || review.Load() != 3 {
+	count(3, "SELECT COUNT(*) FROM wiki_space_revisions WHERE tenant_id=?", a.tc.TenantID)
+	if gen.Load() != 7 || review.Load() != 4 {
 		t.Fatalf("model calls %d/%d", gen.Load(), review.Load())
 	}
 }

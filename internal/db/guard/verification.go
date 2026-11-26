@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/guardstate"
+	"time"
 )
 
 type VerificationQuestion struct {
@@ -35,9 +37,13 @@ type Verification struct {
 }
 
 func (r *Repository) VerificationHeartbeat(ctx context.Context, username string, botID int64) error {
-	_, err := r.DB.ExecContext(ctx, `INSERT INTO moderation_verification_assistants (username,bot_id,seen_at)
-		VALUES (?,?,UTC_TIMESTAMP()) ON DUPLICATE KEY UPDATE bot_id=VALUES(bot_id), seen_at=VALUES(seen_at)`, username, botID)
-	return err
+	return r.Reader(ctx, func(s *Store) error {
+		var now time.Time
+		if e := s.runner().QueryRowContext(ctx, "SELECT UTC_TIMESTAMP()").Scan(&now); e != nil {
+			return e
+		}
+		return s.putState(ctx, guardstate.Presence, "username,bot_id,seen_at", "bot_id=VALUES(bot_id),seen_at=VALUES(seen_at)", username, botID, now)
+	})
 }
 
 // Verification is read and updated only while holding the shared Guard user lock.

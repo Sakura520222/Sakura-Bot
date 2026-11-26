@@ -1,7 +1,7 @@
 <template>
   <n-card size="small" :title="t('media.title')" class="media-card">
     <n-space vertical>
-      <template v-if="editable">
+      <template v-if="editable||uploadable">
         <input ref="input" type="file" accept="image/jpeg,image/png,image/webp,image/gif,audio/mpeg,audio/wav,audio/ogg,video/mp4,video/webm" hidden @change="select">
         <n-space align="center">
           <n-button :disabled="busy" @click="input?.click()">{{ t("media.choose") }}</n-button>
@@ -27,7 +27,7 @@ import { onMounted,onUnmounted,ref } from "vue";
 import { isAxiosError } from "axios";
 import { useI18n } from "@/i18n";
 import { listMedia,mediaURL,newMediaID,removeMedia,uploadMedia,type CommunityAsset } from "@/api/community-media";
-const props=defineProps<{community:string;editable:boolean}>();
+const props=defineProps<{community:string;editable:boolean;uploadable?:boolean}>();
 const {t}=useI18n();
 const items=ref<CommunityAsset[]>([]), next=ref(""), input=ref<HTMLInputElement>(), selected=ref<File>();
 const loading=ref(false),busy=ref(false),error=ref("");

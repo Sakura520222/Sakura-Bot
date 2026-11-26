@@ -67,8 +67,29 @@ func (s *Service) recordReview(ctx context.Context, j work, raw string, a articl
 		Subject  string    `json:"subject"`
 		Claims   []verdict `json:"claims"`
 	}{review.Approved, wiki.ReviewVersion, j.input.Review.Model, fmt.Sprintf("%x", sha256.Sum256(subject)), claims})
-	_, err := s.db.ExecContext(ctx, "UPDATE wiki_space_builds SET review_summary=? WHERE tenant_id=? AND id=? AND state=? AND fence=? AND lease_until>UNIX_TIMESTAMP()", summary, j.tid, j.ID, j.State, j.fence)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var active string
+	err = tx.QueryRowContext(ctx, "SELECT id FROM wiki_space_builds WHERE tenant_id=? AND id=? AND state=? AND fence=? AND lease_until>UNIX_TIMESTAMP() FOR UPDATE", j.tid, j.ID, j.State, j.fence).Scan(&active)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE wiki_space_builds SET review_summary=? WHERE tenant_id=? AND id=?", summary, j.tid, j.ID)
+	if err != nil {
+		return err
+	}
+	if s.signals != nil {
+		for _, claim := range review.Claims {
+			ref := j.refs[a.Paragraphs[claim.Index-1].Source-1]
+			if err = s.signals.WikiClassification(ctx, tx, j.space, j.ID, claim.Index, claim.Status, ref); err != nil {
+				return err
+			}
+		}
+	}
+	if err = tx.Commit(); err != nil {
 		return err
 	}
 	if !review.Approved {

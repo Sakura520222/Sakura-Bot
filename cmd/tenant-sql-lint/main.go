@@ -29,6 +29,11 @@ import (
 
 // tenantScopedTables 列出受租户隔离约束的核心表（随模块迁入持续扩充）。
 var tenantScopedTables = map[string]struct{}{
+	"guard_subject_blocks":       {},
+	"guard_chat_exemptions":      {},
+	"guard_verifier_presence":    {},
+	"guard_appeal_drafts":        {},
+	"guard_legacy_namespaces":    {},
 	"wiki_spaces":                {},
 	"wiki_publication_policies":  {},
 	"wiki_space_readers":         {},
@@ -63,6 +68,9 @@ var tenantScopedTables = map[string]struct{}{
 	"custom_bot_chat_bindings":        {},
 	"team_invitations":                {},
 	"team_community_grants":           {},
+	"business_roles":                  {},
+	"business_role_grants":            {},
+	"business_role_audit":             {},
 	"team_audit_events":               {},
 	"managed_chats":                   {},
 	"private_knowledge_archives":      {},
@@ -108,6 +116,9 @@ var tenantScopedTables = map[string]struct{}{
 	"wiki_space_build_outputs":        {},
 	"agents":                          {},
 	"workflows":                       {},
+	"workflow_signals":                {},
+	"workflow_join_receipts":          {},
+	"managed_guard_reports":           {},
 }
 
 var (

@@ -60,11 +60,20 @@ type Quotes struct {
 }
 type Models func(stage string) llm.AIConfig
 type Service struct {
+	signals interface {
+		WikiClassification(context.Context, *sql.Tx, string, string, int, string, wikispaces.Evidence) error
+	}
 	db     *sql.DB
 	spaces *wikispaces.Store
 	bill   *billing.Service
 	vault  *billing.BYOKStore
 	models Models
+}
+
+func (s *Service) UseWorkflowSignals(signals interface {
+	WikiClassification(context.Context, *sql.Tx, string, string, int, string, wikispaces.Evidence) error
+}) {
+	s.signals = signals
 }
 
 func New(db *database.PlatformDB, spaces *wikispaces.Store, bill *billing.Service, vault *billing.BYOKStore, models Models) *Service {

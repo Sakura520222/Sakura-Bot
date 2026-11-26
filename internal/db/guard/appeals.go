@@ -16,7 +16,11 @@ package guard
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/guardstate"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"time"
 
 	db "github.com/Sakura520222/Sakura-Bot/internal/db"
@@ -24,31 +28,47 @@ import (
 
 // Get 按 ID 取申诉（appeal_repository.py:38-39）。nil = 不存在。
 func (s *Store) Get(ctx context.Context, appealID string) (Row, error) {
-	return s.One(ctx, "SELECT * FROM moderation_appeals WHERE id=?", appealID)
+	sc := guardstate.FromLegacyContext(ctx)
+	return s.One(ctx, `SELECT a.* FROM moderation_appeals a JOIN moderation_cases c ON c.id=a.case_id AND c.tenant_id=a.tenant_id WHERE a.tenant_id=? AND c.community_id=? AND a.id=?`, sc.Tenant, sc.Community, appealID)
 }
 
 // Active 取 (chat_id, user_id) 的进行中申诉（appeal_repository.py:41-44）。
 func (s *Store) Active(ctx context.Context, chatID, userID int64) (Row, error) {
-	return s.One(ctx, "SELECT * FROM moderation_appeals WHERE active_key=?", ActiveKey(chatID, userID))
+	sc := guardstate.FromLegacyContext(ctx)
+	return s.One(ctx, `SELECT a.* FROM moderation_appeals a JOIN moderation_cases c ON c.id=a.case_id AND c.tenant_id=a.tenant_id WHERE a.tenant_id=? AND c.community_id=? AND a.active_key=?`, sc.Tenant, sc.Community, ActiveKey(chatID, userID))
 }
 
 // Input 取 actor 的输入草稿（appeal_repository.py:46-49）。nil = 无草稿。
 func (s *Store) Input(ctx context.Context, actorID int64) (Row, error) {
-	return s.One(ctx, "SELECT * FROM moderation_appeal_inputs WHERE actor_id=?", actorID)
+	return s.readState(ctx, guardstate.Drafts, "*", "actor_id=?", actorID)
 }
 
 // SaveInput upsert 输入草稿（appeal_repository.py:51-60）：token 传空串时
 // 生成 uuid4().hex；写后返回最新草稿行。
 func (s *Store) SaveInput(ctx context.Context, actorID int64, appealID, mode string, payload any, token string) (Row, error) {
+	sc := guardstate.FromLegacyContext(ctx)
+	parent, e := s.Get(ctx, appealID)
+	if e != nil {
+		return nil, e
+	}
+	if parent == nil {
+		return nil, tenant.ErrCrossTenantAccess
+	}
+	if !sc.OriginalFor(guardstate.Drafts) {
+		var one int
+		e := s.runner().QueryRowContext(ctx, `SELECT 1 FROM moderation_appeals a JOIN managed_chats m ON m.tenant_id=a.tenant_id AND m.telegram_chat_id=a.chat_id WHERE a.tenant_id=? AND a.id=? AND m.community_id=? AND m.enabled=TRUE`, sc.Tenant, appealID, sc.Community).Scan(&one)
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil, tenant.ErrCrossTenantAccess
+		}
+		if e != nil {
+			return nil, e
+		}
+	}
 	if token == "" {
 		token = uuid4Hex()
 	}
 	encoded := db.EncodeJSONMust(payload)
-	if _, err := s.Exec(ctx, `INSERT INTO moderation_appeal_inputs
-            (actor_id,token,appeal_id,mode,payload,updated_at) VALUES (?,?,?,?,?,?)
-            ON DUPLICATE KEY UPDATE token=VALUES(token),appeal_id=VALUES(appeal_id),
-            mode=VALUES(mode),payload=VALUES(payload),updated_at=VALUES(updated_at)`,
-		actorID, token, appealID, mode, encoded, db.MysqlDatetime6(db.NowUTC())); err != nil {
+	if err := s.putState(ctx, guardstate.Drafts, "actor_id,token,appeal_id,mode,payload,updated_at", "token=VALUES(token),appeal_id=VALUES(appeal_id),mode=VALUES(mode),payload=VALUES(payload),updated_at=VALUES(updated_at)", actorID, token, appealID, mode, encoded, db.MysqlDatetime6(db.NowUTC())); err != nil {
 		return nil, err
 	}
 	return s.Input(ctx, actorID)
@@ -56,9 +76,8 @@ func (s *Store) SaveInput(ctx context.Context, actorID int64, appealID, mode str
 
 // ClearInput 删除输入草稿（appeal_repository.py:62-65）。
 func (s *Store) ClearInput(ctx context.Context, actorID int64, token string) error {
-	_, err := s.Exec(ctx,
-		"DELETE FROM moderation_appeal_inputs WHERE actor_id=? AND token=?", actorID, token)
-	return err
+	_, e := s.changeState(ctx, guardstate.Drafts, "", nil, "actor_id=? AND token=?", actorID, token)
+	return e
 }
 
 // Event 插入审计事件（appeal_repository.py:67-81）：to_status 取申诉行当前
@@ -231,11 +250,8 @@ func (s *Store) BindUserCard(ctx context.Context, appeal Row, messageID int64) e
 // InputMessage 把卡片消息 ID 写入输入草稿 payload.ui_message_id
 // （appeal_repository.py:179-184，JSON_SET）。
 func (s *Store) InputMessage(ctx context.Context, actorID int64, token string, messageID int64) error {
-	_, err := s.Exec(ctx,
-		"UPDATE moderation_appeal_inputs SET payload=JSON_SET(payload,'$.ui_message_id',?)"+
-			" WHERE actor_id=? AND token=?",
-		messageID, actorID, token)
-	return err
+	_, e := s.changeState(ctx, guardstate.Drafts, "payload=JSON_SET(payload,'$.ui_message_id',?)", []any{messageID}, "actor_id=? AND token=?", actorID, token)
+	return e
 }
 
 // Publish 发布申诉通知（appeal_repository.py:186-210）：
@@ -379,8 +395,7 @@ func (s *Store) FinishApproval(ctx context.Context, appeal Row, caseRow Row) (Ro
 			if v, ok := decision["blacklist_case_id"]; ok && v != nil {
 				blacklistCaseID = fmt.Sprintf("%v", v)
 			}
-			if _, err := s.Exec(ctx,
-				"DELETE FROM moderation_blacklist WHERE user_id=? AND case_id=?",
+			if _, err := s.changeState(ctx, guardstate.Blocks, "", nil, "user_id=? AND case_id=?",
 				rowInt(appeal, "user_id"), blacklistCaseID); err != nil {
 				return err
 			}

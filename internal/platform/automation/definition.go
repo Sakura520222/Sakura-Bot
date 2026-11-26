@@ -18,11 +18,14 @@ var (
 )
 
 const (
-	Manual   = "manual"
-	External = "external"
-	Bound    = "chat.bound"
-	Archived = "archive.message"
-	Removed  = "archive.removed"
+	Manual       = "manual"
+	External     = "external"
+	Bound        = "chat.bound"
+	Archived     = "archive.message"
+	Removed      = "archive.removed"
+	MemberJoined = "member.joined"
+	GuardReport  = "guard.report"
+	AIClassified = "ai.classified"
 )
 
 type Step struct {
@@ -45,6 +48,10 @@ type Definition struct {
 func (d Definition) Validate() error {
 	switch d.Trigger {
 	case Manual, External, Bound, Archived, Removed:
+	case MemberJoined, GuardReport, AIClassified:
+		if len(d.Asset) != 32 {
+			return ErrInvalid
+		}
 	case "schedule":
 		if len(d.Cron) > 128 || len(d.Asset) != 32 {
 			return ErrInvalid

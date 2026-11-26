@@ -25,6 +25,15 @@ import (
 // 全局配额聚合和预留回收不能与并行测试共享数据。
 func testManager(t *testing.T) *Manager {
 	t.Helper()
+	m := rawTestManager(t)
+	if err := m.InitDatabase(t.Context()); err != nil {
+		t.Fatalf("初始化业务表失败: %v", err)
+	}
+	return m
+}
+
+func rawTestManager(t *testing.T) *Manager {
+	t.Helper()
 	dsn := os.Getenv("MYSQL_TEST_DSN")
 	if dsn == "" {
 		t.Skip("MYSQL_TEST_DSN 未设置，跳过 MySQL 集成测试")
@@ -64,11 +73,7 @@ func testManager(t *testing.T) *Manager {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
-	m := newFromDB(db, nil)
-	if err := m.InitDatabase(ctx); err != nil {
-		t.Fatalf("初始化业务表失败: %v", err)
-	}
-	return m
+	return newFromDB(db, nil)
 }
 
 // cleanupQuota 注册测试结束后清理指定用户的配额行。

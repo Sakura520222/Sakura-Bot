@@ -608,6 +608,10 @@ func P0Migrations() []database.Migration {
 		wikiSpacesMigration(),
 		wikiBuildMigration(),
 		wikiDomainMigration(),
+		roleGrantsMigration(),
+		qaTenantBillingMigration(),
+		workflowSignalsMigration(),
+		guardStateMigration(),
 	}
 }
 

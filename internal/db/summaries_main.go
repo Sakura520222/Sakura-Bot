@@ -651,6 +651,10 @@ func (m *Manager) UpdateChannelProfile(ctx context.Context, channelID, channelNa
 
 // GetQABotStatistics 获取问答 Bot 全局统计（对齐 mysql.py:2165-2300 get_qa_bot_statistics）。
 func (m *Manager) GetQABotStatistics(ctx context.Context) (map[string]any, error) {
+	scope, err := qaScopeFrom(ctx)
+	if err != nil || !scope.original() {
+		return nil, tenant.ErrCrossTenantAccess
+	}
 	now := NowUTC()
 	today := QuotaDate(now)
 	weekStart := QuotaDate(now.Add(-7 * 24 * time.Hour))
@@ -667,7 +671,7 @@ func (m *Manager) GetQABotStatistics(ctx context.Context) (map[string]any, error
 	if err != nil {
 		return nil, err
 	}
-	activeUsers, err := scalarInt("SELECT COUNT(DISTINCT user_id) FROM usage_quota WHERE query_date >= ?", weekStart)
+	activeUsers, err := scalarInt("SELECT COUNT(DISTINCT user_id) FROM usage_quota WHERE tenant_id=? AND community_id=? AND query_date >= ?", scope.tid, scope.cid, weekStart)
 	if err != nil {
 		return nil, err
 	}
@@ -675,15 +679,15 @@ func (m *Manager) GetQABotStatistics(ctx context.Context) (map[string]any, error
 	if err != nil {
 		return nil, err
 	}
-	queriesToday, err := scalarInt("SELECT COALESCE(SUM(usage_count), 0) FROM usage_quota WHERE query_date = ?", today)
+	queriesToday, err := scalarInt("SELECT COALESCE(SUM(usage_count), 0) FROM usage_quota WHERE tenant_id=? AND community_id=? AND query_date = ?", scope.tid, scope.cid, today)
 	if err != nil {
 		return nil, err
 	}
-	queriesWeek, err := scalarInt("SELECT COALESCE(SUM(usage_count), 0) FROM usage_quota WHERE query_date >= ?", weekStart)
+	queriesWeek, err := scalarInt("SELECT COALESCE(SUM(usage_count), 0) FROM usage_quota WHERE tenant_id=? AND community_id=? AND query_date >= ?", scope.tid, scope.cid, weekStart)
 	if err != nil {
 		return nil, err
 	}
-	totalQueries, err := scalarInt("SELECT COALESCE(SUM(usage_count), 0) FROM usage_quota")
+	totalQueries, err := scalarInt("SELECT COALESCE(SUM(usage_count), 0) FROM usage_quota WHERE tenant_id=? AND community_id=?", scope.tid, scope.cid)
 	if err != nil {
 		return nil, err
 	}
@@ -694,8 +698,8 @@ func (m *Manager) GetQABotStatistics(ctx context.Context) (map[string]any, error
 	activeSubs, err := scalarInt(`
 		SELECT COUNT(DISTINCT s.user_id) FROM subscriptions s
 		INNER JOIN usage_quota q ON s.user_id = q.user_id
-		WHERE s.enabled = TRUE AND q.query_date >= ?
-	`, weekStart)
+		WHERE s.enabled = TRUE AND q.tenant_id=? AND q.community_id=? AND q.query_date >= ?
+	`, scope.tid, scope.cid, weekStart)
 	if err != nil {
 		return nil, err
 	}
@@ -718,11 +722,11 @@ func (m *Manager) GetQABotStatistics(ctx context.Context) (map[string]any, error
 	topRows, err := m.DB.QueryContext(ctx, `
 		SELECT u.user_id, u.username, u.first_name, SUM(q.usage_count) AS query_count
 		FROM users u
-		INNER JOIN usage_quota q ON u.user_id = q.user_id
+		INNER JOIN usage_quota q ON u.user_id = q.user_id AND q.tenant_id=? AND q.community_id=?
 		GROUP BY u.user_id, u.username, u.first_name
 		ORDER BY query_count DESC
 		LIMIT 10
-	`)
+	`, scope.tid, scope.cid)
 	if err != nil {
 		return nil, err
 	}

@@ -166,7 +166,7 @@
         </ul>
       </section>
     </n-card>
-    <CommunityMediaPanel v-if="communityID && mediaAvailable" :key="communityID" :community="communityID" :editable="canChangeMedia" />
+    <CommunityMediaPanel v-if="communityID && mediaAvailable" :key="communityID" :community="communityID"  :editable="canChangeMedia" :uploadable="businessPermissions.includes('community.media.upload')" />
   </n-spin>
 
   <n-modal v-model:show="showPermissions" preset="card" class="modal-responsive" :title="t('onboarding.permissions.action')">
@@ -207,6 +207,7 @@
 </template>
 
 <script setup lang="ts">
+import {useBusinessPermissions} from "@/api/business-roles";
 import { computed, onMounted, ref, watch } from "vue";
 import { useMessage } from "naive-ui";
 import { useRouter } from "vue-router";
@@ -252,6 +253,7 @@ const botOptions = computed(() => [
   ...customBots.value.map(bot => ({value:bot.id, label:"@" + bot.username})),
 ]);
 const mediaAvailable = ref(false);
+const businessPermissions=useBusinessPermissions(communityID);
 const canChangeMedia = computed(() => session.value?.roles?.some(r => r === "tenant_owner" || r === "tenant_admin" || r === "operator" || r === "community_admin") === true
   || ["community_admin", "operator"].includes(communityRoles.value[communityID.value] ?? ""));
 const communityRoles = ref<Record<string,string>>({});

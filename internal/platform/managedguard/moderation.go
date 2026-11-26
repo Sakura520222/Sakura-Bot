@@ -27,10 +27,6 @@ func (s *Store) Observe(ctx context.Context, chat tenant.ManagedChat, m Message)
 	if p.Mode == "off" || m.Published < p.EnabledSince || m.ID <= 0 || m.Sender <= 0 || m.Update <= 0 || m.Bot <= 0 || m.Changed < m.Published {
 		return nil, nil
 	}
-	hit := evaluate(p, m)
-	if hit == nil && !m.Edited {
-		return nil, nil
-	}
 	var pending *Case
 	err = s.db.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
 		if err := s.lock(ctx, tx, chat); err != nil {
@@ -43,9 +39,21 @@ func (s *Store) Observe(ctx context.Context, chat tenant.ManagedChat, m Message)
 		if current.Mode == "off" || m.Published < current.EnabledSince {
 			return nil
 		}
-		if current.Revision != p.Revision {
+		p = current
+		subject, err := s.classifySubject(ctx, tx, chat, m.Sender, false)
+		if err != nil {
+			return err
+		}
+		var hit *guard.Match
+		switch subject {
+		case Block:
+			hit = &guard.Match{Target: "sender", RuleID: "tenant_block"}
+		case Exempt:
+		default:
 			hit = evaluate(current, m)
-			p = current
+		}
+		if hit == nil && !m.Edited {
+			return nil
 		}
 		c, err := getCase(ctx, tx, chat, m.ID)
 		exists := err == nil
@@ -56,9 +64,6 @@ func (s *Store) Observe(ctx context.Context, chat tenant.ManagedChat, m Message)
 			if m.Bot == c.Bot && m.Update == c.Update && c.Status == "queued" && c.Revision == p.Revision {
 				pending = &c
 			}
-			return nil
-		}
-		if hit == nil && !m.Edited {
 			return nil
 		}
 		if exists && (c.Status == "deleted" || c.Status == "absent") {
@@ -149,12 +154,23 @@ func (s *Store) Complete(ctx context.Context, chat tenant.ManagedChat, claim Cas
 		}
 		status := "superseded"
 		if p.Mode == "delete" && p.Revision == c.Revision {
-			status, err = act()
+			subject, e := s.classifySubject(ctx, tx, chat, c.Sender, true)
+			if e != nil {
+				return e
+			}
+			switch {
+			case subject == Exempt:
+				status = "exempt"
+			case c.RuleID == "tenant_block" && subject != Block:
+				status = "superseded"
+			default:
+				status, err = act()
+			}
 			if err != nil {
 				return err
 			}
 			switch status {
-			case "deleted", "absent", "exempt", "denied", "unverified":
+			case "deleted", "absent", "exempt", "denied", "unverified", "superseded":
 			default:
 				return ErrPolicy
 			}

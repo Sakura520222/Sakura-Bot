@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/Sakura520222/Sakura-Bot/internal/contracts"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"time"
 )
 
@@ -37,7 +38,7 @@ func (q *quotaManager) ReserveTurnMessage(ctx context.Context, id string, user i
 		}
 		limits.UserDaily = int64(min(dailyLimit, currentLimit))
 	}
-	result, err := q.db.ReserveMessageOnDay(ctx, id, user, limits, user > 0 && q.cfg.IsAdmin(user), settings.BillingDay(time.Now()), turn)
+	result, err := q.db.ReserveMessageOnDay(ctx, id, user, limits, q.legacyAdmin(ctx, user), settings.BillingDay(time.Now()), turn)
 	if err != nil {
 		q.log.Error("消息额度预留失败", "error", err)
 		return quotaSystemError()
@@ -82,4 +83,12 @@ func (q *quotaManager) BillingStatus(ctx context.Context, user int64) string {
 		return "用量暂不可用"
 	}
 	return fmt.Sprintf("\n当日消息：%d；积分：%d.%d；全站消息：%d\n每日按 %s 00:00 重置。\n", used, units/10, units%10, total, s.Timezone)
+}
+
+func (q *quotaManager) legacyAdmin(ctx context.Context, user int64) bool {
+	tc, ok := tenant.FromContext(ctx)
+	if (!ok && tenant.ContextProvided(ctx)) || ok && (tc.TenantID != tenant.DefaultTenantID || tc.CommunityID != "" && tc.CommunityID != tenant.DefaultCommunityID) {
+		return false
+	}
+	return user > 0 && q.cfg.IsAdmin(user)
 }

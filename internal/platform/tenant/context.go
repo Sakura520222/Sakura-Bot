@@ -40,6 +40,16 @@ type Context struct {
 
 type tenantContextKey struct{}
 
+// ContextProvided distinguishes an invalid explicit scope from legacy callers
+// which predate tenant routing entirely.
+func ContextProvided(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	_, ok := ctx.Value(tenantContextKey{}).(Context)
+	return ok
+}
+
 // WithContext 将经过校验的 TenantContext 注入 ctx。
 func WithContext(ctx context.Context, tc Context) context.Context {
 	tc.TenantID = strings.TrimSpace(tc.TenantID)

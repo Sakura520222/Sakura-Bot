@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -18,24 +16,10 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/engine"
 	"github.com/Sakura520222/Sakura-Bot/internal/handlers"
-	"github.com/go-sql-driver/mysql"
 )
 
 func TestWikiWebSharedLedgerAndTurnLifecycle(t *testing.T) {
-	dsn := os.Getenv("MYSQL_TEST_DSN")
-	if dsn == "" {
-		t.Skip("MYSQL_TEST_DSN not configured")
-	}
-	conf, err := mysql.ParseDSN(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	conf.ParseTime = true
-	conn, err := sql.Open("mysql", conf.FormatDSN())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	conn := isolatedQABillingDB(t)
 	ctx := context.Background()
 	manager := &db.Manager{DB: conn}
 	for _, init := range []func(context.Context) error{manager.InitDatabase, manager.InitReservations} {

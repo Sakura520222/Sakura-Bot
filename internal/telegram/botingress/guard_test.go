@@ -27,6 +27,9 @@ import (
 )
 
 const guardFixture = `
+CREATE TABLE guard_subject_blocks(tenant_id TEXT,user_id INTEGER,PRIMARY KEY(tenant_id,user_id));
+CREATE TABLE guard_chat_exemptions(tenant_id TEXT,chat_id INTEGER,user_id INTEGER,PRIMARY KEY(tenant_id,chat_id,user_id));
+CREATE TABLE guard_legacy_namespaces(tenant_id TEXT PRIMARY KEY);
 CREATE TABLE managed_guard_policies (tenant_id TEXT,community_id TEXT,managed_chat_id TEXT,revision INTEGER,enabled_since INTEGER,mode TEXT,rules_json TEXT,PRIMARY KEY(tenant_id,community_id,managed_chat_id),FOREIGN KEY(managed_chat_id) REFERENCES managed_chats(id) ON DELETE CASCADE);
 CREATE TABLE managed_guard_cases (tenant_id TEXT,community_id TEXT,managed_chat_id TEXT,id TEXT UNIQUE,message_id INTEGER,sender_id INTEGER,bot_id INTEGER,source_time INTEGER,update_id INTEGER,policy_revision INTEGER,rule_id TEXT,target TEXT,evidence TEXT,status TEXT,reviewed BOOLEAN,updated_at INTEGER,PRIMARY KEY(tenant_id,community_id,managed_chat_id,message_id),FOREIGN KEY(tenant_id,community_id,managed_chat_id) REFERENCES managed_guard_policies(tenant_id,community_id,managed_chat_id) ON DELETE CASCADE);
 CREATE TABLE managed_guard_audit (tenant_id TEXT,community_id TEXT,managed_chat_id TEXT,id TEXT,actor TEXT,event TEXT,case_id TEXT,policy_revision INTEGER,occurred_at INTEGER,PRIMARY KEY(tenant_id,community_id,managed_chat_id,id),FOREIGN KEY(tenant_id,community_id,managed_chat_id) REFERENCES managed_guard_policies(tenant_id,community_id,managed_chat_id) ON DELETE CASCADE);

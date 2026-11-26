@@ -20,18 +20,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-
-	db "github.com/Sakura520222/Sakura-Bot/internal/db"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/guardstate"
 )
 
 // Case 按 ID 取 moderation_cases 行（repository.py:59-60）。
 func (s *Store) Case(ctx context.Context, caseID string) (Row, error) {
-	return s.One(ctx, "SELECT * FROM moderation_cases WHERE id=?", caseID)
+	scope := guardstate.FromLegacyContext(ctx)
+	return s.One(ctx, "SELECT * FROM moderation_cases WHERE tenant_id=? AND community_id=? AND id=?", scope.Tenant, scope.Community, caseID)
 }
 
 // Blacklist 查全局黑名单行（repository.py:123-124）。nil = 不在名单。
 func (s *Store) Blacklist(ctx context.Context, userID int64) (Row, error) {
-	return s.One(ctx, "SELECT * FROM moderation_blacklist WHERE user_id=?", userID)
+	return s.readState(ctx, guardstate.Blocks, "*", "user_id=?", userID)
 }
 
 // SetWhitelist 写白名单（repository.py:140-153 的 enabled=true 分支）。
@@ -39,14 +39,7 @@ func (s *Store) Blacklist(ctx context.Context, userID int64) (Row, error) {
 // reviewer_id/reviewer_actor；reviewerActor 传空串回退 "telegram:<id>"
 // （对齐 Python reviewer_actor or f"telegram:{reviewer_id}"）。
 func (s *Store) SetWhitelist(ctx context.Context, chatID, userID, reviewerID int64, reviewerActor string) error {
-	actor := reviewerActor
-	if actor == "" {
-		actor = fmt.Sprintf("telegram:%d", reviewerID)
-	}
-	_, err := s.Exec(ctx,
-		"INSERT INTO moderation_whitelist (chat_id,user_id,reviewer_id,reviewer_actor,created_at) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE reviewer_id=VALUES(reviewer_id),reviewer_actor=VALUES(reviewer_actor)",
-		chatID, userID, reviewerID, actor, db.MysqlDatetime6(db.NowUTC()))
-	return err
+	return s.AddWhitelist(ctx, chatID, userID, &reviewerID, reviewerActor)
 }
 
 // ActiveKey 申诉激活键（appeal_repository.py:20-21）：

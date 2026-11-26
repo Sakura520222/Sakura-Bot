@@ -526,7 +526,7 @@ func (c *Commands) Status(ctx context.Context, upd *models.Update) {
 			preview, info.MessageCount, statusEmoji)
 	}
 
-	if c.pool != nil && c.pool.ActiveScope(user.ID, engine.Scope(ctx)) {
+	if c.pool != nil && c.pool.ActiveInContext(ctx, user.ID, engine.Scope(ctx)) {
 		sessionText += "\n⏳ AI 回合排队或生成中。\n"
 	}
 	resetLine := statusResetLine
@@ -555,7 +555,7 @@ func (c *Commands) Clear(ctx context.Context, upd *models.Update) {
 		return
 	}
 	if c.pool != nil {
-		c.pool.CancelScope(user.ID, engine.Scope(ctx))
+		c.pool.CancelInContext(ctx, user.ID, engine.Scope(ctx))
 	}
 	deletedCount := c.sessions.ClearUserHistory(ctx, user.ID, "")
 	c.images.ClearScope(mediaScope(ctx, user.ID, msg))
@@ -763,7 +763,7 @@ func (c *Commands) HandleMessage(ctx context.Context, upd *models.Update) {
 			c.replyPlain(ctx, msg, media.VisionDisabled)
 			return
 		}
-		if c.pool != nil && c.pool.ActiveScope(user.ID, engine.Scope(ctx)) {
+		if c.pool != nil && c.pool.ActiveInContext(ctx, user.ID, engine.Scope(ctx)) {
 			query = msg.Caption
 			if strings.TrimSpace(query) == "" {
 				query = "请结合这张图片继续回答。"

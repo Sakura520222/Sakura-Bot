@@ -168,6 +168,9 @@ func (r *Runtime) ProcessOne(ctx context.Context) (bool, error) {
 	if e.kind == "guard" {
 		return true, r.moderate(work, ctx, e)
 	}
+	if (e.kind == "workflow_join" || e.kind == "guard_report") && r.flows != nil {
+		return true, r.consumeSignal(work, ctx, e)
+	}
 	switch e.kind {
 	case "selection":
 		if e.tenant != "" {

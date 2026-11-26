@@ -90,6 +90,7 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/admin/telegram/webhooks/{account_id}", s.handleWebhookQueue)
 	mux.HandleFunc("POST /api/v1/admin/telegram/webhooks/{account_id}/{update_id}/retry", s.handleWebhookRetry)
 	s.registerTeamRoutes(mux)
+	s.registerBusinessRoles(mux)
 	s.registerWorkflowRoutes(mux)
 	s.registerAgentRoutes(mux)
 	s.registerIntegrationRoutes(mux)
@@ -314,6 +315,7 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 		data["community_id"] = tc.CommunityID
 		data["roles"] = tc.Roles
 		data["is_platform_owner"] = u.IsPlatformOwner
+		data["business_roles_available"] = s.deps.BusinessRoles != nil && u.CSRFToken != ""
 		data["wiki_spaces_available"] = s.deps.WikiSpaces != nil && u.CSRFToken != ""
 		data["legacy_admin_access"] = s.canAccessLegacyAdminAPI(u, tc)
 		data["can_confirm_channel_mappings"] = s.deps.DB != nil && s.deps.DB.DB != nil && channelidentity.CanConfirm(tc)

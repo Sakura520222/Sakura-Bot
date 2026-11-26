@@ -5,6 +5,7 @@ package webapi
 
 import (
 	"bytes"
+	"database/sql"
 	"errors"
 	"io"
 	"mime"
@@ -14,6 +15,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/rolegrants"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
@@ -50,9 +52,30 @@ func (s *Server) communityMedia(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPut || r.Method == http.MethodDelete {
 		perm = rbac.PermContentOperate
 	}
+	var delegated string
+	authority := func(permission string) bool {
+		u, ok := UserFromContext(r.Context())
+		if s.deps.BusinessRoles == nil || !ok || u.CSRFToken == "" || u.UserID != tc.ActorID {
+			return false
+		}
+		allowed, err := s.deps.BusinessRoles.Allowed(r.Context(), cid, permission)
+		return err == nil && allowed
+	}
+	forbidden := func() { writeV1Error(w, 403, "MEDIA_FORBIDDEN", "无权访问此社区媒体", nil) }
 	if err := rbac.Authorize(s.rbacSubject(r), perm, rbac.Resource{TenantID: tc.TenantID, CommunityID: cid}); err != nil {
-		writeV1Error(w, http.StatusForbidden, "MEDIA_FORBIDDEN", "无权访问此社区媒体", nil)
-		return
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			delegated = rolegrants.MediaRead
+		case http.MethodPut:
+			delegated = rolegrants.MediaUpload
+		default:
+			forbidden()
+			return
+		}
+		if !authority(delegated) {
+			forbidden()
+			return
+		}
 	}
 	assets := s.deps.MediaAssets
 	if assets == nil {
@@ -84,7 +107,24 @@ func (s *Server) communityMedia(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		a, err := assets.Upload(r.Context(), cid, id, r.URL.Query().Get("name"), data)
+		var admission func(*sql.Tx) error
+		if delegated != "" {
+			admission = func(tx *sql.Tx) error {
+				ok, err := s.deps.BusinessRoles.InSQLTx(r.Context(), tx, cid, delegated)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return rolegrants.ErrDenied
+				}
+				return nil
+			}
+		}
+		a, err := assets.UploadWithAuthorization(r.Context(), cid, id, r.URL.Query().Get("name"), data, admission)
+		if errors.Is(err, rolegrants.ErrDenied) {
+			forbidden()
+			return
+		}
 		if err != nil {
 			mediaError(w, err)
 			return
@@ -103,6 +143,10 @@ func (s *Server) communityMedia(w http.ResponseWriter, r *http.Request) {
 				mediaError(w, err)
 				return
 			}
+			if delegated != "" && !authority(delegated) {
+				forbidden()
+				return
+			}
 			next := ""
 			if len(items) > 50 {
 				items = items[:50]
@@ -114,6 +158,10 @@ func (s *Server) communityMedia(w http.ResponseWriter, r *http.Request) {
 		a, data, err := assets.Download(r.Context(), cid, id)
 		if err != nil {
 			mediaError(w, err)
+			return
+		}
+		if delegated != "" && !authority(delegated) {
+			forbidden()
 			return
 		}
 		w.Header().Set("Content-Type", a.ContentType)

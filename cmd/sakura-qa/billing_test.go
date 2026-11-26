@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,7 +11,6 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/contracts"
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
-	"github.com/go-sql-driver/mysql"
 )
 
 func TestAnonymousBillingRequiresGroupAllowance(t *testing.T) {
@@ -37,21 +35,7 @@ func TestAnonymousCheckinDoesNotAccessPersonalPoints(t *testing.T) {
 }
 
 func TestAnonymousBillingRechecksPolicyAndUsesGroupLimit(t *testing.T) {
-	dsn := os.Getenv("MYSQL_TEST_DSN")
-	if dsn == "" {
-		t.Skip("MYSQL_TEST_DSN not configured")
-	}
-	dbConfig, err := mysql.ParseDSN(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dbConfig.ParseTime = true
-	dbConfig.Loc = time.UTC
-	connection, err := sql.Open("mysql", dbConfig.FormatDSN())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { connection.Close() })
+	connection := isolatedQABillingDB(t)
 	ctx := context.Background()
 	manager := &db.Manager{DB: connection}
 	if err := manager.InitDatabase(ctx); err != nil {

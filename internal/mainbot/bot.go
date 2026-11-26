@@ -355,6 +355,9 @@ func runBot(
 		workflowQuota = billingSvc.AdmitWorkflow
 	}
 	workflows := automation.New(manager.PlatformDB(), database.DialectMySQL, workflowQuota)
+	if cfg.InPlaceSaaS() {
+		guardRepo.WorkflowSignal = workflows.LegacyGuardSignal
+	}
 	agents := webapi.OpenAgentRuntime(cfg, manager.PlatformDB(), billingSvc)
 	group.Go(func() error { agents.RunWorker(runCtx, logger); return nil })
 	group.Go(func() error { workflows.Run(runCtx, logger); return nil })

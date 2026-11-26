@@ -7,6 +7,7 @@
         <n-form v-if="policy" label-placement="top" :disabled="busy || !canConfigure">
           <n-form-item :label="t('mguard.mode')"><n-select v-model:value="policy.mode" :options="choices(['off','observe','delete'])" /></n-form-item>
           <n-alert v-if="policy.mode === 'delete'" type="warning">{{ t("mguard.delete_hint") }}</n-alert>
+          <n-text v-if="policy.mode!=='off' && !policy.rules.length" depth="3">{{ t("guardlist.list_only") }}</n-text>
           <div v-for="(rule,index) in policy.rules" :key="rule.id" class="guard-rule">
             <n-space>
               <n-select v-model:value="rule.target" :options="choices(['message','link'])" :aria-label="t('mguard.target')" />
@@ -35,10 +36,14 @@
           </n-list-item>
         </n-list>
       </n-tab-pane>
+      <n-tab-pane name="subjects" :tab="t('guardlist.title')">
+        <ManagedGuardSubjects v-if="tab==='subjects'" :base="path" :refresh-key="subjectRefresh" />
+      </n-tab-pane>
       <n-tab-pane name="audit" :tab="t('mguard.audit')">
         <n-empty v-if="!events.length && !loading" :description="t('mguard.empty')" />
         <n-list v-else><n-list-item v-for="(e,idx) in events" :key="idx">
-          <strong>{{ e.event.startsWith('policy.') ? t('mguard.policy') : t('mguard.case') }} · {{ t('mguard.' + e.event.split('.')[1]) }}</strong>
+          <strong v-if="['subject.block.add','subject.block.remove','subject.exempt.add','subject.exempt.remove'].includes(e.event)">{{ t('guardlist.'+e.event.split('.')[1]) }} · {{ t('guardlist.'+e.event.split('.')[2]) }}</strong>
+          <strong v-else>{{ e.event.startsWith('policy.') ? t('mguard.policy') : t('mguard.case') }} · {{ t('mguard.' + e.event.split('.')[1]) }}</strong>
           <div class="case-text"><n-text depth="3">{{ e.actor }} · {{ new Date(e.occurred_at*1000).toLocaleString() }}</n-text></div>
         </n-list-item></n-list>
       </n-tab-pane>
@@ -53,6 +58,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import ManagedGuardSubjects from "./ManagedGuardSubjects.vue";
 import { isAxiosError } from "axios";
 import type { GuardRule } from "@/api/guard";
 import api from "@/api/client";
@@ -70,6 +76,7 @@ const policy = ref<Policy|null>(null);
 const cases = ref<Case[]>([]);
 const events = ref<Event[]>([]);
 const tab = ref("policy");
+const subjectRefresh = ref(0);
 const busy = ref(false);
 const loading = ref(false);
 const error = ref("");
@@ -77,7 +84,7 @@ const saved = ref("");
 let sequence = 0;
 const choices = (values: string[]) => values.map(value => ({value,label:t("mguard."+value)}));
 const dirty = computed(() => !!policy.value && JSON.stringify(policy.value)!==saved.value);
-const valid = computed(() => policy.value && (policy.value.mode==="off" || policy.value.rules.length>0) && policy.value.rules.every(r=>r.value.trim()));
+const valid = computed(() => policy.value && policy.value.rules.every(r=>r.value.trim()));
 function close(show: boolean) { if (!show && !busy.value) emit("close"); }
 function showError(problem: unknown) {
   const code = isAxiosError(problem) ? problem.response?.data?.code : "";
@@ -87,6 +94,7 @@ function adopt(value: Policy) {
   policy.value={mode:value.mode,revision:value.revision,rules:value.rules};saved.value=JSON.stringify(policy.value);
 }
 async function refreshTab(next: string) {
+  if(next==="subjects"){++sequence;loading.value=false;error.value="";subjectRefresh.value++;return;}
   const token=++sequence; loading.value=true; error.value="";
   try {
     if(next==="policy") { const {data}=await api.get<{data:Policy}>(path);if(token===sequence)adopt(data.data); }

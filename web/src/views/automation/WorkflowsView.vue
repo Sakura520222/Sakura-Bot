@@ -108,8 +108,8 @@
               v-model:value="draft.definition.trigger"
               :options="triggers"
           /></n-form-item>
-          <template v-if="draft.definition.trigger === 'schedule'">
-            <n-form-item :label="t('flows.cron')">
+          <template v-if="['schedule','member.joined','guard.report','ai.classified'].includes(draft.definition.trigger)">
+            <n-form-item v-if="draft.definition.trigger==='schedule'" :label="t('flows.cron')">
               <n-input
                 v-model:value="draft.definition.cron"
                 placeholder="0 9 * * *"
@@ -119,7 +119,7 @@
               <n-select
                 v-model:value="draft.definition.managed_chat_id"
                 :options="
-                  assets.map((a) => ({
+                  assets.filter(a=>!['member.joined','guard.report'].includes(draft?.definition.trigger || '') || a.chat_type==='group' || a.chat_type==='supergroup').map((a) => ({
                     label: a.title || String(a.telegram_chat_id),
                     value: a.id,
                   }))
@@ -127,6 +127,7 @@
               />
             </n-form-item>
           </template>
+          <n-text v-if="['member.joined','guard.report','ai.classified'].includes(draft.definition.trigger)" depth="3">{{t('flows.signal_help')}}</n-text>
           <n-form-item :label="t('flows.contains')"
             ><n-input
               v-model:value="draft.definition.contains"
@@ -285,6 +286,9 @@ const triggers = computed(() =>
     "chat.bound",
     "archive.message",
     "archive.removed",
+    "member.joined",
+    "guard.report",
+    "ai.classified",
     "schedule",
   ].map((value) => ({ label: triggerLabel(value), value })),
 );

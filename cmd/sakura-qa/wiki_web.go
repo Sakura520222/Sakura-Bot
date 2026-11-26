@@ -43,6 +43,36 @@ type wikiWeb struct {
 	log          *slog.Logger
 	mu           sync.Mutex
 	turns        map[int64]*webTurn
+	admissions   map[int64]*webAdmissionGate
+}
+
+type webAdmissionGate struct {
+	mu      sync.Mutex
+	waiters int
+}
+
+func (s *wikiWeb) lockAdmission(user int64) func() {
+	s.mu.Lock()
+	if s.admissions == nil {
+		s.admissions = map[int64]*webAdmissionGate{}
+	}
+	gate := s.admissions[user]
+	if gate == nil {
+		gate = &webAdmissionGate{}
+		s.admissions[user] = gate
+	}
+	gate.waiters++
+	s.mu.Unlock()
+	gate.mu.Lock()
+	return func() {
+		gate.mu.Unlock()
+		s.mu.Lock()
+		gate.waiters--
+		if gate.waiters == 0 {
+			delete(s.admissions, user)
+		}
+		s.mu.Unlock()
+	}
 }
 
 type webActor struct {
@@ -340,8 +370,9 @@ func (s *wikiWeb) chat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *wikiWeb) admit(ctx context.Context, actor webActor, input webInput, article string) (*webTurn, error) {
+	unlock := s.lockAdmission(actor.user)
+	defer unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.turns == nil {
 		s.turns = make(map[int64]*webTurn)
 	}
@@ -354,6 +385,7 @@ func (s *wikiWeb) admit(ctx context.Context, actor webActor, input webInput, art
 		}
 	}
 	current := s.turns[actor.user]
+	s.mu.Unlock()
 	if current != nil {
 		current.mu.Lock()
 		known := current.ids[input.ID] && current.owner == actor.session
@@ -399,7 +431,9 @@ func (s *wikiWeb) admit(ctx context.Context, actor webActor, input webInput, art
 		return current, nil
 	}
 	turn := &webTurn{job: job, owner: actor.session, state: "running", changed: make(chan struct{}), ids: map[string]bool{input.ID: true}}
+	s.mu.Lock()
 	s.turns[actor.user] = turn
+	s.mu.Unlock()
 	job.Submit(func(work context.Context) { s.generate(work, actor, turn, input, article) })
 	return turn, nil
 }

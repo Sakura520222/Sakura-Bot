@@ -172,24 +172,32 @@ func run() int {
 		logger.Error("评论表初始化失败", "error", err)
 		return 1
 	}
-	if err := dbMgr.InitReservations(ctx); err != nil {
-		logger.Error("初始化消息计费失败", "error", err)
+	var releaseBilling func()
+	if cfg.MultiReplicaEnabled() {
+		logger.Info("多副本 QA 计费：按实例登记活跃预约")
+		releaseBilling, err = dbMgr.HoldQABillingRuntime(ctx, stop)
+	} else {
+		releaseBilling, err = dbMgr.HoldAssistantLease(ctx, stop)
+	}
+	if err != nil {
+		logger.Error("无法注册 QA 计费进程", "error", err)
 		return 1
 	}
-	if cfg.MultiReplicaEnabled() {
-		logger.Info("多副本无状态模式运行：已跳过助手单活运行锁")
-	} else {
-		releaseLease, err := dbMgr.HoldAssistantLease(ctx, stop)
-		if err != nil {
-			logger.Error("助手运行锁获取失败", "error", err)
+	defer releaseBilling()
+	if !cfg.MultiReplicaEnabled() {
+		if err := dbMgr.RecoverReservations(ctx); err != nil {
+			logger.Error("恢复消息计费失败", "error", err)
 			return 1
 		}
-		defer releaseLease()
 	}
-	if err := dbMgr.RecoverReservations(ctx); err != nil {
-		logger.Error("恢复消息计费失败", "error", err)
+	if _, err := dbMgr.RecoverAbandonedQA(ctx); err != nil {
+		logger.Error("无法恢复已退出的 QA 进程预约", "error", err)
 		return 1
 	}
+	maintenance, stopMaintenance := context.WithCancel(ctx)
+	maintained := make(chan struct{})
+	go func() { defer close(maintained); dbMgr.RunQAMaintenance(maintenance, logger) }()
+	defer func() { stopMaintenance(); <-maintained }()
 	guardRepo := guard.New(dbMgr.DB)
 	if err := guardRepo.Initialize(ctx); err != nil {
 		logger.Error(fmt.Sprintf("Guard schema 初始化失败: %v", err))

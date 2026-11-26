@@ -177,6 +177,15 @@ func (r *Runtime) NativeMessage(ctx context.Context, m *mtproto.IncomingMessage,
 		}
 		return r.nativeEvent(ctx, chat.TenantID, chat.ID, nativeMessageDigest(m, edited), func(n int64) error { return r.distribution.Observe(ctx, *chat, r.botID, n, c, false) })
 	}
+	if r.flows != nil && !edited && !m.IsOut && !(legacyGuard && chat.TenantID == tenant.DefaultTenantID) {
+		matched, kind, tid, j, e := r.routeSignal(ctx, update{Message: nativeMessage(m)}, chat)
+		if matched {
+			if e != nil || kind == "" {
+				return e
+			}
+			return r.nativeEvent(ctx, chat.TenantID, chat.ID, nativeMessageDigest(m, false), func(n int64) error { return r.enqueueTask(ctx, r.account, n, kind, tid, j) })
+		}
+	}
 	if r.guard == nil || m.IsOut || m.SenderID <= 0 || m.Sender.IsBot || m.SenderChatID != 0 || m.GuestCallerID != 0 || (legacyGuard && chat.TenantID == tenant.DefaultTenantID) {
 		return nil
 	}

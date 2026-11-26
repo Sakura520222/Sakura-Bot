@@ -23,6 +23,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -30,6 +31,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -129,7 +131,9 @@ func BuildDSN(c MySQLConfig) string {
 // 允许为 nil（测试场景，跳过合并并告警）。
 type Manager struct {
 	// DB 是底层连接池；Open 成功后可用。
-	DB *sql.DB
+	DB          *sql.DB
+	qaOwner     atomic.Pointer[string]
+	qaConnector driver.Connector
 
 	cfg *config.Config
 }
@@ -251,10 +255,15 @@ func (m *Manager) OpenWithPoolSize(ctx context.Context, maxOpen, maxIdle int) er
 	}
 
 	maxLife, maxIdleTime := poolLifetimes(m.cfg)
-	db, err := sql.Open("mysql", BuildDSN(mc))
+	dsn, err := mysql.ParseDSN(BuildDSN(mc))
+	if err != nil {
+		return err
+	}
+	connector, err := mysql.NewConnector(dsn)
 	if err != nil {
 		return fmt.Errorf("MySQL 连接失败: %s\n请检查 MySQL 服务是否运行，确认配置是否正确", err)
 	}
+	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(maxOpen)
 	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxLifetime(maxLife)
@@ -265,6 +274,7 @@ func (m *Manager) OpenWithPoolSize(ctx context.Context, maxOpen, maxIdle int) er
 		return fmt.Errorf("MySQL 连接失败: %s\n请检查 MySQL 服务是否运行，确认配置是否正确", err)
 	}
 	m.DB = db
+	m.qaConnector = connector
 	slog.Info("MySQL连接池创建成功（时区: UTC, autocommit=True）")
 	return nil
 }
@@ -292,7 +302,10 @@ func (m *Manager) Close() error {
 // InitDatabase 幂等初始化业务表结构（对齐 mysql.py:91-136 init_database
 // 与 qa_bot.py post_init 的调用点；失败返回 error，启动即失败）。
 func (m *Manager) InitDatabase(ctx context.Context) error {
-	return initSchema(ctx, m.DB)
+	if e := initSchema(ctx, m.DB); e != nil {
+		return e
+	}
+	return m.InitReservations(ctx)
 }
 
 // InitMainDatabase 幂等初始化主 Bot 全部核心表/媒体表、运行历史兼容迁移并执行 3.0 版本化 schema_migrations。

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/wikispaces"
 	"log/slog"
 	"time"
 
@@ -120,6 +121,43 @@ func (s *Store) advance(ctx context.Context, tx *sql.Tx, h *head) error {
 		return s.finish(ctx, tx, *h, "cancelled")
 	}
 	sample := title
+	if businessKind(kind) {
+		if latest.Trigger != kind || latest.Asset != h.asset || def.Asset != h.asset {
+			return s.finish(ctx, tx, *h, "cancelled")
+		}
+		var space string
+		var proof wikispaces.Evidence
+		err = tx.QueryRowContext(ctx, `SELECT x.sample,x.space_id,x.source_message,x.source_revision,x.grant_version,x.source_epoch FROM event_outbox e JOIN workflow_signals x
+ ON x.tenant_id=e.tenant_id AND x.community_id=e.community_id AND x.asset_id=e.asset_id AND x.kind=e.kind AND x.source_key=e.source_key
+ JOIN managed_chats m ON m.tenant_id=x.tenant_id AND m.community_id=x.community_id AND m.id=x.asset_id AND m.enabled=TRUE
+ WHERE e.tenant_id=? AND e.community_id=? AND e.asset_id=? AND e.seq=?`, h.tenant, h.community, h.asset, h.seq).Scan(&sample, &space, &proof.MessageID, &proof.Revision, &proof.GrantVersion, &proof.SourceEpoch)
+		if errors.Is(err, sql.ErrNoRows) {
+			return s.finish(ctx, tx, *h, "cancelled")
+		}
+		if err != nil {
+			return err
+		}
+		if space != "" {
+			proof.AssetID = h.asset
+			live, e := wikispaces.WorkflowEvidenceCurrent(ctx, tx, h.tenant, h.community, space, proof)
+			if e != nil {
+				return e
+			}
+			if !live {
+				return s.finish(ctx, tx, *h, "cancelled")
+			}
+		}
+		if kind == GuardReport && sample == "managed report" {
+			var on int
+			err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM managed_guard_policies WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND mode<>'off'", h.tenant, h.community, h.asset).Scan(&on)
+			if err != nil {
+				return err
+			}
+			if on != 1 {
+				return s.finish(ctx, tx, *h, "cancelled")
+			}
+		}
+	}
 	if kind == Archived || kind == Removed {
 		var deleted, on bool
 		err = tx.QueryRowContext(ctx, `SELECT src.content,src.deleted,a.enabled FROM private_knowledge_sources src JOIN private_knowledge_archives a

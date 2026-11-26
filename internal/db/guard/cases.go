@@ -14,6 +14,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/guardstate"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"reflect"
 	"strings"
 	"time"
@@ -223,6 +225,10 @@ func (s *Store) ActiveBan(ctx context.Context, chatID, userID int64, excludeCase
 
 // CreateCase 插入新群管案件（repository.py:91-110）。
 func (s *Store) CreateCase(ctx context.Context, in CaseInsert) error {
+	report := s.workflowSignal != nil && in.Action == "report" && in.Status == "pending"
+	if report && s.tx == nil {
+		return s.Atomic(ctx, func(st *Store) error { return st.CreateCase(ctx, in) })
+	}
 	id := in.ID
 	if id == "" {
 		id = uuid4Hex()
@@ -248,6 +254,9 @@ func (s *Store) CreateCase(ctx context.Context, in CaseInsert) error {
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
 	`, id, in.EventKey, in.ChatID, in.UserID, in.Action, in.Status,
 		db.EncodeJSONMust(payload), revIDArg, revActorArg, revAtArg, now, now)
+	if err == nil && report {
+		return s.workflowSignal(ctx, s.tx, id, "", "")
+	}
 	return err
 }
 
@@ -648,11 +657,11 @@ func (r *Repository) EnforcementHistory(ctx context.Context, chatID int64, curso
 		var e error
 		out, e = s.All(ctx, `
 			SELECT c.id, c.user_id FROM moderation_cases c
-			LEFT JOIN moderation_blacklist b ON b.case_id=c.id AND b.user_id=c.user_id
-			WHERE c.chat_id=? AND c.id>? AND c.updated_at>=?
+			LEFT JOIN moderation_blacklist b ON b.case_id=c.id AND b.user_id=c.user_id AND b.tenant_id=c.tenant_id
+			WHERE c.tenant_id=? AND c.chat_id=? AND c.id>? AND c.updated_at>=?
 			  AND ((c.action='ban' AND c.status='pending') OR (c.status='blacklisted' AND b.user_id IS NOT NULL))
 			ORDER BY c.id LIMIT 51
-		`, chatID, cursor, db.MysqlDatetime(since.UTC()))
+		`, guardstate.FromLegacyContext(ctx).Tenant, chatID, cursor, db.MysqlDatetime(since.UTC()))
 		return e
 	})
 	return out, err
@@ -711,7 +720,7 @@ func (r *Repository) GuardWork(ctx context.Context, controlPolicy map[string]boo
 // QueryRecords 通用分页查询 Guard 五大记录视图（cases/whitelist/blacklist/verifications/notifications，
 // 对齐 repository.py:487-544 与 WebUI /api/guard/records/{table}）。
 func (r *Repository) QueryRecords(ctx context.Context, table string, filter RecordFilter) (*RecordPage, error) {
-	querySpec, err := buildGuardRecordQuery(table, filter)
+	querySpec, err := buildGuardRecordQuery(ctx, table, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -758,7 +767,7 @@ type guardRecordQuerySpec struct {
 	dataArgs  []any
 }
 
-func buildGuardRecordQuery(table string, filter RecordFilter) (guardRecordQuerySpec, error) {
+func buildGuardRecordQuery(ctx context.Context, table string, filter RecordFilter) (guardRecordQuerySpec, error) {
 	tables := map[string]string{
 		"cases":         "moderation_cases",
 		"whitelist":     "moderation_whitelist",
@@ -781,6 +790,18 @@ func buildGuardRecordQuery(table string, filter RecordFilter) (guardRecordQueryS
 		clauses []string
 		values  []any
 	)
+	scope := guardstate.FromLegacyContext(ctx)
+	if table == "whitelist" || table == "blacklist" {
+		record := guardstate.Blocks
+		if table == "whitelist" {
+			record = guardstate.Exemptions
+		}
+		source = record.ReadTable(scope.OriginalFor(record))
+		clauses = append(clauses, "tenant_id=?")
+		values = append(values, scope.Tenant)
+	} else if scope.Tenant != tenant.DefaultTenantID {
+		return guardRecordQuerySpec{}, tenant.ErrCrossTenantAccess
+	}
 	if filter.ChatID != nil {
 		col := "chat_id"
 		if isNotif {

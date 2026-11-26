@@ -95,6 +95,7 @@ import {
   type WikiSpace,
 } from "@/api/wiki-spaces";
 import { useAuthSession } from "@/api/auth";
+import { useBusinessPermissions } from "@/api/business-roles";
 import { useI18n } from "@/i18n";
 import { saveError } from "@/composables/autosave";
 import PublicSpaceView from "./PublicSpaceView.vue";
@@ -113,10 +114,11 @@ const current = computed(() => spaces.value.find((s) => s.id === id.value)),
 const role = (...wanted: string[]) =>
   wanted.includes(roles.value[cid.value] || "") ||
   session.value?.roles?.some((r) => wanted.includes(r)) === true;
+const businessPermissions=useBusinessPermissions(cid);
 const pay = computed(() => role("tenant_owner", "tenant_admin"));
 const admin = computed(() => pay.value || role("community_admin")),
-  editor = computed(() => admin.value || role("operator")),
-  reviewer = computed(() => admin.value || role("moderator"));
+  editor = computed(() => admin.value || role("operator") || businessPermissions.value.includes("wiki.draft.edit")),
+  reviewer = computed(() => admin.value || role("moderator") || businessPermissions.value.includes("wiki.draft.review"));
 const loading = ref(false),
   error = ref(""),
   creating = ref(false),

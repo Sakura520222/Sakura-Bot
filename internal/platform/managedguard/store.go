@@ -128,7 +128,7 @@ func (s *Store) Policy(ctx context.Context, chat tenant.ManagedChat) (Policy, er
 	return readPolicy(ctx, s.db, chat)
 }
 func validate(p Policy) error {
-	if p.Mode != "off" && p.Mode != "observe" && p.Mode != "delete" || p.Revision < 0 || len(p.Rules) > 24 || (p.Mode != "off" && len(p.Rules) == 0) {
+	if p.Mode != "off" && p.Mode != "observe" && p.Mode != "delete" || p.Revision < 0 || len(p.Rules) > 24 {
 		return ErrPolicy
 	}
 	ids := map[string]bool{}

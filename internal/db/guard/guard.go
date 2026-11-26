@@ -40,7 +40,8 @@ var ErrLockUnavailable = errors.New("Sakura Guard user lock unavailable")
 // Repository 对齐 GuardRepository/AppealRepository：持有连接池；
 // 写路径经 WithLock（同连接用户级锁），只读工作经 Reader。
 type Repository struct {
-	DB *sql.DB
+	DB             *sql.DB
+	WorkflowSignal func(context.Context, *sql.Tx, string, string, string) error
 }
 
 // New 创建申诉仓储。
@@ -69,7 +70,7 @@ func (r *Repository) Initialize(ctx context.Context) error {
 			return fmt.Errorf("guard schema 执行失败: %w", err)
 		}
 	}
-	return nil
+	return r.initializeTenantState(ctx)
 }
 
 // Row 是 aiomysql DictCursor 行等价物：列名 → 驱动值。
@@ -163,8 +164,9 @@ type executor interface {
 // Store 是「同一连接上的工作单元」（对齐 GuardStore/AppealStore）：
 // conn 为池内专用连接，tx 非空时所有操作走当前事务。
 type Store struct {
-	conn *sql.Conn
-	tx   *sql.Tx
+	workflowSignal func(context.Context, *sql.Tx, string, string, string) error
+	conn           *sql.Conn
+	tx             *sql.Tx
 }
 
 // NewStore 以池连接构造只读工作单元（测试与 Reader 内部使用）。
@@ -271,7 +273,7 @@ func (r *Repository) WithLock(ctx context.Context, userID int64, fn func(*Store)
 	if err != nil {
 		return err
 	}
-	name := fmt.Sprintf("sakura_guard:user:%d", userID)
+	name := subjectLock(ctx, "user", userID)
 
 	lockCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	var acquired sql.NullInt64
@@ -289,7 +291,7 @@ func (r *Repository) WithLock(ctx context.Context, userID int64, fn func(*Store)
 		return ErrLockUnavailable
 	}
 
-	store := &Store{conn: conn}
+	store := &Store{conn: conn, workflowSignal: r.WorkflowSignal}
 	defer func() {
 		// 释放必须在同一连接上；panic 路径同样执行（defer 双保险）。
 		// 对齐 Python wait_for(RELEASE_LOCK, 5)：父 ctx 取消后仍应尝试释放。
@@ -313,7 +315,7 @@ func (r *Repository) Reader(ctx context.Context, fn func(*Store) error) error {
 		return err
 	}
 	defer conn.Close() //nolint:errcheck // 归还池连接
-	return fn(&Store{conn: conn})
+	return fn(&Store{conn: conn, workflowSignal: r.WorkflowSignal})
 }
 
 // WithBotLock 在专用连接上非阻塞尝试获取已销号成员清理的 Bot 级互斥锁
@@ -326,7 +328,7 @@ func (r *Repository) WithBotLock(ctx context.Context, botID int64, fn func(*Stor
 	if err != nil {
 		return false, err
 	}
-	name := fmt.Sprintf("sakura_guard:deleted:%d", botID)
+	name := subjectLock(ctx, "deleted", botID)
 
 	lockCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	var acquired sql.NullInt64
@@ -341,7 +343,7 @@ func (r *Repository) WithBotLock(ctx context.Context, botID int64, fn func(*Stor
 		return false, nil
 	}
 
-	store := &Store{conn: conn}
+	store := &Store{conn: conn, workflowSignal: r.WorkflowSignal}
 	defer func() {
 		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer releaseCancel()

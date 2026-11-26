@@ -13,6 +13,8 @@ package guard
 import (
 	"context"
 	"fmt"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/guardstate"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"strings"
 	"time"
 
@@ -32,9 +34,7 @@ type BlacklistUpsert struct {
 
 // Whitelisted 检查用户是否在指定群白名单中（repository.py:133-139）。
 func (s *Store) Whitelisted(ctx context.Context, chatID, userID int64) (bool, error) {
-	row, err := s.One(ctx,
-		"SELECT user_id FROM moderation_whitelist WHERE chat_id=? AND user_id=?",
-		chatID, userID)
+	row, err := s.readState(ctx, guardstate.Exemptions, "user_id", "chat_id=? AND user_id=?", chatID, userID)
 	return row != nil, err
 }
 
@@ -51,18 +51,13 @@ func (s *Store) AddWhitelist(ctx context.Context, chatID, userID int64, reviewer
 	if reviewerID != nil {
 		revIDArg = *reviewerID
 	}
-	_, err := s.Exec(ctx,
-		"INSERT INTO moderation_whitelist (chat_id,user_id,reviewer_id,reviewer_actor,created_at) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE reviewer_id=VALUES(reviewer_id),reviewer_actor=VALUES(reviewer_actor)",
-		chatID, userID, revIDArg, actor, db.MysqlDatetime(db.NowUTC()))
-	return err
+	return s.putState(ctx, guardstate.Exemptions, "chat_id,user_id,reviewer_id,reviewer_actor,created_at", "reviewer_id=VALUES(reviewer_id),reviewer_actor=VALUES(reviewer_actor)", chatID, userID, revIDArg, actor, db.MysqlDatetime(db.NowUTC()))
 }
 
 // RemoveWhitelist 从指定群白名单中移除用户（repository.py:156-159）。
 func (s *Store) RemoveWhitelist(ctx context.Context, chatID, userID int64) error {
-	_, err := s.Exec(ctx,
-		"DELETE FROM moderation_whitelist WHERE chat_id=? AND user_id=?",
-		chatID, userID)
-	return err
+	_, e := s.changeState(ctx, guardstate.Exemptions, "", nil, "chat_id=? AND user_id=?", chatID, userID)
+	return e
 }
 
 // Blacklisted 返回用户是否在全局黑名单中（如需完整行使用 s.Blacklist）。
@@ -73,10 +68,8 @@ func (s *Store) Blacklisted(ctx context.Context, userID int64) (bool, error) {
 
 // TouchBlacklist 刷新全局黑名单用户的最后命中时间（repository.py:127-131）。
 func (s *Store) TouchBlacklist(ctx context.Context, userID int64) error {
-	_, err := s.Exec(ctx,
-		"UPDATE moderation_blacklist SET last_seen_at=? WHERE user_id=?",
-		db.MysqlDatetime(db.NowUTC()), userID)
-	return err
+	_, e := s.changeState(ctx, guardstate.Blocks, "last_seen_at=?", []any{db.MysqlDatetime(db.NowUTC())}, "user_id=?", userID)
+	return e
 }
 
 // UpsertBlacklist 写入或更新全局永久黑名单记录（repository.py:224-240）。
@@ -102,26 +95,15 @@ func (s *Store) UpsertBlacklist(ctx context.Context, in BlacklistUpsert) error {
 		firstSeen = now
 	}
 
-	_, err := s.Exec(ctx, `
-		INSERT INTO moderation_blacklist
-		(user_id,source_chat_id,case_id,payload,reviewer_id,reviewer_actor,first_seen_at,last_seen_at)
-		VALUES (?,?,?,?,?,?,?,?)
-		ON DUPLICATE KEY UPDATE
-			last_seen_at=VALUES(last_seen_at),
-			reviewer_id=VALUES(reviewer_id),
-			reviewer_actor=VALUES(reviewer_actor),
-			source_chat_id=VALUES(source_chat_id),
-			case_id=VALUES(case_id),
-			payload=VALUES(payload)
-	`, in.UserID, in.SourceChatID, in.CaseID, db.EncodeJSONMust(payload),
-		revIDArg, actor, db.MysqlDatetime(firstSeen.UTC()), db.MysqlDatetime(now))
-	return err
+	return s.putState(ctx, guardstate.Blocks, "user_id,source_chat_id,case_id,payload,reviewer_id,reviewer_actor,first_seen_at,last_seen_at",
+		"last_seen_at=VALUES(last_seen_at),reviewer_id=VALUES(reviewer_id),reviewer_actor=VALUES(reviewer_actor),source_chat_id=VALUES(source_chat_id),case_id=VALUES(case_id),payload=VALUES(payload)",
+		in.UserID, in.SourceChatID, in.CaseID, db.EncodeJSONMust(payload), revIDArg, actor, db.MysqlDatetime(firstSeen.UTC()), db.MysqlDatetime(now))
 }
 
 // RemoveBlacklist 移除全局黑名单记录，返回是否实际删除（guard.py:648）。
 func (s *Store) RemoveBlacklist(ctx context.Context, userID int64) (bool, error) {
-	n, err := s.Exec(ctx, "DELETE FROM moderation_blacklist WHERE user_id=?", userID)
-	return n > 0, err
+	n, e := s.changeState(ctx, guardstate.Blocks, "", nil, "user_id=?", userID)
+	return n > 0, e
 }
 
 // RecordPattern 记录观察期发言特征指纹（repository.py:315-320 save_observation_pattern）。
@@ -160,11 +142,7 @@ func (s *Store) ActiveAssistant(ctx context.Context, botID int64) (Row, error) {
 	if botID == 0 {
 		return nil, nil
 	}
-	return s.One(ctx, `
-		SELECT username, bot_id FROM moderation_verification_assistants
-		WHERE bot_id=? AND seen_at >= UTC_TIMESTAMP() - INTERVAL 90 SECOND
-		ORDER BY seen_at DESC LIMIT 1
-	`, botID)
+	return s.readState(ctx, guardstate.Presence, "username,bot_id", "bot_id=? AND seen_at>=UTC_TIMESTAMP()-INTERVAL 90 SECOND ORDER BY seen_at DESC LIMIT 1", botID)
 }
 
 // Whitelisted 免锁检查用户是否在指定群白名单中。
@@ -242,6 +220,9 @@ func (r *Repository) ActiveAssistant(ctx context.Context, botID int64) (Row, err
 // RetentionCleanup 执行 Guard 周期性审计数据留存清理（逐字对齐 repository.py:581-604 cleanup）：
 // 永久黑白名单、待审核案件、关联申诉案件与有未完成子任务的记录绝不删除。
 func (r *Repository) RetentionCleanup(ctx context.Context, retentionDays int) error {
+	if guardstate.FromLegacyContext(ctx).Tenant != tenant.DefaultTenantID {
+		return tenant.ErrCrossTenantAccess
+	}
 	if retentionDays <= 0 {
 		retentionDays = 90
 	}
@@ -254,8 +235,7 @@ func (r *Repository) RetentionCleanup(ctx context.Context, retentionDays int) er
 			"DELETE FROM moderation_observation_patterns WHERE seen_at < UTC_TIMESTAMP() - INTERVAL 7 DAY LIMIT 5000"); err != nil {
 			return err
 		}
-		if _, err := s.Exec(ctx,
-			"DELETE FROM moderation_verification_assistants WHERE seen_at < UTC_TIMESTAMP() - INTERVAL 1 DAY LIMIT 200"); err != nil {
+		if _, err := s.changeState(ctx, guardstate.Presence, "", nil, "seen_at < UTC_TIMESTAMP() - INTERVAL 1 DAY LIMIT 200"); err != nil {
 			return err
 		}
 		if _, err := s.Exec(ctx,

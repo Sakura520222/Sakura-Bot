@@ -8,6 +8,8 @@
     "test:guard": "node --experimental-strip-types --test tests/guard-autosave.test.ts",
     "test:assistant:browser": "node tests/qa-assistant-browser.mjs",
     "test:channel-mappings:browser": "node tests/channel-mappings-browser.mjs",
+    "test:guard-subjects:browser": "node tests/guard-subjects-browser.mjs",
+    "test:business-roles:browser": "node tests/business-roles-browser.mjs",
     "test:wiki-spaces:browser": "node tests/wiki-spaces-browser.mjs",
     "test:wiki-domains:browser": "node tests/wiki-domain-browser.mjs",
     "test:wiki:browser": "node tests/wiki-browser.mjs",

@@ -19,6 +19,8 @@ func (s *Server) registerManagedGuard(mux *http.ServeMux) {
 	mux.HandleFunc("PUT "+path, s.managedGuardSettings)
 	mux.HandleFunc("GET "+path+"/cases", s.managedGuardCases)
 	mux.HandleFunc("GET "+path+"/audit", s.managedGuardAudit)
+	mux.HandleFunc("GET "+path+"/subjects/{kind}", s.guardSubjects)
+	mux.HandleFunc("PUT "+path+"/subjects/{kind}/{user}", s.guardSubjects)
 	mux.HandleFunc("POST "+path+"/cases/{case_id}/review", s.reviewManagedGuardCase)
 }
 func (s *Server) guardAsset(w http.ResponseWriter, r *http.Request, permission rbac.Permission) (*tenant.ManagedChat, bool) {

@@ -26,7 +26,10 @@ func TestManagedGuardTenantRolesAndLiveRights(t *testing.T) {
 	_, err = raw.Exec(`CREATE TABLE managed_chats (tenant_id TEXT,community_id TEXT,id TEXT,telegram_chat_id INTEGER,chat_type TEXT,title TEXT,username TEXT,enabled INTEGER);
     INSERT INTO managed_chats VALUES ('a','c','asset',-100111,'supergroup','test','',TRUE);
     CREATE TABLE tenants(id TEXT,status TEXT); INSERT INTO tenants VALUES ('a','active');
-    CREATE TABLE managed_guard_policies(tenant_id TEXT,community_id TEXT,managed_chat_id TEXT,mode TEXT,revision INTEGER,enabled_since INTEGER,rules_json TEXT);
+    CREATE TABLE guard_subject_blocks(tenant_id TEXT,user_id INTEGER,PRIMARY KEY(tenant_id,user_id));
+CREATE TABLE guard_chat_exemptions(tenant_id TEXT,chat_id INTEGER,user_id INTEGER,PRIMARY KEY(tenant_id,chat_id,user_id));
+CREATE TABLE guard_legacy_namespaces(tenant_id TEXT PRIMARY KEY);
+CREATE TABLE managed_guard_policies(tenant_id TEXT,community_id TEXT,managed_chat_id TEXT,mode TEXT,revision INTEGER,enabled_since INTEGER,rules_json TEXT);
     CREATE TABLE managed_guard_cases(tenant_id TEXT,community_id TEXT,managed_chat_id TEXT,status TEXT,updated_at INTEGER);
     CREATE TABLE managed_guard_audit(tenant_id TEXT,community_id TEXT,managed_chat_id TEXT,id TEXT,actor TEXT,event TEXT,case_id TEXT,policy_revision INTEGER,occurred_at INTEGER);`)
 	if err != nil {

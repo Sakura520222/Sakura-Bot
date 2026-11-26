@@ -16,6 +16,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/guardstate"
 	"github.com/Sakura520222/Sakura-Bot/internal/mainbot"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/channelidentity"
@@ -32,6 +33,7 @@ func run() int {
 	showVersion := flag.Bool("version", false, "显示版本")
 	adoptMedia := flag.Bool("adopt-local-media", false, "验证并迁移原租户本地媒体到已配置的 S3 桶")
 	backfill := flag.Bool("backfill-channel-ids", false, "分批补齐原租户历史记录的 Telegram 频道标识")
+	guardBackfill := flag.Bool("backfill-guard-state", false, "分批复制原 Guard 名单、申诉草稿和助手心跳至租户表")
 	controlPlane := flag.Bool("control-plane", false, "启动托管控制台/API 服务")
 	setupOwner := flag.String("bootstrap-owner", "", "从服务器初始化本地平台所有者，值为用户名")
 	ownerPasswordFile := flag.String("owner-password-file", "", "本地所有者密码文件，仅用于 --bootstrap-owner")
@@ -51,7 +53,7 @@ func run() int {
 		return 0
 	}
 	modes := 0
-	for _, enabled := range []bool{*backfill, *adoptMedia, *restoreConfig != 0, *exportState != "", *importConfig, *exportConfig != "", *controlPlane, *setupOwner != "", *migratePlatform, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors} {
+	for _, enabled := range []bool{*guardBackfill, *backfill, *adoptMedia, *restoreConfig != 0, *exportState != "", *importConfig, *exportConfig != "", *controlPlane, *setupOwner != "", *migratePlatform, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors} {
 		if enabled {
 			modes++
 		}
@@ -63,6 +65,21 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *guardBackfill {
+		manager := db.NewMain(config.Default())
+		if err := manager.OpenMain(ctx); err != nil {
+			slog.Error("打开 Guard 数据库失败", "error", err)
+			return 1
+		}
+		defer manager.Close()
+		n, err := guardstate.Import(ctx, manager.DB)
+		if err != nil {
+			slog.Error("原 Guard 数据迁移中断", "copied", n, "error", err)
+			return 1
+		}
+		slog.Info("原 Guard 数据校准完成", "copied", n)
+		return 0
+	}
 	if *backfill {
 		cfg := config.Default()
 		manager := db.NewMain(cfg)

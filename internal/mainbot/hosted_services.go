@@ -6,6 +6,7 @@ package mainbot
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
@@ -79,6 +80,7 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 		main.UseRedis(deps.Cache.Client())
 		main.UseArchive(deps.KnowledgeArchive)
 		main.UseAgentApprovals(deps.Agents)
+		main.UseWorkflowSignals(deps.Workflows)
 		deps.ManagedGuard = main.ManagedGuard()
 		deps.Distribution = main.Distribution()
 		deps.CheckDistribution = main.CheckDistribution
@@ -145,8 +147,28 @@ func bindNative(q *eventQueue, d *mtproto.Dispatcher, bot *mtproto.Client, r *bo
 			}
 		})
 	}
+	persist := func(c context.Context, write func(context.Context) error) {
+		c, cancel := context.WithCancel(c)
+		stop := context.AfterFunc(q.ctx, cancel)
+		defer cancel()
+		defer stop()
+		for c.Err() == nil {
+			if err := write(c); err == nil {
+				return
+			}
+			select {
+			case <-c.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}
 	handle := func(c context.Context, m *mtproto.IncomingMessage, edit bool) {
 		if m == nil || (m.ChatID > 0 && !botingress.IsNativeAgentStart(m)) {
+			return
+		}
+		if !edit && m.ChatID < 0 && m.ReplyToMsgID > 0 && (m.Text == "/report" || strings.HasPrefix(m.Text, "/report@")) {
+			persist(c, func(work context.Context) error { return r.NativeMessage(work, m, false, legacyGuard(m.ChatID)) })
 			return
 		}
 		submit(c, m.ChatID, func(work context.Context) error {
@@ -154,6 +176,11 @@ func bindNative(q *eventQueue, d *mtproto.Dispatcher, bot *mtproto.Client, r *bo
 		})
 	}
 	d.OnNewMessage(func(c context.Context, m *mtproto.IncomingMessage) { handle(c, m, false) })
+	d.OnParticipant(func(c context.Context, ev mtproto.ParticipantEvent) {
+		// This callback is the native delivery boundary. Persist the member fact
+		// before releasing the dispatcher, including through database reconnects.
+		persist(c, func(work context.Context) error { return r.NativeMember(work, ev) })
+	})
 	d.OnMessageEdited(func(c context.Context, m *mtproto.IncomingMessage) { handle(c, m, true) })
 	d.OnCallbackQuery(func(c context.Context, ev mtproto.CallbackEvent) {
 		if !botingress.IsNativeAgentCallback(ev) {
