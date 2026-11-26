@@ -110,7 +110,7 @@ func (s *Store) readForwardingPeer(ctx context.Context, l lease, sourceID string
 	return peer, err
 }
 
-func (s *Store) commitForwardingAccount(ctx context.Context, tx *database.TenantTx, l lease, rule distribution.Rule, page forwardPage) error {
+func (s *Store) guardForwardingAccount(ctx context.Context, tx *database.TenantTx, l lease, rule distribution.Rule) error {
 	if rule.Tenant != l.tid || rule.External == nil || rule.External.UserBot != l.id {
 		return ErrLease
 	}
@@ -122,7 +122,11 @@ func (s *Store) commitForwardingAccount(ctx context.Context, tx *database.Tenant
 	if err = row.Scan(&id); errors.Is(err, sql.ErrNoRows) {
 		return ErrLease
 	}
-	if err != nil || len(page.next) == 0 {
+	return err
+}
+
+func (s *Store) commitForwardingAccount(ctx context.Context, tx *database.TenantTx, l lease, rule distribution.Rule, page forwardPage) error {
+	if err := s.guardForwardingAccount(ctx, tx, l, rule); err != nil || len(page.next) == 0 {
 		return err
 	}
 	session, err := s.seal(l, "session", page.next)

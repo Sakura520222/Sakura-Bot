@@ -28,6 +28,14 @@ func TargetContentConflict(applied, observed Content) string {
 		!slices.Equal(targetEntities(applied.Entities), targetEntities(observed.Entities)) {
 		return TargetChanged
 	}
+	if applied.Forward != nil {
+		if observed.Forward == nil {
+			return TargetUnverified
+		}
+		if *applied.Forward != *observed.Forward {
+			return TargetChanged
+		}
+	}
 	if applied.Kind == "text" || applied.Kind == "poll" {
 		return ""
 	}

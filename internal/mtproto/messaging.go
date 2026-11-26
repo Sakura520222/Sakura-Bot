@@ -360,17 +360,25 @@ func (c *Client) ForwardMessages(ctx context.Context, fromPeer, toPeer any, mess
 		randomIDs[i] = cryptoRandInt64()
 	}
 
+	upd, err := c.forwardInputMessages(ctx, api, fromIn, toIn, messageIDs, randomIDs)
+	if err != nil {
+		return nil, err
+	}
+	return extractMultipleSentMessageIDs(upd, randomIDs), nil
+}
+
+func (c *Client) forwardInputMessages(ctx context.Context, api *tg.Client, from, to tg.InputPeerClass, ids []int, randomIDs []int64) (tg.UpdatesClass, error) {
 	upd, err := api.MessagesForwardMessages(ctx, &tg.MessagesForwardMessagesRequest{
-		FromPeer: fromIn,
-		ID:       messageIDs,
+		FromPeer: from,
+		ID:       ids,
 		RandomID: randomIDs,
-		ToPeer:   toIn,
+		ToPeer:   to,
 	})
 	if err != nil {
 		return nil, err
 	}
 	c.Peers().ApplyUpdates(upd)
-	return extractMultipleSentMessageIDs(upd, randomIDs), nil
+	return upd, nil
 }
 
 // PinMessage 置顶指定会话中的单条消息。

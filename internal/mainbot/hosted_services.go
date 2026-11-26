@@ -116,6 +116,7 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 		deps.Distribution = main.Distribution()
 		deps.CheckDistribution = main.CheckDistribution
 		deps.CheckDistributionTarget = main.CheckDistributionTarget
+		deps.CheckNativeCollectorTarget = main.CheckNativeCollectorTarget
 		deps.ResolveDistributionSource = main.ResolveDistributionSource
 		deps.WebhookQueue = main
 		if !inPlace || cfg.MainWebhookTransport() {

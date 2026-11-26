@@ -38,6 +38,8 @@ func (s *Server) distributionError(w http.ResponseWriter, err error) {
 		writeV1Error(w, 409, "DISTRIBUTION_PROTECTED", "来源频道已开启内容保护", nil)
 	case errors.Is(err, botingress.ErrDistributionRights):
 		writeV1Error(w, 409, "DISTRIBUTION_RIGHTS", "请检查主 Bot 的频道管理和发布权限", nil)
+	case errors.Is(err, botingress.ErrNativeCollectorRights):
+		writeV1Error(w, 409, "DISTRIBUTION_NATIVE_RIGHTS", "请将所选 UserBot 添加为目标频道管理员并授予发布权限", nil)
 	default:
 		writeV1Error(w, 503, "DISTRIBUTION_UNAVAILABLE", "频道分发暂时不可用", nil)
 	}
@@ -76,7 +78,8 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		data = map[string]any{"items": items, "sender_ready": s.deps.CheckDistribution != nil,
-			"external_source_ready": externalReady, "external_media_ready": externalReady && s.deps.MediaAssets != nil}
+			"external_source_ready": externalReady, "external_media_ready": externalReady && s.deps.MediaAssets != nil,
+			"external_native_ready": externalReady && s.deps.CheckNativeCollectorTarget != nil}
 	case r.Method == "GET":
 		var items []distribution.Mapping
 		items, err = svc.Mappings(r.Context(), c, id)
@@ -183,6 +186,20 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 			}
 			if err != nil {
 				break
+			}
+			if rule.ExternalNative() {
+				if s.deps.CheckNativeCollectorTarget == nil {
+					writeV1Error(w, 409, "DISTRIBUTION_USERBOT_REQUIRED", "公开频道原生转发需要云端 UserBot", nil)
+					return
+				}
+				user, accountErr := svc.CollectorTelegramID(r.Context(), rule.External.UserBot)
+				if accountErr != nil {
+					err = accountErr
+					break
+				}
+				if err = s.deps.CheckNativeCollectorTarget(r.Context(), chats[0], user); err != nil {
+					break
+				}
 			}
 		}
 		saved, saveErr := svc.Save(r.Context(), c, rule)

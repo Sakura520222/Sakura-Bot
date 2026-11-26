@@ -116,8 +116,9 @@ type Deps struct {
 	Logger                   *slog.Logger
 	StaticDir                string
 
-	CheckDistributionTarget   func(context.Context, int64) error
-	ResolveDistributionSource func(context.Context, string) (distribution.ExternalSource, error)
+	CheckDistributionTarget    func(context.Context, int64) error
+	CheckNativeCollectorTarget func(context.Context, int64, int64) error
+	ResolveDistributionSource  func(context.Context, string) (distribution.ExternalSource, error)
 }
 
 type Server struct {

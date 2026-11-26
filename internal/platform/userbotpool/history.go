@@ -218,13 +218,7 @@ func (s *Store) finishPage(ctx context.Context, l lease, j Job, chat tenant.Mana
 			return e
 		}
 		if p.Peer.ID != 0 {
-			q := `INSERT INTO userbot_peer_cache (tenant_id,account_id,managed_chat_id,peer_box) VALUES(?,?,?,?)`
-			if s.dialect == database.DialectMySQL {
-				q += " ON DUPLICATE KEY UPDATE peer_box=VALUES(peer_box)"
-			} else {
-				q += " ON CONFLICT(tenant_id,account_id,managed_chat_id) DO UPDATE SET peer_box=excluded.peer_box"
-			}
-			if _, e = tx.ExecContext(ctx, q, l.tid, l.id, chat.ID, peer); e != nil {
+			if e = s.storeManagedPeer(ctx, tx, l, chat.ID, peer); e != nil {
 				return e
 			}
 		}
@@ -239,6 +233,17 @@ func (s *Store) finishPage(ctx context.Context, l lease, j Job, chat tenant.Mana
 		_, e = tx.ExecContext(ctx, fmt.Sprintf(`UPDATE tenant_userbots SET session_box=?,last_error='',next_ms=%s+3000 WHERE tenant_id=? AND id=? AND fence=?`, s.clockSQL()), sealed, l.tid, l.id, l.key)
 		return e
 	})
+}
+
+func (s *Store) storeManagedPeer(ctx context.Context, tx *database.TenantTx, l lease, asset, peerBox string) error {
+	q := `INSERT INTO userbot_peer_cache (tenant_id,account_id,managed_chat_id,peer_box) VALUES(?,?,?,?)`
+	if s.dialect == database.DialectMySQL {
+		q += " ON DUPLICATE KEY UPDATE peer_box=VALUES(peer_box)"
+	} else {
+		q += " ON CONFLICT(tenant_id,account_id,managed_chat_id) DO UPDATE SET peer_box=excluded.peer_box"
+	}
+	_, err := tx.ExecContext(ctx, q, l.tid, l.id, asset, peerBox)
+	return err
 }
 
 func CancelOnPause(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat) error {

@@ -49,33 +49,48 @@ func validExternal(e ExternalSource) bool {
 		e.Username != "" && PublicChannelUsername(e.Username) == e.Username
 }
 
+func (r Rule) ExternalNative() bool { return r.External != nil && r.Mode == "native" }
+
 func (s *Store) externalAccount(ctx context.Context, tx *database.TenantTx, tenantID, accountID, owner string) (bool, error) {
-	row, err := tx.QueryRowContext(ctx, `SELECT a.id FROM tenant_userbots a
+	id, err := s.externalAccountIdentity(ctx, tx, tenantID, accountID, owner)
+	return id > 0, err
+}
+
+func (s *Store) externalAccountIdentity(ctx context.Context, tx *database.TenantTx, tenantID, accountID, owner string) (int64, error) {
+	row, err := tx.QueryRowContext(ctx, `SELECT a.telegram_user_id FROM tenant_userbots a
  WHERE a.tenant_id=? AND a.id=? AND (?='' OR a.owner_id=?) AND a.state='ready' AND `+
 		tenantstore.AuthorizedUserBotOwnerSQL+s.lockSuffix(), tenantID, accountID, owner, owner)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	var id string
+	var id int64
 	err = row.Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return 0, nil
 	}
-	return err == nil, err
+	return id, err
 }
 
 func (s *Store) CheckCollectorAccount(ctx context.Context, accountID string) error {
+	_, err := s.CollectorTelegramID(ctx, accountID)
+	return err
+}
+
+func (s *Store) CollectorTelegramID(ctx context.Context, accountID string) (int64, error) {
 	tc, err := tenant.RequireContext(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
-		allowed, err := s.externalAccount(ctx, tx, tc.TenantID, accountID, tc.ActorID)
-		if err == nil && !allowed {
+	var id int64
+	err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		var err error
+		id, err = s.externalAccountIdentity(ctx, tx, tc.TenantID, accountID, tc.ActorID)
+		if err == nil && id <= 0 {
 			return ErrMissing
 		}
 		return err
 	})
+	return id, err
 }
 
 func (s *Store) saveExternalSource(ctx context.Context, tx *database.TenantTx, tc tenant.Context, community string, e *ExternalSource) error {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/gotd/td/tgerr"
@@ -47,6 +48,7 @@ func (s *Store) eligible() string {
 	if s.distribution != nil {
 		jobs += s.forwardingDue()
 		jobs += s.forwardingMediaDue()
+		jobs += distribution.NativeWorkerDue(s.senderBotID, s.clockSQL())
 	}
 	return tenantActive + " AND " + ownerEligible + ` AND (a.state='authorizing' AND a.deadline_ms>` + s.clockSQL() +
 		` OR a.state='revoking' OR (a.state='ready' AND ( ` + jobs + ` )))`
@@ -278,6 +280,11 @@ func (s *Store) work(ctx context.Context, l lease, api Transport) error {
 	if s.distribution != nil {
 		if collector, ok := api.(forwardingTransport); ok {
 			if handled, err := s.collectForwarding(ctx, l, acc, collector); handled || err != nil {
+				return err
+			}
+		}
+		if sender, ok := api.(nativeForwardingTransport); ok {
+			if handled, err := s.publishNativeForward(ctx, l, acc, sender); handled || err != nil {
 				return err
 			}
 		}

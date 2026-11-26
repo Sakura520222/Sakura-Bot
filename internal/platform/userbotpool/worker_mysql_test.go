@@ -252,6 +252,11 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 	}
 	exerciseHostedForwarding(t, db, cfg, s, worker2, a, b, com, id, *chat, rawSession)
 	exerciseHostedMedia(t, db, cfg, s, worker2, a, b, com, id, *chat, rawSession)
+	nativeTarget, e := repo.BindManagedChat(a, com, -1001234567921, tenant.ChatTypeChannel, "Native private target", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	exerciseHostedNative(t, db, cfg, s, worker2, a, b, com, id, *nativeTarget, rawSession)
 	if _, e := s.StartHistory(a, id, com, chat.ID, 4, 10, true, ""); !errors.Is(e, ErrNotFound) {
 		t.Fatalf("disabled archive %v", e)
 	}

@@ -12,6 +12,37 @@ import (
 	"github.com/gotd/td/tg"
 )
 
+// FromNativeMTProto keeps native-only payloads routable without staging bytes.
+// An opaque payload may be forwarded but cannot be compared for target edits.
+func FromNativeMTProto(msg *mtproto.IncomingMessage) (Content, bool) {
+	if msg == nil {
+		return Content{}, false
+	}
+	content, ok := FromMTProto(msg, msg.EditDate != nil)
+	if !ok {
+		if msg.ID <= 0 || msg.Date.IsZero() || !msg.IsBroadcast {
+			return Content{}, false
+		}
+		if _, plain := msg.Raw.(*tg.Message); !plain {
+			return Content{}, false
+		}
+		content = Content{ID: int64(msg.ID), Published: msg.Date.Unix(), Changed: msg.Date.Unix(), Kind: "native_opaque", Protected: msg.ProtectedContent}
+		if msg.EditDate != nil {
+			content.Changed, content.Edited = msg.EditDate.Unix(), true
+		}
+		if msg.GroupedID != 0 {
+			content.Album = strconv.FormatInt(msg.GroupedID, 10)
+		}
+	}
+	if raw, ok := msg.Raw.(*tg.Message); ok && raw != nil {
+		if fwd, ok := raw.GetFwdFrom(); ok {
+			content.Forward = &ForwardOrigin{Peer: mtproto.PeerMarkedID(fwd.FromID), Post: fwd.ChannelPost, Date: fwd.Date, Name: fwd.FromName}
+		}
+	}
+	content.Media.File = ""
+	return content, true
+}
+
 func (s *Store) WantsNativeEvent(ctx context.Context, ch tenant.ManagedChat, msgID int64, edited bool) (bool, error) {
 	row, e := s.scoped.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM forwarding_rules WHERE tenant_id=? AND community_id=? AND source_asset=? AND enabled=TRUE)
 	 OR (? AND EXISTS(SELECT 1 FROM forward_message_mappings WHERE tenant_id=? AND community_id=? AND target_chat_id=? AND target_message_id=?))`, ch.TenantID, ch.CommunityID, ch.ID, edited, ch.TenantID, ch.CommunityID, ch.TelegramChatID, msgID)

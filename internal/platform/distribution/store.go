@@ -142,7 +142,7 @@ func valid(r Rule) bool {
 		return false
 	}
 	if r.External != nil {
-		return r.Source == "" && r.Mode != "native" && validExternal(*r.External)
+		return r.Source == "" && validExternal(*r.External)
 	}
 	return r.Source != "" && r.Source != r.Target
 }

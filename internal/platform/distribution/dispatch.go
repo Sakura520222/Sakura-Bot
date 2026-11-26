@@ -64,21 +64,41 @@ func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batc
 	return true, nil
 }
 
-// Dispatch writes a durable non-idempotent send fence before crossing the Bot
-// API boundary. The final transaction locks the bindings, rule and mapping, so
-// an unbind or newer edit cannot redirect an admitted operation.
 func (s *Store) Dispatch(ctx context.Context, b Batch, pre Outcome, deliver Deliver) error {
+	if b.Publish && b.Rule.ExternalNative() {
+		return ErrRule
+	}
+	return s.dispatch(ctx, b, pre, nil, deliver)
+}
+
+func (s *Store) DispatchNative(ctx context.Context, b Batch, pre Outcome, guard func(context.Context, *database.TenantTx) error, deliver Deliver) error {
+	if !b.Publish || !b.Rule.ExternalNative() || guard == nil {
+		return ErrRule
+	}
+	return s.dispatch(ctx, b, pre, guard, deliver)
+}
+
+// dispatch commits a durable send fence before a non-idempotent Telegram
+// operation. Bindings, rule, mapping and any collector lease are checked again
+// before transport.
+func (s *Store) dispatch(ctx context.Context, b Batch, pre Outcome, guard func(context.Context, *database.TenantTx) error, deliver Deliver) error {
 	if len(b.Items) == 0 {
 		return ErrRule
 	}
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: b.Rule.Tenant, CommunityID: b.Rule.Community})
 	want := "working"
-	if pre.Status == "" && b.Publish {
+	needsFence := b.Publish || b.Rule.ExternalNative() && b.Items[0].Deleted && b.Items[0].TargetID > 0 && b.Rule.Delete == "mark"
+	if pre.Status == "" && needsFence {
 		var fenced bool
 		err := s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
 			valid, err := s.validateBatch(ctx, tx, b, want)
 			if err != nil || !valid {
 				return err
+			}
+			if guard != nil {
+				if err = guard(ctx, tx); err != nil {
+					return err
+				}
 			}
 			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='sending',due_at=? WHERE tenant_id=? AND rule_id=? AND lease_id=? AND sync_status='working'`, s.now().Add(time.Minute).UnixMilli(), b.Rule.Tenant, b.Rule.ID, b.Lease)
 			fenced = err == nil
@@ -93,6 +113,11 @@ func (s *Store) Dispatch(ctx context.Context, b Batch, pre Outcome, deliver Deli
 		valid, err := s.validateBatch(ctx, tx, b, want)
 		if err != nil || !valid {
 			return err
+		}
+		if guard != nil {
+			if err = guard(ctx, tx); err != nil {
+				return err
+			}
 		}
 		o := pre
 		if b.Rule.External != nil && !b.Items[0].Deleted && o.Status == "" {

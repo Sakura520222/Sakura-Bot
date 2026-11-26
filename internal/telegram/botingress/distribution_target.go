@@ -59,6 +59,9 @@ func (r *Runtime) verifyDistributionTarget(ctx context.Context, rule distributio
 		return unavailable
 	}
 	observed, ok := distribution.FromMTProto(message, message.EditDate != nil)
+	if rule.ExternalNative() {
+		observed, ok = distribution.FromNativeMTProto(message)
+	}
 	if !ok {
 		return distribution.Outcome{Status: "blocked", Code: distribution.TargetUnverified}
 	}

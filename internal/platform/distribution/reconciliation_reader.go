@@ -27,14 +27,14 @@ func (s *Store) ReadReconciliation(ctx context.Context, reader ReconciliationRea
 	if err != nil {
 		return ReconciliationResult{}, err
 	}
-	result := reconciliationDelta(delta)
+	result := reconciliationDelta(delta, work.Rule.ExternalNative())
 	if work.Side == ReconcileSource && work.Rule.External != nil && result.State == ReconciliationCurrent {
 		result.Delay = max(30*time.Second, result.Earliest)
 	}
 	return result, nil
 }
 
-func reconciliationDelta(delta mtproto.ChannelChanges) ReconciliationResult {
+func reconciliationDelta(delta mtproto.ChannelChanges, native bool) ReconciliationResult {
 	result := ReconciliationResult{
 		State: ReconciliationCurrent,
 		PTS:   delta.PTS, Delay: max(5*time.Minute, delta.RetryAfter), Earliest: delta.RetryAfter,
@@ -48,7 +48,7 @@ func reconciliationDelta(delta mtproto.ChannelChanges) ReconciliationResult {
 	case !delta.Final:
 		result.State, result.Delay = ReconciliationPaging, max(time.Second, delta.RetryAfter)
 	}
-	result.Changes = reconciliationMessages(delta.Messages, delta.SnapshotPTS)
+	result.Changes = reconciliationMessages(delta.Messages, delta.SnapshotPTS, native)
 	for _, id := range delta.Deleted {
 		result.Changes = append(result.Changes, ReconciliationChange{Content: Content{ID: int64(id)}, Deleted: true})
 	}
@@ -74,20 +74,27 @@ func (s *Store) readBackfillPage(ctx context.Context, reader ReconciliationReade
 		return ReconciliationResult{}, errors.New("Telegram snapshot predates the history anchor")
 	}
 	result.Backfill.SnapshotPTS = snapshot.PTS
-	result.Changes = reconciliationMessages(snapshot.Messages, snapshot.PTS)
+	result.Changes = reconciliationMessages(snapshot.Messages, snapshot.PTS, claim.Rule.ExternalNative())
 	for _, id := range snapshot.Missing {
 		result.Changes = append(result.Changes, ReconciliationChange{Content: Content{ID: id}, Unreadable: true})
 	}
 	return result, nil
 }
 
-func reconciliationMessages(messages []*mtproto.IncomingMessage, pts int64) []ReconciliationChange {
+func reconciliationMessages(messages []*mtproto.IncomingMessage, pts int64, native bool) []ReconciliationChange {
 	var changes []ReconciliationChange
 	for _, message := range messages {
 		if message == nil {
 			continue
 		}
-		if content, ok := FromMTProto(message, message.EditDate != nil); ok {
+		var content Content
+		var ok bool
+		if native {
+			content, ok = FromNativeMTProto(message)
+		} else {
+			content, ok = FromMTProto(message, message.EditDate != nil)
+		}
+		if ok {
 			content.SourcePTS = pts
 			changes = append(changes, ReconciliationChange{Content: content})
 		}

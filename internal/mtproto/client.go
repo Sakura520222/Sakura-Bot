@@ -1228,6 +1228,24 @@ func (m *UserBotManager) LeaveChannel(ctx context.Context, link string) JoinLeav
 // ListJoinedChannels 分页遍历对话列表并返回已加入的全部频道/超级群列表。
 func (m *UserBotManager) ListJoinedChannels(ctx context.Context) ([]ChannelInfo, error) {
 	c := m.Client()
+	return c.joinedChannels(ctx, 0)
+}
+
+// FindJoinedChannel resolves a private destination from the authenticated
+// account's own dialogs, alongside public destinations.
+func (c *Client) FindJoinedChannel(ctx context.Context, chatID int64) (*ChannelInfo, error) {
+	kind, id := ParseMarkedPeerID(chatID)
+	if kind != PeerKindChannel || id <= 0 {
+		return nil, errors.New("invalid channel identity")
+	}
+	channels, err := c.joinedChannels(ctx, chatID)
+	if err != nil || len(channels) == 0 {
+		return nil, err
+	}
+	return &channels[0], nil
+}
+
+func (c *Client) joinedChannels(ctx context.Context, only int64) ([]ChannelInfo, error) {
 	if c == nil || !c.IsConnected() || c.API() == nil {
 		return nil, errors.New("userbot client not available")
 	}
@@ -1237,6 +1255,7 @@ func (m *UserBotManager) ListJoinedChannels(ctx context.Context) ([]ChannelInfo,
 	var (
 		offsetDate int
 		offsetID   int
+		offsetChat int64
 		offsetPeer tg.InputPeerClass = &tg.InputPeerEmpty{}
 		seen                         = make(map[int64]struct{})
 		channels   []ChannelInfo
@@ -1282,7 +1301,13 @@ func (m *UserBotManager) ListJoinedChannels(ctx context.Context) ([]ChannelInfo,
 			}
 			seen[ch.ID] = struct{}{}
 			marked := ChannelMarkedID(ch.ID)
+			if only != 0 && marked != only {
+				continue
+			}
 			if cp, ok := c.Peers().GetByMarkedID(marked); ok {
+				if only != 0 {
+					return []ChannelInfo{*cp.ToChannelInfo(0)}, nil
+				}
 				channels = append(channels, *cp.ToChannelInfo(0))
 			}
 		}
@@ -1300,17 +1325,28 @@ func (m *UserBotManager) ListJoinedChannels(ctx context.Context) ([]ChannelInfo,
 			break
 		}
 		nextDate := 0
+		nextChat := PeerMarkedID(lastDlg.Peer)
 		for _, mc := range msgs {
-			if msg, ok := mc.(*tg.Message); ok && msg.ID == lastDlg.TopMessage {
-				nextDate = msg.Date
+			switch msg := mc.(type) {
+			case *tg.Message:
+				if msg.ID == lastDlg.TopMessage && PeerMarkedID(msg.PeerID) == nextChat {
+					nextDate = msg.Date
+				}
+			case *tg.MessageService:
+				if msg.ID == lastDlg.TopMessage && PeerMarkedID(msg.PeerID) == nextChat {
+					nextDate = msg.Date
+				}
+			}
+			if nextDate > 0 {
 				break
 			}
 		}
-		if nextID := lastDlg.TopMessage; nextID == offsetID && nextDate == offsetDate {
+		if nextID := lastDlg.TopMessage; nextID == offsetID && nextDate == offsetDate && nextChat == offsetChat {
 			break
 		} else {
 			offsetID = nextID
 			offsetDate = nextDate
+			offsetChat = nextChat
 			offsetPeer = nextPeer
 		}
 	}

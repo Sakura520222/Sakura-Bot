@@ -17,6 +17,13 @@ type Media struct {
 	Unique string `json:"file_unique_id"`
 	Origin string `json:"source_file_unique_id,omitempty"`
 }
+type ForwardOrigin struct {
+	Peer int64  `json:"peer"`
+	Post int    `json:"post"`
+	Date int    `json:"date"`
+	Name string `json:"name,omitempty"`
+}
+
 type Content struct {
 	ID           int64                  `json:"message_id"`
 	Published    int64                  `json:"date"`
@@ -25,6 +32,7 @@ type Content struct {
 	Entities     []models.MessageEntity `json:"entities,omitempty"`
 	Kind         string                 `json:"kind"`
 	Media        Media                  `json:"media,omitempty"`
+	Forward      *ForwardOrigin         `json:"forward,omitempty"`
 	Album        string                 `json:"album,omitempty"`
 	ReplyTo      int64                  `json:"reply_to,omitempty"`
 	Spoiler      bool                   `json:"has_media_spoiler,omitempty"`
@@ -162,8 +170,12 @@ func (c Content) hash() string {
 	h := sha256.Sum256(raw)
 	return hex.EncodeToString(h[:])
 }
+func DeletedSourceNotice(locale string) string {
+	return i18n.TLang(locale, "dist.source_deleted", nil)
+}
+
 func MarkDeleted(c Content, locale string) (Content, bool) {
-	notice := i18n.TLang(locale, "dist.source_deleted", nil)
+	notice := DeletedSourceNotice(locale)
 	marker := "\n\n" + notice
 	if c.Kind != "text" && c.Text == "" {
 		marker = notice

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	"strconv"
 	"time"
 )
 
@@ -101,7 +102,7 @@ func (s *Store) Retry(ctx context.Context, c, rule, id string) error {
 		} else if err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',attempts=0,due_at=0,lease_id='' WHERE tenant_id=? AND community_id=? AND rule_id=? AND (id=? OR (?<>'' AND ?=0 AND source_grouped_id=? AND target_message_id=0)) AND sync_status IN ('failed','blocked') AND reason_code NOT IN ('protected_content','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid','external_media_unsupported','external_media_too_large')`, tid, c, rule, id, album, target, album)
+		res, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',attempts=0,due_at=0,lease_id='' WHERE tenant_id=? AND community_id=? AND rule_id=? AND (id=? OR (?<>'' AND ?=0 AND source_grouped_id=? AND target_message_id=0)) AND sync_status IN ('failed','blocked') AND reason_code NOT IN ('protected_content','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid','external_media_unsupported','external_media_too_large','native_edit_unsupported')`, tid, c, rule, id, album, target, album)
 		if err != nil {
 			return err
 		}
@@ -258,14 +259,16 @@ func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule
 	if !deleted && !c.Protected {
 		if r.External != nil && c.Kind != "text" {
 			c.Media.File = ""
-			switch {
-			case ExternalMediaLimit(c.Kind) == 0 || c.Media.Unique == "":
-				state, reason = "blocked", "external_media_unsupported"
-			case SameSourceMedia(c, m.Applied):
-			case m.MediaAsset != "" && m.Desired.Kind == c.Kind && m.Desired.Media.Unique == c.Media.Unique:
-				asset = m.MediaAsset
-			default:
-				mediaPending, reason = true, "external_media_waiting"
+			if !r.ExternalNative() {
+				switch {
+				case ExternalMediaLimit(c.Kind) == 0 || c.Media.Unique == "":
+					state, reason = "blocked", "external_media_unsupported"
+				case SameSourceMedia(c, m.Applied):
+				case m.MediaAsset != "" && m.Desired.Kind == c.Kind && m.Desired.Media.Unique == c.Media.Unique:
+					asset = m.MediaAsset
+				default:
+					mediaPending, reason = true, "external_media_waiting"
+				}
 			}
 		}
 		raw, err := json.Marshal(c)
@@ -329,6 +332,42 @@ type Batch struct {
 }
 
 func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
+	return s.claimDelivery(ctx, bot, "", "")
+}
+
+func (s *Store) ClaimNative(ctx context.Context, bot int64, collector string) (*Batch, error) {
+	tid, err := tenant.RequireTenantID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if collector == "" || bot <= 0 {
+		return nil, ErrRule
+	}
+	return s.claimDelivery(ctx, bot, tid, collector)
+}
+
+const nativePublicationSQL = `(r.external_source IS NOT NULL AND r.mode='native' AND m.target_message_id=0 AND m.source_deleted=FALSE)`
+const deliveryReadySQL = `
+ AND (m.sync_status='sending' OR (m.media_pending=FALSE AND (m.target_message_id>0 OR m.source_grouped_id='' OR NOT EXISTS (
+   SELECT 1 FROM forward_message_mappings album WHERE album.tenant_id=m.tenant_id AND album.rule_id=m.rule_id AND album.bot_id=m.bot_id
+    AND album.source_grouped_id=m.source_grouped_id AND album.media_pending=TRUE AND album.sync_status IN ('pending','working')))))
+ AND (m.sync_status='sending' OR m.target_message_id>0 OR m.source_deleted=TRUE OR NOT EXISTS (
+   SELECT 1 FROM forward_reconciliation f WHERE f.tenant_id=m.tenant_id AND f.rule_id=m.rule_id AND f.bot_id=m.bot_id AND f.side='source' AND (f.status='catching_up' OR f.backfill_pts>0)))
+ AND NOT EXISTS (SELECT 1 FROM forward_message_mappings prev WHERE prev.tenant_id=m.tenant_id AND prev.rule_id=m.rule_id AND prev.bot_id=m.bot_id
+   AND prev.source_message_id<m.source_message_id AND prev.sync_status IN ('pending','working','sending')
+   AND (m.source_grouped_id='' OR prev.source_grouped_id<>m.source_grouped_id))`
+
+// NativeWorkerDue is used inside the UserBot account scheduler (account alias a).
+func NativeWorkerDue(bot int64, clock string) string {
+	return ` OR EXISTS (
+ SELECT 1 FROM forward_message_mappings m
+ JOIN forwarding_rules r ON r.tenant_id=m.tenant_id AND r.community_id=m.community_id AND r.id=m.rule_id` + sourceJoins + `
+ JOIN managed_chats dst ON dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.id=r.target_asset AND dst.enabled=TRUE AND dst.chat_type='channel'
+ WHERE m.tenant_id=a.tenant_id AND r.source_userbot=a.id AND r.enabled=TRUE AND ` + usableSource + ` AND ` + nativePublicationSQL + `
+   AND m.bot_id=` + strconv.FormatInt(bot, 10) + ` AND m.sync_status IN ('pending','working') AND m.due_at<=` + clock + deliveryReadySQL + ")"
+}
+
+func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collector string) (*Batch, error) {
 	now := s.now().UnixMilli()
 	var tid, community, id string
 	var msg int64
@@ -337,15 +376,9 @@ func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
       JOIN tenants tn ON tn.id=r.tenant_id AND tn.status='active'`+sourceJoins+`
       JOIN managed_chats dst ON dst.id=r.target_asset AND dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.enabled=TRUE AND dst.chat_type='channel'
       WHERE `+usableSource+` AND m.bot_id=? AND (r.enabled=TRUE OR m.sync_status='sending') AND m.sync_status IN ('pending','working','sending') AND m.due_at<=?
-      AND (m.sync_status='sending' OR (m.media_pending=FALSE AND (m.target_message_id>0 OR m.source_grouped_id='' OR NOT EXISTS (
-       SELECT 1 FROM forward_message_mappings album WHERE album.tenant_id=m.tenant_id AND album.rule_id=m.rule_id AND album.bot_id=m.bot_id
-        AND album.source_grouped_id=m.source_grouped_id AND album.media_pending=TRUE AND album.sync_status IN ('pending','working')))))
-      AND (m.sync_status='sending' OR m.target_message_id>0 OR m.source_deleted=TRUE OR NOT EXISTS (
-       SELECT 1 FROM forward_reconciliation f WHERE f.tenant_id=m.tenant_id AND f.rule_id=m.rule_id AND f.bot_id=m.bot_id AND f.side='source' AND (f.status='catching_up' OR f.backfill_pts>0)))
-      AND NOT EXISTS (SELECT 1 FROM forward_message_mappings prev WHERE prev.tenant_id=m.tenant_id AND prev.rule_id=m.rule_id AND prev.bot_id=m.bot_id
-       AND prev.source_message_id<m.source_message_id AND prev.sync_status IN ('pending','working','sending')
-       AND (m.source_grouped_id='' OR prev.source_grouped_id<>m.source_grouped_id))
-      ORDER BY m.due_at,m.id LIMIT 1`, bot, now).Scan(&tid, &community, &id, &msg)
+      AND ((?='' AND (m.sync_status='sending' OR NOT `+nativePublicationSQL+`)) OR
+           (m.tenant_id=? AND r.source_userbot=? AND `+nativePublicationSQL+`))`+
+		deliveryReadySQL+` ORDER BY m.due_at,m.id LIMIT 1`, bot, now, collector, tenantID, collector).Scan(&tid, &community, &id, &msg)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -380,6 +413,9 @@ func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
 			return nil
 		}
 		b := Batch{Rule: r, Lease: database.NewUUIDv7Hex(), Items: []Mapping{m}, Publish: m.TargetID == 0 && !m.Deleted}
+		if (collector != "") != (b.Publish && r.ExternalNative()) || (collector != "" && r.External.UserBot != collector) {
+			return nil
+		}
 		if b.Publish {
 			paging, err := s.reconciliationPaging(ctx, tx, r, bot)
 			if err != nil || paging {

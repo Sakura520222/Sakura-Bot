@@ -45,7 +45,8 @@
             <n-select v-model:value="draft.external_source.userbot_id" :options="collectorOptions" :disabled="!!draft.id" :placeholder="t('dist.external_userbot')" />
           </n-form-item>
           <n-text v-if="!draft.id && !collectors.length" depth="2">{{ t('dist.external_bind') }}</n-text>
-          <n-text v-if="!externalMediaReady" depth="2">{{ t('dist.external_media_storage') }}</n-text>
+          <n-text v-if="draft.mode === 'native'" depth="2">{{ t('dist.native_target_hint') }}</n-text>
+          <n-text v-else-if="!externalMediaReady" depth="2">{{ t('dist.external_media_storage') }}</n-text>
         </template>
         <n-form-item :label="t('dist.target')"><n-select v-model:value="draft.target_asset" :options="channelOptions.filter(o=>o.value!==draft.source_asset)" :disabled="!!draft.id"/></n-form-item>
         <n-form-item :label="t('dist.mode')"><n-select v-model:value="draft.mode" :options="modeOptions" :disabled="!!draft.id"/></n-form-item>
@@ -71,7 +72,7 @@
       <n-list v-else><n-list-item v-for="m in items" :key="m.id">
         <n-space align="center"><strong>#{{ m.source_message_id }} → {{ m.target_message_id ? '#'+m.target_message_id : '—' }}</strong><n-tag size="small">{{ t('dist.state.'+m.status) }}</n-tag></n-space>
         <n-text v-if="m.reason" depth="3">{{ t('dist.reason.'+m.reason) }}</n-text>
-        <n-button v-if="['blocked','failed'].includes(m.status) && !['protected_content','external_media_unsupported','external_media_too_large','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid'].includes(m.reason) && selected?.enabled" size="tiny" secondary :disabled="busy" @click="retry(m)">{{ t("webhook.retry") }}</n-button>
+        <n-button v-if="['blocked','failed'].includes(m.status) && !['protected_content','external_media_unsupported','external_media_too_large','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid','native_edit_unsupported'].includes(m.reason) && selected?.enabled" size="tiny" secondary :disabled="busy" @click="retry(m)">{{ t("webhook.retry") }}</n-button>
       </n-list-item></n-list>
     </n-modal>
   </div>
@@ -120,6 +121,7 @@ const roles = ref<Record<string, string>>({});
 const channels = ref<ManagedChat[]>([]);
 const externalReady = ref(false);
 const externalMediaReady = ref(false);
+const externalNativeReady = ref(false);
 const collectors = ref<HostedBot[]>([]);
 const rules = ref<Rule[]>([]);
 const editing = ref(false);
@@ -180,7 +182,8 @@ const collectorOptions = computed(() => {
   return options;
 });
 const modeOptions = computed(() => {
-  const modes = draft.value.external_source ? ["copy"] : ["copy", "native"];
+  const native = !draft.value.external_source || externalNativeReady.value || draft.value.mode === "native";
+  const modes = native ? ["copy", "native"] : ["copy"];
   if (mayPay.value || draft.value.mode === "smart") modes.push("smart");
   return choices(modes);
 });
@@ -195,7 +198,7 @@ function selectSource(value: string) {
   draft.value.source_asset = value === externalValue ? "" : value;
   if (value === externalValue) {
     draft.value.external_source ??= { username: "", userbot_id: collectors.value.length === 1 ? collectors.value[0].id : "" };
-    if (draft.value.mode === "native") draft.value.mode = "copy";
+    if (draft.value.mode === "native" && !externalNativeReady.value) draft.value.mode = "copy";
   } else {
     draft.value.external_source = undefined;
     if (value === draft.value.target_asset) draft.value.target_asset = "";
@@ -209,6 +212,7 @@ function problem(e: unknown) {
     DISTRIBUTION_CONFLICT: "mguard.conflict",
     DISTRIBUTION_PROTECTED: "dist.reason.protected_content",
     DISTRIBUTION_RIGHTS: "dist.reason.bot_rights",
+    DISTRIBUTION_NATIVE_RIGHTS: "dist.native_target_hint",
     DISTRIBUTION_QUOTA: "dist.quota",
     DISTRIBUTION_USERBOT_REQUIRED: "dist.external_bind",
     MAIN_WEBHOOK_REQUIRED: "dist.sender_offline",
@@ -233,6 +237,7 @@ async function reload() {
     rules.value = res.data.data.items;
     externalReady.value = res.data.data.external_source_ready === true;
     externalMediaReady.value = res.data.data.external_media_ready === true;
+    externalNativeReady.value = res.data.data.external_native_ready === true;
   } catch (e) {
     if (key === sequence) problem(e);
   } finally {
@@ -257,6 +262,7 @@ watch(community, () => {
   channels.value = [];
   externalReady.value = false;
   externalMediaReady.value = false;
+  externalNativeReady.value = false;
   rules.value = [];
   void reload();
 });

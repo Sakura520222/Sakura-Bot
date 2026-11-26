@@ -10,6 +10,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -130,5 +131,37 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 	}
 	if err := raw.QueryRow(`SELECT COUNT(*) FROM managed_chats WHERE telegram_chat_id=-1001234567891`).Scan(&assets); err != nil || assets != 0 {
 		t.Fatalf("public source claimed managed asset ownership: %d %v", assets, err)
+	}
+
+	if _, err := raw.Exec(`INSERT INTO managed_chats VALUES('native-dst','a','c',-1004,'channel','private destination','',TRUE)`); err != nil {
+		t.Fatal(err)
+	}
+	s.deps.CheckDistributionTarget = func(_ context.Context, target int64) error {
+		if target != -1004 {
+			t.Fatalf("native rule reached an unrelated Bot target: %d", target)
+		}
+		return nil
+	}
+	allow, nativeChecks := false, 0
+	s.deps.CheckNativeCollectorTarget = func(_ context.Context, target, user int64) error {
+		nativeChecks++
+		if target != -1004 || user != 777 {
+			t.Fatalf("native rule checked unbound destination or account: %d %d", target, user)
+		}
+		if !allow {
+			return botingress.ErrNativeCollectorRights
+		}
+		return nil
+	}
+	native := strings.NewReplacer(`"dst"`, `"native-dst"`, `"copy"`, `"native"`).Replace(ext)
+	req("c", tenant.RoleOperator, "POST", native, 409)
+	var enabled int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM forwarding_rules WHERE tenant_id='a' AND mode='native'`).Scan(&enabled); err != nil || enabled != 0 {
+		t.Fatalf("unapproved native publisher enabled a rule: %d %v", enabled, err)
+	}
+	allow = true
+	req("c", tenant.RoleOperator, "POST", native, 201)
+	if nativeChecks != 2 {
+		t.Fatalf("native role checks = %d; want one per enable request", nativeChecks)
 	}
 }

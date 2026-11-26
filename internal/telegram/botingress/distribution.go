@@ -46,6 +46,19 @@ func (r *Runtime) CheckDistributionTarget(ctx context.Context, target int64) err
 	return nil
 }
 
+var ErrNativeCollectorRights = errors.New("UserBot cannot publish in the target channel")
+
+func (r *Runtime) CheckNativeCollectorTarget(ctx context.Context, target, user int64) error {
+	member, err := r.api.GetChatMember(ctx, r.token, target, user)
+	if err != nil {
+		return err
+	}
+	if !channelAdmin(member, user, true) {
+		return ErrNativeCollectorRights
+	}
+	return nil
+}
+
 func (r *Runtime) ResolveDistributionSource(ctx context.Context, name string) (distribution.ExternalSource, error) {
 	if name == "" || distribution.PublicChannelUsername(name) != name {
 		return distribution.ExternalSource{}, distribution.ErrRule
@@ -142,6 +155,9 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 	m := b.Items[0]
 	if !m.Deleted && m.Desired.Kind == "" {
 		pre = distribution.Outcome{Status: "blocked", Code: "protected_content"}
+	}
+	if pre.Status == "" && b.Rule.ExternalNative() && !m.Deleted {
+		pre = distribution.Outcome{Status: "blocked", Code: "native_edit_unsupported"}
 	}
 	var assets map[int64]mediaassets.Asset
 	if pre.Status == "" && b.Rule.External != nil && !m.Deleted && (m.Desired.Kind != "text" || len(b.Items) > 1) {
@@ -280,6 +296,9 @@ func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distributio
 	if m.TargetID == 0 {
 		return distribution.Outcome{Status: "removed"}
 	}
+	if rule.ExternalNative() && m.Deleted && rule.Delete == "mark" {
+		return r.markNativeForward(ctx, rule, m)
+	}
 	args := map[string]any{"chat_id": rule.TargetChat, "message_id": m.TargetID}
 	c := m.Desired
 	method := ""
@@ -349,6 +368,32 @@ func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distributio
 		return distribution.Outcome{Status: "pending", Code: "invalid_receipt", CountFailure: true, Delay: time.Second}
 	}
 	return distribution.Outcome{Status: status, Applied: []distribution.Content{c}}
+}
+
+func (r *Runtime) markNativeForward(ctx context.Context, rule distribution.Rule, m distribution.Mapping) distribution.Outcome {
+	// Verify the forwarded post without treating it as an existing annotation.
+	if r.targetReader != nil {
+		if out := r.verifyDistributionTarget(ctx, rule, m, distribution.Content{}, "marked"); out.Status != "" {
+			return out
+		}
+	}
+	args := map[string]any{
+		"chat_id": rule.TargetChat, "text": distribution.DeletedSourceNotice(rule.Locale), "disable_notification": true,
+		"reply_parameters": map[string]any{"message_id": m.TargetID, "allow_sending_without_reply": false},
+	}
+	var raw json.RawMessage
+	if err := r.api.CallMethodOnce(ctx, r.token, "sendMessage", args, &raw); err != nil {
+		var bad *tg.BadRequestError
+		if errors.As(err, &bad) && strings.Contains(strings.ToLower(bad.Description), "message to be replied not found") {
+			return distribution.Outcome{Status: "conflict", Code: distribution.TargetRemoved}
+		}
+		return distError(err, true, m.Attempts)
+	}
+	receipt, ok := distribution.DecodeReceipt(raw, rule.TargetChat)
+	if !ok || receipt.ID == m.TargetID || receipt.ReplyTo != m.TargetID {
+		return distribution.Outcome{Status: "unknown", Code: "partial_or_missing_receipt"}
+	}
+	return distribution.Outcome{Status: "marked"}
 }
 
 func (r *Runtime) publishExternalText(ctx context.Context, b distribution.Batch) distribution.Outcome {
