@@ -336,6 +336,7 @@ export async function deleteForwardingRule(index: number) {
 // ==================== 系统运维 ====================
 
 export type QaBotRuntime = "go" | "python";
+export type QaBotState = "running" | "stopped" | "disabled" | "unknown";
 
 export interface QaBotStatus {
   running: boolean;
@@ -345,6 +346,10 @@ export interface QaBotStatus {
   token_configured: boolean;
   runtime: string;
   configured_runtime: string;
+  state?: QaBotState;
+  managed?: boolean;
+  can_control?: boolean;
+  transport?: "webhook" | "polling";
 }
 
 export interface QaBotRuntimeChangeResult {
@@ -436,7 +441,7 @@ export async function restartQABot() {
 }
 
 export async function checkQABotHealth() {
-  const res = await apiClient.post("/system/qa-bot/health");
+  const res = await apiClient.post<ApiResponse<{ healthy: boolean; message: string; state?: QaBotState }>>("/system/qa-bot/health");
   return res.data;
 }
 

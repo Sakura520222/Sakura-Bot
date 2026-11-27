@@ -8,6 +8,8 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 )
 
 // AttachQAConsumer registers an initialized worker that can process the
@@ -62,10 +64,28 @@ func lockQATransport(ctx context.Context, tx *sql.Tx, botID int64, initial strin
 	return mode, err
 }
 
-func activeQAConsumer(ctx context.Context, tx *sql.Tx, botID int64) (bool, error) {
+func activeQAConsumer(ctx context.Context, query interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, botID int64) (bool, error) {
 	var active bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telegram_qa_consumers
+	err := query.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telegram_qa_consumers
 		WHERE bot_id=? AND IS_USED_LOCK(CONCAT('qa38:',owner_id)) IS NOT NULL)`, botID).Scan(&active)
+	return active, err
+}
+
+// OriginalQAActive reads the same connection-bound evidence used to fence
+// receiver changes. A configured Webhook or a leftover consumer row is not liveness.
+func (r *Runtime) OriginalQAActive(ctx context.Context) (bool, error) {
+	if r == nil || r.dialect != database.DialectMySQL || !r.pollingAssistant {
+		return false, ErrQATransport
+	}
+	db := r.db.Raw()
+	if r.qaWebhookKeys != nil {
+		return activeQAConsumer(ctx, db, r.botID)
+	}
+	var active bool
+	err := db.QueryRowContext(ctx, `SELECT IS_USED_LOCK(CONCAT('qa_runtime:',DATABASE())) IS NOT NULL
+		AND EXISTS (SELECT 1 FROM telegram_qa_transports WHERE bot_id=? AND mode='polling')`, r.botID).Scan(&active)
 	return active, err
 }
 

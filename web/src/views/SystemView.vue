@@ -57,10 +57,10 @@
           <span class="stat-label">QA Bot</span>
         </div>
         <div class="stat-value" :class="qaBotRunning ? 'val-success' : 'val-neutral'">
-          <span class="dot" />{{ qaBotRunning ? "运行中" : "未运行" }}
+          <span class="dot" />{{ qaBotLabel }}
         </div>
         <div class="stat-sub">
-          PID {{ qaBotPid ?? "-" }} · Go
+          {{ qaBotDetails }}
         </div>
       </div>
       <!-- 数据库：可用性语义色 + 版本号 -->
@@ -197,16 +197,17 @@
           <div class="section-head">
             <div>
               <h2 class="section-title">QA Bot 控制</h2>
-              <p class="section-desc">问答子进程的启停、健康检查与运行时切换</p>
+              <p class="section-desc">{{ qaManaged ? t("ops.qa.managed_hint") : "问答子进程的启停与健康检查" }}</p>
             </div>
             <div class="head-pills">
               <span class="state-pill" :class="qaBotRunning ? 'pill-success' : 'pill-neutral'">
-                <span class="dot" />{{ qaBotRunning ? "运行中" : "未运行" }}
+                <span class="dot" />{{ qaBotLabel }}
               </span>
-              <span class="state-pill pill-neutral">PID {{ qaBotPid ?? "-" }}</span>
+              <span v-if="qaManaged || qaBotPid" class="state-pill pill-neutral">{{ qaBotDetails }}</span>
             </div>
           </div>
           <div class="action-grid">
+            <template v-if="qaControls">
             <div class="action-card">
               <div class="action-title">启动 QA Bot</div>
               <p class="action-desc">拉起问答子进程，恢复问答服务。</p>
@@ -250,16 +251,17 @@
                 </n-popconfirm>
               </div>
             </div>
+            </template>
 
             <div class="action-card">
               <div class="action-title">健康检查</div>
-              <p class="action-desc">探测 QA Bot 进程是否存活并能响应请求。</p>
+              <p class="action-desc">{{ qaManaged ? t("ops.qa.managed_check") : "探测 QA Bot 进程是否存活并能响应请求。" }}</p>
               <div class="action-foot">
                 <n-button
                   size="small"
                   secondary
                   :loading="actionLoading.qaHealth"
-                  @click="runAction('qaHealth', checkQABotHealth)"
+                  @click="checkAssistantHealth"
                 >
                   检查
                 </n-button>
@@ -509,11 +511,14 @@
 import { computed, h, nextTick, onMounted, reactive, ref, watch } from "vue";
 import { useDialog, useMessage } from "naive-ui";
 import type { DataTableColumns } from "naive-ui";
+import { useAuthSession } from "@/api/auth";
+import { useI18n } from "@/i18n";
 import { formatUptime } from "@/utils/formatters";
 import { ChannelOutlined, DatabaseOutlined, RobotOutlined, TerminalOutlined } from "@/components/icons";
 import {
   type AuditLogItem,
   type BotStatus,
+  type QaBotState,
   checkQABotHealth,
   clearDatabaseAndRestart,
   cleanupAuditLogs,
@@ -563,6 +568,8 @@ type CleanupKey = "forwarded" | "polls" | "audit";
 
 const message = useMessage();
 const dialog = useDialog();
+const { session } = useAuthSession();
+const { t } = useI18n();
 
 // ===== 页面级状态 =====
 const activeTab = ref<string>("control");
@@ -648,8 +655,23 @@ const statusToneMap: Record<string, StatusTone> = {
 // ===== 派生状态 =====
 const statusLabel = computed(() => statusLabels[botStatus.status] || botStatus.status);
 const statusTone = computed<StatusTone>(() => statusToneMap[botStatus.status] ?? "neutral");
-const qaBotRunning = computed(() => Boolean(botStatus.qa_bot_running || botStatus.qa_bot?.running));
+const qaManaged = computed(() => botStatus.qa_bot?.managed ?? (session.value?.deploy_mode === "saas"));
+const qaControls = computed(() => statusLoadedOnce.value && (botStatus.qa_bot?.can_control ?? !qaManaged.value));
+const qaState = computed<QaBotState>(() => {
+  if (!statusLoadedOnce.value || statusError.value) return "unknown";
+  return botStatus.qa_bot?.state ?? (botStatus.qa_bot_running || botStatus.qa_bot?.running ? "running" : qaManaged.value ? "unknown" : "stopped");
+});
+const qaStateText = (state: QaBotState) => t(state === "running" ? "platform.header.status_online" : "ops.qa." + state);
+const qaBotRunning = computed(() => qaState.value === "running");
+const qaBotLabel = computed(() => qaStateText(qaState.value));
 const qaBotPid = computed(() => botStatus.qa_bot?.pid ?? null);
+const qaBotDetails = computed(() => {
+  if (!qaManaged.value) return `PID ${qaBotPid.value ?? "-"} · Go`;
+  const transport = botStatus.qa_bot?.transport;
+  return transport
+    ? t("ops.qa.managed") + " · " + (transport === "webhook" ? "Webhook" : t("ops.qa.polling"))
+    : t("ops.qa.managed");
+});
 
 const cacheSize = computed(() => Number(cacheInfo.value.size ?? botStatus.cache?.size ?? 0));
 const databaseAvailable = computed(() => Boolean(databaseInfo.value.available ?? botStatus.database?.available));
@@ -763,6 +785,25 @@ async function runAction(key: ActionKey, runner: () => Promise<ApiResult>) {
     message.error("操作请求失败");
   } finally {
     actionLoading[key] = false;
+  }
+}
+
+async function checkAssistantHealth() {
+  actionLoading.qaHealth = true;
+  try {
+    const res = await checkQABotHealth();
+    if (res.success && res.data) {
+      const label = res.data.state ? qaStateText(res.data.state) : res.data.message;
+      if (res.data.healthy) message.success(label);
+      else message.warning(label);
+    } else {
+      showResult(res);
+    }
+  } catch {
+    message.warning(qaStateText("unknown"));
+  } finally {
+    await loadStatus();
+    actionLoading.qaHealth = false;
   }
 }
 

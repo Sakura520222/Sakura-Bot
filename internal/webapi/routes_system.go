@@ -75,10 +75,7 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		channelCount = len(cfg.Channels())
 		forwardingEnabled = cfg.ForwardingConfig().Enabled
 	}
-	qaStatus := process.QAStatus{Runtime: "go", ConfiguredRuntime: "go"}
-	if manager := s.deps.QAManager; manager != nil {
-		qaStatus = manager.Status()
-	}
+	qaStatus := s.systemQAStatus(r.Context())
 	uptime := 0.0
 	if !s.startedAt.IsZero() {
 		uptime = max(0, time.Since(s.startedAt).Seconds())
@@ -222,7 +219,7 @@ func (s *Server) handleSystemDatabaseClear(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleQAAction(action string, invoke func(QAProcess) process.QAActionResult, includePID bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.deployMode() == deployModeSaaS || (s.deps.Config != nil && s.deps.Config.QABotExternal()) {
+		if s.managedQA() {
 			writeHTTPError(w, http.StatusForbidden, "问答 Bot 运行于外部编排模式，禁止通过本地子进程接口操作")
 			return
 		}
@@ -239,6 +236,61 @@ func (s *Server) handleQAAction(action string, invoke func(QAProcess) process.QA
 		}
 		writeSystemResult(w, result.Success, result.Message, data)
 	}
+}
+
+type systemQAStatus struct {
+	process.QAStatus
+	State      string `json:"state"`
+	Managed    bool   `json:"managed"`
+	CanControl bool   `json:"can_control"`
+	Transport  string `json:"transport,omitempty"`
+}
+
+func (s *Server) managedQA() bool {
+	return s.deployMode() == deployModeSaaS || s.deps.Config != nil && s.deps.Config.QABotExternal()
+}
+
+func (s *Server) systemQAStatus(ctx context.Context) systemQAStatus {
+	status := systemQAStatus{
+		QAStatus: process.QAStatus{Runtime: "go", ConfiguredRuntime: "go"},
+		State:    "unknown",
+		Managed:  s.managedQA(),
+	}
+	if manager := s.deps.QAManager; manager != nil {
+		status.QAStatus = manager.Status()
+		status.CanControl = !status.Managed
+		status.State = "stopped"
+		if status.Running {
+			status.State = "running"
+		} else if !status.Enabled || !status.TokenConfigured {
+			status.State = "disabled"
+		}
+		return status
+	}
+	if cfg := s.deps.Config; cfg != nil {
+		status.Enabled, status.TokenConfigured = cfg.QABotEnabled(), cfg.QABotToken() != ""
+		if !status.Enabled || !status.TokenConfigured {
+			status.State = "disabled"
+			return status
+		}
+		if cfg.QAUsesWebhook() {
+			status.Transport = "webhook"
+		} else if cfg.InPlaceSaaS() {
+			status.Transport = "polling"
+		}
+	}
+	if qa := s.deps.HostedAssistant; qa != nil && status.Transport != "" {
+		active, err := qa.OriginalQAActive(ctx)
+		if err != nil {
+			s.logger.Warn("无法读取原 QA Bot 运行状态", "error", err)
+			return status
+		}
+		status.Running, status.State = active, "stopped"
+		if active {
+			status.State = "running"
+		}
+	}
+	return status
 }
 
 func (s *Server) handleQARuntime(w http.ResponseWriter, r *http.Request) {
@@ -264,6 +316,16 @@ func (s *Server) handleQARuntime(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleQAHealth(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	if s.deps.QAManager == nil {
+		if s.managedQA() {
+			status := s.systemQAStatus(r.Context())
+			messages := map[string]string{"running": "助手 Bot 工作进程可用", "stopped": "没有活跃的助手 Bot 工作进程",
+				"unknown": "暂时无法核对助手 Bot 状态", "disabled": "助手 Bot 尚未启用"}
+			message := messages[status.State]
+			s.recordAudit(r, "qa_bot.health", "", "", status.Running, message, int(time.Since(start).Milliseconds()))
+			writeEnvelopeOK(w, map[string]any{"healthy": status.Running, "should_restart": false,
+				"message": message, "state": status.State}, "")
+			return
+		}
 		writeHTTPError(w, http.StatusServiceUnavailable, "QA 管理器不可用")
 		return
 	}
