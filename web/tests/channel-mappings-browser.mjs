@@ -41,7 +41,7 @@ try {
         : { items: [mappings[0]], more: true };
     } else if (url.pathname === path + "/assets") {
       searches.push(url.searchParams.get("q"));
-      data = { items: [{ id: assetID, chat_id: "-1000000001234", alias: "@example_group" }], more: false };
+      data = { items: [{ id: assetID, chat_id: "-1000000001234", alias: "@example_group", title: "示例发布频道" }], more: false };
     } else if (url.pathname.startsWith(path + "/") && req.method() === "PUT") {
       writes.push({ path: url.pathname, body: req.postDataJSON() });
       data = { status: "linked" };
@@ -62,7 +62,7 @@ try {
   await page.getByPlaceholder("输入用户名或完整频道 ID").fill("@example_group");
   await page.getByRole("button", { name: "搜索", exact: true }).click();
   await page.locator(".n-modal .n-base-selection").click();
-  await page.getByText("@example_group · -1000000001234", { exact: true }).click();
+  await page.getByText("@example_group · 示例发布频道", { exact: true }).click();
   await page.getByRole("button", { name: "确认关联", exact: true }).click();
   await page.getByText("没有待确认的历史频道。", { exact: true }).waitFor();
   assert.deepEqual(cursors, [null, firstID, null, firstID, firstID]);

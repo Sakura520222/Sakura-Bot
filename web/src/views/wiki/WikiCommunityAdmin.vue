@@ -27,7 +27,7 @@
       <n-skeleton v-if="busy && !items.length" :repeat="2" text />
       <div v-if="items.length" class="queue-items">
     <n-card v-for="item in items" :key="item.id" :title="item.title" size="small">
-      <p class="proposal-meta">{{ getChannelName(item.channel_id, item.channel_username, item.channel_title) }} · {{ kindLabel(item.kind) }} · {{ formatDate(item.created_at) }}</p>
+      <p class="proposal-meta">{{ proposalChannelName(item) }} · {{ kindLabel(item.kind) }} · {{ formatDate(item.created_at) }}</p>
       <ProposalChanges :item="item" />
       <ul><li v-for="source in item.payload.sources" :key="source"><a :href="source" target="_blank" rel="noopener noreferrer">{{ source }}</a></li></ul>
       <n-space v-if="item.status === 'pending'" vertical><n-input v-model:value="notes[item.id]" placeholder="审核备注" />
@@ -78,6 +78,12 @@ function proposalStatus(item: Proposal) {
   }
 }
 const items = ref<Proposal[]>([]);
+type ProposalChannel = { id: string; title: string; username?: string };
+const channels = ref<ProposalChannel[]>();
+function proposalChannelName(item: Proposal) {
+  const channel = channels.value?.find((entry) => entry.id === item.channel_id);
+  return getChannelName(item.channel_id, item.channel_username ?? channel?.username, item.channel_title || channel?.title);
+}
 const notes = ref<Record<string, string>>({});
 const offset = ref(0);
 const queueStatus = ref("pending");
@@ -93,9 +99,15 @@ async function run(action: () => Promise<void>) {
   finally { busy.value = false; }
 }
 const readQueue = async () => {
-  if (props.identifier) { items.value = [await wikiAdmin<Proposal>(`/proposals/${encodeURIComponent(props.identifier)}`)]; return; }
-  const path = props.page ? `/pages/${encodeURIComponent(props.page)}/proposals` : "/proposals";
-  items.value = await wikiAdmin<Proposal[]>(`${path}?offset=${offset.value}${props.page ? "" : `&status=${queueStatus.value}`}`);
+  if (props.identifier) {
+    items.value = [await wikiAdmin<Proposal>(`/proposals/${encodeURIComponent(props.identifier)}`)];
+  } else {
+    const path = props.page ? `/pages/${encodeURIComponent(props.page)}/proposals` : "/proposals";
+    items.value = await wikiAdmin<Proposal[]>(`${path}?offset=${offset.value}${props.page ? "" : `&status=${queueStatus.value}`}`);
+  }
+  if (!channels.value && items.value.some((item) => item.channel_username == null)) {
+    void wikiAdmin<ProposalChannel[]>("/channels").then((rows) => { channels.value = rows; }).catch(() => {});
+  }
 };
 const loadQueue = () => run(readQueue);
 function decide(id: string, action: string) { return run(async () => {

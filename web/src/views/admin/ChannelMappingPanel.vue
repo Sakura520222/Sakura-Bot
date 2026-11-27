@@ -40,7 +40,7 @@
 </template>
 
 <script setup lang="ts">
-import { getChannelName } from "@/utils/formatters";
+import { useChannelLabels } from "@/composables/useChannelLabels";
 import { computed, onMounted, ref } from "vue";
 import { useMessage } from "naive-ui";
 import api from "@/api/client";
@@ -59,7 +59,8 @@ const target = ref<Mapping | null>(null), selected = ref<string | null>(null), s
 const assets = ref<Asset[]>([]), search = ref(""), activeSearch = ref(""), fetchingAssets = ref(false), moreAssets = ref(false);
 const dialogError = ref(""), saving = ref(false);
 let assetRequest = 0;
-const assetOptions = computed(() => assets.value.map(a => ({value:a.id,label:getChannelName(a.chat_id, a.alias, a.title)})));
+const { channelName, loadChannelLabels } = useChannelLabels();
+const assetOptions = computed(() => assets.value.map(a => ({value:a.id,label:channelName(a.chat_id, a.alias, a.title)})));
 
 async function load() {
   loading.value = true;
@@ -93,7 +94,11 @@ async function loadAssets(append:boolean) {
   try {
     const list=assets.value;
     const {data} = await api.get<{data:Page<Asset>}>(base+"/assets",{params:{q:activeSearch.value || undefined, after:append && list.length ? list[list.length-1].id : undefined}});
-    if (seq===assetRequest) { assets.value=[...list,...data.data.items]; moreAssets.value=data.data.more; }
+    if (seq === assetRequest) {
+      assets.value = [...list, ...data.data.items];
+      moreAssets.value = data.data.more;
+      if (data.data.items.some((asset) => asset.title === undefined)) void loadChannelLabels();
+    }
   } catch(e) { if(seq===assetRequest) dialogError.value=saveError(e)||t("ops.error"); }
   finally { if(seq===assetRequest) fetchingAssets.value=false; }
 }
