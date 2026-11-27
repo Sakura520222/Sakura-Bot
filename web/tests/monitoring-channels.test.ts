@@ -24,10 +24,14 @@ test("telegram IDs and username variants find the existing monitoring entry", ()
   assert.equal(findMonitoredChannel([{ url: "https://t.me/c/1234567891" }], { chatID }), undefined);
 });
 
-test("a numeric monitoring reference displays its Telegram handle or an ID", () => {
+test("a numeric monitoring reference shows the handle and title with independent fallbacks", () => {
   const reference = "https://t.me/c/2345761655";
-  assert.equal(getChannelName(reference, "FireflyMC"), "@FireflyMC");
+  assert.equal(getChannelName(reference, "FireflyMC", "FireflyMC"), "@FireflyMC · FireflyMC");
+  assert.equal(getChannelName(reference, null, " 私有频道 "), "私有频道");
+  assert.equal(getChannelName(reference, " @FireflyMC ", " "), "@FireflyMC");
   assert.equal(getChannelName(reference), "ID 2345761655");
   assert.equal(getChannelName("https://t.me/-1002345761655"), "ID -1002345761655");
   assert.equal(getChannelName("https://t.me/FireflyMC"), "@FireflyMC");
+  assert.equal(getChannelName("https://t.me/s/NewsDesk/42?single", undefined, "频道快讯"), "@NewsDesk · 频道快讯");
+  assert.equal(getChannelName(-1002345761655, undefined, ""), "ID -1002345761655");
 });

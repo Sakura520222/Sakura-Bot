@@ -46,7 +46,7 @@
     <n-modal :show="modal==='history'" preset="card" class="relay-dialog" :title="t('hosted.history')" @update:show="closeModal">
       <n-space vertical>
         <n-select v-model:value="community" :options="communities.map(c=>({label:c.name,value:c.id}))" :placeholder="t('onboarding.community')" />
-        <n-select v-model:value="asset" :options="channels.map(ch=>({label:ch.title || String(ch.telegram_chat_id),value:ch.id}))" :placeholder="t('hosted.channel')" />
+        <n-select v-model:value="asset" :options="channels.map(ch=>({label:getChannelName(ch.telegram_chat_id, ch.username, ch.title),value:ch.id}))" :placeholder="t('hosted.channel')" />
         <n-form-item :label="t('hosted.days')"><n-input-number v-model:value="days" :min="1" :max="365" :precision="0" /></n-form-item>
         <n-form-item :label="t('hosted.max')"><n-input-number v-model:value="maxMessages" :min="1" :max="10000" :precision="0" /></n-form-item>
         <template v-if="channel">
@@ -65,6 +65,7 @@
   </n-card>
 </template>
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import { computed,onMounted,onUnmounted,ref,watch } from "vue";
 import { isAxiosError } from "axios";
 import { useAuthSession } from "@/api/auth";

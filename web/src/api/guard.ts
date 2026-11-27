@@ -178,6 +178,7 @@ export async function saveGuardNicknameKeywords(nickname_keywords: string[], pre
 export interface GuardChat {
   chat_id: number;
   title: string;
+  username?: string | null;
   joined: boolean | null;
   error: string | null;
 }

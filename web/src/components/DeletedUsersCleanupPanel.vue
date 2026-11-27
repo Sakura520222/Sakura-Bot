@@ -145,6 +145,7 @@
 </template>
 
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { onBeforeRouteLeave } from "vue-router";
 import { useMessage, type DataTableColumns } from "naive-ui";
@@ -152,7 +153,7 @@ import { getDeletedCleanup, getDeletedCleanupJob, saveDeletedCleanupSettings, st
 import { createAutosave, saveError, type Autosave } from "@/composables/autosave";
 import { integerError } from "@/composables/guard-form";
 
-defineProps<{ groups: BotChat[]; blocked: boolean }>();
+const props = defineProps<{ groups: BotChat[]; blocked: boolean }>();
 const emit = defineEmits<{ busy: [value: boolean]; changed: [] }>();
 const message = useMessage();
 const show = ref(false);
@@ -169,7 +170,7 @@ type DeletedCleanupResult = DeletedCleanupJob["results"][number];
 const date = (value?: string | null) => value ? new Date(/Z$|[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`).toLocaleString("zh-CN", { hour12: false }) : "等待检查";
 const historyOptions = computed(() => state.value?.history.map(row => ({ label: `${date(row.created_at)} · ${row.trigger_type === "scheduled" ? "定期" : "手动"} · ${statusNames[row.status] || row.status}`, value: row.id })) || []);
 const groupColumns: DataTableColumns<DeletedCleanupGroup> = [
-  { title: "群组", key: "title", minWidth: 180, render: row => `${row.title}（${row.chat_id}）` },
+  { title: "群组", key: "title", minWidth: 180, render: row => getChannelName(row.chat_id, props.groups.find((group) => group.chat_id === row.chat_id)?.username, row.title) },
   { title: "进度", key: "status", width: 170, render: row => row.status === "history_scanning" ? "扫描并清理历史消息" : statusNames[row.status] || row.status },
   { title: "已扫描", key: "scanned", width: 90 },
   { title: "说明", key: "error", minWidth: 260, render: row => row.error || "—" },

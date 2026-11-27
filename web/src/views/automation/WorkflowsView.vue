@@ -71,7 +71,7 @@
             v-model:value="asset"
             :options="
               assets.map((a) => ({
-                label: a.title || String(a.telegram_chat_id),
+                label: getChannelName(a.telegram_chat_id, a.username, a.title),
                 value: a.id,
               }))
             "
@@ -120,7 +120,7 @@
                 v-model:value="draft.definition.managed_chat_id"
                 :options="
                   assets.filter(a=>!['member.joined','guard.report'].includes(draft?.definition.trigger || '') || a.chat_type==='group' || a.chat_type==='supergroup').map((a) => ({
-                    label: a.title || String(a.telegram_chat_id),
+                    label: getChannelName(a.telegram_chat_id, a.username, a.title),
                     value: a.id,
                   }))
                 "
@@ -239,6 +239,7 @@
 </template>
 
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import { computed, onMounted, ref, toRaw } from "vue";
 import { useI18n } from "@/i18n";
 import {

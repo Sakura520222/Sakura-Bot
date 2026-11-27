@@ -87,8 +87,7 @@
                 <SecurityOutlined v-else />
               </span>
               <div class="chat-details">
-                <strong>{{ chat.title || chat.telegram_chat_id }}</strong>
-                <span>{{ chat.username ? "@" + chat.username : chat.telegram_chat_id }}</span>
+                <strong>{{ getChannelName(chat.telegram_chat_id, chat.username, chat.title) }}</strong>
               </div>
             </div>
             <div class="chat-badges">
@@ -135,7 +134,7 @@
               <n-button
                 v-if="canModerate && chat.chat_type !== 'channel'"
                 quaternary size="small"
-                @click="guardTarget = { community: communityID, id: chat.id, name: chat.title || String(chat.telegram_chat_id) }"
+                @click="guardTarget = { community: communityID, id: chat.id, name: getChannelName(chat.telegram_chat_id, chat.username, chat.title) }"
               >Sakura Guard</n-button>
               <n-button v-if="assistantAvailable && canUseIndex && chat.chat_type !== 'channel'" quaternary size="small"
                 @click="assistantGroup = chat">{{ t("assistant.title") }}</n-button>
@@ -143,7 +142,7 @@
                 <n-button
                   v-if="canEditArchive && chat.chat_type === 'channel'"
                   quaternary size="small"
-                  @click="archiveTarget = { community: communityID, id: chat.id, name: chat.title || String(chat.telegram_chat_id) }"
+                  @click="archiveTarget = { community: communityID, id: chat.id, name: getChannelName(chat.telegram_chat_id, chat.username, chat.title) }"
                 >{{ t("onboarding.archive.action") }}</n-button>
                 <n-button quaternary size="small" @click="openPermissions(chat)">
                   {{ t("onboarding.permissions.action") }}
@@ -156,7 +155,7 @@
                   </template>
                   <span class="unbind-confirmation">
                     {{ t(chat.chat_type === "channel" ? "onboarding.archive.unbind" : "onboarding.unbind.confirm", {
-                      chat: chat.title || chat.telegram_chat_id,
+                      chat: getChannelName(chat.telegram_chat_id, chat.username, chat.title),
                     }) }}
                   </span>
                 </n-popconfirm>
@@ -207,6 +206,7 @@
 </template>
 
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import {useBusinessPermissions} from "@/api/business-roles";
 import { computed, onMounted, ref, watch } from "vue";
 import { useMessage } from "naive-ui";
@@ -340,7 +340,7 @@ async function copyChatID(id: number) {
 }
 
 function openPermissions(chat: ManagedChat) {
-  permissionTarget.value = { community: communityID.value, id: chat.id, name: chat.title || String(chat.telegram_chat_id) };
+  permissionTarget.value = { community: communityID.value, id: chat.id, name: getChannelName(chat.telegram_chat_id, chat.username, chat.title) };
   permissions.value = null;
   showPermissions.value = true;
   void loadPermissions();
@@ -447,7 +447,7 @@ async function confirmBinding() {
   try {
     const chat = await verifyBindChallenge(communityID.value, challenge.value.token, bindBotID.value);
     challenge.value = null;
-    confirmed.value = chat.title || String(chat.telegram_chat_id);
+    confirmed.value = getChannelName(chat.telegram_chat_id, chat.username, chat.title);
     reloadChats.value++;
   } catch (error) {
     bindingError.value = bindingErrorKey(error);

@@ -45,11 +45,10 @@
           ><n-list-item v-for="a in chats" :key="a.id"
             ><n-space justify="space-between" align="center">
               <div>
-                {{ a.title }}
-                <n-text depth="3">{{ a.telegram_chat_id }}</n-text>
+                {{ getChannelName(a.telegram_chat_id, a.username, a.title) }}
               </div>
               <n-select
-                :aria-label="a.title"
+                :aria-label="getChannelName(a.telegram_chat_id, a.username, a.title)"
                 style="width: 14em"
                 :value="policy(a.id)"
                 :options="policyOptions"
@@ -104,6 +103,7 @@
   </n-space>
 </template>
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import SpaceDomainSettings from "./SpaceDomainSettings.vue";
 import { computed, onMounted, ref, watch } from "vue";
 import {

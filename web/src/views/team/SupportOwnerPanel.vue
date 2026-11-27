@@ -5,7 +5,7 @@
         <n-space vertical>
           <n-text depth="3">{{ t("support.code_hint") }}</n-text>
           <n-select v-model:value="community" :options="communities.map(c=>({label:c.name,value:c.id}))" :placeholder="t('dist.community')" />
-          <n-select v-model:value="asset" :options="assets.map(a=>({label:a.title || String(a.telegram_chat_id),value:a.id}))" :placeholder="t('support.asset')" />
+          <n-select v-model:value="asset" :options="assets.map(a=>({label:getChannelName(a.telegram_chat_id, a.username, a.title),value:a.id}))" :placeholder="t('support.asset')" />
           <n-input-number v-if="selected?.chat_type==='channel'" v-model:value="message" :min="1" :max="2147483647" :precision="0" :placeholder="t('support.optional_message')" />
           <n-input v-if="scope" :value="scope" readonly :aria-label="t('support.scope')" />
           <n-alert v-if="error" type="error">{{ t(error) }}</n-alert>
@@ -16,6 +16,7 @@
   </n-card>
 </template>
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import {computed,onMounted,onUnmounted,ref,watch} from "vue";
 import {listCommunities,listManagedChats,type Community,type ManagedChat} from "@/api/onboarding";
 import SupportTickets from "@/components/SupportTickets.vue";

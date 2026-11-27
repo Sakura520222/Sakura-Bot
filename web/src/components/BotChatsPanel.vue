@@ -249,7 +249,7 @@
 <script setup lang="ts">
 import { computed, h, onMounted, onUnmounted, ref } from "vue";
 import { NButton, useMessage, type DataTableColumns } from "naive-ui";
-import type { VNode } from "vue";
+import { getChannelName } from "@/utils/formatters";
 import { cleanBotChatHistory, getGuardBotChats, leaveBotChats, previewCleanBotChatHistory, previewLeaveBotChats, type BotChat, type BotChatCleanup, type BotChatPreview, type BotHistoryCleanup } from "@/api/guard";
 import { saveError } from "@/composables/autosave";
 import DeletedUsersCleanupPanel from "@/components/DeletedUsersCleanupPanel.vue";
@@ -305,17 +305,13 @@ function badge(tone: BadgeTone, text: string) {
 }
 const kindTones: Record<BotChat["chat_type"], BadgeTone> = { group: "accent", supergroup: "accent", channel: "neutral", channel_dm: "neutral", unknown: "warning" };
 
-// 名称单元格：标题 + 第二行用户名链接 / ID，长 ID 不再独占一列
-function chatCell(row: BotChat, fallback: string) {
-  const sub: VNode[] = [];
-  if (row.username) {
-    sub.push(h("a", { class: "bc-link", href: `https://t.me/${row.username}`, target: "_blank", rel: "noreferrer" }, `@${row.username}`));
-  }
-  sub.push(h("span", { class: "bc-sub-id" }, `ID ${row.chat_id}`));
-  return h("div", { class: "bc-chat" }, [
-    h("div", { class: "bc-chat-title" }, row.title || fallback),
-    h("div", { class: "bc-chat-sub" }, sub),
-  ]);
+function chatCell(row: BotChat) {
+  const label = getChannelName(row.chat_id, row.username, row.title);
+  const username = row.username?.trim().replace(/^@/, "");
+  const content = username && /^[A-Za-z0-9_]+$/.test(username)
+    ? h("a", { class: "bc-link", href: `https://t.me/${username}`, target: "_blank", rel: "noreferrer" }, label)
+    : label;
+  return h("div", { class: "bc-chat-title", title: `ID ${row.chat_id}` }, content);
 }
 
 function roleBadge(row: BotChat) {
@@ -327,14 +323,14 @@ function roleBadge(row: BotChat) {
 }
 
 const previewColumns: DataTableColumns<BotChat> = [
-  { title: "会话", key: "title", minWidth: 220, render: row => chatCell(row, "名称待解析") },
+  { title: "会话", key: "title", minWidth: 220, render: row => chatCell(row) },
   { title: "类型", key: "chat_type", width: 110, render: row => badge(kindTones[row.chat_type], kindNames[row.chat_type]) },
 ];
 const columns: DataTableColumns<BotChat> = [
   {
     title: "会话", key: "title", minWidth: 260,
     sorter: (a, b) => a.title.localeCompare(b.title, "zh-CN"),
-    render: row => chatCell(row, "名称待解析"),
+    render: row => chatCell(row),
   },
   {
     title: "类型", key: "chat_type", width: 110,
@@ -355,7 +351,7 @@ const columns: DataTableColumns<BotChat> = [
   },
 ];
 const leaveResultColumns: DataTableColumns<BotChatCleanup["results"][number]> = [
-  { title: "会话", key: "title", minWidth: 220, render: row => chatCell(row, "名称待解析") },
+  { title: "会话", key: "title", minWidth: 220, render: row => chatCell(row) },
   { title: "类型", key: "chat_type", width: 110, render: row => badge(kindTones[row.chat_type], kindNames[row.chat_type]) },
   {
     title: "结果", key: "status", width: 100,
@@ -365,7 +361,7 @@ const leaveResultColumns: DataTableColumns<BotChatCleanup["results"][number]> = 
   { title: "说明", key: "message", minWidth: 220 },
 ];
 const historyColumns: DataTableColumns<BotChat> = [
-  { title: "历史会话", key: "title", minWidth: 220, render: row => chatCell(row, "未记录名称") },
+  { title: "历史会话", key: "title", minWidth: 220, render: row => chatCell(row) },
   {
     title: "当前核实结果", key: "error", minWidth: 320, render: row => {
       if (row.error === "ChannelPrivateError") return "机器人无法访问：可能未加入、已被移除或会话已不可用";
@@ -377,7 +373,7 @@ const historyColumns: DataTableColumns<BotChat> = [
   },
 ];
 const historyResultColumns: DataTableColumns<BotHistoryCleanup["results"][number]> = [
-  { title: "历史会话", key: "title", minWidth: 220, render: row => chatCell(row, "未记录名称") },
+  { title: "历史会话", key: "title", minWidth: 220, render: row => chatCell(row) },
   {
     title: "结果", key: "status", width: 100,
     render: row => badge(row.status === "cleaned" ? "success" : row.status === "failed" ? "error" : "neutral",

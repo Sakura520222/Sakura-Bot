@@ -774,7 +774,7 @@ func (c *CommunityService) ListProposals(ctx context.Context, opts ProposalQuery
 		if scope := c.store.originalScope("c"); scope != "" {
 			where = append(where, "TRUE "+scope)
 		}
-		reviewFields = `, c.title AS channel_title, j.id AS review_job_id, j.status AS review_job_status,
+		reviewFields = `, c.title AS channel_title, c.username AS channel_username, j.id AS review_job_id, j.status AS review_job_status,
 			(JSON_EXTRACT(j.progress,'$.review_complete')=TRUE) AS review_complete,
 			(JSON_EXTRACT(j.progress,'$.review_skipped')=TRUE) AS review_skipped,
 			base.document AS base_document`

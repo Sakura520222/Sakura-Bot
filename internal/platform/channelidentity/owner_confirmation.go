@@ -40,6 +40,7 @@ type AssetChoice struct {
 	ID     string `json:"id"`
 	ChatID int64  `json:"chat_id,string"`
 	Alias  string `json:"alias,omitempty"`
+	Title  string `json:"title,omitempty"`
 }
 
 func safeAlias(raw string) string {
@@ -161,7 +162,7 @@ func Choices(ctx context.Context, db *sql.DB, after, search string, limit int) (
 	if limit < 1 || limit > 100 || len(search) > 64 {
 		return nil, false, errors.New("invalid page")
 	}
-	q := `SELECT id,telegram_chat_id,COALESCE(username,'') FROM managed_chats WHERE tenant_id=? AND enabled=TRUE AND id>?`
+	q := `SELECT id,telegram_chat_id,COALESCE(username,''),COALESCE(title,'') FROM managed_chats WHERE tenant_id=? AND enabled=TRUE AND id>?`
 	args := []any{tc.TenantID, after}
 	if search != "" {
 		if id, err := strconv.ParseInt(search, 10, 64); err == nil {
@@ -169,8 +170,8 @@ func Choices(ctx context.Context, db *sql.DB, after, search string, limit int) (
 			args = append(args, id)
 		} else {
 			query := strings.TrimPrefix(search, "@")
-			q += " AND LEFT(username,CHAR_LENGTH(?))=?"
-			args = append(args, query, query)
+			q += " AND (LEFT(username,CHAR_LENGTH(?))=? OR LEFT(title,CHAR_LENGTH(?))=?)"
+			args = append(args, query, query, search, search)
 		}
 	}
 	rows, err := db.QueryContext(ctx, q+" ORDER BY id LIMIT ?", append(args, limit+1)...)
@@ -182,7 +183,7 @@ func Choices(ctx context.Context, db *sql.DB, after, search string, limit int) (
 	for rows.Next() {
 		var c AssetChoice
 		var raw string
-		if err := rows.Scan(&c.ID, &c.ChatID, &raw); err != nil {
+		if err := rows.Scan(&c.ID, &c.ChatID, &raw, &c.Title); err != nil {
 			return nil, false, err
 		}
 		if len(items) == limit {

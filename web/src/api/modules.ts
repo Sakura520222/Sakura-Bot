@@ -31,12 +31,14 @@ export async function refreshToken() {
 export interface ChannelInfo {
   url: string;
   username?: string;
+  title?: string;
+  chat_id?: number;
   has_schedule: boolean;
   has_poll_settings: boolean;
 }
 
 export async function getChannels() {
-  const res = await apiClient.get("/channels");
+  const res = await apiClient.get<ApiResponse<{ channels: ChannelInfo[]; total: number }>>("/channels");
   return res.data;
 }
 

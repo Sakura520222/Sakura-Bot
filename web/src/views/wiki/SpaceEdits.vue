@@ -216,6 +216,7 @@
   </n-space>
 </template>
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import { computed, onMounted, ref, watch } from "vue";
 import { useMessage } from "naive-ui";
 import {
@@ -273,7 +274,7 @@ const validManifest = computed(
 );
 const chatOptions = computed(() =>
   chats.value.map((c) => ({
-    label: c.title || String(c.telegram_chat_id),
+    label: getChannelName(c.telegram_chat_id, c.username, c.title),
     value: c.id,
   })),
 );

@@ -27,7 +27,7 @@
       <n-skeleton v-if="busy && !items.length" :repeat="2" text />
       <div v-if="items.length" class="queue-items">
     <n-card v-for="item in items" :key="item.id" :title="item.title" size="small">
-      <p class="proposal-meta">{{ item.channel_title }} · {{ kindLabel(item.kind) }} · {{ formatDate(item.created_at) }}</p>
+      <p class="proposal-meta">{{ getChannelName(item.channel_id, item.channel_username, item.channel_title) }} · {{ kindLabel(item.kind) }} · {{ formatDate(item.created_at) }}</p>
       <ProposalChanges :item="item" />
       <ul><li v-for="source in item.payload.sources" :key="source"><a :href="source" target="_blank" rel="noopener noreferrer">{{ source }}</a></li></ul>
       <n-space v-if="item.status === 'pending'" vertical><n-input v-model:value="notes[item.id]" placeholder="审核备注" />
@@ -48,6 +48,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import { onMounted, ref } from "vue";
 import { RouterLink } from "vue-router";
 import { formatDate, wikiAdmin } from "../../api/wiki";
@@ -56,7 +57,7 @@ import WikiSearchSettings from "./WikiSearchSettings.vue";
 import ProposalChanges from "./WikiProposalChanges.vue";
 const props = defineProps<{ page?: string; identifier?: string }>();
 defineEmits<{ back: [] }>();
-type Proposal = { id: string; kind: string; title: string; channel_id: string; channel_title: string; status: string; note?: string;
+type Proposal = { id: string; kind: string; title: string; channel_id: string; channel_title: string; channel_username?: string; status: string; note?: string;
   revision_id?: string; created_at: string; original?: string | null; review_job_id?: string; review_job_status?: string; review_complete?: boolean; review_skipped?: boolean;
   payload: { claim: number | null; text: string; diff: string; sources: string[]; excerpt?: string } };
 const labels: Record<string, string> = { edit: "正文修订", correction: "纠错", annotation: "注解", source: "补充来源", dispute: "争议标注", outdated: "过期标注", fact_check: "事实核查" };

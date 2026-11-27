@@ -539,7 +539,7 @@
     <n-modal v-model:show="showDetail" preset="card" style="width: min(760px, calc(100vw - 32px))" title="案件与证据">
       <n-descriptions v-if="detail" :column="1" bordered label-placement="left">
         <n-descriptions-item label="案件">{{ detail.id || detail.case_id }}</n-descriptions-item>
-        <n-descriptions-item label="群组 / 用户">{{ detail.chat_id || detail.source_chat_id }} / {{ detail.user_id }}</n-descriptions-item>
+        <n-descriptions-item label="群组 / 用户">{{ guardChatLabel(detail.chat_id || detail.source_chat_id) }} / {{ detail.user_id }}</n-descriptions-item>
         <n-descriptions-item label="用户快照">{{ detail.payload?.name }} · @{{ detail.payload?.username || '—' }}</n-descriptions-item>
         <n-descriptions-item v-if="detail.payload?.reporter" label="举报人">{{ detail.payload.reporter.name || '—' }}<template v-if="detail.payload.reporter.user_id"> · {{ detail.payload.reporter.user_id }} · @{{ detail.payload.reporter.username || '—' }}</template><template v-else> · 群组 {{ detail.payload.reporter.chat_id }} · 消息 {{ detail.payload.reporter.message_id }}</template></n-descriptions-item>
         <n-descriptions-item label="规则 / 原因">{{ detail.payload?.evidence?.rule_id }} · {{ detail.payload?.evidence?.reason }}</n-descriptions-item>
@@ -587,7 +587,7 @@
     <n-modal v-model:show="showAiRuleModal" preset="card" style="width: min(720px, calc(100vw - 32px))" title="AI 动态规则详情">
       <n-descriptions v-if="aiRuleDetail" :column="1" bordered label-placement="left">
         <n-descriptions-item label="规则 / 版本">{{ aiRuleDetail.id }} · v{{ aiRuleDetail.version }}</n-descriptions-item>
-        <n-descriptions-item label="群组 / 状态">{{ aiRuleDetail.chat_id }} · {{ aiRuleStatusName(aiRuleDetail.status) }}{{ aiRuleDetail.error ? ` · ${aiRuleDetail.error}` : '' }}</n-descriptions-item>
+        <n-descriptions-item label="群组 / 状态">{{ guardChatLabel(aiRuleDetail.chat_id) }} · {{ aiRuleStatusName(aiRuleDetail.status) }}{{ aiRuleDetail.error ? ` · ${aiRuleDetail.error}` : '' }}</n-descriptions-item>
         <n-descriptions-item label="类型 / 匹配">{{ aiRuleTypeName(aiRuleDetail.rule_type) }} · {{ aiRuleDetail.match_kind === 'keyword' ? '关键词' : aiRuleDetail.match_kind === 'regex' ? '正则' : '域名' }}</n-descriptions-item>
         <n-descriptions-item label="内容"><span class="evidence">{{ aiRuleDetail.value }}</span></n-descriptions-item>
         <n-descriptions-item label="命中动作">
@@ -636,6 +636,7 @@
 </template>
 
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import { computed, h, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { onBeforeRouteLeave, useRoute } from "vue-router";
 import {
@@ -777,8 +778,12 @@ async function loadVerificationDiagnostics() {
 }
 const currentEditor = computed(() => form.value && selectedId.value ? editors.get(selectedId.value) : undefined);
 const groupIssues = computed(() => currentEditor.value ? (Object.entries(currentEditor.value.states) as [keyof GuardGroup, { status: string; error?: string }][]).filter(([, state]) => state.error).map(([field, state]) => ({ field, label: guardLabels[field], ...state })) : []);
-const groupOptions = computed(() => Object.entries(groups.value).map(([value, group]) => ({ label: `${groupMetadata.value[value]?.title || '群名待解析'}（${value}）· ${group.enabled ? '已启用' : '未启用'}${editors.get(value)?.hasUnsaved() ? ' · 未保存' : ''}`, value })));
-const joinedOptions = computed(() => joinedGroups.value.map(group => ({ label: `${group.title || '未命名群组'}（${group.chat_id}）${groups.value[String(group.chat_id)] ? ' · 已添加' : ''}`, value: group.chat_id })));
+const groupOptions = computed(() => Object.entries(groups.value).map(([value, group]) => ({ label: `${guardChatLabel(value)}· ${group.enabled ? '已启用' : '未启用'}${editors.get(value)?.hasUnsaved() ? ' · 未保存' : ''}`, value })));
+const joinedOptions = computed(() => joinedGroups.value.map(group => ({ label: `${getChannelName(group.chat_id, group.username, group.title)}${groups.value[String(group.chat_id)] ? ' · 已添加' : ''}`, value: group.chat_id })));
+function guardChatLabel(id: string | number | null | undefined) {
+  const metadata = groupMetadata.value[String(id)];
+  return getChannelName(id, metadata?.username, metadata?.title);
+}
 // 页头状态徽标：启用数 / 受管总数
 const managedCount = computed(() => Object.keys(groups.value).length);
 const enabledCount = computed(() => Object.values(groups.value).filter(group => group.enabled).length);
@@ -1540,7 +1545,7 @@ function rowActions(row: GuardRecord): { key: RowAction; label: string }[] {
   return list;
 }
 const columns = computed<DataTableColumns<GuardRecord>>(() => [
-  { title: "群组 / 收件人", key: "chat_id", width: 180, render: row => String(row.chat_id || row.source_chat_id || row.target_id || "—") },
+  { title: "群组 / 收件人", key: "chat_id", width: 180, render: row => guardChatLabel(row.chat_id || row.source_chat_id || row.target_id) },
   { title: "用户 ID", key: "user_id", width: 150 },
   { title: "动作", key: "action", width: 150, render: row => ["kicked", "reviewing_kick"].includes(row.status || "") ? "仅踢出" : row.payload?.review_ban_confirmed ? "管理员封禁" : row.action ? recordActionNames[row.action] || actions.find(action => action.value === row.action)?.label || row.action : "—" },
   { title: "状态", key: "status", width: 190, render: recordStatus },

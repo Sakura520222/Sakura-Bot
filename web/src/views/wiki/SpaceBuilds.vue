@@ -15,7 +15,7 @@
             v-model:value="asset"
             :options="
               assets.map((a) => ({
-                label: a.title || String(a.telegram_chat_id),
+                label: getChannelName(a.telegram_chat_id, a.username, a.title),
                 value: a.id,
               }))
             "
@@ -88,6 +88,7 @@
   >
 </template>
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import {
   computed,
   onBeforeUnmount,

@@ -69,10 +69,7 @@
               <div class="entry-identity">
                 <span class="entry-icon" aria-hidden="true"><ScheduleOutlined /></span>
                 <div class="entry-copy">
-                  <strong>{{ getChannelName(schedule.channel) }}</strong>
-                  <span v-if="getChannelName(schedule.channel) !== schedule.channel" class="channel-url">
-                    {{ schedule.channel }}
-                  </span>
+                  <strong :title="schedule.channel">{{ getChannelName(schedule.channel) }}</strong>
                   <span>{{ describeCycle(schedule) }}</span>
                 </div>
               </div>
@@ -272,6 +269,8 @@
           <n-select
             v-model:value="form.channel"
             :options="channelOptions"
+            :filter="filterChannelOption"
+            filterable
             :disabled="!!editingChannel"
             placeholder="选择频道"
           />
@@ -350,7 +349,7 @@
 import { ref, computed, onMounted } from "vue";
 import { useRoute } from "vue-router";
 import { useMessage } from "naive-ui";
-import type { FormInst, FormRules } from "naive-ui";
+import type { FormInst, FormRules, SelectOption } from "naive-ui";
 import {
   deleteAllLastSummaryTimes,
   deleteLastSummaryTime,
@@ -365,7 +364,9 @@ import {
   type ScheduleInfo,
 } from "@/api/modules";
 import { AddOutlined, RefreshOutlined, ScheduleOutlined, SearchOutlined, StorageOutlined } from "@/components/icons";
-import { getChannelName } from "@/utils/formatters";
+import { useChannelLabels } from "@/composables/useChannelLabels";
+
+const { channelName: getChannelName, setConfiguredChannels, loadJoinedChannels } = useChannelLabels();
 
 const message = useMessage();
 const route = useRoute();
@@ -519,6 +520,10 @@ const form = ref({
 const scheduleRules: FormRules = {
   channel: { required: true, message: "请选择频道", trigger: ["blur", "change"], type: "string" },
 };
+
+function filterChannelOption(pattern: string, option: SelectOption) {
+  return `${option.label ?? ""} ${option.value ?? ""}`.toLowerCase().includes(pattern.trim().toLowerCase());
+}
 
 const channelOptions = computed(() =>
   allChannels.value.map((ch) => ({ label: getChannelName(ch), value: ch }))
@@ -739,6 +744,7 @@ let openedRequestedSchedule = false;
 async function loadSchedules() {
   schedulesLoading.value = true;
   schedulesError.value = false;
+  void loadJoinedChannels();
   try {
     const [schedRes, chRes] = await Promise.all([getSchedules(), getChannels()]);
     if (schedRes.success) {
@@ -749,7 +755,9 @@ async function loadSchedules() {
       schedulesError.value = true;
     }
     if (chRes.success) {
-      allChannels.value = (chRes.data.channels || []).map((c: Record<string, unknown>) => c.url as string);
+      const rows = chRes.data?.channels || [];
+      setConfiguredChannels(rows);
+      allChannels.value = rows.map((row) => row.url);
       const requestedChannel = route.query.channel;
       if (schedRes.success && !openedRequestedSchedule && typeof requestedChannel === "string" && allChannels.value.includes(requestedChannel)) {
         openedRequestedSchedule = true;

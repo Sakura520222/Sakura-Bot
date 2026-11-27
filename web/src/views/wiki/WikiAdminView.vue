@@ -632,6 +632,7 @@
   </div>
 </template>
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import { computed, nextTick, ref, shallowRef, watch, onMounted, onUnmounted } from "vue";
 import { NPopconfirm, type NCard } from "naive-ui";
 import { useRoute, useRouter } from "vue-router";
@@ -697,6 +698,7 @@ interface Config {
 interface Channel {
   id: string;
   title: string;
+  username?: string;
   enabled: boolean;
   access_verified: boolean;
   config: Config;
@@ -819,7 +821,7 @@ const reviewReasons = computed(() => [...new Set(
 )]);
 const siteOrigin = window.location.origin;
 const channelOptions = computed(() =>
-  channels.value.map((ch) => ({ label: ch.title, value: ch.id })),
+  channels.value.map((ch) => ({ label: getChannelName(ch.id, ch.username, ch.title), value: ch.id })),
 );
 const publicationOptions = [
   { label: "手动发布", value: "review" },

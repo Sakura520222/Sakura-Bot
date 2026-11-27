@@ -400,7 +400,9 @@ import {
   resetPrompt,
 } from "@/api/modules";
 import type { ChannelPollSettings } from "@/api/modules";
-import { getChannelName } from "@/utils/formatters";
+import { useChannelLabels } from "@/composables/useChannelLabels";
+
+const { channelName: getChannelName, loadChannelLabels } = useChannelLabels();
 
 const message = useMessage();
 const route = useRoute();
@@ -1131,6 +1133,7 @@ const welcomeColumns = computed<DataTableColumns<WelcomeOverrideRow>>(() => [
 ]);
 
 onMounted(() => {
+  void loadChannelLabels();
   void loadData();
 });
 </script>

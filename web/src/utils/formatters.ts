@@ -3,18 +3,28 @@
  */
 
 /**
- * 从频道 URL 中提取显示名称
- * @param url 频道 URL 或 ID
- * @returns 格式化后的名称（如 @channel_name）
+ * 频道统一标签。用户名在前，随后显示频道名称。
  */
-export function getChannelName(url: string | undefined | null, username?: string): string {
-  const handle = username?.trim().replace(/^@/, "");
-  if (handle && /^[A-Za-z0-9_]+$/.test(handle)) return "@" + handle;
-  if (!url) return "-";
-  const ref = url.replace(/^https:\/\/t\.me\//, "");
+export function getChannelName(reference?: string | number | null, username?: string | null, title?: string | null): string {
+  const raw = String(reference ?? "").trim();
+  const link = /^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/(.+)$/i.exec(raw);
+  const ref = (link?.[1] ?? raw).split(/[?#]/)[0].replace(/\/+$/, "");
+  const explicit = username?.trim().replace(/^@/, "");
+  const publicRef = link || raw.startsWith("@")
+    ? /^(?:s\/)?@?([A-Za-z0-9_]+)(?:\/\d+)?$/.exec(ref)?.[1]
+    : undefined;
+  const handle = validChannelHandle(explicit) ? explicit : validChannelHandle(publicRef) ? publicRef : undefined;
+  const name = title?.trim();
+  if (handle && name) return "@" + handle + " · " + name;
+  if (handle) return "@" + handle;
+  if (name) return name;
   const numeric = /^(?:c\/)?(-?\d+)(?:\/.*)?$/.exec(ref);
   if (numeric) return "ID " + numeric[1];
-  return String(url).replace("https://t.me/", "@");
+  return raw || "-";
+}
+
+function validChannelHandle(value: string | undefined): value is string {
+  return !!value && /^(?!c$|joinchat$)[A-Za-z_][A-Za-z0-9_]*$/i.test(value);
 }
 
 /**

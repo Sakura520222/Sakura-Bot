@@ -7,8 +7,7 @@
     <div class="wiki-channel-id">
       <WikiAvatar :channel-id="channelId" :title="channel?.title || channelId" :size="40" />
       <div class="wiki-channel-heading">
-        <h1>{{ channel?.title || channelId }}</h1>
-        <span v-if="channel" class="wiki-tag">@{{ channel.username }}</span>
+        <h1>{{ getChannelName(channelId, channel?.username, channel?.title) }}</h1>
       </div>
       <span v-if="channel" class="wiki-meta wiki-channel-stats">
         {{ channel.page_count }} 条目 · {{ coverageLabel(channel.coverage.status) }} · 更新
@@ -36,6 +35,7 @@
   </header>
 </template>
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import { computed, ref, watch } from "vue";
 import { publicWikiUrl, type WikiChannel } from "../../api/wiki";
 import { invalidateChannelWiki, useWikiResource, wikiUrl } from "../../composables/wiki-store";

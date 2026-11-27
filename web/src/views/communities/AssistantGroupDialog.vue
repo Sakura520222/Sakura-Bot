@@ -16,7 +16,7 @@
       </n-list>
       <n-empty v-else :description="t('assistant.none')" />
       <n-form label-placement="top" :disabled="busy">
-        <n-form-item :label="t('dist.source')"><n-select v-model:value="source" :disabled="!!version" :options="channels.map(c=>({label:c.title || String(c.telegram_chat_id),value:c.id}))" /></n-form-item>
+        <n-form-item :label="t('dist.source')"><n-select v-model:value="source" :disabled="!!version" :options="channels.map(c=>({label:getChannelName(c.telegram_chat_id, c.username, c.title),value:c.id}))" /></n-form-item>
         <n-form-item :label="t('assistant.alias')"><n-input v-model:value="alias" :disabled="!!version" placeholder="news" :maxlength="32" /></n-form-item>
         <n-form-item :label="t('assistant.audience')"><n-select v-model:value="audience" :options="['members','admins'].map(value=>({value,label:t('assistant.'+value)}))" /></n-form-item>
         <n-space v-if="setting" vertical>
@@ -34,6 +34,7 @@
   </n-modal>
 </template>
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { isAxiosError } from "axios";
 import api from "@/api/client";

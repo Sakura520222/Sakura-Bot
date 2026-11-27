@@ -11,7 +11,7 @@
       <n-empty v-if="!loading && !rules.length" class="mt-md" :description="t(canCreate ? 'dist.empty' : 'dist.need_channels')" />
       <n-list v-else class="mt-md">
         <n-list-item v-for="r in rules" :key="r.id">
-          <strong>{{ r.external_source ? '@' + r.external_source.username : channelName(r.source_asset) }} → {{ channelName(r.target_asset) }}</strong>
+          <strong>{{ r.external_source ? getChannelName(r.external_source.telegram_chat_id, r.external_source.username, r.external_source.title) : channelName(r.source_asset) }} → {{ channelName(r.target_asset) }}</strong>
           <n-space align="center" class="mt-xs">
             <n-tag size="small">{{ t('dist.'+r.mode) }}</n-tag><n-tag size="small" :type="r.enabled?'success':'default'">{{ t(r.enabled?'dist.active':'dist.paused') }}</n-tag>
             <n-tag v-if="r.reconciliation" size="small" :type="r.reconciliation.state === 'current' ? 'success' : 'warning'"
@@ -92,6 +92,7 @@
   </div>
 </template>
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import { computed, onMounted, ref, watch } from "vue";
 import { isAxiosError } from "axios";
 import { useMessage } from "naive-ui";
@@ -105,7 +106,7 @@ import { edgeDevices, type EdgeDevice } from "@/api/edge-relay";
 import { filtersForMode, type DistributionFilters } from "@/api/distribution";
 import ForwardingFiltersForm from "./ForwardingFiltersForm.vue";
 interface SmartPolicy {model:string;price_version:string;credential_id:string;instruction:string;daily_limit:number|null}
-interface ExternalSource { username: string; telegram_chat_id?: number; userbot_id?: string; edge_device_id?: string }
+interface ExternalSource { username: string; title?: string; telegram_chat_id?: number; userbot_id?: string; edge_device_id?: string }
 interface Rule {
   id: string;
   revision: number;
@@ -191,7 +192,7 @@ const mayDelete = computed(() =>
   session.value?.roles?.some(role => role === "tenant_owner" || role === "tenant_admin")
   || roles.value[community.value] === "community_admin");
 const channelOptions = computed(() => channels.value.map(c => ({
-  label: c.title || String(c.telegram_chat_id), value: c.id,
+  label: getChannelName(c.telegram_chat_id, c.username, c.title), value: c.id,
 })));
 const channelName = (id: string) => channelOptions.value.find(c => c.value === id)?.label ?? id;
 const externalValue = "external-public-channel";

@@ -70,6 +70,7 @@ export interface WikiCard {
   topic: string;
   channel_id: string;
   channel_title: string;
+  channel_username?: string;
   excerpt: string;
   evidence_count: number;
   updated_at: string;

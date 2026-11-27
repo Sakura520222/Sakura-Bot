@@ -42,7 +42,7 @@ const (
 		JOIN wiki_pages p ON p.id=pp.page_id AND p.channel_id=c.id
 		JOIN wiki_page_revisions r FORCE INDEX (wiki_revision_visibility) ON r.id=pp.revision_id AND r.channel_id=c.id`
 
-	cardFieldsSQL = `p.id, p.slug, p.kind, p.topic, c.id AS channel_id, c.title AS channel_title,
+	cardFieldsSQL = `p.id, p.slug, p.kind, p.topic, c.id AS channel_id, c.title AS channel_title, c.username AS channel_username,
 		c.published_revision, r.id AS revision_id, r.created_at,
 		JSON_UNQUOTE(JSON_EXTRACT(r.document,'$.title')) AS title,
 		LEFT(JSON_UNQUOTE(JSON_EXTRACT(r.document,'$.claims[0].text')),240) AS excerpt`
@@ -410,19 +410,20 @@ func formatPageCard(row map[string]any) map[string]any {
 	channelID := mapString(row, "channel_id")
 	slug := mapString(row, "slug")
 	return map[string]any{
-		"id":             row["id"],
-		"slug":           slug,
-		"title":          title,
-		"kind":           row["kind"],
-		"topic":          row["topic"],
-		"channel_id":     channelID,
-		"channel_title":  row["channel_title"],
-		"publication_id": row["published_revision"],
-		"revision_id":    row["revision_id"],
-		"updated_at":     row["created_at"],
-		"excerpt":        excerpt,
-		"evidence_count": evidenceCount,
-		"url":            fmt.Sprintf("/wiki/%s/page/%s", channelID, slug),
+		"id":               row["id"],
+		"slug":             slug,
+		"title":            title,
+		"kind":             row["kind"],
+		"topic":            row["topic"],
+		"channel_id":       channelID,
+		"channel_title":    row["channel_title"],
+		"channel_username": mapString(row, "channel_username"),
+		"publication_id":   row["published_revision"],
+		"revision_id":      row["revision_id"],
+		"updated_at":       row["created_at"],
+		"excerpt":          excerpt,
+		"evidence_count":   evidenceCount,
+		"url":              fmt.Sprintf("/wiki/%s/page/%s", channelID, slug),
 	}
 }
 
@@ -942,7 +943,7 @@ func (r *PublicReader) Search(ctx context.Context, opts SearchOptions) (map[stri
 		allArgs = append(allArgs, pageSize, (page-1)*pageSize)
 
 		q := fmt.Sprintf(`
-			SELECT p.id, p.slug, p.title, p.kind, p.topic, c.id AS channel_id, c.title AS channel_title,
+			SELECT p.id, p.slug, p.title, p.kind, p.topic, c.id AS channel_id, c.title AS channel_title, c.username AS channel_username,
 			       c.published_revision, r.id AS revision_id, r.created_at, r.document
 			%s WHERE %s
 			ORDER BY %s LIMIT ? OFFSET ?
@@ -1114,7 +1115,7 @@ func (r *PublicReader) Page(ctx context.Context, channel, slug string, opts Page
 			return err
 		}
 		q := fmt.Sprintf(`
-			SELECT p.id, p.slug, p.title, p.kind, p.topic, c.id AS channel_id, c.title AS channel_title,
+			SELECT p.id, p.slug, p.title, p.kind, p.topic, c.id AS channel_id, c.title AS channel_title, c.username AS channel_username,
 			       c.username, c.config, c.published_revision, r.id AS revision_id, r.created_at, r.document
 			%s
 			WHERE c.id=? AND (p.slug=? OR p.id=? OR EXISTS (

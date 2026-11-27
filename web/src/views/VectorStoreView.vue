@@ -219,6 +219,7 @@
 </template>
 
 <script setup lang="ts">
+import { useChannelLabels } from "@/composables/useChannelLabels";
 import { computed, h, onMounted, ref } from "vue";
 import { useMessage, NButton, NPopconfirm, NSpace } from "naive-ui";
 import type { DataTableColumns } from "naive-ui";
@@ -241,9 +242,14 @@ function fmtCount(value: number | undefined): string {
   return (value ?? 0).toLocaleString("zh-CN");
 }
 
+const { channelName, loadChannelLabels } = useChannelLabels();
 function channelOf(metadata: Record<string, unknown> | undefined): string {
-  const ch = metadata?.channel_name || metadata?.channel_id || "";
-  return ch ? String(ch).substring(0, 20) : "-";
+  const reference = metadata?.channel_id;
+  return channelName(
+    typeof reference === "number" || typeof reference === "string" ? reference : undefined,
+    typeof metadata?.channel_username === "string" ? metadata.channel_username : undefined,
+    typeof metadata?.channel_name === "string" ? metadata.channel_name : undefined,
+  );
 }
 
 function percent(similarity: number): string {
@@ -545,7 +551,10 @@ async function loadData() {
   }
 }
 
-onMounted(loadData);
+onMounted(() => {
+  void loadChannelLabels();
+  void loadData();
+});
 </script>
 
 <style scoped>

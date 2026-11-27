@@ -65,8 +65,7 @@
           <div class="channel-identity">
             <span class="channel-icon" aria-hidden="true"><ChannelOutlined /></span>
             <div class="channel-copy">
-              <strong class="channel-name">{{ getChannelName(channel.url, channel.username) }}</strong>
-              <span v-if="getChannelName(channel.url, channel.username) !== channel.url" class="channel-raw">{{ channel.url }}</span>
+              <strong class="channel-name" :title="channel.url">{{ getChannelName(channel.url, channel.username) }}</strong>
             </div>
           </div>
           <dl class="channel-settings">
@@ -205,9 +204,11 @@ import { getGuardBotChats, type BotChat } from "@/api/guard";
 import { AddOutlined, ChannelOutlined, RefreshOutlined, SearchOutlined } from "@/components/icons";
 import { useChannelSummary } from "@/composables/useChannelSummary";
 import { useI18n } from "@/i18n";
-import { getChannelName } from "@/utils/formatters";
+import { getChannelName as formatChannelName } from "@/utils/formatters";
+import { useChannelLabels } from "@/composables/useChannelLabels";
 import { channelMonitorReference, findMonitoredChannel } from "@/utils/monitoring-channels";
 
+const { channelName: getChannelName, setConfiguredChannels, loadJoinedChannels } = useChannelLabels();
 const message = useMessage();
 defineProps<{ embedded?: boolean }>();
 const { t } = useI18n();
@@ -263,10 +264,12 @@ const deletingUrl = ref("");
 async function loadChannels() {
   loading.value = true;
   loadError.value = false;
+  void loadJoinedChannels();
   try {
     const res = await getChannels();
     if (res.success) {
-      channels.value = (res.data?.channels || []) as ChannelInfo[];
+      channels.value = res.data?.channels || [];
+      setConfiguredChannels(channels.value);
       loaded.value = true;
     } else {
       loadError.value = true;
@@ -302,8 +305,7 @@ function alreadyMonitored(chat: BotChat) {
 
 const joinedOptions = computed(() => botChannels.value.map((chat) => {
   const disabled = alreadyMonitored(chat);
-  const handle = chat.username ? "@" + chat.username : String(chat.chat_id);
-  const name = chat.title ? chat.title + " · " + handle : handle;
+  const name = formatChannelName(chat.chat_id, chat.username, chat.title);
   return {
     label: disabled ? name + " · " + t("onboarding.monitor.active") : name,
     value: chat.chat_id,

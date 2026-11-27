@@ -40,6 +40,7 @@
 </template>
 
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import { computed, onMounted, ref } from "vue";
 import { useMessage } from "naive-ui";
 import api from "@/api/client";
@@ -47,7 +48,7 @@ import { saveError } from "@/composables/autosave";
 import { useI18n } from "@/i18n";
 
 interface Mapping { id: string; reference: string; status: "unresolved" | "conflict"; version: string }
-interface Asset { id: string; chat_id: string; alias?: string }
+interface Asset { id: string; chat_id: string; alias?: string; title?: string }
 interface Page<T> { items: T[]; more: boolean }
 const base = "/v1/admin/channel-mappings";
 const { t } = useI18n();
@@ -58,7 +59,7 @@ const target = ref<Mapping | null>(null), selected = ref<string | null>(null), s
 const assets = ref<Asset[]>([]), search = ref(""), activeSearch = ref(""), fetchingAssets = ref(false), moreAssets = ref(false);
 const dialogError = ref(""), saving = ref(false);
 let assetRequest = 0;
-const assetOptions = computed(() => assets.value.map(a => ({value:a.id,label:a.alias ? a.alias + " · " + a.chat_id : a.chat_id})));
+const assetOptions = computed(() => assets.value.map(a => ({value:a.id,label:getChannelName(a.chat_id, a.alias, a.title)})));
 
 async function load() {
   loading.value = true;

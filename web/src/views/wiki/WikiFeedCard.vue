@@ -1,11 +1,11 @@
 <template>
   <article class="wiki-feed-card">
-    <RouterLink :to="`/wiki/${item.channel_id}`" class="wiki-feed-avatar" :aria-label="item.channel_title">
+    <RouterLink :to="`/wiki/${item.channel_id}`" class="wiki-feed-avatar" :aria-label="channelLabel">
       <WikiAvatar :channel-id="item.channel_id" :title="item.channel_title" />
     </RouterLink>
     <div class="wiki-feed-copy">
       <p class="wiki-meta">
-        <RouterLink :to="`/wiki/${item.channel_id}`">{{ item.channel_title }}</RouterLink>
+        <RouterLink :to="`/wiki/${item.channel_id}`">{{ channelLabel }}</RouterLink>
         <span aria-hidden="true"> · </span><time :datetime="item.updated_at">{{ formatDay(item.updated_at) }}</time>
       </p>
       <h2>
@@ -32,12 +32,24 @@
 </template>
 
 <script setup lang="ts">
-import { kindLabels, publicWikiUrl, type WikiCard } from "../../api/wiki";
-import { prefetchWiki, wikiUrl } from "../../composables/wiki-store";
+import { computed } from "vue";
+import { getChannelName } from "@/utils/formatters";
+import { kindLabels, publicWikiUrl, type WikiCard, type WikiChannel } from "../../api/wiki";
+import { prefetchWiki, useWikiResource, wikiUrl } from "../../composables/wiki-store";
 import { formatDay, highlight, plainWikiText } from "./wiki-utils";
 import WikiAvatar from "./WikiAvatar.vue";
 
 const props = withDefaults(defineProps<{ item: WikiCard; terms?: string[] }>(), { terms: () => [] });
+const { data: directory } = useWikiResource<WikiChannel[]>(
+  () => props.item.channel_username === undefined ? wikiUrl("/channels") : null,
+  publicWikiUrl,
+  { ttlMs: 30_000 },
+);
+const channelLabel = computed(() => {
+  const { channel_id, channel_title, channel_username } = props.item;
+  const channel = directory.value?.find((entry) => entry.id === channel_id);
+  return getChannelName(channel_id, channel_username ?? channel?.username, channel_title || channel?.title);
+});
 function prefetch() {
   prefetchWiki(wikiUrl(`/channels/${props.item.channel_id}/pages/${props.item.slug}`, { part: "article" }), publicWikiUrl, 30_000);
 }

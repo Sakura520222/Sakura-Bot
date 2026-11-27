@@ -20,7 +20,7 @@
         <WikiState v-if="!filtered.length" variant="empty" title="没有匹配的频道" />
         <RouterLink v-for="channel in filtered" :key="channel.id" :to="`/wiki/${channel.id}`" class="wiki-directory-row">
           <WikiAvatar :channel-id="channel.id" :title="channel.title" :size="48" />
-          <span><strong>{{ channel.title }}</strong><small>@{{ channel.username }}</small></span>
+          <span><strong>{{ getChannelName(channel.id, channel.username, channel.title) }}</strong></span>
           <span class="wiki-meta">{{ channel.page_count }} 篇</span>
         </RouterLink>
       </template>
@@ -29,6 +29,7 @@
 </template>
 
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import { computed, ref } from "vue";
 import type { RouteLocationNormalized } from "vue-router";
 import { publicWikiUrl, type WikiCard, type WikiChannel } from "../../api/wiki";

@@ -214,11 +214,14 @@ import {
   toggleForwarding,
   updateForwardingRule,
   userBotListChannels,
-  type ChannelInfo,
   type ForwardingRule,
   type UserBotChannel,
 } from "@/api/modules";
-import { getChannelName } from "@/utils/formatters";
+import { getChannelName as formatChannelName } from "@/utils/formatters";
+import { channelReferenceKey } from "@/utils/monitoring-channels";
+import { useChannelLabels } from "@/composables/useChannelLabels";
+
+const { channelName: getChannelName, setConfiguredChannels, loadJoinedChannels } = useChannelLabels();
 
 /** 表格行：后端规则结构宽松（沿用旧版 Record 取值 + 断言），__index 记录在后端数组中的位置，筛选后编辑/删除仍指向正确规则 */
 type RuleRow = Record<string, unknown> & { __index: number };
@@ -310,9 +313,7 @@ const footerPlaceholders = [
 const sourceChannelOptions = computed<SelectOption[]>(() => {
   const options = userbotChannels.value.map((channel) => {
     const value = getUserBotChannelValue(channel);
-    const label = channel.username
-      ? `${channel.title} (@${channel.username})`
-      : `${channel.title} (ID: ${channel.id})`;
+    const label = formatChannelName(channel.id, channel.username, channel.title);
 
     return { label, value };
   });
@@ -362,6 +363,14 @@ const statText = computed(() => {
   }
   return `共 ${rules.value.length} 条规则`;
 });
+
+function sourceChannelName(reference: string) {
+  const key = channelReferenceKey(reference);
+  const channel = userbotChannels.value.find((item) =>
+    channelReferenceKey(item.id) === key || (item.username && channelReferenceKey(item.username) === key),
+  );
+  return channel ? formatChannelName(reference, channel.username, channel.title) : getChannelName(reference);
+}
 
 function getUserBotChannelValue(channel: UserBotChannel) {
   if (channel.username) return `https://t.me/${channel.username}`;
@@ -413,12 +422,12 @@ const columns: DataTableColumns<RuleRow> = [
       h(NTooltip, { placement: "top" }, {
         trigger: () =>
           h("div", { class: "fw-route" }, [
-            h("span", { class: "fw-route-name" }, getChannelName(row.source_channel as string)),
+            h("span", { class: "fw-route-name" }, sourceChannelName(row.source_channel as string)),
             h("span", { class: "fw-route-arrow" }, "→"),
             h("span", { class: "fw-route-name fw-route-name--target" }, getChannelName(row.target_channel as string)),
           ]),
         default: () =>
-          `${getChannelName(row.source_channel as string)} → ${getChannelName(row.target_channel as string)}`,
+          `${sourceChannelName(row.source_channel as string)} → ${getChannelName(row.target_channel as string)}`,
       }),
   },
   {
@@ -594,10 +603,13 @@ async function loadSourceChannels() {
 
 async function loadTargetChannels() {
   targetChannelsLoading.value = true;
+  void loadJoinedChannels();
   try {
     const res = await getChannels();
     if (res.success) {
-      targetChannels.value = (res.data.channels || []).map((channel: ChannelInfo) => channel.url);
+      const rows = res.data?.channels || [];
+      setConfiguredChannels(rows);
+      targetChannels.value = rows.map((channel) => channel.url);
     }
   } catch {
     message.warning("加载目标频道列表失败，可手动输入目标频道");

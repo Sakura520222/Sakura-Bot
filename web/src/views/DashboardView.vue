@@ -157,7 +157,10 @@ import {
   SwapOutlined,
   TerminalOutlined,
 } from "@/components/icons";
-import { getChannelName, formatUptime } from "@/utils/formatters";
+import { formatUptime } from "@/utils/formatters";
+import { useChannelLabels } from "@/composables/useChannelLabels";
+
+const { channelName: getChannelName, loadChannelLabels } = useChannelLabels();
 
 /** /dashboard 接口 data 字段（按后端返回结构声明，字段缺失时逐项兜底） */
 interface DashboardInfo {
@@ -454,6 +457,7 @@ function refreshManually() {
 let pollTimer: number | null = null;
 
 onMounted(() => {
+  void loadChannelLabels();
   refreshAll();
   // 轮询：静默刷新，错误通过错误态与"未知"徽标可见呈现
   pollTimer = window.setInterval(() => {

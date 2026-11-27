@@ -126,7 +126,7 @@
           <div class="rank-main">
             <div class="rank-meta">
               <span class="rank-name" :title="String(row.channel_id ?? '')">
-                {{ getChannelName(row.channel_id as string) }}
+                {{ statsChannelName(row) }}
               </span>
               <span class="rank-value">{{ formatNumber(row.summary_count) }} 篇</span>
             </div>
@@ -146,11 +146,21 @@ import { computed, h, onMounted, ref } from "vue";
 import { useMessage } from "naive-ui";
 import type { DataTableColumns, PaginationProps } from "naive-ui";
 import { getChannelRanking, getChannels, getStats, getSummaries } from "@/api/modules";
-import { getChannelName } from "@/utils/formatters";
+import { useChannelLabels } from "@/composables/useChannelLabels";
+
+const { channelName: getChannelName, setConfiguredChannels, loadJoinedChannels } = useChannelLabels();
 
 type StatsPayload = { total_count?: number; total_messages?: number; month_count?: number };
 type SummaryRow = Record<string, unknown>;
 type RankRow = Record<string, unknown>;
+
+function statsChannelName(row: RankRow) {
+  return getChannelName(
+    row.channel_id as string | number | undefined,
+    typeof row.channel_username === "string" ? row.channel_username : undefined,
+    typeof row.channel_name === "string" ? row.channel_name : undefined,
+  );
+}
 
 const message = useMessage();
 
@@ -202,7 +212,7 @@ const summaryColumns: DataTableColumns<SummaryRow> = [
     key: "channel_id",
     minWidth: 140,
     render: (row) =>
-      h("span", { title: String(row.channel_id ?? "") }, getChannelName(row.channel_id as string)),
+      h("span", { title: String(row.channel_id ?? "") }, statsChannelName(row)),
   },
   { title: "消息数", key: "message_count", width: 90, render: (row) => String(row.message_count ?? 0) },
   { title: "创建时间", key: "created_at", width: 180, render: (row) => formatDateTime(row.created_at) },
@@ -251,6 +261,7 @@ async function refreshTop(failures?: string[]) {
   channelsError.value = false;
   rankingError.value = false;
   const failed = failures ?? [];
+  void loadJoinedChannels();
   const [statsRes, channelsRes, rankRes] = await Promise.allSettled([
     getStats(),
     getChannels(),
@@ -265,9 +276,9 @@ async function refreshTop(failures?: string[]) {
   }
 
   if (channelsRes.status === "fulfilled" && channelsRes.value.success) {
-    channels.value = ((channelsRes.value.data?.channels || []) as Array<Record<string, unknown>>).map((c) =>
-      String(c.url)
-    );
+    const rows = channelsRes.value.data?.channels || [];
+    setConfiguredChannels(rows);
+    channels.value = rows.map((row) => row.url);
   } else {
     // 频道列表失败没有独立卡片，用筛选禁用 + 提示文案降级（具体提示见工具栏内联文案）
     channelsError.value = true;

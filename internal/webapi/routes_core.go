@@ -293,18 +293,24 @@ func (s *Server) handleGetChannels(w http.ResponseWriter, r *http.Request) {
 	chs := s.deps.Config.Channels()
 	scheds := s.deps.Config.SummarySchedules()
 	polls := s.deps.Config.PollSettings()
-	names := s.monitoredChannelUsernames(r, chs)
+	labels := s.monitoredChannelLabels(r, chs)
 
 	items := make([]map[string]any, 0, len(chs))
 	for _, ch := range chs {
 		_, hasSched := scheds[ch]
 		_, hasPoll := polls[ch]
-		items = append(items, map[string]any{
+		label := labels[ch]
+		item := map[string]any{
 			"url":               ch,
-			"username":          names[ch],
+			"username":          label.username,
+			"title":             label.title,
 			"has_schedule":      hasSched,
 			"has_poll_settings": hasPoll,
-		})
+		}
+		if label.chatID != 0 {
+			item["chat_id"] = label.chatID
+		}
+		items = append(items, item)
 	}
 	writeEnvelopeOK(w, map[string]any{
 		"channels": items,
@@ -312,48 +318,72 @@ func (s *Server) handleGetChannels(w http.ResponseWriter, r *http.Request) {
 	}, "")
 }
 
-func (s *Server) monitoredChannelUsernames(r *http.Request, channels []string) map[string]string {
-	names := make(map[string]string)
+type monitoredChannelLabel struct {
+	chatID   int64
+	username string
+	title    string
+}
+
+func (s *Server) monitoredChannelLabels(r *http.Request, channels []string) map[string]monitoredChannelLabel {
 	var peers *mtproto.PeerCache
 	if s.deps.BotClient != nil {
 		peers = s.deps.BotClient.Peers()
 	}
-	lookup := make(map[string]int64)
+
+	labels := make(map[string]monitoredChannelLabel, len(channels))
+	var incomplete []string
 	for _, channel := range channels {
-		ref := strings.TrimPrefix(config.ComparableChannelKey(channel), "c/")
-		idText, _, _ := strings.Cut(ref, "/")
-		id, err := strconv.ParseInt(idText, 10, 64)
-		if err != nil || id == 0 {
-			continue
-		}
-		if id > 0 {
-			id = mtproto.ChannelMarkedID(id)
-		}
+		id, _ := tenant.ParseTelegramChatID(channel)
+		label := monitoredChannelLabel{chatID: id}
 		if peers != nil {
-			if peer, ok := peers.GetByMarkedID(id); ok && peer.Username != "" {
-				names[channel] = peer.Username
-				continue
+			peer, found := peers.GetByMarkedID(id)
+			if id == 0 {
+				peer, found = peers.GetByUsername(tenant.ExtractUsernameAlias(channel))
+			}
+			if found && peer.Kind == mtproto.PeerKindChannel {
+				label = monitoredChannelLabel{peer.MarkedID, peer.Username, peer.Title}
 			}
 		}
-		lookup[channel] = id
-	}
-	if len(lookup) == 0 || s.tenantRepo == nil {
-		return names
-	}
-	chats, err := s.tenantRepo.ListManagedChats(r.Context())
-	if err != nil {
-		return names
-	}
-	byID := make(map[int64]string)
-	for _, chat := range chats {
-		if chat.ChatType == tenant.ChatTypeChannel && chat.Username != "" {
-			byID[chat.TelegramChatID] = chat.Username
+		labels[channel] = label
+		if label.chatID == 0 || label.username == "" || label.title == "" {
+			incomplete = append(incomplete, channel)
 		}
 	}
-	for ref, id := range lookup {
-		names[ref] = byID[id]
+	if len(incomplete) == 0 || s.tenantRepo == nil {
+		return labels
 	}
-	return names
+
+	chats, err := s.tenantRepo.ListManagedChats(r.Context())
+	if err != nil {
+		return labels
+	}
+	byID := make(map[int64]tenant.ManagedChat)
+	byAlias := make(map[string]tenant.ManagedChat)
+	for _, chat := range chats {
+		if chat.ChatType != tenant.ChatTypeChannel {
+			continue
+		}
+		byID[chat.TelegramChatID] = chat
+		if alias := tenant.ExtractUsernameAlias(chat.Username); alias != "" {
+			byAlias[alias] = chat
+		}
+	}
+	for _, channel := range incomplete {
+		label := labels[channel]
+		chat := byID[label.chatID]
+		if label.chatID == 0 {
+			chat = byAlias[tenant.ExtractUsernameAlias(channel)]
+			label.chatID = chat.TelegramChatID
+		}
+		if label.username == "" {
+			label.username = chat.Username
+		}
+		if label.title == "" {
+			label.title = chat.Title
+		}
+		labels[channel] = label
+	}
+	return labels
 }
 
 func (s *Server) handleAddChannel(w http.ResponseWriter, r *http.Request) {

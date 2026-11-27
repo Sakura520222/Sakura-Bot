@@ -86,6 +86,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import { getChannelName } from "@/utils/formatters";
 import {computed,onMounted,onUnmounted,reactive,ref,watch} from "vue";
 import {useI18n} from "@/i18n";
 import {listCommunities,listManagedChats} from "@/api/onboarding";
@@ -115,7 +116,7 @@ async function refresh(init:boolean){
     if(init){
       const [chats,keys]=await Promise.all([listManagedChats(cid,c.signal),d.can_configure?listBYOKCredentials().catch(()=>({items:[]})):Promise.resolve({items:[]})]);
       if(c.signal.aborted)return;
-      assets.value=chats.map(v=>({label:v.title||String(v.telegram_chat_id),value:v.id}));if(!assets.value.some(a=>a.value===asset.value))asset.value=assets.value[0]?.value||null;
+      assets.value=chats.map(v=>({label:getChannelName(v.telegram_chat_id, v.username, v.title),value:v.id}));if(!assets.value.some(a=>a.value===asset.value))asset.value=assets.value[0]?.value||null;
       creds.value=keys.items;form.enabled=d.policy.enabled;form.model=d.policy.model;form.source=d.policy.byok?d.policy.credential_id||null:d.platform_price?"platform":creds.value[0]?.id||null;
       form.steps=d.policy.max_steps;form.timeout=d.policy.timeout_seconds;tags.value=d.policy.tags.join("\n");
     }
