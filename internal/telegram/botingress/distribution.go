@@ -164,7 +164,7 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 		pre = b.FilterSource()
 	}
 	if pre.Status == "" && !smart {
-		pre = b.FilterOutput()
+		pre = b.PrepareOutput()
 	}
 	var assets map[int64]mediaassets.Asset
 	if pre.Status == "" && b.Rule.External != nil && !m.Deleted && (m.Desired.Kind != "text" || len(b.Items) > 1) {
@@ -181,7 +181,7 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 	if pre.Status == "" && smart {
 		pre = r.prepareSmart(ctx, b)
 		if pre.Status == "" {
-			pre = b.FilterOutput()
+			pre = b.PrepareOutput()
 		}
 		if pre.Status == "" {
 			sendCtx, stop := context.WithTimeout(ctx, 8*time.Second)
@@ -260,10 +260,10 @@ func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distributio
 	rule := b.Rule
 	if b.Publish {
 		if rule.External != nil {
-			return r.publishExternalText(ctx, b)
+			return r.publishDistributionText(ctx, b)
 		}
-		if rule.Mode == "smart" {
-			return r.publishSmart(ctx, b)
+		if rule.Mode == "smart" || b.OutputTransformed {
+			return r.publishPreparedCopy(ctx, b)
 		}
 		method := "copyMessage"
 		if rule.Mode == "native" {
@@ -405,7 +405,7 @@ func (r *Runtime) markNativeForward(ctx context.Context, rule distribution.Rule,
 	return distribution.Outcome{Status: "marked"}
 }
 
-func (r *Runtime) publishExternalText(ctx context.Context, b distribution.Batch) distribution.Outcome {
+func (r *Runtime) publishDistributionText(ctx context.Context, b distribution.Batch) distribution.Outcome {
 	m := b.Items[0]
 	args := map[string]any{
 		"chat_id": b.Rule.TargetChat, "text": m.Desired.Text, "entities": m.Desired.Entities,

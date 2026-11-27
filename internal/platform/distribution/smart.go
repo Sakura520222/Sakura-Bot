@@ -205,12 +205,8 @@ func (s *Store) PrepareSmart(ctx context.Context, b *Batch, rewrite Rewrite) err
 				return err
 			}
 			output = strings.TrimSpace(output)
-			limit := 1024
-			if m.Desired.Kind == "text" {
-				limit = 4096
-			}
 			state := "ready"
-			if output == "" || !utf8.ValidString(output) || utf8.RuneCountInString(output) > limit {
+			if output == "" || !m.Desired.fitsText(output) {
 				state = "invalid"
 				output = ""
 			}

@@ -627,6 +627,7 @@ func P0Migrations() []database.Migration {
 		reconciliationWakeMigration(),
 		edgeForwardingMigration(),
 		forwardRuleFiltersMigration(),
+		forwardSourceHashMigration(),
 	}
 }
 

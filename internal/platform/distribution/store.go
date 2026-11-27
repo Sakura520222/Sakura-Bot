@@ -163,6 +163,9 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 		if _, err := compileFilters(r.Filters); err != nil {
 			return Rule{}, err
 		}
+		if _, err := compileReplacements(r.Mode, r.Filters); err != nil {
+			return Rule{}, err
+		}
 		data, err := json.Marshal(r.Filters)
 		if err != nil {
 			return Rule{}, err

@@ -30,7 +30,7 @@ const distributionSchema = `
  CREATE TABLE forward_smart_versions(billing_key TEXT PRIMARY KEY,tenant_id TEXT,rule_id TEXT,mapping_id TEXT,policy_hash TEXT,utc_day INTEGER,state TEXT,output_text TEXT);
  CREATE TABLE external_source_chats(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,community_id TEXT NOT NULL,telegram_chat_id INTEGER,username TEXT,source_ref TEXT,title TEXT DEFAULT '',UNIQUE(tenant_id,community_id,source_ref));
  CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT REFERENCES managed_chats(id) ON DELETE CASCADE,external_source TEXT,source_userbot TEXT,source_edge TEXT,target_asset TEXT REFERENCES managed_chats(id) ON DELETE CASCADE,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT,filters_json TEXT,UNIQUE(tenant_id,community_id,source_asset,target_asset));
- CREATE TABLE forward_message_mappings(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,rule_id TEXT REFERENCES forwarding_rules(id) ON DELETE CASCADE,source_chat_id INTEGER,source_message_id INTEGER,source_grouped_id TEXT,target_chat_id INTEGER,target_message_id INTEGER DEFAULT 0,bot_id INTEGER,source_time INTEGER,source_update INTEGER,source_pts INTEGER NOT NULL DEFAULT 0,source_deleted BOOLEAN,desired_json TEXT,applied_json TEXT,applied_hash TEXT DEFAULT '',target_applied_at INTEGER NOT NULL DEFAULT 0,media_pending BOOLEAN NOT NULL DEFAULT FALSE,media_asset TEXT NOT NULL DEFAULT '',sync_status TEXT,reason_code TEXT,attempts INTEGER DEFAULT 0,due_at INTEGER,lease_id TEXT DEFAULT '',updated_at INTEGER,UNIQUE(tenant_id,rule_id,source_message_id));
+ CREATE TABLE forward_message_mappings(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,rule_id TEXT REFERENCES forwarding_rules(id) ON DELETE CASCADE,source_chat_id INTEGER,source_message_id INTEGER,source_grouped_id TEXT,target_chat_id INTEGER,target_message_id INTEGER DEFAULT 0,bot_id INTEGER,source_time INTEGER,source_update INTEGER,source_pts INTEGER NOT NULL DEFAULT 0,source_deleted BOOLEAN,desired_json TEXT,applied_json TEXT,applied_hash TEXT DEFAULT '',target_applied_at INTEGER NOT NULL DEFAULT 0,media_pending BOOLEAN NOT NULL DEFAULT FALSE,media_asset TEXT NOT NULL DEFAULT '',source_hash TEXT NOT NULL DEFAULT '',sync_status TEXT,reason_code TEXT,attempts INTEGER DEFAULT 0,due_at INTEGER,lease_id TEXT DEFAULT '',updated_at INTEGER,UNIQUE(tenant_id,rule_id,source_message_id));
  CREATE TABLE forward_reconciliation(rule_id TEXT NOT NULL REFERENCES forwarding_rules(id) ON DELETE CASCADE,tenant_id TEXT,community_id TEXT,bot_id INTEGER,pts INTEGER DEFAULT 0,status TEXT DEFAULT '',checked_at INTEGER DEFAULT 0,due_at INTEGER DEFAULT 0,earliest_at INTEGER DEFAULT 0,lease_id TEXT DEFAULT '',lease_until INTEGER DEFAULT 0,side TEXT NOT NULL DEFAULT 'source',backfill_pts INTEGER NOT NULL DEFAULT 0,backfill_top_id INTEGER NOT NULL DEFAULT 0,backfill_before_id INTEGER NOT NULL DEFAULT 0,backfill_through_id INTEGER NOT NULL DEFAULT 0,backfill_mappings BOOLEAN NOT NULL DEFAULT FALSE,wake_revision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(rule_id,side));
 `
 
@@ -49,17 +49,24 @@ func TestSQLiteDistribution(t *testing.T) {
 func TestMySQLChannelDistribution(t *testing.T) { withMySQLIngress(t, exerciseDist) }
 
 func exerciseDist(t *testing.T, db *sql.DB, dialect database.Dialect) {
-	const src int64 = -100111111
-	const dst int64 = -100222222
+	const src int64 = -1001234567890
+	const dst int64 = -1001234567891
 	var sends, edits, deletes, albums atomic.Int32
+	var preparedTexts, preparedAlbums, preparedEdits, clearedCaptions atomic.Int32
 	var protected, noRights atomic.Bool
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var body struct {
-			Chat     int64   `json:"chat_id"`
-			From     int64   `json:"from_chat_id"`
-			ID       int64   `json:"message_id"`
-			IDs      []int64 `json:"message_ids"`
-			Text     string  `json:"text"`
+			Chat    int64   `json:"chat_id"`
+			From    int64   `json:"from_chat_id"`
+			ID      int64   `json:"message_id"`
+			IDs     []int64 `json:"message_ids"`
+			Text    string  `json:"text"`
+			Caption *string `json:"caption"`
+			Media   []struct {
+				Kind    string `json:"type"`
+				File    string `json:"media"`
+				Caption string `json:"caption"`
+			} `json:"media"`
 			Entities []struct {
 				Offset, Length int
 				Kind           string `json:"type"`
@@ -80,11 +87,40 @@ func exerciseDist(t *testing.T, db *sql.DB, dialect database.Dialect) {
 				t.Error("wrong tenant destination")
 			}
 			sends.Add(1)
+			if body.ID == 57 {
+				if body.Caption == nil || *body.Caption != "" {
+					t.Error("copy did not explicitly clear the caption")
+				}
+				clearedCaptions.Add(1)
+			}
 			if body.ID == 13 {
 				fmt.Fprint(w, "lost receipt")
 				return
 			}
 			fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, 1000+body.ID)
+		case "/bot81:test/sendMessage":
+			if body.Chat != dst || body.Text != "😀 Release ready\n\nFooter\nhttps://t.me/c/1234567890/54" ||
+				len(body.Entities) != 2 || body.Entities[0].Kind != "bold" || body.Entities[0].Offset != 11 ||
+				body.Entities[0].Length != 5 || body.Entities[1].Kind != "url" {
+				t.Error("wrong prepared text or entities", body.Text, body.Entities)
+			}
+			preparedTexts.Add(1)
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":1054}}`)
+		case "/bot81:test/sendMediaGroup":
+			if body.Chat != dst || len(body.Media) != 2 || body.Media[0].Kind != "photo" || body.Media[0].File != "prepared-1" ||
+				body.Media[0].Caption != "" || body.Media[1].Kind != "photo" || body.Media[1].File != "prepared-2" ||
+				body.Media[1].Caption != "release ready\n\nFooter\nhttps://t.me/c/1234567890/56" {
+				t.Error("wrong prepared album", body.Media)
+			}
+			preparedAlbums.Add(1)
+			fmt.Fprint(w, `{"ok":true,"result":[{"message_id":1055},{"message_id":1056}]}`)
+		case "/bot81:test/editMessageCaption":
+			if body.Chat != dst || body.ID != 1056 || body.Caption == nil ||
+				*body.Caption != "Edited ready\n\nFooter\nhttps://t.me/c/1234567890/56" {
+				t.Error("wrong edited album footer", body)
+			}
+			preparedEdits.Add(1)
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":1056}}`)
 		case "/bot81:test/editMessageText":
 			if body.Chat != dst || body.ID != 1005 {
 				t.Error("wrong edit target")
@@ -310,6 +346,63 @@ func exerciseDist(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	proc()
 	if mapping(50).Reason != "filter_media_size" || mapping(51).Reason != "filter_media_size" || albums.Load() != 1 {
 		t.Fatal("the album attachment limit did not block the complete album")
+	}
+	rule.Filters = &distribution.RuleFilters{
+		Replacements: []distribution.TextReplacement{{Pattern: "draft", Replacement: "ready"}},
+		Footer:       "Footer", SourceLink: true,
+	}
+	rule, err = r.distribution.Save(a, c.ID, rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sourcePayload = `"text":"😀 Release draft","entities":[{"type":"bold","offset":11,"length":5}]`
+	send(35, 54, 0, sourcePayload)
+	proc()
+	if m := mapping(54); m.Status != "sent" || m.TargetID != 1054 || m.Applied.Text == "😀 Release draft" || preparedTexts.Load() != 1 {
+		t.Fatalf("prepared text was not committed: %+v", m)
+	}
+	snapshot, ok := distribution.DecodeUpdate([]byte(fmt.Sprintf(`{"channel_post":{"message_id":54,"date":%d,%s}}`, date, sourcePayload)))
+	if !ok {
+		t.Fatal("source snapshot could not be decoded")
+	}
+	snapshot.SourcePTS = 100
+	if err := r.distribution.Observe(a, *source, 81, 0, snapshot, false); err != nil {
+		t.Fatal(err)
+	}
+	if m := mapping(54); m.Status != "sent" || m.SourcePTS != snapshot.SourcePTS || m.Desired.Text != "" {
+		t.Fatalf("catch-up queued the unchanged original again: %+v", m)
+	}
+	send(36, 55, 0, `"media_group_id":"prepared-album","photo":[{"file_id":"prepared-1","file_unique_id":"p1"}]`)
+	send(37, 56, 0, `"media_group_id":"prepared-album","caption":"release draft","photo":[{"file_id":"prepared-2","file_unique_id":"p2"}]`)
+	if _, err := db.Exec("UPDATE forward_message_mappings SET due_at=0 WHERE tenant_id=? AND rule_id=? AND source_grouped_id='prepared-album'", ten.ID, rule.ID); err != nil {
+		t.Fatal(err)
+	}
+	proc()
+	if preparedAlbums.Load() != 1 || mapping(55).Applied.FooterAnchor || !mapping(56).Applied.FooterAnchor {
+		t.Fatal("the album has an incorrect footer anchor")
+	}
+	send(38, 56, date+3, `"media_group_id":"prepared-album","caption":"Edited draft","photo":[{"file_id":"prepared-2","file_unique_id":"p2"}]`)
+	proc()
+	if preparedEdits.Load() != 1 || !mapping(56).Applied.FooterAnchor {
+		t.Fatal("caption edit lost the persisted footer anchor")
+	}
+	rule.Filters = &distribution.RuleFilters{Replacements: []distribution.TextReplacement{{Pattern: "draft", Replacement: ""}}}
+	rule, err = r.distribution.Save(a, c.ID, rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send(39, 57, 0, `"caption":"draft","photo":[{"file_id":"empty-caption","file_unique_id":"empty"}]`)
+	proc()
+	if m := mapping(57); m.Status != "sent" || m.Applied.Text != "" || clearedCaptions.Load() != 1 {
+		t.Fatalf("an empty prepared caption reverted to the original: %+v", m)
+	}
+	changedSource := mapping(54).Applied
+	changedSource.SourcePTS = snapshot.SourcePTS + 1
+	if err := r.distribution.Observe(a, *source, 81, 0, changedSource, false); err != nil {
+		t.Fatal(err)
+	}
+	if m := mapping(54); m.Status != "pending" || m.Desired.Text != changedSource.Text {
+		t.Fatalf("new source content was mistaken for its previous publication: %+v", m)
 	}
 	if err = r.distribution.Remove(a, c.ID, rule.ID, rule.Revision); err != nil {
 		t.Fatal(err)

@@ -25,7 +25,7 @@ func (s *Server) registerDistribution(mux *http.ServeMux) {
 func (s *Server) distributionError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, distribution.ErrRuleFilters):
-		writeV1Error(w, 400, "INVALID_DISTRIBUTION_FILTERS", "请检查筛选表达式、媒体类型和大小", nil)
+		writeV1Error(w, 400, "INVALID_DISTRIBUTION_FILTERS", "请检查筛选与正文处理设置", nil)
 	case errors.Is(err, distribution.ErrSmartConsent):
 		writeV1Error(w, 409, "SMART_AUTHORIZATION", "需要租户所有者授权、已启用 AI 及有效的模型报价或 BYOK 凭据", nil)
 	case errors.Is(err, distribution.ErrRule):
@@ -241,9 +241,11 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) previewDistributionFilters(w http.ResponseWriter, r *http.Request, community string) {
 	var input struct {
-		Mode    string                      `json:"mode"`
-		Filters *distribution.RuleFilters   `json:"filters,omitempty"`
-		Samples []distribution.FilterSample `json:"samples"`
+		Mode             string                      `json:"mode"`
+		Filters          *distribution.RuleFilters   `json:"filters,omitempty"`
+		Samples          []distribution.FilterSample `json:"samples"`
+		SourceAsset      string                      `json:"source_asset,omitempty"`
+		ExternalUsername string                      `json:"external_username,omitempty"`
 	}
 	if readJSONStrict(r, &input, 650<<10) != nil {
 		s.distributionError(w, distribution.ErrRuleFilters)
@@ -256,7 +258,28 @@ func (s *Server) previewDistributionFilters(w http.ResponseWriter, r *http.Reque
 	}
 	for _, item := range items {
 		if item.ID == community {
-			result, err := distribution.PreviewFilters(input.Mode, input.Filters, input.Samples)
+			rule := distribution.Rule{Mode: input.Mode, Filters: input.Filters}
+			if f := input.Filters; f != nil && f.SourceLink {
+				switch {
+				case input.SourceAsset != "" && input.ExternalUsername != "":
+					s.distributionError(w, distribution.ErrRuleFilters)
+					return
+				case input.SourceAsset != "":
+					source, err := s.tenantRepo.GetManagedChat(r.Context(), input.SourceAsset)
+					if err != nil {
+						s.distributionError(w, err)
+						return
+					}
+					if source.CommunityID != community || !source.Enabled || source.ChatType != tenant.ChatTypeChannel {
+						s.distributionError(w, distribution.ErrMissing)
+						return
+					}
+					rule.SourceChat = source.TelegramChatID
+				case input.ExternalUsername != "":
+					rule.External = &distribution.ExternalSource{Username: input.ExternalUsername}
+				}
+			}
+			result, err := distribution.PreviewFilters(rule, input.Samples)
 			if err != nil {
 				s.distributionError(w, err)
 				return

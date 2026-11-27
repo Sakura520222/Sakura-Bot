@@ -46,7 +46,7 @@ CREATE TABLE managed_chats(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,
 CREATE TABLE telegram_webhook_send_limits(account_id TEXT,bot_id INTEGER,bucket_key TEXT,next_ms INTEGER DEFAULT 0,cooldown_until INTEGER DEFAULT 0,PRIMARY KEY(account_id,bot_id,bucket_key));
 CREATE TABLE external_source_chats(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,community_id TEXT NOT NULL,telegram_chat_id INTEGER,username TEXT,source_ref TEXT,title TEXT DEFAULT '',UNIQUE(tenant_id,community_id,source_ref));
 CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT,external_source TEXT,source_userbot TEXT,source_edge TEXT,target_asset TEXT,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT,filters_json TEXT,UNIQUE(tenant_id,community_id,source_asset,target_asset));
-CREATE TABLE forward_message_mappings(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,rule_id TEXT,source_chat_id INTEGER,source_message_id INTEGER,source_grouped_id TEXT,target_chat_id INTEGER,target_message_id INTEGER DEFAULT 0,bot_id INTEGER,source_time INTEGER,source_update INTEGER,source_pts INTEGER NOT NULL DEFAULT 0,source_deleted BOOLEAN,desired_json TEXT,applied_json TEXT,applied_hash TEXT DEFAULT '',target_applied_at INTEGER NOT NULL DEFAULT 0,media_pending BOOLEAN NOT NULL DEFAULT FALSE,media_asset TEXT NOT NULL DEFAULT '',sync_status TEXT,reason_code TEXT,attempts INTEGER DEFAULT 0,due_at INTEGER,lease_id TEXT DEFAULT '',updated_at INTEGER,UNIQUE(tenant_id,rule_id,source_message_id));
+CREATE TABLE forward_message_mappings(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,rule_id TEXT,source_chat_id INTEGER,source_message_id INTEGER,source_grouped_id TEXT,target_chat_id INTEGER,target_message_id INTEGER DEFAULT 0,bot_id INTEGER,source_time INTEGER,source_update INTEGER,source_pts INTEGER NOT NULL DEFAULT 0,source_deleted BOOLEAN,desired_json TEXT,applied_json TEXT,applied_hash TEXT DEFAULT '',target_applied_at INTEGER NOT NULL DEFAULT 0,media_pending BOOLEAN NOT NULL DEFAULT FALSE,media_asset TEXT NOT NULL DEFAULT '',source_hash TEXT NOT NULL DEFAULT '',sync_status TEXT,reason_code TEXT,attempts INTEGER DEFAULT 0,due_at INTEGER,lease_id TEXT DEFAULT '',updated_at INTEGER,UNIQUE(tenant_id,rule_id,source_message_id));
 CREATE TABLE forward_reconciliation(rule_id TEXT NOT NULL,tenant_id TEXT,community_id TEXT,bot_id INTEGER,pts INTEGER DEFAULT 0,status TEXT DEFAULT '',checked_at INTEGER DEFAULT 0,due_at INTEGER DEFAULT 0,earliest_at INTEGER DEFAULT 0,lease_id TEXT DEFAULT '',lease_until INTEGER DEFAULT 0,side TEXT NOT NULL DEFAULT 'source',backfill_pts INTEGER NOT NULL DEFAULT 0,backfill_top_id INTEGER NOT NULL DEFAULT 0,backfill_before_id INTEGER NOT NULL DEFAULT 0,backfill_through_id INTEGER NOT NULL DEFAULT 0,backfill_mappings BOOLEAN NOT NULL DEFAULT FALSE,wake_revision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(rule_id,side));
 CREATE TABLE forward_smart_policies(rule_id TEXT PRIMARY KEY,tenant_id TEXT,policy_json TEXT);
 CREATE TABLE forward_smart_versions(billing_key TEXT PRIMARY KEY,tenant_id TEXT,rule_id TEXT,mapping_id TEXT,policy_hash TEXT,utc_day INTEGER,state TEXT,output_text TEXT);`)
@@ -59,7 +59,7 @@ CREATE TABLE forward_smart_versions(billing_key TEXT PRIMARY KEY,tenant_id TEXT,
 func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	const from, to int64 = -100555111, -100555222
 	var calls, sends, edits, albums atomic.Int32
-	var protected, throttle, lose atomic.Bool
+	var protected, throttle, lose, prepared atomic.Bool
 	out := "A polished fixture."
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		data, _ := io.ReadAll(r.Body)
@@ -87,7 +87,11 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 		case "/bot81:test/getChatMember":
 			fmt.Fprint(w, `{"ok":true,"result":{"status":"administrator","user":{"id":81,"is_bot":true},"can_post_messages":true}}`)
 		case "/bot81:test/sendMessage":
-			if req.Text != out || req.Chat != to {
+			expected := out
+			if prepared.Load() {
+				expected = "Final body\n\nFooter"
+			}
+			if req.Text != expected || req.Chat != to {
 				t.Error("unexpected publish", string(data))
 			}
 			if throttle.Swap(false) {
@@ -344,6 +348,35 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	totals, err := svc.ForwardingUsage(ctx, comm.ID, rule.ID)
 	if err != nil || totals.Cost != 108 || totals.Calls != 6 {
 		t.Fatal("rule usage", totals, err)
+	}
+	rule.Consent = true
+	rule.Smart.DailyLimit = 9
+	rule.Filters = &distribution.RuleFilters{
+		Replacements: []distribution.TextReplacement{{Pattern: `(?s)^.+$`, Replacement: "Final body"}},
+		Footer:       "Footer", OutputBlacklist: []string{"Footer"},
+	}
+	rule, err = st.Save(ctx, comm.ID, rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observe(34, "Template source", 1, false)
+	run()
+	if m := record(34); m.Reason != "filter_output" || calls.Load() != 8 || sends.Load() != 2 {
+		t.Fatal("smart output blacklist did not see the footer", m)
+	}
+	rule.Consent = true
+	rule.Filters.OutputBlacklist = nil
+	rule, err = st.Save(ctx, comm.ID, rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = st.Retry(ctx, comm.ID, rule.ID, record(34).ID); err != nil {
+		t.Fatal(err)
+	}
+	prepared.Store(true)
+	run()
+	if m := record(34); m.Status != "sent" || m.Applied.Text != "Final body\n\nFooter" || calls.Load() != 8 || sends.Load() != 3 {
+		t.Fatal("treatment did not reuse the charged model result", m)
 	}
 	foreign := *rule.Smart
 	foreign.CredentialID = database.NewUUIDv7Hex()

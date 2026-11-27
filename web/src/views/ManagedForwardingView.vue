@@ -64,7 +64,14 @@
           <n-text v-else depth="2">{{ quote }}</n-text>
           <n-form-item :label="t('dist.payer')+' · '+session?.tenant_id"><n-checkbox v-model:checked="consent" :disabled="!modelReady">{{ t('dist.consent') }}</n-checkbox></n-form-item>
         </template>
-        <ForwardingFiltersForm :key="editorRevision" v-model="filters" :community="community" :mode="draft.mode" />
+        <ForwardingFiltersForm
+          :key="editorRevision"
+          v-model="filters"
+          :community="community"
+          :mode="draft.mode"
+          :source-asset="draft.source_asset || undefined"
+          :external-username="draft.external_source?.username || undefined"
+        />
         <n-form-item :label="t('dist.on_delete')"><n-select v-model:value="draft.delete_policy" :options="choices(['mark','delete','keep'])"/></n-form-item>
         <n-space><n-checkbox v-model:checked="draft.sync_edits">{{ t("dist.sync_edits") }}</n-checkbox><n-checkbox v-model:checked="draft.enabled">{{ t("dist.enable") }}</n-checkbox></n-space>
       </n-form>
@@ -95,7 +102,7 @@ import { useI18n } from "@/i18n";
 import {getPlatformModelPrice, listBYOKCredentials,formatMicrosUSD,type PlatformModelPrice,type BYOKCredentialItem} from "@/api/billing";
 import { hostedBots, type HostedBot } from "@/api/hosted-userbots";
 import { edgeDevices, type EdgeDevice } from "@/api/edge-relay";
-import type { DistributionFilters } from "@/api/distribution";
+import { filtersForMode, type DistributionFilters } from "@/api/distribution";
 import ForwardingFiltersForm from "./ForwardingFiltersForm.vue";
 interface SmartPolicy {model:string;price_version:string;credential_id:string;instruction:string;daily_limit:number|null}
 interface ExternalSource { username: string; telegram_chat_id?: number; userbot_id?: string; edge_device_id?: string }
@@ -366,7 +373,7 @@ async function save() {
     username: external_source.username, userbot_id: external_source.userbot_id, edge_device_id: external_source.edge_device_id,
   };
   const policy=mode==="smart" && enabled ? {...smart.value,model:smart.value.credential_id?smart.value.model:price.value?.model,price_version:smart.value.credential_id?"":price.value?.price_version} : undefined;
-  const body = { revision, source_asset, external_source: source, target_asset, mode, delete_policy, sync_edits, enabled, filters: filters.value, smart:policy,consent:!!policy && consent.value };
+  const body = { revision, source_asset, external_source: source, target_asset, mode, delete_policy, sync_edits, enabled, filters: filtersForMode(filters.value, mode), smart:policy,consent:!!policy && consent.value };
   try {
     if (id) await api.put(base.value + "/" + id, body);
     else await api.post(base.value, body);

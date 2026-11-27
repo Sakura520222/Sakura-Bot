@@ -43,6 +43,7 @@ type Content struct {
 	CaptionAbove bool                   `json:"show_caption_above_media,omitempty"`
 	Protected    bool                   `json:"protected,omitempty"`
 	Edited       bool                   `json:"edited,omitempty"`
+	FooterAnchor bool                   `json:"footer_anchor,omitempty"`
 	SourcePTS    int64                  `json:"-"`
 }
 type post struct {
@@ -188,6 +189,15 @@ func (c Content) hash() string {
 	h := sha256.Sum256(raw)
 	return hex.EncodeToString(h[:])
 }
+
+// sourceHash describes the observed input, even when Applied contains a
+// different publication. Telegram transport cursors and file references are
+// deliberately outside this identity.
+func (c Content) sourceHash() string {
+	raw, _ := json.Marshal([]any{c.hash(), c.Album, c.ReplyTo, c.Forward, c.Forwarded, c.OriginKnown, c.Media.Size, c.Spoiler, c.CaptionAbove})
+	h := sha256.Sum256(raw)
+	return hex.EncodeToString(h[:])
+}
 func DeletedSourceNotice(locale string) string {
 	return i18n.TLang(locale, "dist.source_deleted", nil)
 }
@@ -198,13 +208,17 @@ func MarkDeleted(c Content, locale string) (Content, bool) {
 	if c.Kind != "text" && c.Text == "" {
 		marker = notice
 	}
-	maxLen := 4096
-	if c.Kind != "text" {
-		maxLen = 1024
-	}
-	if utf8.RuneCountInString(c.Text+marker) > maxLen {
+	if !c.fitsText(c.Text + marker) {
 		return c, false
 	}
 	c.Text += marker
 	return c, true
+}
+
+func (c Content) fitsText(text string) bool {
+	limit := 1024
+	if c.Kind == "text" {
+		limit = 4096
+	}
+	return utf8.ValidString(text) && utf8.RuneCountInString(text) <= limit
 }

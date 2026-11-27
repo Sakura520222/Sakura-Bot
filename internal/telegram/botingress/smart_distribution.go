@@ -25,15 +25,8 @@ func (r *Runtime) prepareSmart(ctx context.Context, b *distribution.Batch) distr
 		return distribution.Outcome{Status: "blocked", Code: "smart_authorization"}
 	}
 	if b.Rule.External == nil && b.Publish && b.Items[0].Album != "" && albumHasCaption(*b) {
-		for _, m := range b.Items {
-			switch m.Desired.Kind {
-			case "photo", "video", "document", "audio":
-			default:
-				return distribution.Outcome{Status: "blocked", Code: "smart_media_unavailable"}
-			}
-			if m.Desired.Media.File == "" || strings.ContainsAny(m.Desired.Media.File, "/: \t\n\r") {
-				return distribution.Outcome{Status: "blocked", Code: "smart_media_unavailable"}
-			}
+		if !canPublishPreparedAlbum(b.Items) {
+			return distribution.Outcome{Status: "blocked", Code: "smart_media_unavailable"}
 		}
 	}
 	work, cancel := context.WithTimeout(ctx, 3*time.Minute)
@@ -76,11 +69,26 @@ func albumHasCaption(b distribution.Batch) bool {
 	return false
 }
 
-func (r *Runtime) publishSmart(ctx context.Context, b distribution.Batch) distribution.Outcome {
+func canPublishPreparedAlbum(items []distribution.Mapping) bool {
+	if len(items) == 0 || !externalAlbumSupported(items) {
+		return false
+	}
+	for _, m := range items {
+		if m.Desired.Media.File == "" || strings.ContainsAny(m.Desired.Media.File, "/: \t\n\r") {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Runtime) publishPreparedCopy(ctx context.Context, b distribution.Batch) distribution.Outcome {
 	m := b.Items[0]
-	if m.Album != "" && !albumHasCaption(b) || m.Album == "" && m.Desired.Text == "" {
+	if !b.OutputTransformed && !albumHasCaption(b) {
 		b.Rule.Mode = "copy"
 		return r.deliver(ctx, b)
+	}
+	if m.Desired.Kind == "text" {
+		return r.publishDistributionText(ctx, b)
 	}
 	type receipt struct {
 		ID int64 `json:"message_id"`
@@ -90,16 +98,14 @@ func (r *Runtime) publishSmart(ctx context.Context, b distribution.Batch) distri
 		args["reply_parameters"] = map[string]any{"message_id": b.ReplyTarget, "allow_sending_without_reply": true}
 	}
 	if m.Album != "" {
+		if !canPublishPreparedAlbum(b.Items) {
+			return distribution.Outcome{Status: "blocked", Code: "transform_media_unavailable"}
+		}
 		media := make([]map[string]any, 0, len(b.Items))
 		for _, item := range b.Items {
 			d := item.Desired
-			entry := map[string]any{"type": d.Kind, "media": d.Media.File, "caption": d.Text}
-			if d.Spoiler {
-				entry["has_spoiler"] = true
-			}
-			if d.CaptionAbove {
-				entry["show_caption_above_media"] = true
-			}
+			entry := externalCaption(d, true)
+			entry["type"], entry["media"] = d.Kind, d.Media.File
 			media = append(media, entry)
 		}
 		args["media"] = media
@@ -113,16 +119,12 @@ func (r *Runtime) publishSmart(ctx context.Context, b distribution.Batch) distri
 		}
 		return distribution.Outcome{Status: "sent", IDs: ids}
 	}
-	method := "sendMessage"
-	if m.Desired.Kind == "text" {
-		args["text"] = m.Desired.Text
-		args["link_preview_options"] = map[string]bool{"is_disabled": true}
-	} else {
-		method = "copyMessage"
-		args["from_chat_id"], args["message_id"], args["caption"] = b.Rule.SourceChat, m.SourceID, m.Desired.Text
+	for key, value := range externalCaption(m.Desired, false) {
+		args[key] = value
 	}
+	args["from_chat_id"], args["message_id"] = b.Rule.SourceChat, m.SourceID
 	var res receipt
-	if err := r.api.CallMethodOnce(ctx, r.token, method, args, &res); err != nil {
+	if err := r.api.CallMethodOnce(ctx, r.token, "copyMessage", args, &res); err != nil {
 		return distError(err, true, m.Attempts)
 	}
 	return distribution.Outcome{Status: "sent", IDs: []int64{res.ID}}

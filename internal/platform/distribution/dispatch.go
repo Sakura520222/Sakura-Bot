@@ -48,7 +48,8 @@ func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batc
 		if m.Status != want || m.Lease != b.Lease {
 			return false, nil
 		}
-		if m.Update != before.Update || m.Changed != before.Changed || m.SourcePTS != before.SourcePTS || m.Deleted != before.Deleted ||
+		if m.Update != before.Update || m.Changed != before.Changed || m.SourcePTS != before.SourcePTS ||
+			m.SourceHash != before.SourceHash || m.Deleted != before.Deleted ||
 			m.MediaPending || m.MediaAsset != before.MediaAsset {
 			stale = true
 		}
@@ -179,6 +180,9 @@ func (s *Store) dispatch(ctx context.Context, b Batch, pre Outcome, guard func(c
 			}
 			if len(o.Applied) == len(b.Items) {
 				applied = o.Applied[j]
+			}
+			if state == "sent" {
+				applied.FooterAnchor = m.Desired.FooterAnchor || m.Applied.FooterAnchor
 			}
 			raw := ""
 			hash := ""

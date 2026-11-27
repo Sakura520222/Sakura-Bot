@@ -38,7 +38,7 @@ func (s *Store) publishNativeForward(ctx context.Context, l lease, access Access
 	}
 	pre := b.FilterSource()
 	if pre.Status == "" {
-		pre = b.FilterOutput()
+		pre = b.PrepareOutput()
 	}
 	var source, target Peer
 	if pre.Status == "" {

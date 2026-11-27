@@ -15,14 +15,17 @@ import (
 var ErrRuleFilters = errors.New("invalid distribution filters")
 
 type RuleFilters struct {
-	OriginalOnly      bool     `json:"forward_original_only,omitempty"`
-	Keywords          []string `json:"keywords,omitempty"`
-	Blacklist         []string `json:"blacklist,omitempty"`
-	Patterns          []string `json:"patterns,omitempty"`
-	BlacklistPatterns []string `json:"blacklist_patterns,omitempty"`
-	OutputBlacklist   []string `json:"output_blacklist_patterns,omitempty"`
-	MediaKinds        []string `json:"media_kinds,omitempty"`
-	MaxMediaBytes     int64    `json:"max_media_bytes,omitempty"`
+	OriginalOnly      bool              `json:"forward_original_only,omitempty"`
+	Keywords          []string          `json:"keywords,omitempty"`
+	Blacklist         []string          `json:"blacklist,omitempty"`
+	Patterns          []string          `json:"patterns,omitempty"`
+	BlacklistPatterns []string          `json:"blacklist_patterns,omitempty"`
+	OutputBlacklist   []string          `json:"output_blacklist_patterns,omitempty"`
+	MediaKinds        []string          `json:"media_kinds,omitempty"`
+	MaxMediaBytes     int64             `json:"max_media_bytes,omitempty"`
+	Replacements      []TextReplacement `json:"replacements,omitempty"`
+	Footer            string            `json:"footer,omitempty"`
+	SourceLink        bool              `json:"source_link,omitempty"`
 }
 
 const maxFilterEntries = 12
@@ -209,17 +212,20 @@ type FilterSample struct {
 	Kind       string  `json:"kind"`
 	Size       int64   `json:"size_bytes,omitempty"`
 	Forwarded  bool    `json:"forwarded,omitempty"`
+	MessageID  int64   `json:"message_id,omitempty"`
 	OutputText *string `json:"output_text,omitempty"`
 }
 
 type FilterPreview struct {
-	Result string `json:"result"`
-	Reason string `json:"reason,omitempty"`
+	Result string   `json:"result"`
+	Reason string   `json:"reason,omitempty"`
+	Output []string `json:"output,omitempty"`
 }
 
 // PreviewFilters uses the production predicates with operator-supplied
 // examples. A smart output remains undecided until an example is available.
-func PreviewFilters(mode string, f *RuleFilters, samples []FilterSample) (FilterPreview, error) {
+func PreviewFilters(rule Rule, samples []FilterSample) (FilterPreview, error) {
+	mode, f := rule.Mode, rule.Filters
 	if (mode != "native" && mode != "copy" && mode != "smart") || len(samples) < 1 || len(samples) > 10 {
 		return FilterPreview{}, ErrRuleFilters
 	}
@@ -227,32 +233,55 @@ func PreviewFilters(mode string, f *RuleFilters, samples []FilterSample) (Filter
 	if err != nil {
 		return FilterPreview{}, err
 	}
+	patterns, err := compileReplacements(mode, f)
+	if err != nil {
+		return FilterPreview{}, err
+	}
 	items := make([]Mapping, 0, len(samples))
-	for _, sample := range samples {
+	for i, sample := range samples {
 		if len(sample.Text) > 16<<10 || !utf8.ValidString(sample.Text) || sample.Size < 0 ||
+			sample.MessageID < 0 || sample.MessageID > 2147483647 ||
 			(sample.Kind == "text" && strings.TrimSpace(sample.Text) == "") ||
 			sample.OutputText != nil && (mode != "smart" || len(*sample.OutputText) > 16<<10 || !utf8.ValidString(*sample.OutputText)) ||
 			(sample.Kind != "text" && sample.Kind != "poll" && !slices.Contains(filterMediaKinds, sample.Kind)) {
 			return FilterPreview{}, ErrRuleFilters
 		}
-		items = append(items, Mapping{Desired: Content{Text: sample.Text, Kind: sample.Kind,
+		id := sample.MessageID
+		if id == 0 {
+			id = int64(i + 1)
+		}
+		items = append(items, Mapping{SourceID: id, Desired: Content{Text: sample.Text, Kind: sample.Kind,
 			Media: Media{Size: sample.Size}, OriginKnown: true, Forwarded: sample.Forwarded}})
 	}
 	if reason := filters.sourceReason(items); reason != "" {
 		return FilterPreview{Result: "blocked", Reason: reason}, nil
 	}
-	if mode == "smart" && len(filters.output) > 0 {
+	if mode == "smart" {
 		for i, m := range items {
 			if strings.TrimSpace(m.Desired.Text) != "" {
 				if samples[i].OutputText == nil {
 					return FilterPreview{Result: "awaiting_output"}, nil
 				}
-				items[i].Desired.Text = *samples[i].OutputText
+				output := strings.TrimSpace(*samples[i].OutputText)
+				if output == "" || !m.Desired.fitsText(output) {
+					return FilterPreview{Result: "blocked", Reason: "smart_output_invalid"}, nil
+				}
+				items[i].Desired.Text = output
 			}
 		}
 	}
-	if reason := filters.outputReason(items); reason != "" {
-		return FilterPreview{Result: "blocked", Reason: reason}, nil
+	batch := Batch{Rule: rule, Items: items, Publish: true}
+	if f.changesOutput() {
+		if reason := batch.transformOutput(patterns); reason != "" {
+			return FilterPreview{Result: "blocked", Reason: reason}, nil
+		}
 	}
-	return FilterPreview{Result: "allowed"}, nil
+	output := make([]string, 0, len(batch.Items))
+	for _, item := range batch.Items {
+		output = append(output, item.Desired.Text)
+	}
+	if reason := filters.outputReason(batch.Items); reason != "" {
+		return FilterPreview{Result: "blocked", Reason: reason, Output: output}, nil
+	}
+	return FilterPreview{Result: "allowed", Output: output}, nil
 }

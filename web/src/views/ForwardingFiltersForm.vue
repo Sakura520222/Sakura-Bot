@@ -27,6 +27,36 @@
       <n-form-item :label="t('dist.filter.media_limit')">
         <n-input-number v-model:value="maxMediaMiB" :min="0.01" :precision="2" clearable />
       </n-form-item>
+      <template v-if="mode !== 'native'">
+        <n-form-item :label="t('dist.filter.replacements')">
+          <n-dynamic-input v-model:value="replacements" :on-create="newReplacement" :max="12">
+            <template #default="{ value, index }">
+              <n-space vertical size="small" style="width: 100%">
+                <n-input
+                  :value="value.pattern"
+                  :input-props="{ 'aria-label': t('dist.filter.replacement_pattern') }"
+                  :placeholder="t('dist.filter.replacement_pattern')"
+                  maxlength="240"
+                  @update:value="(text: string) => setReplacement(index, 'pattern', text)"
+                />
+                <n-input
+                  :value="value.replacement"
+                  :input-props="{ 'aria-label': t('dist.filter.replacement_value') }"
+                  :placeholder="t('dist.filter.replacement_value')"
+                  maxlength="1024"
+                  @update:value="(text: string) => setReplacement(index, 'replacement', text)"
+                />
+              </n-space>
+            </template>
+          </n-dynamic-input>
+        </n-form-item>
+        <n-form-item :label="t('dist.filter.footer')">
+          <n-input v-model:value="footer" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" maxlength="1024" />
+        </n-form-item>
+        <n-form-item>
+          <n-checkbox v-model:checked="includeSourceLink">{{ t("dist.filter.source_link") }}</n-checkbox>
+        </n-form-item>
+      </template>
       <n-divider />
       <n-form-item :label="t('dist.filter.sample_text')">
         <n-input v-model:value="sampleText" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" maxlength="4096" />
@@ -40,6 +70,9 @@
       <n-form-item v-if="expectsOutput" :label="t('dist.filter.sample_output')">
         <n-input v-model:value="sampleOutput" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" maxlength="4096" />
       </n-form-item>
+      <n-form-item v-if="mode !== 'native' && includeSourceLink" :label="t('dist.filter.sample_message_id')">
+        <n-input-number v-model:value="sampleMessageID" :min="1" :max="2147483647" :precision="0" clearable placeholder="1" />
+      </n-form-item>
       <n-space align="center" justify="space-between">
         <n-checkbox v-model:checked="sampleForwarded">{{ t("dist.filter.sample_forwarded") }}</n-checkbox>
         <n-button secondary :loading="previewing" :disabled="sampleKind === 'text' && !sampleText.trim()" @click="preview">
@@ -50,6 +83,9 @@
       <n-alert v-else-if="result" class="mt-md" :type="previewTone">
         {{ result.reason ? t("dist.reason." + result.reason) : t("dist.filter." + result.result) }}
       </n-alert>
+      <n-form-item v-if="previewBody" class="mt-md" :label="t('dist.filter.preview_body')">
+        <n-input :value="previewBody" type="textarea" readonly :autosize="{ minRows: 2, maxRows: 8 }" />
+      </n-form-item>
     </n-collapse-item>
   </n-collapse>
 </template>
@@ -57,11 +93,11 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from "vue";
 import { isAxiosError } from "axios";
-import { previewDistributionFilters, type DistributionFilters, type FilterPreview } from "@/api/distribution";
+import { previewDistributionFilters, type DistributionFilters, type FilterPreview, type TextReplacement } from "@/api/distribution";
 import { useI18n } from "@/i18n";
 
 const filters = defineModel<DistributionFilters>({ required: true });
-const props = defineProps<{ community: string; mode: string }>();
+const props = defineProps<{ community: string; mode: string; sourceAsset?: string; externalUsername?: string }>();
 const { t } = useI18n();
 const listFields = ["keywords", "blacklist", "patterns", "blacklist_patterns", "output_blacklist_patterns"] as const;
 type ListField = typeof listFields[number];
@@ -83,14 +119,28 @@ const maxMediaMiB = computed({
     filters.value = { ...filters.value, max_media_bytes: value == null ? undefined : Math.round(value * bytesPerMiB) };
   },
 });
+const replacements = computed({
+  get: () => filters.value.replacements ?? [],
+  set: value => { filters.value = { ...filters.value, replacements: value }; },
+});
+const footer = computed({
+  get: () => filters.value.footer ?? "",
+  set: value => { filters.value = { ...filters.value, footer: value }; },
+});
+const includeSourceLink = computed({
+  get: () => !!filters.value.source_link,
+  set: value => { filters.value = { ...filters.value, source_link: value }; },
+});
 
 const sampleText = ref("");
 const sampleKind = ref("text");
 const sampleSize = ref<number | null>(null);
 const sampleForwarded = ref(false);
 const sampleOutput = ref("");
-const expectsOutput = computed(() => props.mode === "smart" && !!filters.value.output_blacklist_patterns?.length);
+const sampleMessageID = ref<number | null>(null);
+const expectsOutput = computed(() => props.mode === "smart" && !!sampleText.value.trim());
 const result = ref<FilterPreview | null>(null);
+const previewBody = computed(() => result.value?.output?.join("\n\n") ?? "");
 const previewTone = computed(() => result.value?.result === "allowed" ? "success" : result.value?.result === "blocked" ? "warning" : "info");
 const previewError = ref("");
 const previewing = ref(false);
@@ -110,7 +160,16 @@ function setMediaKinds(value: string[]) {
   filters.value = { ...filters.value, media_kinds: value };
 }
 
-watch([filters, sampleText, sampleKind, sampleSize, sampleForwarded, sampleOutput, () => props.mode], () => {
+function newReplacement(): TextReplacement {
+  return { pattern: "", replacement: "" };
+}
+
+function setReplacement(index: number, key: keyof TextReplacement, value: string) {
+  replacements.value = replacements.value.map((step, i) => i === index ? { ...step, [key]: value } : step);
+}
+
+watch([filters, sampleText, sampleKind, sampleSize, sampleForwarded, sampleOutput, sampleMessageID,
+  () => props.mode, () => props.sourceAsset, () => props.externalUsername], () => {
   sampleRevision++;
   result.value = null;
   previewError.value = "";
@@ -127,8 +186,9 @@ async function preview() {
       kind: sampleKind.value,
       size_bytes: sampleKind.value === "text" || sampleKind.value === "poll" ? undefined : sampleSize.value ?? undefined,
       forwarded: sampleForwarded.value,
+      message_id: sampleMessageID.value ?? undefined,
       output_text: expectsOutput.value && sampleOutput.value.trim() ? sampleOutput.value : undefined,
-    }]);
+    }], { source_asset: props.sourceAsset, external_username: props.externalUsername });
     if (revision === sampleRevision) result.value = output;
   } catch (e) {
     if (revision === sampleRevision) {

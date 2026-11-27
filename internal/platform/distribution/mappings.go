@@ -25,6 +25,7 @@ type Mapping struct {
 	Changed      int64   `json:"source_time"`
 	Update       int64   `json:"source_update"`
 	SourcePTS    int64   `json:"-"`
+	SourceHash   string  `json:"-"`
 	Deleted      bool    `json:"deleted"`
 	Bot          int64   `json:"-"`
 	Due          int64   `json:"-"`
@@ -37,12 +38,12 @@ type Mapping struct {
 	MediaAsset   string  `json:"-"`
 }
 
-const mapFields = "id,rule_id,source_message_id,target_message_id,sync_status,reason_code,attempts,source_grouped_id,source_time,source_update,source_pts,source_deleted,bot_id,due_at,lease_id,desired_json,applied_json,applied_hash,target_applied_at,media_pending,media_asset"
+const mapFields = "id,rule_id,source_message_id,target_message_id,sync_status,reason_code,attempts,source_grouped_id,source_time,source_update,source_pts,source_deleted,bot_id,due_at,lease_id,desired_json,applied_json,applied_hash,target_applied_at,media_pending,media_asset,source_hash"
 
 func scanMap(row scanner) (Mapping, error) {
 	var m Mapping
 	var d, a string
-	err := row.Scan(&m.ID, &m.RuleID, &m.SourceID, &m.TargetID, &m.Status, &m.Reason, &m.Attempts, &m.Album, &m.Changed, &m.Update, &m.SourcePTS, &m.Deleted, &m.Bot, &m.Due, &m.Lease, &d, &a, &m.AppliedHash, &m.AppliedAt, &m.MediaPending, &m.MediaAsset)
+	err := row.Scan(&m.ID, &m.RuleID, &m.SourceID, &m.TargetID, &m.Status, &m.Reason, &m.Attempts, &m.Album, &m.Changed, &m.Update, &m.SourcePTS, &m.Deleted, &m.Bot, &m.Due, &m.Lease, &d, &a, &m.AppliedHash, &m.AppliedAt, &m.MediaPending, &m.MediaAsset, &m.SourceHash)
 	if err == nil && d != "" {
 		err = json.Unmarshal([]byte(d), &m.Desired)
 	}
@@ -209,15 +210,24 @@ func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule
 	if exists && m.TargetID > 0 && !deleted && !c.Protected && !r.Edits {
 		return nil
 	}
-	if exists && c.SourcePTS > 0 && !deleted && !c.Protected && c.Changed == m.Changed && r.Mode != "smart" {
+	var sourceHash string
+	if !deleted && !c.Protected {
+		c.FooterAnchor = false
+		sourceHash = c.sourceHash()
+	}
+	if exists && sourceHash != "" && sourceHash == m.SourceHash && c.Changed == m.Changed &&
+		(c.SourcePTS > 0 || r.Mode == "smart") {
+		return rememberSourceSnapshot(ctx, tx, r, m, c.SourcePTS)
+	}
+	if exists && m.SourceHash == "" && c.SourcePTS > 0 && !deleted && !c.Protected && c.Changed == m.Changed && r.Mode != "smart" {
 		if (m.Desired.Kind != "" && m.Desired.hash() == c.hash() && r.sameFilterMetadata(m.Desired, c)) ||
 			(m.Status == "sent" && m.Applied.Kind != "" && m.Applied.hash() == c.hash()) {
 			return rememberSourceSnapshot(ctx, tx, r, m, c.SourcePTS)
 		}
 	}
-	// Repeated delivery can have a different transport cursor for the
-	// exact same source revision. Keep an in-flight or sent rewrite intact.
-	if exists && r.Mode == "smart" && !deleted && !c.Protected && c.Changed == m.Changed {
+	// Rows predating the source hash fall back to their saved content or
+	// charged rewrite for duplicate observations.
+	if exists && m.SourceHash == "" && r.Mode == "smart" && !deleted && !c.Protected && c.Changed == m.Changed {
 		if m.Desired.Kind != "" && m.Desired.hash() == c.hash() && r.sameFilterMetadata(m.Desired, c) {
 			return rememberSourceSnapshot(ctx, tx, r, m, c.SourcePTS)
 		}
@@ -301,11 +311,11 @@ func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET source_time=?,source_update=?,source_pts=?,source_deleted=?,desired_json=?,source_grouped_id=?,sync_status=?,reason_code=?,due_at=?,attempts=0,updated_at=?,media_pending=?,media_asset=? WHERE tenant_id=? AND rule_id=? AND id=?`,
-			clock, seq, pts, deleted, payload, album, state, reason, due, now, mediaPending, asset, r.Tenant, r.ID, m.ID)
+		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET source_time=?,source_update=?,source_pts=?,source_deleted=?,desired_json=?,source_grouped_id=?,sync_status=?,reason_code=?,due_at=?,attempts=0,updated_at=?,media_pending=?,media_asset=?,source_hash=? WHERE tenant_id=? AND rule_id=? AND id=?`,
+			clock, seq, pts, deleted, payload, album, state, reason, due, now, mediaPending, asset, sourceHash, r.Tenant, r.ID, m.ID)
 	} else {
-		_, err = tx.ExecContext(ctx, `INSERT INTO forward_message_mappings(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,source_grouped_id,target_chat_id,bot_id,source_time,source_update,source_pts,source_deleted,desired_json,applied_json,sync_status,reason_code,due_at,updated_at,media_pending,media_asset)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?)`, database.NewUUIDv7Hex(), r.Tenant, r.Community, r.ID, r.SourceChat, c.ID, album, r.TargetChat, bot, clock, seq, pts, deleted, payload, state, reason, due, now, mediaPending, asset)
+		_, err = tx.ExecContext(ctx, `INSERT INTO forward_message_mappings(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,source_grouped_id,target_chat_id,bot_id,source_time,source_update,source_pts,source_deleted,desired_json,applied_json,sync_status,reason_code,due_at,updated_at,media_pending,media_asset,source_hash)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?,?)`, database.NewUUIDv7Hex(), r.Tenant, r.Community, r.ID, r.SourceChat, c.ID, album, r.TargetChat, bot, clock, seq, pts, deleted, payload, state, reason, due, now, mediaPending, asset, sourceHash)
 	}
 	if err == nil && !exists && album != "" && state == "pending" {
 		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',due_at=? WHERE tenant_id=? AND rule_id=? AND source_grouped_id=? AND target_message_id=0 AND sync_status='blocked' AND reason_code='album_incomplete' AND desired_json<>''`, due, r.Tenant, r.ID, album)
@@ -325,11 +335,12 @@ func (s *Store) EnqueueDeleted(ctx context.Context, chat tenant.ManagedChat, bot
 }
 
 type Batch struct {
-	ReplyTarget int64
-	Rule        Rule
-	Items       []Mapping
-	Lease       string
-	Publish     bool
+	ReplyTarget       int64
+	Rule              Rule
+	Items             []Mapping
+	Lease             string
+	Publish           bool
+	OutputTransformed bool
 }
 
 func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {

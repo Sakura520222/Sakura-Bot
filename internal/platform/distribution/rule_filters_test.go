@@ -9,26 +9,27 @@ func TestFilterPreviewMatchesGroupedSourceAndSmartOutput(t *testing.T) {
 		MediaKinds: []string{"photo"}, MaxMediaBytes: 200, OutputBlacklist: []string{"unreviewed"}}
 	rewrite := "unreviewed output"
 	samples := []FilterSample{{Text: "Release v2", Kind: "photo", Size: 100}, {Kind: "photo", Size: 95}}
-	got, err := PreviewFilters("copy", filters, samples)
+	got, err := PreviewFilters(Rule{Mode: "copy", Filters: filters}, samples)
 	if err != nil || got.Result != "allowed" {
 		t.Fatalf("the album caption should match the whole group: %+v %v", got, err)
 	}
-	got, err = PreviewFilters("smart", filters, samples)
+	smart := Rule{Mode: "smart", Filters: filters}
+	got, err = PreviewFilters(smart, samples)
 	if err != nil || got.Result != "awaiting_output" {
 		t.Fatalf("a future AI output must remain undecided: %+v %v", got, err)
 	}
 	samples[0].OutputText = &rewrite
-	got, err = PreviewFilters("smart", filters, samples)
+	got, err = PreviewFilters(smart, samples)
 	if err != nil || got.Reason != "filter_output" {
 		t.Fatalf("the delivery filter missed the sample output: %+v %v", got, err)
 	}
 	samples[1].Size = 0
-	got, err = PreviewFilters("smart", filters, samples)
+	got, err = PreviewFilters(smart, samples)
 	if err != nil || got.Reason != "filter_media_size_unknown" {
 		t.Fatalf("a size-constrained attachment needs known bytes: %+v %v", got, err)
 	}
 	samples[1].Forwarded = true
-	got, err = PreviewFilters("smart", filters, samples)
+	got, err = PreviewFilters(smart, samples)
 	if err != nil || got.Reason != "filter_forwarded" {
 		t.Fatalf("a forwarded album part passed the original-only filter: %+v %v", got, err)
 	}
