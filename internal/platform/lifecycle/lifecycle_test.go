@@ -119,6 +119,19 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	}
 	a, tid, cid := mk("export-a")
 	b, bid, bcommunity := mk("export-b")
+	if dialect == database.DialectSQLite {
+		if _, err := db.Exec(`CREATE TABLE workflow_runs (id TEXT PRIMARY KEY, tenant_id TEXT,workflow_id TEXT,version INT,state TEXT,created_at INT,updated_at INT);
+			CREATE TABLE workflow_event_archive (id TEXT PRIMARY KEY, tenant_id TEXT,workflow_id TEXT,version INT,state TEXT,created_at INT,updated_at INT)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO workflow_runs VALUES('live-run',?,'workflow',1,'done',1,2)`, tid); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO workflow_event_archive
+			VALUES('archived-run',?,'workflow',1,'cancelled',1,2),('foreign-run',?,'workflow',1,'done',1,2)`, tid, bid); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if dialect == database.DialectMySQL {
 		spaces := wikispaces.New(base, dialect, billing.NewService(base, dialect))
 		archive := knowledgearchive.NewStore(base.Scoped(), dialect)
@@ -293,7 +306,7 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 		t.Fatal(err)
 	}
 	media := false
-	wikiDraft, wikiGraph := false, false
+	wikiDraft, wikiGraph, workflowHistory := false, false, false
 	for _, f := range z.File {
 		r, err := f.Open()
 		if err != nil {
@@ -315,12 +328,19 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 		if f.Name == "data/wiki_space_graph_items.ndjson" {
 			wikiGraph = strings.Contains(string(body), "archived-wiki-a reviewed event") && !strings.Contains(string(body), "archived-wiki-b")
 		}
+		if f.Name == "data/workflow_runs.ndjson" {
+			workflowHistory = strings.Count(string(body), "\n") == 2 &&
+				strings.Contains(string(body), "live-run") && strings.Contains(string(body), "archived-run")
+		}
 	}
 	if !media {
 		t.Fatal("missing private media")
 	}
 	if dialect == database.DialectMySQL && (!wikiDraft || !wikiGraph) {
 		t.Fatal("missing tenant Wiki draft or graph metadata")
+	}
+	if dialect == database.DialectSQLite && !workflowHistory {
+		t.Fatal("live and archived rows did not share the original workflow history export")
 	}
 	clock = clock.Add(11 * time.Minute)
 	if _, err = svc.Download(a, id, ticket); !errors.Is(err, ErrMissing) {

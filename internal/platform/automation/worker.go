@@ -23,6 +23,12 @@ type head struct {
 }
 
 func (s *Store) Run(ctx context.Context, log *slog.Logger) {
+	archiveDone := make(chan struct{})
+	go func() {
+		defer close(archiveDone)
+		s.archiveWorker(ctx, log)
+	}()
+	defer func() { <-archiveDone }()
 	var scheduleCheck time.Time
 	for ctx.Err() == nil {
 		if !s.now().Before(scheduleCheck) {
@@ -304,12 +310,25 @@ func (s *Store) Decide(ctx context.Context, cid, id, decision string) error {
 	}
 	var h head
 	h.tenant, h.community, h.run = tc.TenantID, cid, id
-	err = s.db.Raw().QueryRowContext(ctx, `SELECT asset_id,seq FROM event_outbox WHERE tenant_id=? AND community_id=? AND public_id=?`, h.tenant, cid, id).Scan(&h.asset, &h.seq)
+	var archived bool
+	err = s.db.Raw().QueryRowContext(ctx, `SELECT asset_id,seq,FALSE FROM event_outbox WHERE tenant_id=? AND community_id=? AND public_id=?
+		UNION ALL SELECT asset_id,seq,TRUE FROM workflow_event_archive WHERE tenant_id=? AND community_id=? AND id=?`,
+		h.tenant, cid, id, h.tenant, cid, id).Scan(&h.asset, &h.seq, &archived)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrMissing
 	}
 	if err != nil {
 		return err
+	}
+	if archived {
+		ok, err := memberAllowed(ctx, s.db.Scoped().QueryRowContext, h.tenant, cid, tc.ActorID, true)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrDenied
+		}
+		return ErrConflict
 	}
 	tx, err := s.db.Raw().BeginTx(ctx, nil)
 	if err != nil {
@@ -331,7 +350,9 @@ func (s *Store) Decide(ctx context.Context, cid, id, decision string) error {
 		return ErrDenied
 	}
 	var state string
-	if err := tx.QueryRowContext(ctx, `SELECT state FROM workflow_runs WHERE tenant_id=? AND id=?`+s.lock(), h.tenant, id).Scan(&state); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT state FROM workflow_runs WHERE tenant_id=? AND id=?`+s.lock(), h.tenant, id).Scan(&state); errors.Is(err, sql.ErrNoRows) {
+		return ErrConflict
+	} else if err != nil {
 		return err
 	}
 	if decision == "cancel" {

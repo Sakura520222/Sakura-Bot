@@ -3,6 +3,7 @@
 package automation
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -43,7 +44,8 @@ func TestDefinitionLimitsAndDryRun(t *testing.T) {
 	}
 }
 
-func TestMySQLWorkflowDispatch(t *testing.T) {
+func openWorkflowMySQL(t *testing.T) (*sql.DB, string) {
+	t.Helper()
 	raw := os.Getenv("MYSQL_TEST_DSN")
 	if raw == "" {
 		t.Skip("MYSQL_TEST_DSN is not configured")
@@ -57,22 +59,29 @@ func TestMySQLWorkflowDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Close()
+	t.Cleanup(func() { _ = admin.Close() })
 	name := "sakura_flow_test_" + database.NewUUIDv7Hex()
 	if _, err := admin.Exec("CREATE DATABASE " + name + " CHARACTER SET utf8mb4"); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if _, err := admin.Exec("DROP DATABASE " + name); err != nil {
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := admin.ExecContext(ctx, "DROP DATABASE "+name); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 	cfg.DBName = name
 	rawDB, err := sql.Open("mysql", cfg.FormatDSN())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rawDB.Close()
+	t.Cleanup(func() { _ = rawDB.Close() })
+	return rawDB, name
+}
+
+func TestMySQLWorkflowDispatch(t *testing.T) {
+	rawDB, name := openWorkflowMySQL(t)
 	runner, err := database.NewMigrationRunner(tenantstore.P0Migrations()...)
 	if err != nil {
 		t.Fatal(err)

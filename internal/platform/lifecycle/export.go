@@ -199,7 +199,13 @@ func (s *Service) build(ctx context.Context, tid, id, gen string) (parts int, si
 				predicate += " AND EXISTS (SELECT 1 FROM wiki_pages p WHERE p.id=wiki_page_revisions.page_id AND p.channel_id=wiki_page_revisions.channel_id)"
 			}
 		}
-		rows, err := tx.QueryContext(ctx, "SELECT "+strings.Join(selected, ",")+" FROM "+ident(table)+" WHERE "+predicate, tid)
+		query := "SELECT " + strings.Join(selected, ",") + " FROM " + ident(table) + " WHERE " + predicate
+		args := []any{tid}
+		if table == "workflow_runs" && cat["workflow_event_archive"]["tenant_id"] {
+			query += " UNION ALL SELECT " + strings.Join(selected, ",") + " FROM workflow_event_archive WHERE tenant_id=?"
+			args = append(args, tid)
+		}
+		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return 0, 0, err
 		}

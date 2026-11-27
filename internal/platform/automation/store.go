@@ -109,9 +109,19 @@ func (s *Store) Overview(ctx context.Context, cid string) (Overview, error) {
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return out, err
 	}
-	rows, err = s.db.Scoped().QueryContext(ctx, `SELECT r.id,r.workflow_id,r.version,w.name,r.state,r.step,r.updated_at
-		FROM workflow_runs r JOIN workflows w ON w.tenant_id=r.tenant_id AND w.id=r.workflow_id
-		WHERE r.tenant_id=? AND r.community_id=? ORDER BY r.created_at DESC,r.id DESC LIMIT 50`, tid, cid)
+	rows, err = s.db.Scoped().QueryContext(ctx, `SELECT id,workflow_id,version,name,state,step,updated_at FROM (
+		SELECT * FROM (
+			SELECT r.id,r.workflow_id,r.version,w.name,r.state,r.step,r.updated_at,r.created_at
+			FROM workflow_runs r JOIN workflows w ON w.tenant_id=r.tenant_id AND w.id=r.workflow_id
+			WHERE r.tenant_id=? AND r.community_id=? ORDER BY r.created_at DESC,r.id DESC LIMIT 50
+		) live_runs
+		UNION ALL
+		SELECT * FROM (
+			SELECT r.id,r.workflow_id,r.version,w.name,r.state,r.step,r.updated_at,r.created_at
+			FROM workflow_event_archive r JOIN workflows w ON w.tenant_id=r.tenant_id AND w.id=r.workflow_id
+			WHERE r.tenant_id=? AND r.community_id=? ORDER BY r.created_at DESC,r.id DESC LIMIT 50
+		) archived_runs
+	) recent_runs ORDER BY created_at DESC,id DESC LIMIT 50`, tid, cid, tid, cid)
 	if err != nil {
 		return out, err
 	}
@@ -126,8 +136,19 @@ func (s *Store) Overview(ctx context.Context, cid string) (Overview, error) {
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return out, err
 	}
-	rows, err = s.db.Scoped().QueryContext(ctx, `SELECT a.run_id,a.kind,a.detail,a.created_at FROM workflow_actions a JOIN workflow_runs r
-		ON r.id=a.run_id AND r.tenant_id=a.tenant_id WHERE r.tenant_id=? AND r.community_id=? ORDER BY a.created_at DESC,r.id DESC,a.step DESC LIMIT 50`, tid, cid)
+	rows, err = s.db.Scoped().QueryContext(ctx, `SELECT run_id,kind,detail,created_at FROM (
+		SELECT * FROM (
+			SELECT a.run_id,a.kind,a.detail,a.created_at,a.step FROM workflow_actions a JOIN workflow_runs r
+			ON r.id=a.run_id AND r.tenant_id=a.tenant_id WHERE r.tenant_id=? AND r.community_id=?
+			ORDER BY a.created_at DESC,a.run_id DESC,a.step DESC LIMIT 50
+		) live_actions
+		UNION ALL
+		SELECT * FROM (
+			SELECT a.run_id,a.kind,a.detail,a.created_at,a.step FROM workflow_action_archive a JOIN workflow_event_archive r
+			ON r.id=a.run_id AND r.tenant_id=a.tenant_id WHERE r.tenant_id=? AND r.community_id=?
+			ORDER BY a.created_at DESC,a.run_id DESC,a.step DESC LIMIT 50
+		) archived_actions
+	) recent_actions ORDER BY created_at DESC,run_id DESC,step DESC LIMIT 50`, tid, cid, tid, cid)
 	if err != nil {
 		return out, err
 	}
@@ -429,6 +450,16 @@ func (s *Store) publish(ctx context.Context, tx eventTx, chat tenant.ManagedChat
 	now := s.now().UnixMilli()
 	for _, rule := range rules {
 		row, err := tx.QueryRowContext(ctx, `SELECT public_id FROM event_outbox WHERE tenant_id=? AND asset_id=? AND workflow_id=? AND kind=? AND source_key=?`+s.lock(), chat.TenantID, chat.ID, rule.id, e.kind, e.key)
+		if err != nil {
+			return "", err
+		}
+		if err = row.Scan(&last); err == nil {
+			continue
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		row, err = tx.QueryRowContext(ctx, `SELECT id FROM workflow_event_archive WHERE tenant_id=? AND asset_id=? AND workflow_id=? AND kind=? AND source_key=?`+s.lock(),
+			chat.TenantID, chat.ID, rule.id, e.kind, e.key)
 		if err != nil {
 			return "", err
 		}
