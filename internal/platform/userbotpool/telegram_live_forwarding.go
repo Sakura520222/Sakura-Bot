@@ -21,7 +21,7 @@ type telegramLiveSession struct {
 
 type telegramOperationGuard struct{}
 
-func (t Telegram) runLiveForwarding(ctx context.Context, access Access, shortPoll []string, wake func(map[int64]int64), run func(context.Context, Transport) error) ([]byte, error) {
+func (t Telegram) RunForwardingUpdates(ctx context.Context, access Access, shortPoll []string, wake func(map[int64]int64), run func(context.Context, Transport) error) ([]byte, error) {
 	var mem session.StorageMemory
 	if err := mem.StoreSession(ctx, access.Session); err != nil {
 		return nil, err

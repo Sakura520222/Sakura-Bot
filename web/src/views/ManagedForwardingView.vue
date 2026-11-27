@@ -41,10 +41,16 @@
           <n-form-item :label="t('dist.external_channel')">
             <n-input v-model:value="draft.external_source.username" placeholder="@channel" maxlength="75" :disabled="!!draft.id" />
           </n-form-item>
-          <n-form-item :label="t('dist.external_userbot')">
-            <n-select v-model:value="draft.external_source.userbot_id" :options="collectorOptions" :disabled="!!draft.id" :placeholder="t('dist.external_userbot')" />
+          <n-form-item :label="t('dist.external_collector')">
+            <n-select :value="collectorValue" :options="collectorOptions" :loading="loadingCollectors" :disabled="!!draft.id" :placeholder="t('dist.external_collector')" @update:value="selectCollector" />
           </n-form-item>
-          <n-text v-if="!draft.id && !collectors.length" depth="2">{{ t('dist.external_bind') }}</n-text>
+          <n-text v-if="!draft.id && !loadingCollectors && !collectorOptions.length" depth="2">{{ t(collectorHint) }}</n-text>
+          <template v-if="draft.external_source.edge_device_id">
+            <n-form-item v-if="draft.external_source.telegram_chat_id" :label="t('dist.external_edge_authorize')">
+              <n-input :value="'sakura-worker edge allow --channel=' + draft.external_source.telegram_chat_id" readonly />
+            </n-form-item>
+            <n-text v-else depth="2">{{ t('dist.external_edge_after_save') }}</n-text>
+          </template>
           <n-text v-if="draft.mode === 'native'" depth="2">{{ t('dist.native_target_hint') }}</n-text>
           <n-text v-else-if="!externalMediaReady" depth="2">{{ t('dist.external_media_storage') }}</n-text>
         </template>
@@ -87,8 +93,9 @@ import { listCommunities, listManagedChats, type Community, type ManagedChat } f
 import { useI18n } from "@/i18n";
 import {getPlatformModelPrice, listBYOKCredentials,formatMicrosUSD,type PlatformModelPrice,type BYOKCredentialItem} from "@/api/billing";
 import { hostedBots, type HostedBot } from "@/api/hosted-userbots";
+import { edgeDevices, type EdgeDevice } from "@/api/edge-relay";
 interface SmartPolicy {model:string;price_version:string;credential_id:string;instruction:string;daily_limit:number|null}
-interface ExternalSource { username: string; userbot_id: string }
+interface ExternalSource { username: string; telegram_chat_id?: number; userbot_id?: string; edge_device_id?: string }
 interface Rule {
   id: string;
   revision: number;
@@ -119,10 +126,14 @@ const communities = ref<Community[]>([]);
 const community = ref("");
 const roles = ref<Record<string, string>>({});
 const channels = ref<ManagedChat[]>([]);
-const externalReady = ref(false);
+const hostedReady = ref(false);
+const edgeReady = ref(false);
+const externalReady = computed(() => hostedReady.value || edgeReady.value);
 const externalMediaReady = ref(false);
 const externalNativeReady = ref(false);
-const collectors = ref<HostedBot[]>([]);
+const hostedCollectors = ref<HostedBot[]>([]);
+const edgeCollectors = ref<EdgeDevice[]>([]);
+const loadingCollectors = ref(false);
 const rules = ref<Rule[]>([]);
 const editing = ref(false);
 const viewing = ref(false);
@@ -175,21 +186,35 @@ const canCreate = computed(() => channels.value.length >= (externalReady.value ?
 const sourceOptions = computed(() => externalReady.value || draft.value.external_source
   ? [...channelOptions.value, { label: t("dist.external_option"), value: externalValue }]
   : channelOptions.value);
+const collectorValue = computed(() => {
+  const source = draft.value.external_source;
+  if (source?.edge_device_id) return "edge:" + source.edge_device_id;
+  if (source?.userbot_id) return "userbot:" + source.userbot_id;
+  return null;
+});
 const collectorOptions = computed(() => {
-  const options = collectors.value.map(c => ({ label: c.telegram_id || t("dist.external_userbot"), value: c.id }));
-  const current = draft.value.id && draft.value.external_source?.userbot_id;
-  if (current && !options.some(c => c.value === current)) options.push({ label: t("dist.external_userbot"), value: current });
+  const options = [
+    ...hostedCollectors.value.map(c => ({ label: c.telegram_id ? "UserBot · " + c.telegram_id : "UserBot", value: "userbot:" + c.id })),
+    ...edgeCollectors.value.map(c => ({ label: c.name ? "Edge Relay · " + c.name : "Edge Relay", value: "edge:" + c.id })),
+  ];
+  const current = collectorValue.value;
+  if (draft.value.id && current && !options.some(c => c.value === current)) {
+    options.push({ label: draft.value.external_source?.edge_device_id ? "Edge Relay" : "UserBot", value: current });
+  }
   return options;
 });
+const collectorHint = computed(() => hostedReady.value && edgeReady.value
+  ? "dist.external_collector_bind" : edgeReady.value ? "dist.external_edge_bind" : "dist.external_bind");
+const nativeAvailable = computed(() => !draft.value.external_source
+  || (externalNativeReady.value && !!draft.value.external_source.userbot_id));
 const modeOptions = computed(() => {
-  const native = !draft.value.external_source || externalNativeReady.value || draft.value.mode === "native";
-  const modes = native ? ["copy", "native"] : ["copy"];
+  const modes = nativeAvailable.value || (draft.value.id && draft.value.mode === "native") ? ["copy", "native"] : ["copy"];
   if (mayPay.value || draft.value.mode === "smart") modes.push("smart");
   return choices(modes);
 });
 const valid = computed(() => !!draft.value.target_asset
   && (draft.value.external_source
-    ? !!draft.value.external_source.username.trim() && !!draft.value.external_source.userbot_id
+    ? !!draft.value.external_source.username.trim() && !!collectorValue.value
     : !!draft.value.source_asset && draft.value.source_asset !== draft.value.target_asset)
   && (draft.value.mode!=="smart" || !draft.value.enabled || (mayPay.value && consent.value && smart.value.instruction.trim() && smart.value.daily_limit && modelReady.value)));
 const choices = (keys: string[]) => keys.map(value => ({ label: t("dist." + value), value }));
@@ -197,11 +222,27 @@ const choices = (keys: string[]) => keys.map(value => ({ label: t("dist." + valu
 function selectSource(value: string) {
   draft.value.source_asset = value === externalValue ? "" : value;
   if (value === externalValue) {
-    draft.value.external_source ??= { username: "", userbot_id: collectors.value.length === 1 ? collectors.value[0].id : "" };
-    if (draft.value.mode === "native" && !externalNativeReady.value) draft.value.mode = "copy";
+    draft.value.external_source ??= { username: "" };
+    selectDefaultCollector();
+    if (draft.value.mode === "native" && !nativeAvailable.value) draft.value.mode = "copy";
   } else {
     draft.value.external_source = undefined;
     if (value === draft.value.target_asset) draft.value.target_asset = "";
+  }
+}
+
+function selectCollector(value: string) {
+  const source = draft.value.external_source;
+  if (!source || !collectorOptions.value.some(c => c.value === value)) return;
+  const edge = value.startsWith("edge:");
+  source.edge_device_id = edge ? value.slice("edge:".length) : undefined;
+  source.userbot_id = edge ? undefined : value.slice("userbot:".length);
+  if (draft.value.mode === "native" && !nativeAvailable.value) draft.value.mode = "copy";
+}
+
+function selectDefaultCollector() {
+  if (!draft.value.id && !collectorValue.value && collectorOptions.value.length === 1) {
+    selectCollector(collectorOptions.value[0].value);
   }
 }
 
@@ -215,6 +256,7 @@ function problem(e: unknown) {
     DISTRIBUTION_NATIVE_RIGHTS: "dist.native_target_hint",
     DISTRIBUTION_QUOTA: "dist.quota",
     DISTRIBUTION_USERBOT_REQUIRED: "dist.external_bind",
+    DISTRIBUTION_EDGE_REQUIRED: "dist.external_edge_bind",
     MAIN_WEBHOOK_REQUIRED: "dist.sender_offline",
     FORBIDDEN: "dist.permission",
     SMART_AUTHORIZATION:"dist.reason.smart_authorization",
@@ -235,7 +277,8 @@ async function reload() {
     if (key !== sequence) return;
     channels.value = assets.filter(c => c.chat_type === "channel");
     rules.value = res.data.data.items;
-    externalReady.value = res.data.data.external_source_ready === true;
+    hostedReady.value = res.data.data.external_source_ready === true;
+    edgeReady.value = res.data.data.external_edge_ready === true;
     externalMediaReady.value = res.data.data.external_media_ready === true;
     externalNativeReady.value = res.data.data.external_native_ready === true;
   } catch (e) {
@@ -260,7 +303,8 @@ watch(community, () => {
   editing.value = false;
   viewing.value = false;
   channels.value = [];
-  externalReady.value = false;
+  hostedReady.value = false;
+  edgeReady.value = false;
   externalMediaReady.value = false;
   externalNativeReady.value = false;
   rules.value = [];
@@ -268,25 +312,37 @@ watch(community, () => {
 });
 
 async function open(rule?: Rule) {
-  draft.value = rule ? { ...rule, external_source: rule.external_source && { username: rule.external_source.username, userbot_id: rule.external_source.userbot_id } } : defaults();
-  collectors.value = [];
+  draft.value = rule ? { ...rule, external_source: rule.external_source && { ...rule.external_source } } : defaults();
+  const opened = draft.value;
+  hostedCollectors.value = [];
+  edgeCollectors.value = [];
+  loadingCollectors.value = externalReady.value;
   if (!rule && externalReady.value && channels.value.length === 1) selectSource(externalValue);
   smart.value={...smartDefaults(),...rule?.smart};
   consent.value=false;
   error.value = "";
   editing.value = true;
   const key=sequence;
-  const loadCollectors = externalReady.value ? hostedBots().then(result => {
-    if (key !== sequence || !editing.value) return;
-    collectors.value = (result.items ?? []).filter(c => c.owned && c.state === "ready");
-    const source = draft.value.external_source;
-    if (!draft.value.id && source && !source.userbot_id && collectors.value.length === 1) source.userbot_id = collectors.value[0].id;
-  }).catch(() => {}) : Promise.resolve();
+  const isOpen = () => key === sequence && editing.value && draft.value === opened;
+  const loadCollectors = Promise.allSettled([
+    hostedReady.value ? hostedBots() : null,
+    edgeReady.value ? edgeDevices() : null,
+  ]).then(([hosted, edge]) => {
+    if (!isOpen()) return;
+    if (hosted.status === "fulfilled" && hosted.value) {
+      hostedCollectors.value = (hosted.value.items ?? []).filter(c => c.owned && c.state === "ready");
+    }
+    if (edge.status === "fulfilled" && edge.value) {
+      edgeCollectors.value = (edge.value.items ?? []).filter(c => c.owned && c.state === "active" && c.expires_ms > Date.now());
+    }
+    selectDefaultCollector();
+    loadingCollectors.value = false;
+  });
   if(!mayPay.value){await loadCollectors;return;}
   price.value=null;
   credentials.value=[];
   const [p,creds]=await Promise.allSettled([getPlatformModelPrice(),listBYOKCredentials()]);
-  if(key!==sequence || !editing.value)return;
+  if(!isOpen())return;
   if(p.status==="fulfilled")price.value=p.value;
   if(creds.status==="fulfilled")credentials.value=creds.value.items.filter(c=>c.enabled);
   await loadCollectors;
@@ -297,8 +353,11 @@ async function save() {
   busy.value = true;
   error.value = "";
   const { id, revision, source_asset, external_source, target_asset, mode, delete_policy, sync_edits, enabled } = draft.value;
+  const source = external_source && {
+    username: external_source.username, userbot_id: external_source.userbot_id, edge_device_id: external_source.edge_device_id,
+  };
   const policy=mode==="smart" && enabled ? {...smart.value,model:smart.value.credential_id?smart.value.model:price.value?.model,price_version:smart.value.credential_id?"":price.value?.price_version} : undefined;
-  const body = { revision, source_asset, external_source, target_asset, mode, delete_policy, sync_edits, enabled,smart:policy,consent:!!policy && consent.value };
+  const body = { revision, source_asset, external_source: source, target_asset, mode, delete_policy, sync_edits, enabled,smart:policy,consent:!!policy && consent.value };
   try {
     if (id) await api.put(base.value + "/" + id, body);
     else await api.post(base.value, body);

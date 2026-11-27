@@ -6,10 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
-	"github.com/go-telegram/bot/models"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
+	"github.com/go-telegram/bot/models"
 )
 
 type Media struct {
@@ -140,22 +141,32 @@ func normalizePost(m *post, edited bool) (Content, bool) {
 	default:
 		return Content{}, false
 	}
-	if len(c.Text) > 16384 || len(c.Entities) > 128 || len(c.Media.File) > 2048 {
+	if len(c.Text) > 16384 || len(c.Media.File) > 2048 || !ValidTextEntities(c.Text, c.Entities) {
 		return Content{}, false
 	}
-	// Telegram offsets count UTF-16 code units. Never split a surrogate pair.
+	return c, true
+}
+
+// ValidTextEntities checks Telegram's UTF-16 offsets against rune boundaries.
+func ValidTextEntities(text string, entities []models.MessageEntity) bool {
+	if len(entities) > 128 {
+		return false
+	}
+	if len(entities) == 0 {
+		return true
+	}
 	bounds := map[int]bool{0: true}
 	n := 0
-	for _, ch := range c.Text {
+	for _, ch := range text {
 		n += utf16.RuneLen(ch)
 		bounds[n] = true
 	}
-	for _, e := range c.Entities {
+	for _, e := range entities {
 		if e.Offset < 0 || e.Offset > n || e.Length <= 0 || e.Length > n-e.Offset || !bounds[e.Offset] || !bounds[e.Offset+e.Length] {
-			return Content{}, false
+			return false
 		}
 	}
-	return c, true
+	return true
 }
 
 func (c Content) hash() string {

@@ -23,6 +23,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 )
 
 type Store struct {
@@ -48,8 +49,7 @@ func (s *Store) clock() string {
 	return "CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)"
 }
 
-const liveOwner = `EXISTS(SELECT 1 FROM tenants t JOIN tenant_members m ON m.tenant_id=t.id JOIN platform_users u ON u.id=m.user_id JOIN user_identities i ON i.user_id=u.id
-	WHERE t.id=d.tenant_id AND t.status='active' AND m.user_id=d.owner_id AND m.status='active' AND m.role IN ('tenant_owner','tenant_admin') AND u.status='active' AND i.provider='telegram_oidc' AND HEX(i.subject)=HEX(CAST(d.telegram_user_id AS CHAR)))`
+const liveOwner = tenantstore.EdgeLiveOwnerSQL
 
 func (s *Store) available(ctx context.Context, tid string) error {
 	if s.billing == nil {
@@ -76,7 +76,7 @@ func (s *Store) List(ctx context.Context) ([]Device, error) {
 	if e != nil {
 		return nil, e
 	}
-	_, e = s.db.Raw().ExecContext(ctx, `UPDATE edge_relay_devices SET state='expired',claim_hash=NULL,pubkey=NULL,fence='',holder='',current_job='',lease_until=0 WHERE tenant_id=? AND state IN ('pending','claimed','active') AND (expires_ms<=`+s.clock()+" OR (state IN ('pending','claimed') AND claim_until<="+s.clock()+"))", tc.TenantID)
+	_, e = s.db.Raw().ExecContext(ctx, `UPDATE edge_relay_devices SET state='expired',claim_hash=NULL,pubkey=NULL,fence='',holder='',current_job='',lease_until=0,forward_kind='',forward_plan=NULL WHERE tenant_id=? AND state IN ('pending','claimed','active') AND (expires_ms<=`+s.clock()+" OR (state IN ('pending','claimed') AND claim_until<="+s.clock()+"))", tc.TenantID)
 	if e != nil {
 		return nil, e
 	}
@@ -211,7 +211,7 @@ func (s *Store) Revoke(ctx context.Context, id string) error {
 		if role != tenant.RoleTenantOwner && (role != tenant.RoleTenantAdmin || owner != tc.ActorID) {
 			return ErrDenied
 		}
-		if _, e = tx.ExecContext(ctx, `UPDATE edge_relay_devices SET state='revoked',claim_hash=NULL,pubkey=NULL,fence='',holder='',current_job='',lease_until=0 WHERE tenant_id=? AND id=?`, tc.TenantID, id); e != nil {
+		if _, e = tx.ExecContext(ctx, `UPDATE edge_relay_devices SET state='revoked',claim_hash=NULL,pubkey=NULL,fence='',holder='',current_job='',lease_until=0,forward_kind='',forward_plan=NULL WHERE tenant_id=? AND id=?`, tc.TenantID, id); e != nil {
 			return e
 		}
 		if _, e = tx.ExecContext(ctx, `DELETE FROM edge_request_nonces WHERE tenant_id=? AND device_id=?`, tc.TenantID, id); e != nil {
@@ -222,6 +222,21 @@ func (s *Store) Revoke(ctx context.Context, id string) error {
 	})
 }
 func (s *Store) Authenticate(ctx context.Context, id, op string, h http.Header, raw []byte) (Principal, Info, error) {
+	return s.authenticateDigest(ctx, id, op, h, Hash(raw))
+}
+
+// AuthenticateBodyHeader proves the signed digest before reading a large body.
+// The caller must compare the digest against the bytes it receives.
+func (s *Store) AuthenticateBodyHeader(ctx context.Context, id, op string, h http.Header) (Principal, Info, string, error) {
+	values := h.Values(BodyDigestHeader)
+	if len(values) != 1 || !bodyDigestPattern.MatchString(values[0]) {
+		return Principal{}, Info{}, "", ErrAuth
+	}
+	p, info, err := s.authenticateDigest(ctx, id, op, h, values[0])
+	return p, info, values[0], err
+}
+
+func (s *Store) authenticateDigest(ctx context.Context, id, op string, h http.Header, digest string) (Principal, Info, error) {
 	if !ID.MatchString(id) {
 		return Principal{}, Info{}, ErrAuth
 	}
@@ -239,7 +254,7 @@ func (s *Store) Authenticate(ctx context.Context, id, op string, h http.Header, 
 		if i.State != "active" && !((op == "hello" || op == "unlink") && i.State == "claimed") {
 			return ErrAuth
 		}
-		nonce, e := verify(h, Prefix+id+"/"+op, p.Generation, raw, p.Public, time.UnixMilli(ms))
+		nonce, e := verifyDigest(h, Prefix+id+"/"+op, p.Generation, digest, p.Public, time.UnixMilli(ms))
 		if e != nil {
 			return e
 		}
@@ -269,7 +284,7 @@ func (s *Store) Rotate(ctx context.Context, p Principal, r Rotation) error {
 	if len(r.Public) != ed25519.PublicKeySize || bytes.Equal(r.Public, p.Public) || !ed25519.Verify(r.Public, RotateProof(p.ID, p.Generation, p.Public, r.Public), r.Proof) {
 		return ErrAuth
 	}
-	q := `UPDATE edge_relay_devices AS d SET pubkey=?,generation=generation+1,holder='',fence='',current_job='',lease_until=0 WHERE d.tenant_id=? AND d.id=? AND d.generation=? AND d.state='active' AND d.expires_ms>` + s.clock() + " AND " + liveOwner
+	q := `UPDATE edge_relay_devices AS d SET pubkey=?,generation=generation+1,holder='',fence='',current_job='',lease_until=0,forward_kind='',forward_plan=NULL WHERE d.tenant_id=? AND d.id=? AND d.generation=? AND d.state='active' AND d.expires_ms>` + s.clock() + " AND " + liveOwner
 	res, e := s.db.Raw().ExecContext(ctx, q, r.Public, p.Tenant, p.ID, p.Generation)
 	if e != nil {
 		return e
@@ -283,7 +298,7 @@ func (s *Store) Rotate(ctx context.Context, p Principal, r Rotation) error {
 
 func (s *Store) Unlink(ctx context.Context, p Principal) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		res, e := tx.ExecContext(ctx, `UPDATE edge_relay_devices SET state='revoked',claim_hash=NULL,pubkey=NULL,fence='',holder='',current_job='',lease_until=0 WHERE tenant_id=? AND id=? AND generation=? AND state IN ('claimed','active')`, p.Tenant, p.ID, p.Generation)
+		res, e := tx.ExecContext(ctx, `UPDATE edge_relay_devices SET state='revoked',claim_hash=NULL,pubkey=NULL,fence='',holder='',current_job='',lease_until=0,forward_kind='',forward_plan=NULL WHERE tenant_id=? AND id=? AND generation=? AND state IN ('claimed','active')`, p.Tenant, p.ID, p.Generation)
 		if e != nil {
 			return e
 		}

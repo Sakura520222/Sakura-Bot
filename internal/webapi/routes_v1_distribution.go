@@ -68,6 +68,7 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 	var data any
 	code := 200
 	externalReady := s.deps.HostedUserBots != nil && s.deps.ResolveDistributionSource != nil && s.deps.CheckDistributionTarget != nil
+	edgeReady := s.deps.EdgeRelay != nil && s.deps.ResolveDistributionSource != nil && s.deps.CheckDistributionTarget != nil
 	switch {
 	case r.Method == "GET" && id == "":
 		var items []distribution.Rule
@@ -78,7 +79,7 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		data = map[string]any{"items": items, "sender_ready": s.deps.CheckDistribution != nil,
-			"external_source_ready": externalReady, "external_media_ready": externalReady && s.deps.MediaAssets != nil,
+			"external_source_ready": externalReady, "external_edge_ready": edgeReady, "external_media_ready": (externalReady || edgeReady) && s.deps.MediaAssets != nil,
 			"external_native_ready": externalReady && s.deps.CheckNativeCollectorTarget != nil}
 	case r.Method == "GET":
 		var items []distribution.Mapping
@@ -120,13 +121,20 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 		rule := distribution.Rule{ID: id, Source: input.Source, Target: input.Target, Mode: input.Mode, Edits: input.Edits, Delete: input.Delete, Enabled: input.Enabled, Revision: input.Revision}
 		rule.Smart, rule.Consent = input.Smart, input.Consent
 		if input.External != nil {
-			if rule.Source != "" {
+			if rule.Source != "" || (input.External.UserBot == "") == (input.External.Edge == "") ||
+				input.External.Edge != "" && rule.Mode == "native" {
 				err = distribution.ErrRule
 				break
 			}
-			if (id == "" || rule.Enabled) && !externalReady {
-				writeV1Error(w, 409, "DISTRIBUTION_USERBOT_REQUIRED", "公开来源需要已启用的云端 UserBot", nil)
-				return
+			if id == "" || rule.Enabled {
+				if input.External.Edge != "" && !edgeReady {
+					writeV1Error(w, 409, "DISTRIBUTION_EDGE_REQUIRED", "请先启用并配对 Edge Relay", nil)
+					return
+				}
+				if input.External.UserBot != "" && !externalReady {
+					writeV1Error(w, 409, "DISTRIBUTION_USERBOT_REQUIRED", "公开来源需要已启用的云端 UserBot", nil)
+					return
+				}
 			}
 			if id == "" {
 				target, targetErr := s.tenantRepo.GetManagedChat(r.Context(), rule.Target)
@@ -223,7 +231,8 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 
 type externalDistributionInput struct {
 	Username string `json:"username"`
-	UserBot  string `json:"userbot_id"`
+	UserBot  string `json:"userbot_id,omitempty"`
+	Edge     string `json:"edge_device_id,omitempty"`
 }
 
 func (s *Server) distributionExternalSource(r *http.Request, community, ruleID string, input externalDistributionInput) (*distribution.ExternalSource, error) {
@@ -232,22 +241,28 @@ func (s *Server) distributionExternalSource(r *http.Request, community, ruleID s
 		if err != nil {
 			return nil, err
 		}
-		if current.External == nil || input.UserBot != current.External.UserBot {
+		if current.External == nil || input.UserBot != current.External.UserBot || input.Edge != current.External.Edge {
 			return nil, distribution.ErrRule
 		}
 		return current.External, nil
 	}
 	name := distribution.PublicChannelUsername(input.Username)
-	if name == "" || input.UserBot == "" {
+	if name == "" {
 		return nil, distribution.ErrRule
 	}
-	if err := s.deps.Distribution.CheckCollectorAccount(r.Context(), input.UserBot); err != nil {
-		return nil, err
+	if input.Edge != "" {
+		if err := s.deps.Distribution.CheckCollectorDevice(r.Context(), input.Edge); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := s.deps.Distribution.CheckCollectorAccount(r.Context(), input.UserBot); err != nil {
+			return nil, err
+		}
 	}
 	source, err := s.deps.ResolveDistributionSource(r.Context(), name)
 	if err != nil {
 		return nil, err
 	}
-	source.UserBot = input.UserBot
+	source.UserBot, source.Edge = input.UserBot, input.Edge
 	return &source, nil
 }

@@ -14,11 +14,19 @@ import (
 // WakeUserBotSources schedules authorized source rules from socket hints. A
 // hint carries no message body and cannot change the committed channel cursor.
 func (s *Store) WakeUserBotSources(ctx context.Context, account string, bot int64, hints map[int64]int64, guard func(context.Context, *database.TenantTx) error) error {
+	return s.wakePublicSources(ctx, account, "", bot, hints, guard)
+}
+
+func (s *Store) WakeEdgeSources(ctx context.Context, device string, bot int64, hints map[int64]int64, guard func(context.Context, *database.TenantTx) error) error {
+	return s.wakePublicSources(ctx, "", device, bot, hints, guard)
+}
+
+func (s *Store) wakePublicSources(ctx context.Context, account, edge string, bot int64, hints map[int64]int64, guard func(context.Context, *database.TenantTx) error) error {
 	tid, err := tenant.RequireTenantID(ctx)
 	if err != nil {
 		return err
 	}
-	if account == "" || bot <= 0 || guard == nil {
+	if (account == "") == (edge == "") || bot <= 0 || guard == nil {
 		return ErrRule
 	}
 	if len(hints) == 0 {
@@ -45,8 +53,9 @@ func (s *Store) WakeUserBotSources(ctx context.Context, account string, bot int6
    JOIN external_source_chats src ON src.tenant_id=r.tenant_id AND src.community_id=r.community_id AND src.id=r.external_source
    JOIN managed_chats dst ON dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.id=r.target_asset AND dst.enabled=TRUE AND dst.chat_type='channel'
    WHERE r.tenant_id=f.tenant_id AND r.community_id=f.community_id AND r.id=f.rule_id
-     AND r.enabled=TRUE AND r.source_userbot=? AND src.telegram_chat_id=?
- )`, now, now, now, tid, bot, pts, pts, account, chat); err != nil {
+	     AND r.enabled=TRUE AND ((?<>'' AND r.source_userbot=?) OR (?<>'' AND r.source_edge=?))
+	     AND src.telegram_chat_id=?
+	 )`, now, now, now, tid, bot, pts, pts, account, account, edge, edge, chat); err != nil {
 				return err
 			}
 		}

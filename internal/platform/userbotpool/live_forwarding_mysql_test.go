@@ -32,7 +32,7 @@ type liveFixture struct {
 	read    func(context.Context, Access, distribution.ReconciliationWork, Peer) (forwardPage, error)
 }
 
-func (f liveFixture) runLiveForwarding(ctx context.Context, access Access, rules []string, wake func(map[int64]int64), run func(context.Context, Transport) error) ([]byte, error) {
+func (f liveFixture) RunForwardingUpdates(ctx context.Context, access Access, rules []string, wake func(map[int64]int64), run func(context.Context, Transport) error) ([]byte, error) {
 	live, stop := context.WithCancel(ctx)
 	defer stop()
 	f.control <- liveFixtureControl{rules: rules, emit: wake, stop: stop}

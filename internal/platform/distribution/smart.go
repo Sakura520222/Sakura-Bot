@@ -44,7 +44,7 @@ func (s *Store) smartAuthorized(ctx context.Context, tx *database.TenantTx, r Ru
 		return ErrSmartConsent
 	}
 	if r.External != nil {
-		allowed, err := s.externalAccount(ctx, tx, r.Tenant, r.External.UserBot, "")
+		allowed, err := s.externalCollector(ctx, tx, r.Tenant, r.External, "")
 		if err != nil {
 			return err
 		}

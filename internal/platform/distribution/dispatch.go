@@ -121,7 +121,7 @@ func (s *Store) dispatch(ctx context.Context, b Batch, pre Outcome, guard func(c
 		}
 		o := pre
 		if b.Rule.External != nil && !b.Items[0].Deleted && o.Status == "" {
-			allowed, err := s.externalAccount(ctx, tx, b.Rule.Tenant, b.Rule.External.UserBot, "")
+			allowed, err := s.externalCollector(ctx, tx, b.Rule.Tenant, b.Rule.External, "")
 			if err != nil {
 				return err
 			}

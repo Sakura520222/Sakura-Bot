@@ -17,7 +17,7 @@ import (
 
 type liveForwardingTransport interface {
 	Transport
-	runLiveForwarding(context.Context, Access, []string, func(map[int64]int64), func(context.Context, Transport) error) ([]byte, error)
+	RunForwardingUpdates(context.Context, Access, []string, func(map[int64]int64), func(context.Context, Transport) error) ([]byte, error)
 }
 
 type liveSource struct {
@@ -54,7 +54,7 @@ func (s *Store) liveSources(ctx context.Context, l lease) ([]liveSource, error) 
 
 // Telegram limits simultaneous public-channel short polls. Other authorized
 // sources can still wake from their socket updates and use periodic catch-up.
-const liveShortPollLimit = 10
+const ChannelShortPollLimit = 10
 const liveMaintenanceInterval = 30 * time.Second
 
 func (s *Store) workLiveForwarding(ctx context.Context, l lease, access Access, api liveForwardingTransport) (bool, error) {
@@ -71,19 +71,23 @@ func (s *Store) workLiveForwarding(ctx context.Context, l lease, access Access, 
 		}
 		return true, err
 	}
-	hints := newLiveHints(sources)
-	shortPoll := make([]string, 0, min(len(sources), liveShortPollLimit))
-	for _, src := range sources[:min(len(sources), liveShortPollLimit)] {
+	chats := make([]int64, 0, len(sources))
+	for _, src := range sources {
+		chats = append(chats, src.chat)
+	}
+	hints := NewSourceHints(chats)
+	shortPoll := make([]string, 0, min(len(sources), ChannelShortPollLimit))
+	for _, src := range sources[:min(len(sources), ChannelShortPollLimit)] {
 		shortPoll = append(shortPoll, src.rule)
-		hints.add(map[int64]int64{src.chat: 0})
+		hints.Add(map[int64]int64{src.chat: 0})
 	}
 	flush := func(c context.Context) error {
-		return s.distribution.WakeUserBotSources(l.ctx(c), l.id, s.senderBotID, hints.take(), func(txCtx context.Context, tx *database.TenantTx) error {
+		return s.distribution.WakeUserBotSources(l.ctx(c), l.id, s.senderBotID, hints.Take(), func(txCtx context.Context, tx *database.TenantTx) error {
 			return s.guardAccountLease(txCtx, tx, l)
 		})
 	}
-	next, err := api.runLiveForwarding(ctx, access, shortPoll, hints.add, func(c context.Context, live Transport) error {
-		return s.runLiveForwardingWork(c, l, access, live, sources, hints.ready, flush)
+	next, err := api.RunForwardingUpdates(ctx, access, shortPoll, hints.Add, func(c context.Context, live Transport) error {
+		return s.runLiveForwardingWork(c, l, access, live, sources, hints.Ready(), flush)
 	})
 	if ctx.Err() != nil {
 		return true, ctx.Err()
@@ -179,22 +183,25 @@ func (s *Store) otherReadyAccount(ctx context.Context, account string) (bool, er
 	return pending, err
 }
 
-type liveHints struct {
+// SourceHints coalesces channel positions for the authorized sources.
+type SourceHints struct {
 	mu      sync.Mutex
 	sources map[int64]bool
 	pending map[int64]int64
 	ready   chan struct{}
 }
 
-func newLiveHints(sources []liveSource) *liveHints {
-	h := &liveHints{sources: make(map[int64]bool, len(sources)), pending: make(map[int64]int64), ready: make(chan struct{}, 1)}
-	for _, src := range sources {
-		h.sources[src.chat] = true
+func NewSourceHints(chats []int64) *SourceHints {
+	h := &SourceHints{sources: make(map[int64]bool, len(chats)), pending: make(map[int64]int64), ready: make(chan struct{}, 1)}
+	for _, chat := range chats {
+		h.sources[chat] = true
 	}
 	return h
 }
 
-func (h *liveHints) add(changes map[int64]int64) {
+func (h *SourceHints) Ready() <-chan struct{} { return h.ready }
+
+func (h *SourceHints) Add(changes map[int64]int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	changed := false
@@ -222,7 +229,7 @@ func (h *liveHints) add(changes map[int64]int64) {
 	}
 }
 
-func (h *liveHints) take() map[int64]int64 {
+func (h *SourceHints) Take() map[int64]int64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if len(h.pending) == 0 {

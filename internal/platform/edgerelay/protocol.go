@@ -127,9 +127,30 @@ func RotateProof(id string, generation int64, old, next []byte) []byte {
 	return []byte("sakura-edge-rotate-v1\n" + id + "\n" + strconv.FormatInt(generation, 10) + "\n" + hex.EncodeToString(old) + "\n" + hex.EncodeToString(next))
 }
 func canonical(path, gen, ts, nonce string, body []byte) []byte {
-	return []byte(strings.Join([]string{"sakura-edge-request-v1", "POST", path, gen, ts, nonce, Hash(body)}, "\n"))
+	return canonicalDigest(path, gen, ts, nonce, Hash(body))
 }
+
+func canonicalDigest(path, gen, ts, nonce, digest string) []byte {
+	return []byte(strings.Join([]string{"sakura-edge-request-v1", "POST", path, gen, ts, nonce, digest}, "\n"))
+}
+
+const BodyDigestHeader = "X-Sakura-Edge-Body-SHA256"
+
+var bodyDigestPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
 func Sign(headers http.Header, path string, generation int64, body []byte, key ed25519.PrivateKey, now time.Time) error {
+	return signDigest(headers, path, generation, Hash(body), key, now)
+}
+
+func SignBodyDigest(headers http.Header, path string, generation int64, digest string, key ed25519.PrivateKey, now time.Time) error {
+	if !bodyDigestPattern.MatchString(digest) {
+		return ErrInput
+	}
+	headers.Set(BodyDigestHeader, digest)
+	return signDigest(headers, path, generation, digest, key, now)
+}
+
+func signDigest(headers http.Header, path string, generation int64, digest string, key ed25519.PrivateKey, now time.Time) error {
 	nonce, e := randomHex()
 	if e != nil {
 		return e
@@ -139,10 +160,14 @@ func Sign(headers http.Header, path string, generation int64, body []byte, key e
 	headers.Set("X-Sakura-Edge-Generation", gen)
 	headers.Set("X-Sakura-Edge-Time", ts)
 	headers.Set("X-Sakura-Edge-Nonce", nonce)
-	headers.Set("X-Sakura-Edge-Signature", base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, canonical(path, gen, ts, nonce, body))))
+	headers.Set("X-Sakura-Edge-Signature", base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, canonicalDigest(path, gen, ts, nonce, digest))))
 	return nil
 }
 func verify(headers http.Header, path string, generation int64, body, pub []byte, now time.Time) (string, error) {
+	return verifyDigest(headers, path, generation, Hash(body), pub, now)
+}
+
+func verifyDigest(headers http.Header, path string, generation int64, digest string, pub []byte, now time.Time) (string, error) {
 	for _, name := range []string{"X-Sakura-Edge-Generation", "X-Sakura-Edge-Time", "X-Sakura-Edge-Nonce", "X-Sakura-Edge-Signature"} {
 		if len(headers.Values(name)) != 1 {
 			return "", ErrAuth
@@ -154,7 +179,7 @@ func verify(headers http.Header, path string, generation int64, body, pub []byte
 		return "", ErrAuth
 	}
 	sig, e := base64.RawURLEncoding.DecodeString(headers.Get("X-Sakura-Edge-Signature"))
-	if e != nil || !ed25519.Verify(pub, canonical(path, gen, ts, nonce, body), sig) {
+	if e != nil || !ed25519.Verify(pub, canonicalDigest(path, gen, ts, nonce, digest), sig) {
 		return "", ErrAuth
 	}
 	return nonce, nil

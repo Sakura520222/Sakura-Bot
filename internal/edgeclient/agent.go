@@ -86,8 +86,11 @@ func (a Agent) Step(ctx context.Context, instance string) (bool, error) {
 	e := a.Wire.call(ctx, "poll", struct {
 		Instance string `json:"instance"`
 	}{instance}, &reply, p.Key, p.Generation)
-	if e != nil || reply.Work == nil {
+	if e != nil {
 		return false, e
+	}
+	if reply.Work == nil {
+		return a.stepForward(ctx, instance)
 	}
 	w := *reply.Work
 	if !edgerelay.ID.MatchString(w.ID) || !edgerelay.ID.MatchString(w.Fence) || !edgerelay.ID.MatchString(w.Community) || !edgerelay.ID.MatchString(w.Asset) || w.Limit < 1 || w.Limit > userbotpool.PageSize || w.Offset < 0 || w.Since <= 0 {
@@ -196,6 +199,11 @@ func (a Agent) Run(ctx context.Context, once bool) error {
 		return e
 	}
 	instance := database.NewUUIDv7Hex()
+	if once {
+		_, err := a.Step(ctx, instance)
+		return err
+	}
+	var nextWatch time.Time
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -204,25 +212,45 @@ func (a Agent) Run(ctx context.Context, once bool) error {
 			return nil
 		case <-timer.C:
 		}
-		d := 3 * time.Second
-		worked, e := a.Step(ctx, instance)
-		if once {
-			return e
-		}
-		if e != nil {
-			var api *APIError
+		if !time.Now().Before(nextWatch) {
+			err := a.runForwardUpdates(ctx, instance)
 			if ctx.Err() != nil {
 				return nil
 			}
-			if len(a.Vault.Profile.Session) == 0 || errors.As(e, &api) && (api.Status == 401 || (api.Status == 403 && api.Code != "EDGE_DENIED")) {
-				return e
+			if err != nil && a.fatalRunError(err) {
+				return err
 			}
-			d = 10 * time.Second
-		} else if worked {
-			d = time.Second
+			nextWatch = time.Now().Add(forwardWatchRefresh)
 		}
-		timer.Reset(d)
+		delay, err := a.stepDelay(ctx, instance)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		timer.Reset(delay)
 	}
+}
+
+func (a Agent) fatalRunError(err error) bool {
+	var api *APIError
+	return len(a.Vault.Profile.Session) == 0 ||
+		errors.As(err, &api) && (api.Status == 401 || api.Status == 403 && api.Code != "EDGE_DENIED")
+}
+
+func (a Agent) stepDelay(ctx context.Context, instance string) (time.Duration, error) {
+	worked, err := a.Step(ctx, instance)
+	if err != nil {
+		if ctx.Err() != nil || a.fatalRunError(err) {
+			return 0, err
+		}
+		return 10 * time.Second, nil
+	}
+	if worked {
+		return time.Second, nil
+	}
+	return 3 * time.Second, nil
 }
 
 var ErrLocalUnlinked = errors.New("local Telegram session and device state removed; confirm cloud revocation in the console")

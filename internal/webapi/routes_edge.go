@@ -23,6 +23,7 @@ func (s *Server) registerEdge(mux *http.ServeMux) {
 		mux.HandleFunc(pat, s.edgeConsole)
 	}
 	mux.HandleFunc("POST "+edgerelay.Prefix+"{device}/{operation}", s.edgeAgent)
+	mux.HandleFunc("POST "+edgerelay.Prefix+"{device}/forward-file/{job}", s.edgeForwardFile)
 }
 func edgeJSON(raw []byte, dst any) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
@@ -223,6 +224,11 @@ func (s *Server) edgeAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	switch op {
 	case "claim", "hello", "rotate", "poll", "guard", "page", "fail", "unlink":
+	case "forward-poll", "forward-guard", "forward-page", "forward-watch", "forward-wake":
+		if s.deps.Distribution == nil {
+			http.NotFound(w, r)
+			return
+		}
 	default:
 		http.NotFound(w, r)
 		return
@@ -237,8 +243,21 @@ func (s *Server) edgeAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := int64(8192)
+	st := s.deps.EdgeRelay
+	var p edgerelay.Principal
+	var info edgerelay.Info
+	var digest string
 	if op == "page" {
 		limit = edgerelay.MaxBody
+	}
+	if op == "forward-page" {
+		var err error
+		p, info, digest, err = st.AuthenticateBodyHeader(r.Context(), id, op, r.Header)
+		if err != nil {
+			edgeError(w, err)
+			return
+		}
+		limit = edgerelay.MaxForwardPage
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	raw, e := io.ReadAll(r.Body)
@@ -251,6 +270,10 @@ func (s *Server) edgeAgent(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if digest != "" && edgerelay.Hash(raw) != digest {
+		edgeError(w, edgerelay.ErrAuth)
+		return
+	}
 	decode := func(v any) bool {
 		if e := edgeJSON(raw, v); e != nil {
 			edgeError(w, e)
@@ -258,7 +281,6 @@ func (s *Server) edgeAgent(w http.ResponseWriter, r *http.Request) {
 		}
 		return true
 	}
-	st := s.deps.EdgeRelay
 	if op == "claim" {
 		var b edgerelay.Claim
 		if !decode(&b) {
@@ -268,10 +290,12 @@ func (s *Server) edgeAgent(w http.ResponseWriter, r *http.Request) {
 		edgeResult(w, info, e)
 		return
 	}
-	p, info, e := st.Authenticate(r.Context(), id, op, r.Header, raw)
-	if e != nil {
-		edgeError(w, e)
-		return
+	if digest == "" {
+		p, info, e = st.Authenticate(r.Context(), id, op, r.Header, raw)
+		if e != nil {
+			edgeError(w, e)
+			return
+		}
 	}
 	switch op {
 	case "hello":
@@ -324,5 +348,46 @@ func (s *Server) edgeAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		edgeResult(w, nil, st.Fail(r.Context(), p, b.Lease, b.Reason, b.Wait))
+	case "forward-poll":
+		var b struct {
+			Instance string `json:"instance"`
+		}
+		if !decode(&b) {
+			return
+		}
+		bot, ok := tg.BotIDFromToken(s.botToken())
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		j, err := st.PullForward(r.Context(), p, b.Instance, s.deps.Distribution, bot, s.deps.MediaAssets)
+		edgeResult(w, map[string]any{"work": j}, err)
+	case "forward-guard":
+		var b edgerelay.Lease
+		if decode(&b) {
+			edgeResult(w, nil, st.GuardForward(r.Context(), p, b, s.deps.Distribution))
+		}
+	case "forward-watch":
+		var b struct{}
+		if decode(&b) {
+			sources, err := st.ForwardSources(r.Context(), p)
+			edgeResult(w, map[string]any{"sources": sources}, err)
+		}
+	case "forward-wake":
+		var b map[int64]int64
+		if !decode(&b) {
+			return
+		}
+		bot, ok := tg.BotIDFromToken(s.botToken())
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		edgeResult(w, nil, st.WakeForward(r.Context(), p, bot, b, s.deps.Distribution))
+	case "forward-page":
+		var b edgerelay.ForwardReport
+		if decode(&b) {
+			edgeResult(w, nil, st.ReportForward(r.Context(), p, b, s.deps.Distribution))
+		}
 	}
 }

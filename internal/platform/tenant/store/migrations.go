@@ -625,6 +625,7 @@ func P0Migrations() []database.Migration {
 		externalDistributionMigration(),
 		forwardingMediaMigration(),
 		reconciliationWakeMigration(),
+		edgeForwardingMigration(),
 	}
 }
 

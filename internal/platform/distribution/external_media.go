@@ -36,18 +36,29 @@ type ExternalMediaWork struct {
 // NextExternalMedia is called under the UserBot account lease. The final write
 // checks both that lease and the current attachment identity.
 func (s *Store) NextExternalMedia(ctx context.Context, account string, bot int64) (*ExternalMediaWork, error) {
+	return s.nextExternalMedia(ctx, account, "", bot)
+}
+
+func (s *Store) NextEdgeMedia(ctx context.Context, device string, bot int64) (*ExternalMediaWork, error) {
+	return s.nextExternalMedia(ctx, "", device, bot)
+}
+
+func (s *Store) nextExternalMedia(ctx context.Context, account, edge string, bot int64) (*ExternalMediaWork, error) {
 	tid, err := tenant.RequireTenantID(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if (account == "") == (edge == "") || bot <= 0 {
+		return nil, ErrRule
 	}
 	var community, id string
 	var msg int64
 	row, err := s.scoped.QueryRowContext(ctx, `SELECT m.community_id,m.rule_id,m.source_message_id FROM forward_message_mappings m
  JOIN forwarding_rules r ON r.tenant_id=m.tenant_id AND r.community_id=m.community_id AND r.id=m.rule_id
  JOIN managed_chats t ON t.tenant_id=r.tenant_id AND t.community_id=r.community_id AND t.id=r.target_asset AND t.enabled=TRUE AND t.chat_type='channel'
- WHERE m.tenant_id=? AND r.source_userbot=? AND r.external_source IS NOT NULL AND r.enabled=TRUE AND m.bot_id=?
+ WHERE m.tenant_id=? AND (r.source_userbot=? OR r.source_edge=?) AND r.external_source IS NOT NULL AND r.enabled=TRUE AND m.bot_id=?
    AND m.media_pending=TRUE AND m.source_deleted=FALSE AND m.sync_status IN ('pending','working') AND m.due_at<=?
- ORDER BY m.due_at,m.source_message_id LIMIT 1`, tid, account, bot, s.now().UnixMilli())
+ ORDER BY m.due_at,m.source_message_id LIMIT 1`, tid, account, edge, bot, s.now().UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +76,7 @@ func (s *Store) NextExternalMedia(ctx context.Context, account string, bot int64
 		if err != nil {
 			return err
 		}
-		if !r.Enabled || r.External == nil || r.External.UserBot != account {
+		if !r.Enabled || r.External == nil || r.External.UserBot != account || r.External.Edge != edge {
 			return nil
 		}
 		m, err := getMapping(ctx, tx, r, msg)

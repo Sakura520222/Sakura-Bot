@@ -21,7 +21,8 @@ type ExternalSource struct {
 	ChatID   int64  `json:"telegram_chat_id"`
 	Username string `json:"username"`
 	Title    string `json:"title"`
-	UserBot  string `json:"userbot_id"`
+	UserBot  string `json:"userbot_id,omitempty"`
+	Edge     string `json:"edge_device_id,omitempty"`
 }
 
 const sourceJoins = `
@@ -29,8 +30,9 @@ const sourceJoins = `
  LEFT JOIN external_source_chats ext ON ext.id=r.external_source AND ext.tenant_id=r.tenant_id AND ext.community_id=r.community_id`
 
 const usableSource = `(
- (src.enabled=TRUE AND src.chat_type='channel' AND r.external_source IS NULL AND r.source_userbot IS NULL)
- OR (r.source_asset IS NULL AND ext.telegram_chat_id IS NOT NULL AND r.source_userbot<>'')
+ (src.enabled=TRUE AND src.chat_type='channel' AND r.external_source IS NULL AND r.source_userbot IS NULL AND r.source_edge IS NULL)
+ OR (r.source_asset IS NULL AND ext.telegram_chat_id IS NOT NULL AND
+    ((r.source_userbot<>'' AND r.source_edge IS NULL) OR (r.source_edge<>'' AND r.source_userbot IS NULL)))
 )`
 
 var externalHandle = regexp.MustCompile(`(?i)^(?:@|https://t\.me/)?([a-z][a-z0-9_]{0,31})/?$`)
@@ -45,11 +47,42 @@ func PublicChannelUsername(ref string) string {
 
 func validExternal(e ExternalSource) bool {
 	kind, id := mtproto.ParseMarkedPeerID(e.ChatID)
-	return kind == mtproto.PeerKindChannel && id > 0 && e.UserBot != "" &&
+	return kind == mtproto.PeerKindChannel && id > 0 && (e.UserBot != "") != (e.Edge != "") &&
 		e.Username != "" && PublicChannelUsername(e.Username) == e.Username
 }
 
 func (r Rule) ExternalNative() bool { return r.External != nil && r.Mode == "native" }
+
+func (s *Store) externalCollector(ctx context.Context, tx *database.TenantTx, tenantID string, source *ExternalSource, owner string) (bool, error) {
+	if source.Edge == "" {
+		return s.externalAccount(ctx, tx, tenantID, source.UserBot, owner)
+	}
+	row, err := tx.QueryRowContext(ctx, `SELECT d.id FROM edge_relay_devices d WHERE d.tenant_id=? AND d.id=?
+ AND (?='' OR d.owner_id=?) AND d.state='active' AND d.expires_ms>? AND `+tenantstore.EdgeLiveOwnerSQL+s.lockSuffix(),
+		tenantID, source.Edge, owner, owner, s.now().UnixMilli())
+	if err != nil {
+		return false, err
+	}
+	var id string
+	if err = row.Scan(&id); errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *Store) CheckCollectorDevice(ctx context.Context, device string) error {
+	tc, err := tenant.RequireContext(ctx)
+	if err != nil || device == "" {
+		return ErrMissing
+	}
+	return s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		allowed, err := s.externalCollector(ctx, tx, tc.TenantID, &ExternalSource{Edge: device}, tc.ActorID)
+		if err == nil && !allowed {
+			return ErrMissing
+		}
+		return err
+	})
+}
 
 func (s *Store) externalAccount(ctx context.Context, tx *database.TenantTx, tenantID, accountID, owner string) (bool, error) {
 	id, err := s.externalAccountIdentity(ctx, tx, tenantID, accountID, owner)
@@ -94,7 +127,7 @@ func (s *Store) CollectorTelegramID(ctx context.Context, accountID string) (int6
 }
 
 func (s *Store) saveExternalSource(ctx context.Context, tx *database.TenantTx, tc tenant.Context, community string, e *ExternalSource) error {
-	allowed, err := s.externalAccount(ctx, tx, tc.TenantID, e.UserBot, tc.ActorID)
+	allowed, err := s.externalCollector(ctx, tx, tc.TenantID, e, tc.ActorID)
 	if err != nil {
 		return err
 	}

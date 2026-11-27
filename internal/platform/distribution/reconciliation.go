@@ -66,7 +66,7 @@ type ReconciliationResult struct {
 // The platform scan routes IDs only. The tenant transaction rechecks the live
 // bindings and takes the same rule lock used by saves and distribution claims.
 func (s *Store) ClaimReconciliation(ctx context.Context, botID int64, selected ReconciliationSide) (*ReconciliationWork, error) {
-	return s.claimReconciliation(ctx, botID, selected, "", "")
+	return s.claimReconciliation(ctx, botID, selected, "", "", "")
 }
 
 func (s *Store) ClaimUserBotReconciliation(ctx context.Context, botID int64, account string) (*ReconciliationWork, error) {
@@ -77,10 +77,21 @@ func (s *Store) ClaimUserBotReconciliation(ctx context.Context, botID int64, acc
 	if account == "" || botID <= 0 {
 		return nil, ErrRule
 	}
-	return s.claimReconciliation(ctx, botID, ReconcileSource, tid, account)
+	return s.claimReconciliation(ctx, botID, ReconcileSource, tid, account, "")
 }
 
-func (s *Store) claimReconciliation(ctx context.Context, botID int64, selected ReconciliationSide, tenantID, account string) (*ReconciliationWork, error) {
+func (s *Store) ClaimEdgeReconciliation(ctx context.Context, botID int64, device string) (*ReconciliationWork, error) {
+	tid, err := tenant.RequireTenantID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if device == "" || botID <= 0 {
+		return nil, ErrRule
+	}
+	return s.claimReconciliation(ctx, botID, ReconcileSource, tid, "", device)
+}
+
+func (s *Store) claimReconciliation(ctx context.Context, botID int64, selected ReconciliationSide, tenantID, account, edge string) (*ReconciliationWork, error) {
 	now := s.now().UnixMilli()
 	var tid, community, id string
 	var side ReconciliationSide
@@ -90,14 +101,14 @@ func (s *Store) claimReconciliation(ctx context.Context, botID int64, selected R
  CROSS JOIN (SELECT 'source' AS side UNION ALL SELECT 'target') side_list
  LEFT JOIN forward_reconciliation f ON f.rule_id=r.id AND f.tenant_id=r.tenant_id AND f.community_id=r.community_id AND f.side=side_list.side
  WHERE r.enabled=TRUE AND `+usableSource+` AND (?='' OR side_list.side=?) AND (?='' OR r.tenant_id=?)
- AND ((?='' AND (side_list.side='target' OR r.source_asset IS NOT NULL)) OR r.source_userbot=?)
+ AND ((?='' AND ?='' AND (side_list.side='target' OR r.source_asset IS NOT NULL)) OR r.source_userbot=? OR r.source_edge=?)
  AND (f.rule_id IS NULL OR f.bot_id<>? OR (f.due_at<=? AND f.lease_until<=?))
  AND (side_list.side='source' OR f.backfill_pts>0 OR f.status='catching_up' OR EXISTS (
    SELECT 1 FROM forward_message_mappings m WHERE m.tenant_id=r.tenant_id AND m.community_id=r.community_id AND m.rule_id=r.id
      AND m.bot_id=? AND m.target_chat_id=dst.telegram_chat_id AND m.target_message_id>0 AND m.applied_hash<>''
      AND m.sync_status IN ('sent','pending','working','failed','blocked')))
  ORDER BY COALESCE(f.due_at,r.enabled_since*1000),r.id,side_list.side LIMIT 1`,
-		selected, selected, tenantID, tenantID, account, account, botID, now, now, botID).Scan(&tid, &community, &id, &side)
+		selected, selected, tenantID, tenantID, account, edge, account, edge, botID, now, now, botID).Scan(&tid, &community, &id, &side)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -114,8 +125,11 @@ func (s *Store) claimReconciliation(ctx context.Context, botID int64, selected R
 		if err != nil {
 			return err
 		}
-		if side == ReconcileSource && (rule.External != nil && rule.External.UserBot != account || rule.External == nil && account != "") {
-			return nil
+		if side == ReconcileSource {
+			if rule.External == nil && (account != "" || edge != "") ||
+				rule.External != nil && (rule.External.UserBot != account || rule.External.Edge != edge) {
+				return nil
+			}
 		}
 		row, err := tx.QueryRowContext(ctx, `SELECT bot_id,pts,due_at,lease_until,wake_revision,
  backfill_pts,backfill_top_id,backfill_before_id,backfill_through_id,backfill_mappings FROM forward_reconciliation

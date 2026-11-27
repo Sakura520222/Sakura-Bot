@@ -59,7 +59,7 @@ func NewWire(origin, device string, client *http.Client) (*Wire, error) {
 }
 func (w *Wire) call(ctx context.Context, op string, input, out any, key ed25519.PrivateKey, gen int64) error {
 	switch op {
-	case "claim", "hello", "rotate", "poll", "guard", "page", "fail", "unlink":
+	case "claim", "hello", "rotate", "poll", "guard", "page", "fail", "unlink", "forward-poll", "forward-guard", "forward-page", "forward-watch", "forward-wake":
 	default:
 		return errors.New("unsupported Edge operation")
 	}
@@ -67,24 +67,33 @@ func (w *Wire) call(ctx context.Context, op string, input, out any, key ed25519.
 	if e != nil {
 		return e
 	}
-	if len(b) > edgerelay.MaxBody {
+	limit := edgerelay.MaxBody
+	if op == "forward-page" {
+		limit = edgerelay.MaxForwardPage
+	}
+	if len(b) > limit {
 		return errors.New("Edge page exceeds size limit")
 	}
+	return w.request(ctx, op, "application/json", bytes.NewReader(b), int64(len(b)), edgerelay.Hash(b), out, key, gen, w.http)
+}
+
+func (w *Wire) request(ctx context.Context, op, contentType string, body io.Reader, size int64, digest string, out any, key ed25519.PrivateKey, gen int64, client *http.Client) error {
 	path := edgerelay.Prefix + w.device + "/" + op
-	req, e := http.NewRequestWithContext(ctx, http.MethodPost, w.origin+path, bytes.NewReader(b))
+	req, e := http.NewRequestWithContext(ctx, http.MethodPost, w.origin+path, body)
 	if e != nil {
 		return e
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.ContentLength = size
+	req.Header.Set("Content-Type", contentType)
 	if op != "claim" {
 		if len(key) != ed25519.PrivateKeySize {
 			return errState
 		}
-		if e := edgerelay.Sign(req.Header, path, gen, b, key, time.Now()); e != nil {
+		if e := edgerelay.SignBodyDigest(req.Header, path, gen, digest, key, time.Now()); e != nil {
 			return e
 		}
 	}
-	resp, e := w.http.Do(req)
+	resp, e := client.Do(req)
 	if e != nil {
 		return errors.New("cannot reach the configured HTTPS relay origin")
 	}

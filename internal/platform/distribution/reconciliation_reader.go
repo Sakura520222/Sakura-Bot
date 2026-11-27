@@ -16,12 +16,26 @@ type ReconciliationReader interface {
 }
 
 func (s *Store) ReadReconciliation(ctx context.Context, reader ReconciliationReader, work ReconciliationWork, name string) (ReconciliationResult, error) {
+	var ids []int64
+	if work.Backfill.PTS > 0 {
+		var err error
+		ids, err = s.BackfillIDs(ctx, work)
+		if err != nil {
+			return ReconciliationResult{}, err
+		}
+	}
+	return ReadReconciliationPage(ctx, reader, work, name, ids)
+}
+
+// ReadReconciliationPage is also used by the Edge collector, which receives
+// the exact authorized history IDs in its work lease.
+func ReadReconciliationPage(ctx context.Context, reader ReconciliationReader, work ReconciliationWork, name string, ids []int64) (ReconciliationResult, error) {
 	channel := work.Rule.SourceChat
 	if work.Side == ReconcileTarget {
 		channel = work.Rule.TargetChat
 	}
 	if work.Backfill.PTS > 0 {
-		return s.readBackfillPage(ctx, reader, channel, name, work)
+		return readBackfillPage(ctx, reader, channel, name, work, ids)
 	}
 	delta, err := reader.FetchChannelChanges(ctx, channel, name, work.PTS)
 	if err != nil {
@@ -55,11 +69,7 @@ func reconciliationDelta(delta mtproto.ChannelChanges, native bool) Reconciliati
 	return result
 }
 
-func (s *Store) readBackfillPage(ctx context.Context, reader ReconciliationReader, channel int64, name string, claim ReconciliationWork) (ReconciliationResult, error) {
-	ids, err := s.BackfillIDs(ctx, claim)
-	if err != nil {
-		return ReconciliationResult{}, err
-	}
+func readBackfillPage(ctx context.Context, reader ReconciliationReader, channel int64, name string, claim ReconciliationWork, ids []int64) (ReconciliationResult, error) {
 	result := ReconciliationResult{
 		State: ReconciliationBackfill, Delay: time.Second, Backfill: &BackfillPage{IDs: ids},
 	}

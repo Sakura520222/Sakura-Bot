@@ -60,7 +60,7 @@ type Rule struct {
 const ruleSelect = `SELECT r.id,r.tenant_id,r.community_id,COALESCE(r.source_asset,''),r.target_asset,r.mode,r.sync_edits,r.delete_policy,r.enabled,r.enabled_since,r.revision,
  COALESCE(src.telegram_chat_id,ext.telegram_chat_id),t.telegram_chat_id,(SELECT co.locale FROM communities co WHERE co.tenant_id=r.tenant_id AND co.id=r.community_id),
  COALESCE((SELECT p.policy_json FROM forward_smart_policies p WHERE p.tenant_id=r.tenant_id AND p.rule_id=r.id),''),
- COALESCE(ext.id,''),COALESCE(ext.username,''),COALESCE(ext.title,''),COALESCE(r.source_userbot,'')
+ COALESCE(ext.id,''),COALESCE(ext.username,''),COALESCE(ext.title,''),COALESCE(r.source_userbot,''),COALESCE(r.source_edge,'')
  FROM forwarding_rules r` + sourceJoins + `
  JOIN managed_chats t ON t.id=r.target_asset AND t.tenant_id=r.tenant_id AND t.community_id=r.community_id AND t.enabled=TRUE AND t.chat_type='channel'
  AND EXISTS (SELECT 1 FROM tenants tn WHERE tn.id=r.tenant_id AND tn.status='active') AND ` + usableSource
@@ -72,7 +72,7 @@ func scanRule(row scanner) (Rule, error) {
 	var ext ExternalSource
 	var policy string
 	err := row.Scan(&r.ID, &r.Tenant, &r.Community, &r.Source, &r.Target, &r.Mode, &r.Edits, &r.Delete, &r.Enabled, &r.Since, &r.Revision,
-		&r.SourceChat, &r.TargetChat, &r.Locale, &policy, &ext.ID, &ext.Username, &ext.Title, &ext.UserBot)
+		&r.SourceChat, &r.TargetChat, &r.Locale, &policy, &ext.ID, &ext.Username, &ext.Title, &ext.UserBot, &ext.Edge)
 	if ext.ID != "" {
 		ext.ChatID = r.SourceChat
 		r.External = &ext
@@ -142,7 +142,7 @@ func valid(r Rule) bool {
 		return false
 	}
 	if r.External != nil {
-		return r.Source == "" && validExternal(*r.External)
+		return r.Source == "" && validExternal(*r.External) && (r.Mode != "native" || r.External.UserBot != "")
 	}
 	return r.Source != "" && r.Source != r.Target
 }
@@ -168,13 +168,13 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 				return err
 			}
 			var source int64
-			var external, account string
+			var external, account, edge string
 			if r.External != nil {
 				info := *r.External
 				if err = s.saveExternalSource(ctx, tx, tc, c, &info); err != nil {
 					return err
 				}
-				source, external, account = info.ChatID, info.ID, info.UserBot
+				source, external, account, edge = info.ChatID, info.ID, info.UserBot, info.Edge
 			} else if source, err = routeChannel(ctx, tx, tc.TenantID, c, r.Source); err != nil {
 				return err
 			}
@@ -182,9 +182,9 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 				return err
 			}
 			r.ID = database.NewUUIDv7Hex()
-			_, err = tx.ExecContext(ctx, `INSERT INTO forwarding_rules(id,tenant_id,community_id,source_asset,external_source,source_userbot,target_asset,mode,sync_edits,delete_policy,enabled,enabled_since,revision,created_by,updated_by)
-        VALUES(?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,?,?,?,?,?,1,?,?)`,
-				r.ID, tc.TenantID, c, r.Source, external, account, r.Target, r.Mode, r.Edits, r.Delete, r.Enabled, s.now().Unix(), tc.ActorID, tc.ActorID)
+			_, err = tx.ExecContext(ctx, `INSERT INTO forwarding_rules(id,tenant_id,community_id,source_asset,external_source,source_userbot,source_edge,target_asset,mode,sync_edits,delete_policy,enabled,enabled_since,revision,created_by,updated_by)
+        VALUES(?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,?,?,?,?,?,1,?,?)`,
+				r.ID, tc.TenantID, c, r.Source, external, account, edge, r.Target, r.Mode, r.Edits, r.Delete, r.Enabled, s.now().Unix(), tc.ActorID, tc.ActorID)
 			if err != nil {
 				return err
 			}
@@ -200,7 +200,7 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 				return ErrRule
 			}
 			if current.External != nil && r.Enabled && !current.Enabled {
-				allowed, err := s.externalAccount(ctx, tx, tc.TenantID, current.External.UserBot, tc.ActorID)
+				allowed, err := s.externalCollector(ctx, tx, tc.TenantID, current.External, tc.ActorID)
 				if err != nil {
 					return err
 				}
@@ -258,7 +258,7 @@ func sameExternalSource(a, b *ExternalSource) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	return a.ID == b.ID && a.UserBot == b.UserBot && a.ChatID == b.ChatID
+	return a.ID == b.ID && a.UserBot == b.UserBot && a.Edge == b.Edge && a.ChatID == b.ChatID
 }
 
 func routeChannel(ctx context.Context, tx *database.TenantTx, tid, community, id string) (int64, error) {

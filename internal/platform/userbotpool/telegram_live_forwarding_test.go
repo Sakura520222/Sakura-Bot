@@ -80,28 +80,28 @@ func TestChannelSocketHints(t *testing.T) {
 
 func TestLiveHintsCoalesceOnlyAuthorizedSources(t *testing.T) {
 	one, two, foreign := mtproto.ChannelMarkedID(1234567991), mtproto.ChannelMarkedID(1234567992), mtproto.ChannelMarkedID(1234567993)
-	h := newLiveHints([]liveSource{{chat: one, rule: "one"}, {chat: two, rule: "two"}})
-	h.add(map[int64]int64{one: 80, foreign: 200})
-	h.add(map[int64]int64{one: 33, two: 91})
-	h.add(map[int64]int64{one: 85})
-	if got := h.take(); !maps.Equal(got, map[int64]int64{one: 85, two: 91}) {
+	h := NewSourceHints([]int64{one, two})
+	h.Add(map[int64]int64{one: 80, foreign: 200})
+	h.Add(map[int64]int64{one: 33, two: 91})
+	h.Add(map[int64]int64{one: 85})
+	if got := h.Take(); !maps.Equal(got, map[int64]int64{one: 85, two: 91}) {
 		t.Fatalf("scoped hint drain = %v", got)
 	}
 	select {
-	case <-h.ready:
+	case <-h.Ready():
 	default:
 		t.Fatal("hint did not wake the worker")
 	}
-	h.add(map[int64]int64{foreign: 201})
+	h.Add(map[int64]int64{foreign: 201})
 	select {
-	case <-h.ready:
+	case <-h.Ready():
 		t.Fatal("an unrelated channel woke the worker")
 	default:
 	}
-	h.add(map[int64]int64{one: 90})
-	h.add(map[int64]int64{0: 0})
-	h.add(map[int64]int64{two: 99})
-	if got := h.take(); !maps.Equal(got, map[int64]int64{one: 0, two: 0}) {
+	h.Add(map[int64]int64{one: 90})
+	h.Add(map[int64]int64{0: 0})
+	h.Add(map[int64]int64{two: 99})
+	if got := h.Take(); !maps.Equal(got, map[int64]int64{one: 0, two: 0}) {
 		t.Fatalf("socket reset must catch up all owned sources: %v", got)
 	}
 }

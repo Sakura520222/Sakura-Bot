@@ -20,16 +20,17 @@ import (
 type CheckChannel func(context.Context, tenant.ManagedChat, int64) error
 type held struct {
 	holder, fence, job string
+	forwardKind        string
 	until, next, now   int64
 }
 
 func (s *Store) lockDevice(c context.Context, tx *database.TenantTx, p Principal) (held, error) {
 	var h held
-	row, e := tx.QueryRowContext(c, `SELECT d.holder,d.fence,d.current_job,d.lease_until,d.next_ms,`+s.clock()+` FROM edge_relay_devices d WHERE d.tenant_id=? AND d.id=? AND d.generation=? AND d.state='active' AND d.expires_ms>`+s.clock()+" AND "+liveOwner+s.lock(), p.Tenant, p.ID, p.Generation)
+	row, e := tx.QueryRowContext(c, `SELECT d.holder,d.fence,d.current_job,d.forward_kind,d.lease_until,d.next_ms,`+s.clock()+` FROM edge_relay_devices d WHERE d.tenant_id=? AND d.id=? AND d.generation=? AND d.state='active' AND d.expires_ms>`+s.clock()+" AND "+liveOwner+s.lock(), p.Tenant, p.ID, p.Generation)
 	if e != nil {
 		return h, e
 	}
-	e = row.Scan(&h.holder, &h.fence, &h.job, &h.until, &h.next, &h.now)
+	e = row.Scan(&h.holder, &h.fence, &h.job, &h.forwardKind, &h.until, &h.next, &h.now)
 	if errors.Is(e, sql.ErrNoRows) {
 		return h, ErrAuth
 	}
@@ -188,7 +189,7 @@ func (s *Store) Pull(ctx context.Context, p Principal, instance string, check Ch
 		job := ""
 		fence := ""
 		if h.until > h.now && h.job != "" {
-			if h.holder != instance {
+			if h.holder != instance || h.forwardKind != "" {
 				return nil
 			}
 			job, fence = h.job, h.fence
@@ -212,7 +213,7 @@ func (s *Store) Pull(ctx context.Context, p Principal, instance string, check Ch
 		}
 		j.Fence = fence
 		j.Until = h.now + LeaseTTL.Milliseconds()
-		_, e = tx.ExecContext(c, `UPDATE edge_relay_devices SET holder=?,fence=?,current_job=?,lease_until=? WHERE tenant_id=? AND id=? AND generation=?`, instance, fence, j.ID, j.Until, p.Tenant, p.ID, p.Generation)
+		_, e = tx.ExecContext(c, `UPDATE edge_relay_devices SET holder=?,fence=?,current_job=?,lease_until=?,forward_kind='',forward_plan=NULL WHERE tenant_id=? AND id=? AND generation=?`, instance, fence, j.ID, j.Until, p.Tenant, p.ID, p.Generation)
 		out = &j
 		return e
 	})
@@ -234,7 +235,7 @@ func (s *Store) leased(c context.Context, tx *database.TenantTx, p Principal, l 
 	if e != nil {
 		return h, Work{}, e
 	}
-	if h.until <= h.now || h.holder != l.Instance || h.fence != l.Fence || h.job != l.Job || !ID.MatchString(l.Fence) {
+	if h.forwardKind != "" || h.until <= h.now || h.holder != l.Instance || h.fence != l.Fence || h.job != l.Job || !ID.MatchString(l.Fence) {
 		return h, Work{}, ErrConflict
 	}
 	j, e := s.job(c, tx, p, l.Job)
