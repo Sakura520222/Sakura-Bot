@@ -345,7 +345,8 @@ SAKURA_BOT_IMAGE=sakura-bot:saas-3.0-bind-prev-6e313d7a5de2 docker compose up -d
 - `608ac22` 已部署到 `linux-server:/root/Sakura-Bot`。线上以现有受管会话验证了分区 SQLite 的模型探测和检索，使用 `BAAI/bge-m3`、1024 维。主 Bot、助手、旧向量库及公开 Wiki 探针正常。回切镜像为 `sakura-bot:saas-3.0-vectors-0f8afa0`。
 - 服务端从已登录租户和受管会话读取归属，仅租户范围的所有者和管理员可操作。分区包括租户、社区、受管会话、模型 ID 与维度。解绑后旧会话 UUID 失去 API 访问权限，旧分区的物理清理仍待接入生命周期任务。
 - 自部署默认使用 `VECTOR_DB_PATH/private-v1` 下的 SQLite WAL 分区，每进程最多缓存 4 个分区。配置 `QDRANT_URL` 后使用 Qdrant，可通过 `QDRANT_API_KEY` 提供访问凭据。SaaS 或多副本模式的私有索引需要配置 Qdrant。同一模型与维度共享一个 Qdrant collection，搜索和删除携带租户、社区、会话及私有可见性过滤。[Qdrant 多租户过滤](https://qdrant.tech/documentation/manage-data/multitenancy/)
-- 全量 Go 测试、静态检查与 SQL 门禁通过。使用真实 Qdrant 1.18.1、有 API Key 的隔离实例完成 20 轮验证，覆盖两个客户端并发初始化与写入、租户重复文档 ID、会话及模型隔离、同一文档覆盖及幂等删除。Qdrant 集群级故障切换仍待验证。
+- 全量 Go 测试、静态检查与 SQL 门禁通过。使用真实 Qdrant 1.18.1、有 API Key 的隔离实例完成 20 轮验证，覆盖两个客户端并发初始化与写入、租户重复文档 ID、会话及模型隔离、同一文档覆盖及幂等删除。
+- 三节点 Qdrant 1.18.1 使用每分片三个副本和两个写入确认。读取改用 `quorum`，停掉固定写入主节点后，其余两个节点的查询继续按租户和会话过滤。`strong` 写入在固定主节点失联时返回失败。恢复该节点后，停掉 Raft 主节点并观察到重选，随后在存活节点间验证更新及删除。失联节点重新加入后，验证删除结果及另一租户的数据。单节点回归通过，临时节点已清理。[Qdrant 一致性说明](https://qdrant.tech/documentation/scaling/consistency-guarantees/)
 
 以下接口使用 WebUI 会话认证。基路径为 `/api/v1/communities/{community_id}/managed-chats/{asset_id}/knowledge`。
 

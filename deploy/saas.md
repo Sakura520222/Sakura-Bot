@@ -46,6 +46,8 @@ docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d --no-deps
 
 控制台读取 `QDRANT_URL` 与 `QDRANT_API_KEY`。内置 Qdrant 仅通过 Compose 网络访问。扩展副本时为入口部署负载均衡器，并在各副本使用同一数据库、Qdrant 和 `SAKURA_MASTER_KEK`。单节点 Compose 的固定回环端口用于首个实例。
 
+外部 Qdrant 集群通过 `QDRANT_URL` 使用健康检查后的服务入口。要复现三节点容错配置，新集合使用 `QDRANT__STORAGE__COLLECTION__REPLICATION_FACTOR=3` 和 `QDRANT__STORAGE__COLLECTION__WRITE_CONSISTENCY_FACTOR=2`。已有集合应核对每个分片的实际副本数和写入确认数。`quorum` 查询可在两个副本可用时继续。`strong` 写入依赖每个分片的固定写入主节点，离线时等待该节点恢复后重试。[Qdrant 一致性说明](https://qdrant.tech/documentation/scaling/consistency-guarantees/)
+
 ## 功能配置
 
 | 功能 | 部署设置 |

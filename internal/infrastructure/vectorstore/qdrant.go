@@ -271,7 +271,9 @@ func (q *Qdrant) Search(ctx context.Context, scope Scope, vector []float32, size
 			Payload qdrantPayload `json:"payload"`
 		} `json:"points"`
 	}
-	err := q.call(ctx, http.MethodPost, collectionPath(scope.model)+"/points/query?consistency=majority", map[string]any{
+	// Quorum intersects results from a majority of replicas. Qdrant's
+	// majority mode requires a response from every replica.
+	err := q.call(ctx, http.MethodPost, collectionPath(scope.model)+"/points/query?consistency=quorum", map[string]any{
 		"query": normalizedVector(vector), "limit": size, "filter": scopeFilter(scope),
 		"with_payload": true, "params": map[string]bool{"exact": true},
 	}, &response)
