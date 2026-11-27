@@ -5,13 +5,16 @@
     <n-card class="mt-md">
       <n-space align="center" justify="space-between">
         <n-select v-model:value="community" :options="communities.map(c => ({ label: c.name, value: c.id }))" :disabled="busy" :placeholder="t('dist.community')" class="community" />
-        <n-space><n-button secondary :loading="loading" @click="reload">{{ t("mguard.reload") }}</n-button>
-        <n-button type="primary" :disabled="busy || loading || !canCreate" @click="open()">{{ t("dist.new") }}</n-button></n-space>
+        <n-space>
+          <n-button secondary :loading="loading" @click="reload">{{ t("mguard.reload") }}</n-button>
+          <n-button secondary :disabled="!community || loading || busy" @click="reviewing = true">{{ t("dist.review.queue") }}</n-button>
+          <n-button type="primary" :disabled="busy || loading || !canCreate" @click="open()">{{ t("dist.new") }}</n-button>
+        </n-space>
       </n-space>
       <n-empty v-if="!loading && !rules.length" class="mt-md" :description="t(canCreate ? 'dist.empty' : 'dist.need_channels')" />
       <n-list v-else class="mt-md">
         <n-list-item v-for="r in rules" :key="r.id">
-          <strong>{{ r.external_source ? getChannelName(r.external_source.telegram_chat_id, r.external_source.username, r.external_source.title) : channelName(r.source_asset) }} → {{ channelName(r.target_asset) }}</strong>
+          <strong>{{ ruleRoute(r) }}</strong>
           <n-space align="center" class="mt-xs">
             <n-tag size="small">{{ t('dist.'+r.mode) }}</n-tag><n-tag size="small" :type="r.enabled?'success':'default'">{{ t(r.enabled?'dist.active':'dist.paused') }}</n-tag>
             <n-tag v-if="r.reconciliation" size="small" :type="r.reconciliation.state === 'current' ? 'success' : 'warning'"
@@ -72,12 +75,22 @@
           :source-asset="draft.source_asset || undefined"
           :external-username="draft.external_source?.username || undefined"
         />
+        <n-form-item>
+          <n-space vertical size="small">
+            <n-checkbox v-model:checked="filters.require_review">{{ t("dist.review.require") }}</n-checkbox>
+            <n-text v-if="filters.require_review" depth="2">
+              {{ t(draft.mode === "smart" ? "dist.review.smart_hint" : "dist.review.hint") }}
+            </n-text>
+          </n-space>
+        </n-form-item>
         <n-form-item :label="t('dist.on_delete')"><n-select v-model:value="draft.delete_policy" :options="choices(['mark','delete','keep'])"/></n-form-item>
         <n-space><n-checkbox v-model:checked="draft.sync_edits">{{ t("dist.sync_edits") }}</n-checkbox><n-checkbox v-model:checked="draft.enabled">{{ t("dist.enable") }}</n-checkbox></n-space>
       </n-form>
       <n-alert v-if="error" class="mt-md" type="error">{{ t(error) }}</n-alert>
       <template #footer><n-space justify="end"><n-button :disabled="busy" @click="editing=false">{{ t("onboarding.close") }}</n-button><n-button type="primary" :loading="busy" :disabled="!valid" @click="save">{{ t("mguard.save") }}</n-button></n-space></template>
     </n-modal>
+    <ForwardingReviewQueue v-if="reviewing" :key="community" :community="community" :route-label="reviewRoute"
+      @close="reviewing = false" />
     <n-modal v-model:show="viewing" preset="card" class="modal-responsive" :title="t('dist.deliveries')">
       <n-space justify="end"><n-button secondary size="small" :loading="loading" @click="selected && history(selected)">{{ t("mguard.reload") }}</n-button></n-space>
       <n-alert v-if="error" type="error">{{ t(error) }}</n-alert>
@@ -103,8 +116,9 @@ import { useI18n } from "@/i18n";
 import {getPlatformModelPrice, listBYOKCredentials,formatMicrosUSD,type PlatformModelPrice,type BYOKCredentialItem} from "@/api/billing";
 import { hostedBots, type HostedBot } from "@/api/hosted-userbots";
 import { edgeDevices, type EdgeDevice } from "@/api/edge-relay";
-import { filtersForMode, type DistributionFilters } from "@/api/distribution";
+import { filtersForMode, type DeliveryReview, type DistributionFilters } from "@/api/distribution";
 import ForwardingFiltersForm from "./ForwardingFiltersForm.vue";
+import ForwardingReviewQueue from "./ForwardingReviewQueue.vue";
 interface SmartPolicy {model:string;price_version:string;credential_id:string;instruction:string;daily_limit:number|null}
 interface ExternalSource { username: string; title?: string; telegram_chat_id?: number; userbot_id?: string; edge_device_id?: string }
 interface Rule {
@@ -195,6 +209,16 @@ const channelOptions = computed(() => channels.value.map(c => ({
   label: getChannelName(c.telegram_chat_id, c.username, c.title), value: c.id,
 })));
 const channelName = (id: string) => channelOptions.value.find(c => c.value === id)?.label ?? id;
+const reviewing = ref(false);
+function ruleRoute(rule: Rule) {
+  const source = rule.external_source;
+  const sourceName = source ? getChannelName(source.telegram_chat_id, source.username, source.title) : channelName(rule.source_asset);
+  return `${sourceName} → ${channelName(rule.target_asset)}`;
+}
+function reviewRoute(review: DeliveryReview) {
+  const rule = rules.value.find((item) => item.id === review.rule_id);
+  return rule ? ruleRoute(rule) : channelName(review.target_asset);
+}
 const externalValue = "external-public-channel";
 const canCreate = computed(() => channels.value.length >= (externalReady.value ? 1 : 2));
 const sourceOptions = computed(() => externalReady.value || draft.value.external_source
@@ -317,6 +341,7 @@ onMounted(async () => {
 watch(community, () => {
   editing.value = false;
   viewing.value = false;
+  reviewing.value = false;
   channels.value = [];
   hostedReady.value = false;
   edgeReady.value = false;

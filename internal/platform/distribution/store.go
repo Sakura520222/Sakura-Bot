@@ -227,6 +227,11 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 				}
 			}
 			since := current.Since
+			if current.RequiresReview() {
+				if err := s.invalidateReviews(ctx, tx, current, ""); err != nil {
+					return err
+				}
+			}
 			if r.Enabled && !current.Enabled {
 				since = s.now().Unix()
 			}

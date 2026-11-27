@@ -44,7 +44,8 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
  INSERT INTO managed_chats VALUES('preview-src','a','c',-1001234567890,'channel','preview source','',TRUE);
  CREATE TABLE external_source_chats(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,community_id TEXT NOT NULL,telegram_chat_id INTEGER,username TEXT,source_ref TEXT,title TEXT DEFAULT '',UNIQUE(tenant_id,community_id,source_ref));
  CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT,external_source TEXT,source_userbot TEXT,source_edge TEXT,target_asset TEXT,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT,filters_json TEXT);
- CREATE TABLE forward_message_mappings(tenant_id TEXT,community_id TEXT,rule_id TEXT,bot_id INTEGER,target_chat_id INTEGER,target_message_id INTEGER,applied_hash TEXT,sync_status TEXT);
+ CREATE TABLE forward_message_mappings(tenant_id TEXT,community_id TEXT,rule_id TEXT,bot_id INTEGER,target_chat_id INTEGER,target_message_id INTEGER,applied_hash TEXT,sync_status TEXT,reason_code TEXT,review_id TEXT,lease_id TEXT,media_asset TEXT,due_at INTEGER,updated_at INTEGER);
+ CREATE TABLE forward_delivery_reviews(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,community_id TEXT NOT NULL,rule_id TEXT NOT NULL REFERENCES forwarding_rules(id) ON DELETE CASCADE,rule_revision INTEGER NOT NULL,delivery_hash TEXT NOT NULL,state TEXT NOT NULL,item_count INTEGER NOT NULL,preview_json TEXT NOT NULL,created_at INTEGER NOT NULL,decided_at INTEGER NOT NULL DEFAULT 0,reviewer_id TEXT NOT NULL DEFAULT '');
  CREATE TABLE forward_reconciliation(rule_id TEXT NOT NULL,tenant_id TEXT,community_id TEXT,bot_id INTEGER,pts INTEGER DEFAULT 0,status TEXT DEFAULT '',checked_at INTEGER DEFAULT 0,due_at INTEGER DEFAULT 0,earliest_at INTEGER DEFAULT 0,lease_id TEXT DEFAULT '',lease_until INTEGER DEFAULT 0,side TEXT NOT NULL DEFAULT 'source',backfill_pts INTEGER NOT NULL DEFAULT 0,backfill_top_id INTEGER NOT NULL DEFAULT 0,backfill_before_id INTEGER NOT NULL DEFAULT 0,backfill_through_id INTEGER NOT NULL DEFAULT 0,backfill_mappings BOOLEAN NOT NULL DEFAULT FALSE,wake_revision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(rule_id,side));`)
 	if err != nil {
 		t.Fatal(err)
@@ -83,8 +84,8 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 	}
 	invalid := `{"mode":"copy","filters":{"patterns":["["]},"samples":[{"text":"Release","kind":"text"}]}`
 	req("c", tenant.RoleOperator, "POST", invalid, 400)
-	publication := `{"mode":"copy","filters":{"replacements":[{"pattern":"draft","replacement":"ready"}],"footer":"Footer","source_link":true},"source_asset":"preview-src","samples":[{"text":"Release draft","kind":"text","message_id":17}]}`
-	if body := req("c", tenant.RoleOperator, "POST", publication, 200); !strings.Contains(body, `"output":["Release ready\n\nFooter\nhttps://t.me/c/1234567890/17"]`) {
+	publication := `{"mode":"copy","filters":{"replacements":[{"pattern":"draft","replacement":"ready"}],"footer":"Footer","source_link":true,"require_review":true},"source_asset":"preview-src","samples":[{"text":"Release draft","kind":"text","message_id":17}]}`
+	if body := req("c", tenant.RoleOperator, "POST", publication, 200); !strings.Contains(body, `"output":["Release ready\n\nFooter\nhttps://t.me/c/1234567890/17"]`) || !strings.Contains(body, `"review_required":true`) {
 		t.Fatalf("preview did not produce the final text: %s", body)
 	}
 	req("c", tenant.RoleOperator, "POST", strings.Replace(publication, "preview-src", "foreign", 1), 404)
@@ -203,5 +204,36 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 	req("c", tenant.RoleOperator, "PUT", clear, 200)
 	if err := raw.QueryRow("SELECT filters_json FROM forwarding_rules WHERE id=?", work.Rule.ID).Scan(&stored); err != nil || stored != "{}" {
 		t.Fatalf("filters were not cleared explicitly: %q, %v", stored, err)
+	}
+	withReview := strings.TrimSuffix(payload, "}") + `,"revision":3,"filters":{"require_review":true}}`
+	req("c", tenant.RoleOperator, "PUT", withReview, 200)
+	review := strings.Repeat("a", 32)
+	if _, err := raw.Exec(`INSERT INTO forward_delivery_reviews(id,tenant_id,community_id,rule_id,rule_revision,delivery_hash,state,item_count,preview_json,created_at)
+ VALUES(?,'a','c',?,4,'hash','pending',1,'[{"source_message_id":17,"kind":"text","text":"Prepared for review"}]',1)`, review, work.Rule.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO forward_message_mappings(tenant_id,community_id,rule_id,review_id,sync_status,media_asset)
+ VALUES('a','c',?,?,'awaiting_review','')`, work.Rule.ID, review); err != nil {
+		t.Fatal(err)
+	}
+	url = "/api/v1/communities/c/forwarding/reviews"
+	req("other", tenant.RoleOperator, "GET", "", 403)
+	req("c", tenant.RoleAnalyst, "GET", "", 403)
+	if body := req("c", tenant.RoleOperator, "GET", "", 200); !strings.Contains(body, "Prepared for review") {
+		t.Fatalf("review queue omitted the prepared content: %s", body)
+	}
+	url += "/" + review + "/decision"
+	approve := `{"decision":"approve"}`
+	req("other", tenant.RoleOperator, "POST", approve, 403)
+	req("c", tenant.RoleAnalyst, "POST", approve, 403)
+	req("c", tenant.RoleOperator, "POST", `{"decision":"publish"}`, 400)
+	req("c", tenant.RoleOperator, "POST", approve, 200)
+	if body := req("c", tenant.RoleOperator, "POST", approve, 409); !strings.Contains(body, "DISTRIBUTION_REVIEW_CHANGED") {
+		t.Fatalf("stale decision returned the wrong response: %s", body)
+	}
+	var state, actor, preview string
+	if err := raw.QueryRow("SELECT state,reviewer_id,preview_json FROM forward_delivery_reviews WHERE id=?", review).Scan(&state, &actor, &preview); err != nil ||
+		state != "approved" || actor != "u" || preview != "" {
+		t.Fatalf("expected one recorded decision and cleared preview: %q %q %q %v", state, actor, preview, err)
 	}
 }

@@ -81,7 +81,7 @@
       </n-space>
       <n-alert v-if="previewError" class="mt-md" type="error">{{ t(previewError) }}</n-alert>
       <n-alert v-else-if="result" class="mt-md" :type="previewTone">
-        {{ result.reason ? t("dist.reason." + result.reason) : t("dist.filter." + result.result) }}
+        {{ result.reason ? t("dist.reason." + result.reason) : t(result.review_required ? "dist.review.preview_held" : "dist.filter." + result.result) }}
       </n-alert>
       <n-form-item v-if="previewBody" class="mt-md" :label="t('dist.filter.preview_body')">
         <n-input :value="previewBody" type="textarea" readonly :autosize="{ minRows: 2, maxRows: 8 }" />

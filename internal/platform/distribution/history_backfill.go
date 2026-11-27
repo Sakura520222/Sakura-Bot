@@ -4,6 +4,8 @@ package distribution
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"math"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
@@ -53,7 +55,7 @@ func (s *Store) BackfillIDs(ctx context.Context, work ReconciliationWork) ([]int
 		query = `SELECT DISTINCT target_message_id FROM forward_message_mappings
  WHERE tenant_id=? AND community_id=? AND rule_id=? AND bot_id=? AND target_chat_id=?
    AND target_message_id>0 AND target_message_id<? AND applied_hash<>''
-   AND sync_status IN ('sent','pending','working','failed','blocked')
+   AND sync_status IN ('sent','pending','working','failed','blocked','awaiting_review','rejected')
  ORDER BY target_message_id DESC LIMIT ?`
 	}
 	rows, err := s.scoped.QueryContext(ctx, query, r.Tenant, r.Community, r.ID, work.BotID, chat, b.BeforeID, mtproto.ChannelSnapshotLimit)
@@ -128,7 +130,7 @@ func (s *Store) finishBackfill(ctx context.Context, tx *database.TenantTx, work 
 		delete(wanted, id)
 		switch {
 		case work.Side == ReconcileTarget:
-			stale, err := s.observeTarget(ctx, tx, r.Tenant, r.Community, r.ID, r.TargetChat, work.BotID, change, work.claimedAt)
+			stale, err := s.observeTarget(ctx, tx, r, work.BotID, change, work.claimedAt)
 			if err != nil {
 				return "", 0, b, err
 			}
@@ -136,11 +138,7 @@ func (s *Store) finishBackfill(ctx context.Context, tx *database.TenantTx, work 
 		case change.Unreadable:
 			// Telegram could no longer expose this message. Without an actual
 			// delete update, preserve its target and mark existing mappings.
-			if _, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings
- SET sync_status='conflict',reason_code=?,lease_id='',updated_at=?,media_pending=FALSE,media_asset=''
- WHERE tenant_id=? AND community_id=? AND rule_id=? AND bot_id=? AND source_chat_id=? AND source_message_id=?
-   AND source_deleted=FALSE AND source_pts<=? AND updated_at<? AND sync_status IN ('sent','pending','working','failed','blocked')`,
-				SourceHistoryUnavailable, s.now().UnixMilli(), r.Tenant, r.Community, r.ID, work.BotID, r.SourceChat, id, page.SnapshotPTS, work.claimedAt); err != nil {
+			if err := s.markSourceHistoryUnavailable(ctx, tx, work, id, page.SnapshotPTS); err != nil {
 				return "", 0, b, err
 			}
 		default:
@@ -157,4 +155,28 @@ func (s *Store) finishBackfill(ctx context.Context, tx *database.TenantTx, work 
 		b.Mappings, b.BeforeID = true, historyIDEnd
 	}
 	return ReconciliationBackfill, work.PTS, b, nil
+}
+
+func (s *Store) markSourceHistoryUnavailable(ctx context.Context, tx *database.TenantTx, work ReconciliationWork, id, pts int64) error {
+	r := work.Rule
+	m, err := getMapping(ctx, tx, r, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings
+ SET sync_status='conflict',reason_code=?,lease_id='',updated_at=?,media_pending=FALSE,media_asset='',review_id=''
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND id=? AND bot_id=? AND source_chat_id=?
+   AND source_deleted=FALSE AND source_pts<=? AND updated_at<? AND sync_status IN ('sent','pending','working','failed','blocked','awaiting_review','rejected')`,
+		SourceHistoryUnavailable, s.now().UnixMilli(), r.Tenant, r.Community, r.ID, m.ID, work.BotID, r.SourceChat, pts, work.claimedAt)
+	if err != nil || m.Status != reviewWaiting || m.ReviewID == "" {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil || changed == 0 {
+		return err
+	}
+	return s.invalidateReviews(ctx, tx, r, m.ReviewID)
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
@@ -58,6 +59,14 @@ func publishNativeOnClient(ctx context.Context, client *mtproto.Client, batch di
 	origin, err := nativeSourcePosts(ctx, client, batch.Rule.SourceChat, name, sourceIDs)
 	if err != nil {
 		return result, err
+	}
+	if batch.Rule.RequiresReview() {
+		for _, m := range batch.Items {
+			if !m.MatchesReviewedSource(origin[m.SourceID]) {
+				result.outcome = distribution.Outcome{Status: "pending", Code: "review_source_changed", Delay: 30 * time.Second}
+				return result, nil
+			}
+		}
 	}
 	result.attempted = true
 	receipts, err := client.ForwardChannel(ctx,

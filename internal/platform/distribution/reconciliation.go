@@ -241,7 +241,7 @@ func (s *Store) finishReconciliation(ctx context.Context, work ReconciliationWor
 					return ErrConflict
 				}
 				if work.Side == ReconcileTarget {
-					stale, err := s.observeTarget(ctx, tx, current.Tenant, current.Community, current.ID, current.TargetChat, work.BotID, change, work.claimedAt)
+					stale, err := s.observeTarget(ctx, tx, current, work.BotID, change, work.claimedAt)
 					if err != nil {
 						return err
 					}

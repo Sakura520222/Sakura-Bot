@@ -97,10 +97,7 @@ func (r *Runtime) deliverExternalMedia(ctx context.Context, b distribution.Batch
 	}
 	m := b.Items[0]
 	kind := m.Desired.Kind
-	method := map[string]string{
-		"photo": "sendPhoto", "video": "sendVideo", "document": "sendDocument", "audio": "sendAudio",
-		"animation": "sendAnimation", "voice": "sendVoice", "sticker": "sendSticker", "video_note": "sendVideoNote",
-	}[kind]
+	method := deliveryMediaMethod(kind)
 	if method == "" || assets[m.SourceID].ID == "" {
 		return distribution.Outcome{Status: "blocked", Code: "external_media_unsupported"}
 	}
@@ -114,6 +111,29 @@ func (r *Runtime) deliverExternalMedia(ctx context.Context, b distribution.Batch
 		return distError(err, true, m.Attempts)
 	}
 	return externalMediaReceipts(b, []json.RawMessage{raw})
+}
+
+func deliveryMediaMethod(kind string) string {
+	switch kind {
+	case "photo":
+		return "sendPhoto"
+	case "video":
+		return "sendVideo"
+	case "document":
+		return "sendDocument"
+	case "audio":
+		return "sendAudio"
+	case "animation":
+		return "sendAnimation"
+	case "voice":
+		return "sendVoice"
+	case "sticker":
+		return "sendSticker"
+	case "video_note":
+		return "sendVideoNote"
+	default:
+		return ""
+	}
 }
 
 func (r *Runtime) publishExternalAlbum(ctx context.Context, b distribution.Batch, assets map[int64]mediaassets.Asset) distribution.Outcome {

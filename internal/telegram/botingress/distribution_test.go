@@ -30,8 +30,9 @@ const distributionSchema = `
  CREATE TABLE forward_smart_versions(billing_key TEXT PRIMARY KEY,tenant_id TEXT,rule_id TEXT,mapping_id TEXT,policy_hash TEXT,utc_day INTEGER,state TEXT,output_text TEXT);
  CREATE TABLE external_source_chats(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,community_id TEXT NOT NULL,telegram_chat_id INTEGER,username TEXT,source_ref TEXT,title TEXT DEFAULT '',UNIQUE(tenant_id,community_id,source_ref));
  CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT REFERENCES managed_chats(id) ON DELETE CASCADE,external_source TEXT,source_userbot TEXT,source_edge TEXT,target_asset TEXT REFERENCES managed_chats(id) ON DELETE CASCADE,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT,filters_json TEXT,UNIQUE(tenant_id,community_id,source_asset,target_asset));
- CREATE TABLE forward_message_mappings(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,rule_id TEXT REFERENCES forwarding_rules(id) ON DELETE CASCADE,source_chat_id INTEGER,source_message_id INTEGER,source_grouped_id TEXT,target_chat_id INTEGER,target_message_id INTEGER DEFAULT 0,bot_id INTEGER,source_time INTEGER,source_update INTEGER,source_pts INTEGER NOT NULL DEFAULT 0,source_deleted BOOLEAN,desired_json TEXT,applied_json TEXT,applied_hash TEXT DEFAULT '',target_applied_at INTEGER NOT NULL DEFAULT 0,media_pending BOOLEAN NOT NULL DEFAULT FALSE,media_asset TEXT NOT NULL DEFAULT '',source_hash TEXT NOT NULL DEFAULT '',sync_status TEXT,reason_code TEXT,attempts INTEGER DEFAULT 0,due_at INTEGER,lease_id TEXT DEFAULT '',updated_at INTEGER,UNIQUE(tenant_id,rule_id,source_message_id));
- CREATE TABLE forward_reconciliation(rule_id TEXT NOT NULL REFERENCES forwarding_rules(id) ON DELETE CASCADE,tenant_id TEXT,community_id TEXT,bot_id INTEGER,pts INTEGER DEFAULT 0,status TEXT DEFAULT '',checked_at INTEGER DEFAULT 0,due_at INTEGER DEFAULT 0,earliest_at INTEGER DEFAULT 0,lease_id TEXT DEFAULT '',lease_until INTEGER DEFAULT 0,side TEXT NOT NULL DEFAULT 'source',backfill_pts INTEGER NOT NULL DEFAULT 0,backfill_top_id INTEGER NOT NULL DEFAULT 0,backfill_before_id INTEGER NOT NULL DEFAULT 0,backfill_through_id INTEGER NOT NULL DEFAULT 0,backfill_mappings BOOLEAN NOT NULL DEFAULT FALSE,wake_revision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(rule_id,side));
+ CREATE TABLE forward_message_mappings(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,rule_id TEXT REFERENCES forwarding_rules(id) ON DELETE CASCADE,source_chat_id INTEGER,source_message_id INTEGER,source_grouped_id TEXT,target_chat_id INTEGER,target_message_id INTEGER DEFAULT 0,bot_id INTEGER,source_time INTEGER,source_update INTEGER,source_pts INTEGER NOT NULL DEFAULT 0,source_deleted BOOLEAN,desired_json TEXT,applied_json TEXT,applied_hash TEXT DEFAULT '',target_applied_at INTEGER NOT NULL DEFAULT 0,media_pending BOOLEAN NOT NULL DEFAULT FALSE,media_asset TEXT NOT NULL DEFAULT '',source_hash TEXT NOT NULL DEFAULT '',review_id TEXT NOT NULL DEFAULT '',sync_status TEXT,reason_code TEXT,attempts INTEGER DEFAULT 0,due_at INTEGER,lease_id TEXT DEFAULT '',updated_at INTEGER,UNIQUE(tenant_id,rule_id,source_message_id));
+ CREATE TABLE forward_delivery_reviews(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,community_id TEXT NOT NULL,rule_id TEXT NOT NULL REFERENCES forwarding_rules(id) ON DELETE CASCADE,rule_revision INTEGER NOT NULL,delivery_hash TEXT NOT NULL,state TEXT NOT NULL,item_count INTEGER NOT NULL,preview_json TEXT NOT NULL,created_at INTEGER NOT NULL,decided_at INTEGER NOT NULL DEFAULT 0,reviewer_id TEXT NOT NULL DEFAULT '');
+CREATE TABLE forward_reconciliation(rule_id TEXT NOT NULL REFERENCES forwarding_rules(id) ON DELETE CASCADE,tenant_id TEXT,community_id TEXT,bot_id INTEGER,pts INTEGER DEFAULT 0,status TEXT DEFAULT '',checked_at INTEGER DEFAULT 0,due_at INTEGER DEFAULT 0,earliest_at INTEGER DEFAULT 0,lease_id TEXT DEFAULT '',lease_until INTEGER DEFAULT 0,side TEXT NOT NULL DEFAULT 'source',backfill_pts INTEGER NOT NULL DEFAULT 0,backfill_top_id INTEGER NOT NULL DEFAULT 0,backfill_before_id INTEGER NOT NULL DEFAULT 0,backfill_through_id INTEGER NOT NULL DEFAULT 0,backfill_mappings BOOLEAN NOT NULL DEFAULT FALSE,wake_revision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(rule_id,side));
 `
 
 func TestSQLiteDistribution(t *testing.T) {
@@ -52,7 +53,7 @@ func exerciseDist(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	const src int64 = -1001234567890
 	const dst int64 = -1001234567891
 	var sends, edits, deletes, albums atomic.Int32
-	var preparedTexts, preparedAlbums, preparedEdits, clearedCaptions atomic.Int32
+	var preparedTexts, preparedAlbums, preparedEdits, clearedCaptions, reviewedSends atomic.Int32
 	var protected, noRights atomic.Bool
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var body struct {
@@ -99,6 +100,11 @@ func exerciseDist(t *testing.T, db *sql.DB, dialect database.Dialect) {
 			}
 			fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, 1000+body.ID)
 		case "/bot81:test/sendMessage":
+			if body.Text == "Review v2 ready" && body.Chat == dst {
+				reviewedSends.Add(1)
+				fmt.Fprint(w, `{"ok":true,"result":{"message_id":1170}}`)
+				return
+			}
 			if body.Chat != dst || body.Text != "😀 Release ready\n\nFooter\nhttps://t.me/c/1234567890/54" ||
 				len(body.Entities) != 2 || body.Entities[0].Kind != "bold" || body.Entities[0].Offset != 11 ||
 				body.Entities[0].Length != 5 || body.Entities[1].Kind != "url" {
@@ -425,11 +431,142 @@ func exerciseDist(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	if deletes.Load() != 1 || mapping(8).Status != "removed" {
 		t.Fatal("explicit target deletion")
 	}
-	send(61, 31, 0, `"text":"pending private"`)
+	if err := r.distribution.Remove(a, c.ID, rule.ID, rule.Revision); err != nil {
+		t.Fatal(err)
+	}
+	rule, err = create(source.ID, target.ID, "copy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule.Filters = &distribution.RuleFilters{RequireReview: true, Replacements: []distribution.TextReplacement{{Pattern: "draft", Replacement: "ready"}}}
+	rule, err = r.distribution.Save(a, c.ID, rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued := func() distribution.DeliveryReview {
+		t.Helper()
+		page, err := r.distribution.ReviewQueue(a, c.ID, "")
+		if err != nil || len(page.Items) != 1 {
+			t.Fatalf("expected one review: %+v %v", page, err)
+		}
+		return page.Items[0]
+	}
+	decide := func(item distribution.DeliveryReview, decision string, want error) {
+		t.Helper()
+		if err := r.distribution.DecideReview(a, c.ID, item.ID, decision); !errors.Is(err, want) {
+			t.Fatalf("%s review %s: %v, want %v", decision, item.ID, err, want)
+		}
+	}
+	send(62, 70, 0, `"text":"Review v1 draft"`)
+	proc()
+	first := queued()
+	if m := mapping(70); m.Status != "awaiting_review" || m.TargetID != 0 || reviewedSends.Load() != 0 ||
+		len(first.Items) != 1 || first.Items[0].Text != "Review v1 ready" || first.Items[0].Link != "https://t.me/c/1234567890/70" {
+		t.Fatalf("unapproved delivery or wrong review: %+v %+v", m, first)
+	}
+	if page, err := r.distribution.ReviewQueue(other, c.ID, ""); err != nil || len(page.Items) != 0 {
+		t.Fatalf("foreign review queue: %+v %v", page, err)
+	}
+	if err := r.distribution.DecideReview(other, c.ID, first.ID, "approve"); !errors.Is(err, distribution.ErrMissing) {
+		t.Fatalf("foreign decision: %v", err)
+	}
+	send(63, 70, date+8, `"text":"Review v2 draft"`)
+	proc()
+	second := queued()
+	if second.ID == first.ID || second.Items[0].Text != "Review v2 ready" {
+		t.Fatalf("source edit kept a stale preview: %+v", second)
+	}
+	decide(first, "approve", distribution.ErrConflict)
+	decide(second, "approve", nil)
+	decide(second, "approve", distribution.ErrConflict)
+	var state, reviewer, preview string
+	if err := db.QueryRow("SELECT state,reviewer_id,preview_json FROM forward_delivery_reviews WHERE id=?", second.ID).Scan(&state, &reviewer, &preview); err != nil ||
+		state != "approved" || reviewer != "admin" || preview != "" {
+		t.Fatalf("decision audit: %q %q %q %v", state, reviewer, preview, err)
+	}
+	noRights.Store(true)
+	proc()
+	if m := mapping(70); m.Status != "blocked" || m.Reason != "bot_rights" || reviewedSends.Load() != 0 {
+		t.Fatalf("an approval bypassed current Telegram permissions: %+v", m)
+	}
+	noRights.Store(false)
+	if err := r.distribution.Retry(a, c.ID, rule.ID, mapping(70).ID); err != nil {
+		t.Fatal(err)
+	}
+	proc()
+	if m := mapping(70); m.Status != "sent" || m.TargetID != 1170 || reviewedSends.Load() != 1 {
+		t.Fatalf("approved snapshot was not delivered exactly once: %+v", m)
+	}
+	send(64, 70, date+9, `"text":"Review v3 draft"`)
+	proc()
+	editReview := queued()
+	if err := r.distribution.Observe(a, *target, 81, 500, distribution.Content{ID: 1170, Kind: "text", Text: "manual target edit", Changed: date + 120, Edited: true}, false); err != nil {
+		t.Fatal(err)
+	}
+	if m := mapping(70); m.Status != "conflict" || m.Reason != distribution.TargetChanged {
+		t.Fatalf("target edit did not invalidate the review: %+v", m)
+	}
+	decide(editReview, "approve", distribution.ErrConflict)
+	readyAlbum := func() {
+		t.Helper()
+		if _, err := db.Exec("UPDATE forward_message_mappings SET due_at=0 WHERE tenant_id=? AND rule_id=? AND source_grouped_id='review-album'", ten.ID, rule.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(65, 71, 0, `"media_group_id":"review-album","photo":[{"file_id":"review-1","file_unique_id":"r1"}]`)
+	send(66, 72, 0, `"media_group_id":"review-album","photo":[{"file_id":"review-2","file_unique_id":"r2"}]`)
+	readyAlbum()
+	proc()
+	album := queued()
+	send(67, 73, 0, `"media_group_id":"review-album","photo":[{"file_id":"review-3","file_unique_id":"r3"}]`)
+	readyAlbum()
+	proc()
+	expanded := queued()
+	if len(album.Items) != 2 || expanded.ID == album.ID || len(expanded.Items) != 3 || expanded.Items[2].SourceID != 73 {
+		t.Fatalf("album expansion kept the old approval: %+v %+v", album, expanded)
+	}
+	decide(album, "approve", distribution.ErrConflict)
+	decide(expanded, "reject", nil)
+	for _, id := range []int64{71, 72, 73} {
+		if m := mapping(id); m.Status != "rejected" || m.Reason != "review_rejected" || m.TargetID != 0 {
+			t.Fatalf("album rejection: %+v", m)
+		}
+	}
+	send(68, 73, date+10, `"media_group_id":"review-album","caption":"Updated draft","photo":[{"file_id":"review-3","file_unique_id":"r3"}]`)
+	readyAlbum()
+	proc()
+	changedAlbum := queued()
+	if changedAlbum.ID == expanded.ID || len(changedAlbum.Items) != 3 || changedAlbum.Items[2].Text != "Updated ready" {
+		t.Fatalf("rejected album did not return to review after changing: %+v", changedAlbum)
+	}
+	if err := r.distribution.EnqueueDeleted(a, *source, 81, []int64{73}); err != nil {
+		t.Fatal(err)
+	}
+	readyAlbum()
+	proc()
+	decide(changedAlbum, "approve", distribution.ErrConflict)
+	remaining := queued()
+	if len(remaining.Items) != 2 || mapping(73).Status != "removed" {
+		t.Fatalf("withdrawn source is still eligible for approval: %+v", remaining)
+	}
+	decisions := make(chan error, 2)
+	for range 2 {
+		go func() { decisions <- r.distribution.DecideReview(a, c.ID, remaining.ID, "reject") }()
+	}
+	firstDecision, secondDecision := <-decisions, <-decisions
+	if !(firstDecision == nil && errors.Is(secondDecision, distribution.ErrConflict) ||
+		secondDecision == nil && errors.Is(firstDecision, distribution.ErrConflict)) {
+		t.Fatalf("concurrent decisions did not serialize: %v %v", firstDecision, secondDecision)
+	}
+	send(69, 31, 0, `"text":"pending private"`)
 	if err = r.repo.RemoveManagedChat(a, c.ID, target.ID); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := wk.ProcessDistribution(ctx); ok || err != nil {
 		t.Fatal("dispatch after unbind")
+	}
+	var reviews int
+	if err := db.QueryRow("SELECT COUNT(*) FROM forward_delivery_reviews WHERE tenant_id=? AND rule_id=?", ten.ID, rule.ID).Scan(&reviews); err != nil || reviews != 0 {
+		t.Fatalf("detached forwarding rule retained review data: %d %v", reviews, err)
 	}
 }

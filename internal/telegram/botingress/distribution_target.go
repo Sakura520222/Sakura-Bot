@@ -24,6 +24,34 @@ func (r *Runtime) UseDistributionTargetReader(reader channelMessageReader) {
 	r.targetReader = reader
 }
 
+func (r *Runtime) verifyReviewedNativeSource(ctx context.Context, b distribution.Batch) distribution.Outcome {
+	reader := r.targetReader
+	unavailable := distribution.Outcome{Status: "pending", Code: "review_source_unavailable", Delay: 30 * time.Second}
+	if reader == nil || !reader.IsConnected() || reader.SelfID() != r.botID {
+		return unavailable
+	}
+	for _, m := range b.Items {
+		msg, err := reader.FetchChannelMessage(ctx, b.Rule.SourceChat, "", m.SourceID)
+		if err != nil {
+			if wait, ok := tgerr.AsFloodWait(err); ok {
+				unavailable.Code, unavailable.Delay = "telegram_429", max(time.Second, wait)
+			}
+			return unavailable
+		}
+		if msg == nil || msg.ChatID != b.Rule.SourceChat {
+			return distribution.Outcome{Status: "pending", Code: "review_source_changed", Delay: 30 * time.Second}
+		}
+		content, ok := distribution.FromMTProto(msg, msg.EditDate != nil)
+		if ok && content.Protected {
+			return distribution.Outcome{Status: "blocked", Code: "protected_content"}
+		}
+		if !ok || !m.MatchesReviewedSource(content) {
+			return distribution.Outcome{Status: "pending", Code: "review_source_changed", Delay: 30 * time.Second}
+		}
+	}
+	return distribution.Outcome{}
+}
+
 func (r *Runtime) targetChannelName(ctx context.Context, id int64) (string, error) {
 	chat, err := r.api.GetChat(ctx, r.token, id)
 	if err != nil {

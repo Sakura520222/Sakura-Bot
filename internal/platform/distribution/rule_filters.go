@@ -26,6 +26,7 @@ type RuleFilters struct {
 	Replacements      []TextReplacement `json:"replacements,omitempty"`
 	Footer            string            `json:"footer,omitempty"`
 	SourceLink        bool              `json:"source_link,omitempty"`
+	RequireReview     bool              `json:"require_review,omitempty"`
 }
 
 const maxFilterEntries = 12
@@ -217,9 +218,10 @@ type FilterSample struct {
 }
 
 type FilterPreview struct {
-	Result string   `json:"result"`
-	Reason string   `json:"reason,omitempty"`
-	Output []string `json:"output,omitempty"`
+	Result         string   `json:"result"`
+	Reason         string   `json:"reason,omitempty"`
+	Output         []string `json:"output,omitempty"`
+	ReviewRequired bool     `json:"review_required,omitempty"`
 }
 
 // PreviewFilters uses the production predicates with operator-supplied
@@ -283,5 +285,5 @@ func PreviewFilters(rule Rule, samples []FilterSample) (FilterPreview, error) {
 	if reason := filters.outputReason(batch.Items); reason != "" {
 		return FilterPreview{Result: "blocked", Reason: reason, Output: output}, nil
 	}
-	return FilterPreview{Result: "allowed", Output: output}, nil
+	return FilterPreview{Result: "allowed", Output: output, ReviewRequired: rule.RequiresReview()}, nil
 }

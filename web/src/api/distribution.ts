@@ -17,6 +17,7 @@ export interface DistributionFilters {
   replacements?: TextReplacement[];
   footer?: string;
   source_link?: boolean;
+  require_review?: boolean;
 }
 
 export interface FilterSample {
@@ -32,6 +33,40 @@ export interface FilterPreview {
   result: "allowed" | "blocked" | "awaiting_output";
   reason?: string;
   output?: string[];
+  review_required?: boolean;
+}
+
+export interface DeliveryReview {
+  id: string;
+  rule_id: string;
+  target_asset: string;
+  mode: string;
+  created_at_ms: number;
+  items: {
+    source_message_id: number;
+    target_message_id?: number;
+    text: string;
+    kind: string;
+    source_link?: string;
+  }[];
+}
+
+interface DeliveryReviewPage {
+  items: DeliveryReview[];
+  next_cursor?: string;
+}
+
+function reviewsPath(community: string) {
+  return "/v1/communities/" + encodeURIComponent(community) + "/forwarding/reviews";
+}
+
+export async function listDeliveryReviews(community: string, after: string | undefined, signal: AbortSignal) {
+  const response = await api.get<{ data: DeliveryReviewPage }>(reviewsPath(community), { params: { after }, signal });
+  return response.data.data;
+}
+
+export async function decideDeliveryReview(community: string, id: string, decision: "approve" | "reject", signal: AbortSignal) {
+  await api.post(reviewsPath(community) + "/" + encodeURIComponent(id) + "/decision", { decision }, { signal });
 }
 
 interface PreviewSource {

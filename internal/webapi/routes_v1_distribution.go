@@ -14,13 +14,18 @@ import (
 	"strconv"
 )
 
-const distributionRulesPath = "/api/v1/communities/{community_id}/forwarding/rules"
+const distributionPath = "/api/v1/communities/{community_id}/forwarding"
+const distributionRulesPath = distributionPath + "/rules"
+const distributionReviewsPath = distributionPath + "/reviews"
+const distributionReviewDecision = "POST " + distributionReviewsPath + "/{review_id}/decision"
 
 func (s *Server) registerDistribution(mux *http.ServeMux) {
 	const p = distributionRulesPath
 	for _, pattern := range []string{"GET " + p, "POST " + p, "POST " + p + "/preview", "PUT " + p + "/{rule_id}", "DELETE " + p + "/{rule_id}", "GET " + p + "/{rule_id}/deliveries", "POST " + p + "/{rule_id}/deliveries/{mapping_id}/retry", "POST " + p + "/{rule_id}/reconcile"} {
 		mux.HandleFunc(pattern, s.handleDistribution)
 	}
+	mux.HandleFunc("GET "+distributionReviewsPath, s.handleDistribution)
+	mux.HandleFunc(distributionReviewDecision, s.handleDistribution)
 }
 func (s *Server) distributionError(w http.ResponseWriter, err error) {
 	switch {
@@ -71,6 +76,10 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Pattern == "POST "+distributionRulesPath+"/preview" {
 		s.previewDistributionFilters(w, r, c)
+		return
+	}
+	if r.Pattern == "GET "+distributionReviewsPath || r.Pattern == distributionReviewDecision {
+		s.handleDeliveryReview(w, r, c)
 		return
 	}
 	var data any
@@ -237,6 +246,36 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 		s.recordAudit(r, "distribution."+r.Method, id, "community="+c, true, "已更新频道分发任务或规则", 0)
 	}
 	writeV1OK(w, code, data, "")
+}
+
+func (s *Server) handleDeliveryReview(w http.ResponseWriter, r *http.Request, community string) {
+	if r.Method == http.MethodGet {
+		page, err := s.deps.Distribution.ReviewQueue(r.Context(), community, r.URL.Query().Get("after"))
+		if err != nil {
+			s.distributionError(w, err)
+			return
+		}
+		writeV1OK(w, http.StatusOK, page, "")
+		return
+	}
+	var input struct {
+		Decision string `json:"decision"`
+	}
+	if readJSONStrict(r, &input, 1024) != nil {
+		s.distributionError(w, distribution.ErrRule)
+		return
+	}
+	id := r.PathValue("review_id")
+	if err := s.deps.Distribution.DecideReview(r.Context(), community, id, input.Decision); err != nil {
+		if errors.Is(err, distribution.ErrConflict) {
+			writeV1Error(w, http.StatusConflict, "DISTRIBUTION_REVIEW_CHANGED", "这条投递已处理或内容已更新，请刷新队列", nil)
+			return
+		}
+		s.distributionError(w, err)
+		return
+	}
+	s.recordAudit(r, "distribution.review."+input.Decision, id, "community="+community, true, "已审核频道投递", 0)
+	writeV1OK(w, http.StatusOK, nil, "")
 }
 
 func (s *Server) previewDistributionFilters(w http.ResponseWriter, r *http.Request, community string) {

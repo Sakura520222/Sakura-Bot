@@ -26,6 +26,7 @@ type Mapping struct {
 	Update       int64   `json:"source_update"`
 	SourcePTS    int64   `json:"-"`
 	SourceHash   string  `json:"-"`
+	ReviewID     string  `json:"-"`
 	Deleted      bool    `json:"deleted"`
 	Bot          int64   `json:"-"`
 	Due          int64   `json:"-"`
@@ -38,12 +39,12 @@ type Mapping struct {
 	MediaAsset   string  `json:"-"`
 }
 
-const mapFields = "id,rule_id,source_message_id,target_message_id,sync_status,reason_code,attempts,source_grouped_id,source_time,source_update,source_pts,source_deleted,bot_id,due_at,lease_id,desired_json,applied_json,applied_hash,target_applied_at,media_pending,media_asset,source_hash"
+const mapFields = "id,rule_id,source_message_id,target_message_id,sync_status,reason_code,attempts,source_grouped_id,source_time,source_update,source_pts,source_deleted,bot_id,due_at,lease_id,desired_json,applied_json,applied_hash,target_applied_at,media_pending,media_asset,source_hash,review_id"
 
 func scanMap(row scanner) (Mapping, error) {
 	var m Mapping
 	var d, a string
-	err := row.Scan(&m.ID, &m.RuleID, &m.SourceID, &m.TargetID, &m.Status, &m.Reason, &m.Attempts, &m.Album, &m.Changed, &m.Update, &m.SourcePTS, &m.Deleted, &m.Bot, &m.Due, &m.Lease, &d, &a, &m.AppliedHash, &m.AppliedAt, &m.MediaPending, &m.MediaAsset, &m.SourceHash)
+	err := row.Scan(&m.ID, &m.RuleID, &m.SourceID, &m.TargetID, &m.Status, &m.Reason, &m.Attempts, &m.Album, &m.Changed, &m.Update, &m.SourcePTS, &m.Deleted, &m.Bot, &m.Due, &m.Lease, &d, &a, &m.AppliedHash, &m.AppliedAt, &m.MediaPending, &m.MediaAsset, &m.SourceHash, &m.ReviewID)
 	if err == nil && d != "" {
 		err = json.Unmarshal([]byte(d), &m.Desired)
 	}
@@ -126,11 +127,7 @@ func (s *Store) Observe(ctx context.Context, chat tenant.ManagedChat, bot, updat
 		return nil
 	}
 	if deleted || c.Edited && !c.Protected {
-		if err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
-			_, err := s.observeTarget(ctx, tx, tid, chat.CommunityID, "", chat.TelegramChatID, bot,
-				ReconciliationChange{Content: c, Deleted: deleted}, 0)
-			return err
-		}); err != nil {
+		if err = s.observeLiveTarget(ctx, chat, bot, ReconciliationChange{Content: c, Deleted: deleted}); err != nil {
 			return err
 		}
 	}
@@ -216,7 +213,7 @@ func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule
 		sourceHash = c.sourceHash()
 	}
 	if exists && sourceHash != "" && sourceHash == m.SourceHash && c.Changed == m.Changed &&
-		(c.SourcePTS > 0 || r.Mode == "smart") {
+		(c.SourcePTS > 0 || r.Mode == "smart" || m.ReviewID != "") {
 		return rememberSourceSnapshot(ctx, tx, r, m, c.SourcePTS)
 	}
 	if exists && m.SourceHash == "" && c.SourcePTS > 0 && !deleted && !c.Protected && c.Changed == m.Changed && r.Mode != "smart" {
@@ -245,6 +242,16 @@ func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule
 			if n > 0 {
 				return rememberSourceSnapshot(ctx, tx, r, m, c.SourcePTS)
 			}
+		}
+	}
+	if m.Status == reviewWaiting && m.ReviewID != "" {
+		if err = s.invalidateReviews(ctx, tx, r, m.ReviewID); err != nil {
+			return err
+		}
+	}
+	if r.RequiresReview() && !deleted && !c.Protected && c.Album != "" && (!exists || m.Album != c.Album || m.Status == "rejected") {
+		if err = s.invalidateAlbumReview(ctx, tx, r, c.Album); err != nil {
+			return err
 		}
 	}
 	state, reason := "pending", ""
@@ -311,7 +318,7 @@ func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET source_time=?,source_update=?,source_pts=?,source_deleted=?,desired_json=?,source_grouped_id=?,sync_status=?,reason_code=?,due_at=?,attempts=0,updated_at=?,media_pending=?,media_asset=?,source_hash=? WHERE tenant_id=? AND rule_id=? AND id=?`,
+		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET source_time=?,source_update=?,source_pts=?,source_deleted=?,desired_json=?,source_grouped_id=?,sync_status=?,reason_code=?,due_at=?,attempts=0,updated_at=?,media_pending=?,media_asset=?,source_hash=?,review_id='' WHERE tenant_id=? AND rule_id=? AND id=?`,
 			clock, seq, pts, deleted, payload, album, state, reason, due, now, mediaPending, asset, sourceHash, r.Tenant, r.ID, m.ID)
 	} else {
 		_, err = tx.ExecContext(ctx, `INSERT INTO forward_message_mappings(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,source_grouped_id,target_chat_id,bot_id,source_time,source_update,source_pts,source_deleted,desired_json,applied_json,sync_status,reason_code,due_at,updated_at,media_pending,media_asset,source_hash)

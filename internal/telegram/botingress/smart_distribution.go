@@ -74,16 +74,38 @@ func canPublishPreparedAlbum(items []distribution.Mapping) bool {
 		return false
 	}
 	for _, m := range items {
-		if m.Desired.Media.File == "" || strings.ContainsAny(m.Desired.Media.File, "/: \t\n\r") {
+		if !preparedFileID(m.Desired.Media.File) {
 			return false
 		}
 	}
 	return true
 }
 
+func preparedFileID(file string) bool {
+	return file != "" && !strings.ContainsAny(file, "/: \t\n\r")
+}
+
+func (r *Runtime) reviewPublicationAvailable(b distribution.Batch) distribution.Outcome {
+	if b.Rule.Mode == "native" {
+		if r.targetReader == nil {
+			return distribution.Outcome{Status: "blocked", Code: "review_source_unavailable"}
+		}
+		return distribution.Outcome{}
+	}
+	ready := canPublishPreparedAlbum(b.Items)
+	if len(b.Items) == 1 {
+		content := b.Items[0].Desired
+		ready = content.Kind == "text" || deliveryMediaMethod(content.Kind) != "" && preparedFileID(content.Media.File)
+	}
+	if !ready {
+		return distribution.Outcome{Status: "blocked", Code: "review_media_unavailable"}
+	}
+	return distribution.Outcome{}
+}
+
 func (r *Runtime) publishPreparedCopy(ctx context.Context, b distribution.Batch) distribution.Outcome {
 	m := b.Items[0]
-	if !b.OutputTransformed && !albumHasCaption(b) {
+	if !b.Rule.RequiresReview() && !b.OutputTransformed && !albumHasCaption(b) {
 		b.Rule.Mode = "copy"
 		return r.deliver(ctx, b)
 	}
@@ -119,12 +141,22 @@ func (r *Runtime) publishPreparedCopy(ctx context.Context, b distribution.Batch)
 		}
 		return distribution.Outcome{Status: "sent", IDs: ids}
 	}
-	for key, value := range externalCaption(m.Desired, false) {
+	reviewed := b.Rule.RequiresReview()
+	for key, value := range externalCaption(m.Desired, reviewed) {
 		args[key] = value
 	}
-	args["from_chat_id"], args["message_id"] = b.Rule.SourceChat, m.SourceID
+	method := "copyMessage"
+	if reviewed {
+		method = deliveryMediaMethod(m.Desired.Kind)
+		if method == "" || !preparedFileID(m.Desired.Media.File) {
+			return distribution.Outcome{Status: "blocked", Code: "review_media_unavailable"}
+		}
+		args[m.Desired.Kind] = m.Desired.Media.File
+	} else {
+		args["from_chat_id"], args["message_id"] = b.Rule.SourceChat, m.SourceID
+	}
 	var res receipt
-	if err := r.api.CallMethodOnce(ctx, r.token, "copyMessage", args, &res); err != nil {
+	if err := r.api.CallMethodOnce(ctx, r.token, method, args, &res); err != nil {
 		return distError(err, true, m.Attempts)
 	}
 	return distribution.Outcome{Status: "sent", IDs: []int64{res.ID}}

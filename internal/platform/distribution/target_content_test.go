@@ -55,3 +55,24 @@ func TestTargetContentConflictIgnoresInferredMarkupAndChecksCaptionPresentation(
 		t.Fatalf("operator moved the caption: %s", reason)
 	}
 }
+
+func TestReviewedNativeSourceRequiresTheSameVersionAndMedia(t *testing.T) {
+	file, err := fileid.EncodeFileID(fileid.FromDocument(&tg.Document{ID: 91, DCID: 2, AccessHash: 123}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapping := Mapping{SourceID: 7, Changed: 1234, Desired: Content{Kind: "document", Text: "Reviewed caption", Media: Media{File: file, Unique: "bot-file"}}}
+	observed := Content{ID: 7, Changed: 1234, Kind: "document", Text: "Reviewed caption", Media: Media{Unique: "91"}}
+	if !mapping.MatchesReviewedSource(observed) {
+		t.Fatal("same source version across transports was rejected")
+	}
+	changedVersion, changedMedia, protected := observed, observed, observed
+	changedVersion.Changed++
+	changedMedia.Media.Unique = "92"
+	protected.Protected = true
+	for _, newSource := range []Content{changedVersion, changedMedia, protected} {
+		if mapping.MatchesReviewedSource(newSource) {
+			t.Fatalf("changed source matched an earlier review: %+v", newSource)
+		}
+	}
+}

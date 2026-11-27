@@ -160,6 +160,7 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 		pre = distribution.Outcome{Status: "blocked", Code: "native_edit_unsupported"}
 	}
 	smart := b.Rule.Mode == "smart" && !m.Deleted
+	review := b.Rule.RequiresReview() && !m.Deleted
 	if pre.Status == "" {
 		pre = b.FilterSource()
 	}
@@ -170,7 +171,10 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 	if pre.Status == "" && b.Rule.External != nil && !m.Deleted && (m.Desired.Kind != "text" || len(b.Items) > 1) {
 		assets, pre = r.prepareExternalAssets(work, *b)
 	}
-	if pre.Status == "" && !smart {
+	if pre.Status == "" && review && b.Publish && b.Rule.External == nil {
+		pre = r.reviewPublicationAvailable(*b)
+	}
+	if pre.Status == "" && !smart && !review {
 		pre = r.reserveDistribution(work, *b)
 	}
 	if pre.Status == "" {
@@ -183,11 +187,17 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 		if pre.Status == "" {
 			pre = b.PrepareOutput()
 		}
-		if pre.Status == "" {
-			sendCtx, stop := context.WithTimeout(ctx, 8*time.Second)
-			pre = r.reserveDistribution(sendCtx, *b)
-			stop()
+	}
+	if pre.Status == "" && review {
+		ready, err := r.distribution.PrepareReview(ctx, *b)
+		if err != nil || !ready {
+			return true, err
 		}
+	}
+	if pre.Status == "" && (smart || review) {
+		sendCtx, stop := context.WithTimeout(ctx, 8*time.Second)
+		pre = r.reserveDistribution(sendCtx, *b)
+		stop()
 	}
 	if pre.Code == "telegram_429" {
 		if err := r.floodWait(ctx, b.Rule.TargetChat, pre.Delay); err != nil {
@@ -262,11 +272,16 @@ func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distributio
 		if rule.External != nil {
 			return r.publishDistributionText(ctx, b)
 		}
-		if rule.Mode == "smart" || b.OutputTransformed {
+		if rule.Mode == "smart" || b.OutputTransformed || rule.Mode == "copy" && rule.RequiresReview() {
 			return r.publishPreparedCopy(ctx, b)
 		}
 		method := "copyMessage"
 		if rule.Mode == "native" {
+			if rule.RequiresReview() {
+				if out := r.verifyReviewedNativeSource(ctx, b); out.Status != "" {
+					return out
+				}
+			}
 			method = "forwardMessage"
 		}
 		args := map[string]any{"from_chat_id": rule.SourceChat, "chat_id": rule.TargetChat}

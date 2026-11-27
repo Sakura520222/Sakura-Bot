@@ -36,6 +36,20 @@ func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batc
 		}
 		stale = paging
 	}
+	if !stale && b.Publish && b.needsReview() && b.Items[0].Album != "" {
+		first := b.Items[0]
+		row, err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_message_mappings
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND source_grouped_id=? AND bot_id=? AND source_deleted=FALSE`,
+			r.Tenant, r.Community, r.ID, first.Album, first.Bot)
+		if err != nil {
+			return false, err
+		}
+		var count int
+		if err := row.Scan(&count); err != nil {
+			return false, err
+		}
+		stale = count != len(b.Items)
+	}
 	for _, before := range b.Items {
 		row, err := tx.QueryRowContext(ctx, "SELECT "+mapFields+" FROM forward_message_mappings WHERE tenant_id=? AND rule_id=? AND source_message_id=?"+s.lockSuffix(), r.Tenant, r.ID, before.SourceID)
 		if err != nil {
@@ -49,7 +63,7 @@ func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batc
 			return false, nil
 		}
 		if m.Update != before.Update || m.Changed != before.Changed || m.SourcePTS != before.SourcePTS ||
-			m.SourceHash != before.SourceHash || m.Deleted != before.Deleted ||
+			m.SourceHash != before.SourceHash || m.ReviewID != before.ReviewID || m.Deleted != before.Deleted ||
 			m.MediaPending || m.MediaAsset != before.MediaAsset {
 			stale = true
 		}
@@ -89,8 +103,8 @@ func (s *Store) dispatch(ctx context.Context, b Batch, pre Outcome, guard func(c
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: b.Rule.Tenant, CommunityID: b.Rule.Community})
 	want := "working"
 	needsFence := b.Publish || b.Rule.ExternalNative() && b.Items[0].Deleted && b.Items[0].TargetID > 0 && b.Rule.Delete == "mark"
-	if pre.Status == "" && needsFence {
-		var fenced bool
+	if pre.Status == "" && (needsFence || b.needsReview()) {
+		var ready bool
 		err := s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
 			valid, err := s.validateBatch(ctx, tx, b, want)
 			if err != nil || !valid {
@@ -101,14 +115,24 @@ func (s *Store) dispatch(ctx context.Context, b Batch, pre Outcome, guard func(c
 					return err
 				}
 			}
-			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='sending',due_at=? WHERE tenant_id=? AND rule_id=? AND lease_id=? AND sync_status='working'`, s.now().Add(time.Minute).UnixMilli(), b.Rule.Tenant, b.Rule.ID, b.Lease)
-			fenced = err == nil
+			if b.needsReview() {
+				approved, err := s.reviewGate(ctx, tx, b)
+				if err != nil || !approved {
+					return err
+				}
+			}
+			if needsFence {
+				_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='sending',due_at=? WHERE tenant_id=? AND rule_id=? AND lease_id=? AND sync_status='working'`, s.now().Add(time.Minute).UnixMilli(), b.Rule.Tenant, b.Rule.ID, b.Lease)
+			}
+			ready = err == nil
 			return err
 		})
-		if err != nil || !fenced {
+		if err != nil || !ready {
 			return err
 		}
-		want = "sending"
+		if needsFence {
+			want = "sending"
+		}
 	}
 	return s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
 		valid, err := s.validateBatch(ctx, tx, b, want)
