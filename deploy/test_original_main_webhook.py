@@ -1,8 +1,12 @@
+import hashlib
 import importlib.util
+import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 spec = importlib.util.spec_from_file_location("original_main_webhook", Path(__file__).with_name("original-main-webhook.py"))
@@ -55,7 +59,7 @@ class OriginalMainWebhookTest(unittest.TestCase):
         compose.assert_called_once_with("stop", "-t", "30", cutover.SERVICE, timeout=50)
         queues.assert_not_called()
         replace.assert_not_called()
-        recreate.assert_called_once_with(plan)
+        recreate.assert_called_once_with(plan, None)
 
     def test_restore_leaves_authoritative_queue_and_recreates_same_service(self):
         plan = self.plan()
@@ -69,11 +73,196 @@ class OriginalMainWebhookTest(unittest.TestCase):
                 patch.object(cutover, "recreate", side_effect=lambda *a: order.append("recreate")), \
                 patch.object(cutover, "wait_for_health"), patch.object(cutover, "wait_for_receivers") as verify:
             cutover.recover(plan)
-        self.assertEqual(order, ["stop", "queue", (plan.replacement, plan.original), "recreate"])
+        self.assertEqual(order, ["stop", "queue", (plan.replacement, plan.original, Path("data/.env")), "recreate"])
         verify.assert_called_once_with(plan, "mtproto")
 
+    def test_candidate_is_pinned_and_only_changes_the_original_service_image(self):
+        plan, candidate = self.plan(), self.candidate()
+        old = {"Id": plan.container["Image"], "Architecture": "amd64", "Os": "linux",
+               "Config": {"Env": ["EXISTING_FLAG=1"], "Cmd": ["sakura-main"]}}
+        target = {**old, "Id": candidate.image_id,
+                  "Config": {**old["Config"], "Labels": {"org.opencontainers.image.revision": candidate.revision}}}
+        for change in (None, "dependency", "runtime", "id"):
+            with self.subTest(change=change):
+                proposed = self.compose_config("sakura-bot:candidate")
+                test_target = target
+                if change == "dependency":
+                    proposed["services"]["saas-cache"]["image"] = "another-cache"
+                if change == "runtime":
+                    test_target = {**target, "Config": {**target["Config"], "Env": []}}
+                if change == "id":
+                    test_target = {**target, "Id": "sha256:" + "b" * 64}
+                with patch.dict(os.environ, {}, clear=True), \
+                        patch.object(cutover, "run", return_value=json.dumps([test_target, old]).encode()), \
+                        patch.object(cutover.Path, "is_file", return_value=True), \
+                        patch.object(cutover.Path, "is_symlink", return_value=False), \
+                        patch.object(cutover.Path, "read_bytes", return_value=candidate.original), \
+                        patch.object(cutover, "compose_config", side_effect=[self.compose_config("sakura-bot:original"), proposed]) as config:
+                    if change:
+                        with self.assertRaises(cutover.CutoverError):
+                            cutover.inspect_candidate(plan, "sakura-bot:candidate", candidate.image_id)
+                    else:
+                        self.assertEqual(cutover.inspect_candidate(plan, "sakura-bot:candidate", candidate.image_id), candidate)
+                        self.assertEqual(config.call_args.kwargs["env"][cutover.COMPOSE_IMAGE], "sakura-bot:candidate")
+
+    def test_compose_comparison_preserves_paths_instead_of_resolving_live_env_files(self):
+        config = self.compose_config("sakura-bot:original")
+        config["services"][cutover.SERVICE]["env_file"] = [{"path": "data/.env", "required": True}]
+        with patch.object(cutover, "compose", return_value=json.dumps(config).encode()) as compose:
+            self.assertEqual(cutover.compose_config(), config)
+        compose.assert_called_once_with("config", "--no-env-resolution", "--format", "json")
+
+    def test_receiver_check_requires_a_live_qa_consumer(self):
+        plan = self.plan()
+        with patch.object(cutover, "receiver", side_effect=[(plan.main_url, 0), (plan.qa_url, 0)] * 2), \
+                patch.object(cutover, "mysql", side_effect=["webhook", "0", "webhook", "1"]) as mysql, \
+                patch.object(cutover.time, "monotonic", side_effect=[0, 1, 2]), \
+                patch.object(cutover.time, "sleep") as sleep:
+            cutover.wait_for_receivers(plan, "webhook")
+        sleep.assert_called_once_with(2)
+        for call in mysql.call_args_list[1::2]:
+            self.assertIn("telegram_qa_consumers WHERE bot_id=456", call.args[0])
+            self.assertIn("IS_USED_LOCK", call.args[0])
+
+    def test_candidate_configuration_write_rolls_back_a_partial_update(self):
+        plan, candidate = self.plan(), self.candidate()
+        data_env, compose_env = Path("data/.env"), Path(".env")
+        files = {data_env: plan.original, compose_env: candidate.original}
+        calls = []
+
+        def write(before, after, path):
+            self.assertEqual(files[path], before)
+            files[path] = after
+            calls.append(path)
+            if path == compose_env and after == candidate.replacement:
+                raise KeyboardInterrupt()
+
+        with patch.object(cutover.Path, "is_file", return_value=True), \
+                patch.object(cutover.Path, "is_symlink", return_value=False), \
+                patch.object(cutover.Path, "read_bytes", lambda path: files[path]), \
+                patch.object(cutover, "replace_config", side_effect=write):
+            with self.assertRaises(KeyboardInterrupt):
+                cutover.replace_configs(plan, candidate)
+        self.assertEqual(files, {data_env: plan.original, compose_env: candidate.original})
+        self.assertEqual(calls, [data_env, compose_env, compose_env, data_env])
+
+    def test_candidate_backup_preserves_real_compose_env_and_served_index(self):
+        plan, candidate = self.plan(), self.candidate()
+        index = b"<html><script src=\"/assets/example.js\"></script></html>"
+
+        def run(*args, **kwargs):
+            if args[:2] == ("docker", "cp"):
+                Path(args[-1], "index.html").write_bytes(index)
+            elif args[0] == "timeout":
+                self.assertEqual(args[-2], plan.database)
+                Path(args[-1]).write_bytes(b"backup fixture")
+
+        with tempfile.TemporaryDirectory() as work, patch.object(cutover, "run", side_effect=run) as commands, \
+                patch.object(cutover, "verify_webui") as verify:
+            backup = Path(work)
+            cutover.backup_candidate(plan, candidate, backup)
+            self.assertEqual((backup / "compose.env").read_bytes(), candidate.original)
+            self.assertEqual((backup / "database.sql.gz").read_bytes(), b"backup fixture")
+            self.assertFalse((backup / "database.sql.gz.part").exists())
+            verify.assert_called_once_with(plan.container, hashlib.sha256(index).hexdigest())
+            commands.assert_any_call("gzip", "-t", str(backup / "database.sql.gz.part"), timeout=60)
+
+    def test_candidate_is_restarted_when_a_review_rule_would_be_bypassed(self):
+        plan, candidate = self.plan(), self.candidate()
+        with patch.object(cutover, "receiver", return_value=("", 0)), \
+                patch.object(cutover.Path, "read_bytes", side_effect=[plan.replacement, candidate.replacement]), \
+                patch.object(cutover, "check_replacement"), patch.object(cutover, "compose"), \
+                patch.object(cutover, "queues_clear", return_value=True), \
+                patch.object(cutover, "reviewed_rules_clear", return_value=False), \
+                patch.object(cutover, "replace_configs") as replace, patch.object(cutover, "recreate") as recreate:
+            with self.assertRaisesRegex(cutover.CutoverError, "review rules"):
+                cutover.recover(plan, candidate, Path("backup"))
+        recreate.assert_called_once_with(plan, candidate)
+        replace.assert_not_called()
+
+    def test_candidate_rollback_restores_the_live_static_overlay(self):
+        plan, candidate = self.plan(), self.candidate()
+        restored = {"Id": "restored", "Image": plan.container["Image"]}
+        index = b"existing deployed index"
+        backup = Path("backup")
+        with patch.object(cutover, "receiver", return_value=("", 0)), \
+                patch.object(cutover.Path, "read_bytes", side_effect=[plan.replacement, candidate.replacement, index]), \
+                patch.object(cutover, "check_replacement"), patch.object(cutover, "compose"), \
+                patch.object(cutover, "compose_config", return_value=candidate.original_compose), \
+                patch.object(cutover, "queues_clear", return_value=True), \
+                patch.object(cutover, "reviewed_rules_clear", return_value=True), \
+                patch.object(cutover, "replace_configs") as replace, patch.object(cutover, "recreate") as recreate, \
+                patch.object(cutover, "wait_for_health", return_value=restored), \
+                patch.object(cutover, "wait_for_receivers"), patch.object(cutover, "run") as commands, \
+                patch.object(cutover, "verify_webui") as verify:
+            cutover.recover(plan, candidate, backup)
+        replace.assert_called_once_with(plan, candidate, restore=True)
+        recreate.assert_called_once_with(plan, None)
+        commands.assert_called_once_with("docker", "cp", str(backup / "webui") + "/.",
+                                         "restored:/app/web/dist/", timeout=45)
+        verify.assert_called_once_with(restored, hashlib.sha256(index).hexdigest())
+
+    def test_candidate_check_verifies_image_while_receipt_window_is_pending(self):
+        plan, candidate = self.plan(86399), self.candidate()
+        with patch.object(sys, "argv", ["script", "--check", "--candidate-image", "sakura-bot:candidate",
+                                        "--candidate-id", candidate.image_id, "settings.env"]), \
+                patch.object(cutover.os, "umask"), patch.object(cutover, "private_settings", return_value={}), \
+                patch.object(cutover, "inspect_plan", return_value=plan), \
+                patch.object(cutover, "inspect_candidate", return_value=candidate) as inspect, \
+                patch.object(cutover, "apply") as apply:
+            self.assertEqual(cutover.main(), 2)
+        inspect.assert_called_once_with(plan, "sakura-bot:candidate", candidate.image_id)
+        apply.assert_not_called()
+
+    def test_candidate_apply_recreates_only_the_original_service_with_the_pinned_image(self):
+        plan, candidate = self.plan(), self.candidate()
+        events = []
+        fcntl = Mock(LOCK_EX=1, LOCK_NB=2)
+        current = {"Id": "replacement", "Image": candidate.image_id}
+        with tempfile.TemporaryDirectory() as work:
+            cwd = Path.cwd()
+            try:
+                os.chdir(work)
+                with patch.dict(sys.modules, {"fcntl": fcntl}), \
+                        patch.object(cutover, "inspect_plan", return_value=plan), \
+                        patch.object(cutover, "inspect_candidate", return_value=candidate), \
+                        patch.object(cutover, "backup_candidate", side_effect=lambda *_: events.append("backup")), \
+                        patch.object(cutover, "prepare", side_effect=lambda *_: events.append("prepare")), \
+                        patch.object(cutover, "inspect_container", return_value=plan.container), \
+                        patch.object(cutover, "image_and_compose", return_value=plan.revision), \
+                        patch.object(cutover, "replace_configs", side_effect=lambda *args: events.append(args)), \
+                        patch.object(cutover, "compose_config", return_value=candidate.replacement_compose), \
+                        patch.object(cutover, "require_image", side_effect=lambda image: events.append(image)), \
+                        patch.object(cutover, "compose", side_effect=lambda *args, **kwargs: events.append(args)), \
+                        patch.object(cutover, "wait_for_health", return_value=current) as health, \
+                        patch.object(cutover, "wait_for_receivers") as receivers, \
+                        patch.object(cutover, "verify_webui") as verify:
+                    cutover.apply({}, "sakura-bot:candidate", candidate.image_id)
+            finally:
+                os.chdir(cwd)
+        self.assertEqual(events, ["backup", "prepare", (plan, candidate), candidate.image_id, candidate.image_id,
+                                  ("up", "-d", "--no-deps", "--force-recreate", "--no-build", "--pull", "never", cutover.SERVICE)])
+        health.assert_called_once_with(plan, candidate)
+        receivers.assert_called_once_with(plan, "webhook")
+        verify.assert_called_once_with(current)
+
     @staticmethod
-    def plan():
-        return cutover.Plan({"Image": "sha256:fixture"}, "a" * 40, "sakura_bot", 123, "123:main",
+    def plan(observed=86400):
+        return cutover.Plan({"Image": "sha256:fixture", "Id": "original", "State": {"StartedAt": "fixture-start"}},
+                            "a" * 40, "sakura_bot", 123, "123:main",
                             "456:qa", "https://example.test/assistant", "https://example.test/main",
-                            b"old", b"new", cutover.Observation("mtproto", 86400, 1000, 0))
+                            b"old", b"new", cutover.Observation("mtproto", observed, 1000, 20))
+
+    @staticmethod
+    def compose_config(image):
+        return {"name": "sakura-bot-go", "services": {
+            cutover.SERVICE: {"image": image, "ports": [{"published": "8081", "target": 8080}]},
+            "saas-cache": {"image": "redis"},
+        }}
+
+    @classmethod
+    def candidate(cls):
+        return cutover.Candidate("sha256:" + "c" * 64, "d" * 40,
+                                 b"COMPOSE_PROJECT_NAME=sakura-bot-go\nSAKURA_BOT_IMAGE=sakura-bot:original\n",
+                                 b"COMPOSE_PROJECT_NAME=sakura-bot-go\nSAKURA_BOT_IMAGE=sakura-bot:candidate\n",
+                                 cls.compose_config("sakura-bot:original"), cls.compose_config("sakura-bot:candidate"))

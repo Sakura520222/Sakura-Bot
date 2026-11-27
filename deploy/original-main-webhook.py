@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Switch the original :8081 Compose service to Webhook on its running image."""
+"""Switch the original :8081 Compose service to Webhook, optionally with an approved local image."""
 
 import argparse
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ HEALTH = "http://127.0.0.1:8081"
 TRANSPORT = "SAKURA_MAIN_TRANSPORT"
 MAIN_URL = "TELEGRAM_WEBHOOK_PUBLIC_URL"
 MAIN_SECRET = "TELEGRAM_WEBHOOK_SECRET"
+COMPOSE_IMAGE = "SAKURA_BOT_IMAGE"
 SETTINGS = {TRANSPORT, MAIN_URL, MAIN_SECRET}
 ASSIGNMENT = re.compile(rb"^([ \t]*(?:export[ \t]+)?([A-Z0-9_]+)[ \t]*=[ \t]*)([^\r\n]*)(\r?\n)?$")
 BOT_TOKEN = re.compile(r"([1-9][0-9]*):[a-zA-Z0-9_-]+")
@@ -30,10 +32,10 @@ class CutoverError(Exception):
     pass
 
 
-def run(*args, data=None, timeout=20):
+def run(*args, data=None, timeout=20, env=None):
     try:
         return subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              check=True, timeout=timeout).stdout
+                              check=True, timeout=timeout, env=env).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         # Compose and docker exec errors can include input configuration.
         operation = " ".join(args[:2]) if args[0] == "docker" else args[0]
@@ -81,7 +83,7 @@ def updated_config(original, settings):
         match = ASSIGNMENT.fullmatch(line)
         key = match.group(2).decode() if match else ""
         if key in seen:
-            raise CutoverError(f"duplicate setting in data/.env: {key}")
+            raise CutoverError(f"duplicate setting: {key}")
         if key in pending:
             seen.add(key)
             line = match.group(1) + pending.pop(key).encode() + (match.group(4) or b"")
@@ -184,6 +186,58 @@ class Plan:
     observation: Observation
 
 
+@dataclass(frozen=True)
+class Candidate:
+    image_id: str
+    revision: str
+    original: bytes = field(repr=False)
+    replacement: bytes = field(repr=False)
+    original_compose: dict = field(repr=False)
+    replacement_compose: dict = field(repr=False)
+
+
+def compose_config(**kwargs):
+    # Keep the env_file paths in the comparison. The cutover writes the
+    # approved transport keys into data/.env before recreating the service.
+    return json.loads(compose("config", "--no-env-resolution", "--format", "json", **kwargs))
+
+
+def inspect_candidate(plan, image, expected_id):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,254}", image) or not re.fullmatch(r"sha256:[a-f0-9]{64}", expected_id):
+        raise CutoverError("provide a local candidate image and its full SHA-256 image ID")
+    target, original = json.loads(run("docker", "image", "inspect", image, plan.container["Image"]))
+    if target["Id"] != expected_id or original["Id"] != plan.container["Image"]:
+        raise CutoverError("the local candidate image ID differs from the approved image")
+    revision = (target["Config"].get("Labels") or {}).get("org.opencontainers.image.revision", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise CutoverError("the candidate image does not identify its source revision")
+    for key in ("Os", "Architecture"):
+        if target.get(key) != original.get(key):
+            raise CutoverError("the candidate platform differs from the running image")
+    for key in ("Entrypoint", "Cmd", "Healthcheck", "User", "Env", "WorkingDir", "Volumes", "ExposedPorts"):
+        if target["Config"].get(key) != original["Config"].get(key):
+            raise CutoverError(f"the candidate image changes the original runtime field {key}")
+
+    env_path = Path(".env")
+    if not env_path.is_file() or env_path.is_symlink():
+        raise CutoverError("the original Compose .env must be a regular file")
+    before = env_path.read_bytes()
+    active = compose_config()
+    configured = active["services"][SERVICE]["image"]
+    if dotenv(before).get(COMPOSE_IMAGE) != configured or COMPOSE_IMAGE in os.environ:
+        raise CutoverError("Compose must select the image through the original .env")
+    after = updated_config(before, {COMPOSE_IMAGE: image})
+    proposed = compose_config(env={**os.environ, COMPOSE_IMAGE: image})
+    # Compare all services and infrastructure after undoing only the image selection.
+    if proposed["services"][SERVICE].get("image") != image:
+        raise CutoverError("Compose would not select the candidate image")
+    proposed["services"][SERVICE]["image"] = configured
+    if proposed != active:
+        raise CutoverError("the Compose change affects more than the original service image")
+    proposed["services"][SERVICE]["image"] = image
+    return Candidate(expected_id, revision, before, after, active, proposed)
+
+
 def inspect_plan(settings):
     current = inspect_container()
     revision = image_and_compose(current)
@@ -227,11 +281,10 @@ def inspect_plan(settings):
                 original, updated_config(original, settings), Observation(mode, observed, now - last, pending))
 
 
-def replace_config(before, after):
-    path = Path("data/.env")
+def replace_config(before, after, path=Path("data/.env")):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or path.read_bytes() != before:
-        raise CutoverError("data/.env changed during the cutover")
+        raise CutoverError(f"{path} changed during the cutover")
     fd, scratch = tempfile.mkstemp(dir=path.parent, prefix=".sakura-main-webhook-")
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -243,6 +296,24 @@ def replace_config(before, after):
         os.replace(scratch, path)
     finally:
         Path(scratch).unlink(missing_ok=True)
+
+
+def replace_configs(plan, candidate, *, restore=False):
+    changes = [(Path("data/.env"), plan.original, plan.replacement)]
+    if candidate:
+        changes.append((Path(".env"), candidate.original, candidate.replacement))
+    applied = []
+    try:
+        for path, before, after in changes:
+            if restore:
+                before, after = after, before
+            applied.append((path, before, after))
+            replace_config(before, after, path)
+    except (Exception, KeyboardInterrupt):
+        for path, before, after in reversed(applied):
+            if path.is_file() and not path.is_symlink() and path.read_bytes() == after:
+                replace_config(after, before, path)
+        raise
 
 
 def prepare(plan):
@@ -264,19 +335,27 @@ sakura-main --prepare-main-webhook
 """, data=plan.replacement, timeout=25)
 
 
-def recreate(plan):
-    require_image(plan.container["Image"])
+def check_replacement(plan, candidate):
+    if candidate and compose_config() != candidate.replacement_compose:
+        raise CutoverError("the candidate Compose configuration changed during the cutover")
+    require_image(candidate.image_id if candidate else plan.container["Image"])
+
+
+def recreate(plan, candidate=None):
+    check_replacement(plan, candidate)
     compose("up", "-d", "--no-deps", "--force-recreate", "--no-build", "--pull", "never", SERVICE, timeout=110)
 
 
-def wait_for_health(plan):
+def wait_for_health(plan, candidate=None):
+    image_id = candidate.image_id if candidate else plan.container["Image"]
+    revision = candidate.revision if candidate else plan.revision
     deadline = time.monotonic() + 110
     while time.monotonic() < deadline:
         try:
             current = inspect_container()
             live = json_request(HEALTH + "/api/health/live")["data"]
             checks = json_request(HEALTH + "/api/health/ready")["data"]["checks"]
-            if current["Image"] == plan.container["Image"] and live["revision"] == plan.revision and checks["mysql"] == checks["redis"] == "ok":
+            if current["Image"] == image_id and live["revision"] == revision and checks["mysql"] == checks["redis"] == "ok":
                 return current
         except (CutoverError, OSError, ValueError, KeyError):
             pass
@@ -299,14 +378,24 @@ def wait_for_receivers(plan, expected_mode):
             try:
                 qa, _ = receiver(plan.qa_token)
                 mode = mysql(f"SELECT mode FROM main_bot_transport WHERE bot_id={plan.bot}", plan.database)
+                active = qa == plan.qa_url and mode == expected_mode and qa_consumer_active(plan)
             except CutoverError:
                 time.sleep(2)
                 continue
-            if qa == plan.qa_url and mode == expected_mode:
-                print(f"main={mode} pending={pending} qa=webhook")
+            if active:
+                print(f"main={mode} pending={pending} qa=webhook qa_worker=active")
                 return
         time.sleep(2)
     raise CutoverError(f"the original receivers did not confirm {expected_mode} mode")
+
+
+def qa_consumer_active(plan):
+    # Match activeQAConsumer in internal/telegram/botingress/qa_consumers.go.
+    bot = int(BOT_TOKEN.fullmatch(plan.qa_token).group(1))
+    return mysql(
+        f"SELECT EXISTS(SELECT 1 FROM telegram_qa_consumers WHERE bot_id={bot} "
+        "AND IS_USED_LOCK(CONCAT('qa38:',owner_id)) IS NOT NULL)", plan.database
+    ) == "1"
 
 
 def queues_clear(plan):
@@ -319,27 +408,91 @@ def queues_clear(plan):
     ) == "0"
 
 
-def recover(plan):
+def reviewed_rules_clear(plan):
+    can_review = mysql(
+        "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() "
+        "AND table_name='forwarding_rules' AND column_name='filters_json'", plan.database
+    )
+    return can_review == "0" or mysql(
+        "SELECT COUNT(*) FROM forwarding_rules WHERE enabled=TRUE "
+        "AND JSON_UNQUOTE(JSON_EXTRACT(filters_json,'$.require_review'))='true'", plan.database
+    ) == "0"
+
+
+def backup_candidate(plan, candidate, backup):
+    (backup / "compose.env").write_bytes(candidate.original)
+    (backup / "previous-image-id").write_text(plan.container["Image"] + "\n", encoding="ascii")
+    (backup / "previous-revision").write_text(plan.revision + "\n", encoding="ascii")
+    webui = backup / "webui"
+    webui.mkdir()
+    run("docker", "cp", plan.container["Id"] + ":/app/web/dist/.", str(webui), timeout=45)
+    index = webui / "index.html"
+    if not index.is_file() or index.is_symlink():
+        raise CutoverError("the backup does not include the served WebUI")
+    verify_webui(plan.container, hashlib.sha256(index.read_bytes()).hexdigest())
+    archive = backup / "database.sql.gz"
+    scratch = backup / "database.sql.gz.part"
+    try:
+        run("timeout", "--kill-after=10s", "300s", "bash", "-o", "pipefail", "-c",
+            'mysqldump --single-transaction --quick --skip-lock-tables --no-tablespaces "$1" '
+            '| gzip -1 > "$2"', "sakura-backup", plan.database, str(scratch), timeout=320)
+        if not scratch.stat().st_size:
+            raise CutoverError("the database backup is empty")
+        run("gzip", "-t", str(scratch), timeout=60)
+        scratch.rename(archive)
+    finally:
+        scratch.unlink(missing_ok=True)
+
+
+def verify_webui(container, expected=None):
+    if expected is None:
+        expected = run("docker", "exec", container["Id"], "sha256sum", "/app/web/dist/index.html").decode().split()[0]
+    for path in ("/login", "/wiki"):
+        with urlopen(HEALTH + path, timeout=8) as response:
+            index = response.read(256 * 1024)
+        if hashlib.sha256(index).hexdigest() != expected:
+            raise CutoverError(f"{path} does not serve the selected WebUI build")
+    script = re.search(rb'<script\b[^>]*\bsrc="(/assets/[a-zA-Z0-9_.-]+\.js)"', index)
+    if not script:
+        raise CutoverError("the WebUI index does not reference its JavaScript entry")
+    with urlopen(HEALTH + script[1].decode(), timeout=8) as response:
+        if response.headers.get_content_type() not in {"text/javascript", "application/javascript"} or not response.read(1):
+            raise CutoverError("the WebUI JavaScript entry is unavailable")
+
+
+def recover(plan, candidate=None, backup=None):
     if receiver(plan.main_token)[0]:
         raise CutoverError("the main Webhook is registered; preserve its configuration and queue")
     if Path("data/.env").read_bytes() != plan.replacement:
         raise CutoverError("data/.env changed after publication; verify the current configuration")
-    require_image(plan.container["Image"])
+    if candidate and Path(".env").read_bytes() != candidate.replacement:
+        raise CutoverError("the Compose .env changed after publication")
+    check_replacement(plan, candidate)
+    restart = candidate
     try:
         compose("stop", "-t", "30", SERVICE, timeout=50)
-        can_restore = not receiver(plan.main_token)[0] and queues_clear(plan)
+        can_restore = not receiver(plan.main_token)[0] and queues_clear(plan) and (
+            not candidate or reviewed_rules_clear(plan)
+        )
         if can_restore:
-            replace_config(plan.replacement, plan.original)
+            replace_configs(plan, candidate, restore=True)
+            restart = None
     finally:
-        recreate(plan)
+        if candidate and restart is None and compose_config() != candidate.original_compose:
+            raise CutoverError("the restored Compose configuration differs from the original service")
+        recreate(plan, restart)
     if not can_restore:
-        raise CutoverError("the replacement receiver was restarted to preserve pending delivery")
-    wait_for_health(plan)
+        raise CutoverError("the replacement receiver was restarted to preserve pending delivery or review rules")
+    current = wait_for_health(plan)
+    if candidate:
+        webui = backup / "webui"
+        run("docker", "cp", str(webui) + "/.", current["Id"] + ":/app/web/dist/", timeout=45)
+        verify_webui(current, hashlib.sha256((webui / "index.html").read_bytes()).hexdigest())
     wait_for_receivers(plan, "mtproto")
     print("Original MTProto configuration restored")
 
 
-def apply(settings):
+def apply(settings, image=None, image_id=None):
     import fcntl
     backups = Path("backups")
     backups.mkdir(mode=0o700, exist_ok=True)
@@ -348,23 +501,35 @@ def apply(settings):
         plan = inspect_plan(settings)
         if not plan.observation.ready:
             raise CutoverError("the original receiver is no longer ready")
-        backup = Path(tempfile.mkdtemp(prefix="main-webhook-same-image-", dir=backups))
+        candidate = inspect_candidate(plan, image, image_id) if image else None
+        backup = Path(tempfile.mkdtemp(prefix="main-webhook-cutover-", dir=backups))
         (backup / "data.env").write_bytes(plan.original)
         (backup / "data.env").chmod(0o600)
+        if candidate:
+            backup_candidate(plan, candidate, backup)
         print(f"Configuration backup: {backup.resolve()}", flush=True)
         prepare(plan)
         before = inspect_container()
-        if before["Id"] != plan.container["Id"] or image_and_compose(before) != plan.revision:
+        if (before["Id"] != plan.container["Id"]
+                or before["State"]["StartedAt"] != plan.container["State"]["StartedAt"]
+                or image_and_compose(before) != plan.revision):
             raise CutoverError("the original service changed after preparation")
-        replace_config(plan.original, plan.replacement)
+        replace_configs(plan, candidate)
         try:
-            recreate(plan)
-            wait_for_health(plan)
-            wait_for_receivers(plan, "webhook")
-        except Exception:
-            recover(plan)
+            check_replacement(plan, candidate)
+        except (Exception, KeyboardInterrupt):
+            replace_configs(plan, candidate, restore=True)
             raise
-        print(f"Cutover verified on the original :8081 image {plan.revision}")
+        try:
+            recreate(plan, candidate)
+            current = wait_for_health(plan, candidate)
+            wait_for_receivers(plan, "webhook")
+            if candidate:
+                verify_webui(current)
+        except (Exception, KeyboardInterrupt):
+            recover(plan, candidate, backup)
+            raise
+        print(f"Cutover verified on the original :8081 image {candidate.revision if candidate else plan.revision}")
 
 
 def main():
@@ -372,27 +537,38 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--apply", action="store_true")
+    parser.add_argument("--candidate-image")
+    parser.add_argument("--candidate-id")
     parser.add_argument("settings", type=Path)
     args = parser.parse_args()
+    if bool(args.candidate_image) != bool(args.candidate_id):
+        parser.error("--candidate-image and --candidate-id must be given together")
     os.umask(0o077)
     try:
         settings = private_settings(args.settings)
         plan = inspect_plan(settings)
+        candidate = inspect_candidate(plan, args.candidate_image, args.candidate_id) if args.candidate_image else None
         check = plan.observation
         if check.mode == "webhook":
+            if candidate and candidate.image_id != plan.container["Image"]:
+                raise CutoverError("the main receiver already uses Webhook; upgrade the image through the original Compose service")
             print(f"revision={plan.revision} main=webhook pending={check.pending} qa=webhook")
             return 0
         print(f"revision={plan.revision} mode={check.mode} pending={check.pending} "
               f"observed_seconds={check.observed_seconds} heartbeat_lag_ms={check.lag_ms} ready={check.ready}",
               flush=True)
+        if candidate:
+            print(f"candidate_revision={candidate.revision} candidate_id={candidate.image_id}", flush=True)
         if not check.ready:
             return 2
         if args.apply:
-            apply(settings)
+            apply(settings, args.candidate_image, args.candidate_id)
         return 0
     except CutoverError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        return 130
     except Exception as exc:
         print(f"Original main Bot cutover failed ({type(exc).__name__})", file=sys.stderr)
         return 1
