@@ -159,11 +159,17 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 	if pre.Status == "" && b.Rule.ExternalNative() && !m.Deleted {
 		pre = distribution.Outcome{Status: "blocked", Code: "native_edit_unsupported"}
 	}
+	smart := b.Rule.Mode == "smart" && !m.Deleted
+	if pre.Status == "" {
+		pre = b.FilterSource()
+	}
+	if pre.Status == "" && !smart {
+		pre = b.FilterOutput()
+	}
 	var assets map[int64]mediaassets.Asset
 	if pre.Status == "" && b.Rule.External != nil && !m.Deleted && (m.Desired.Kind != "text" || len(b.Items) > 1) {
 		assets, pre = r.prepareExternalAssets(work, *b)
 	}
-	smart := b.Rule.Mode == "smart" && !m.Deleted
 	if pre.Status == "" && !smart {
 		pre = r.reserveDistribution(work, *b)
 	}
@@ -174,6 +180,9 @@ func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
 	}
 	if pre.Status == "" && smart {
 		pre = r.prepareSmart(ctx, b)
+		if pre.Status == "" {
+			pre = b.FilterOutput()
+		}
 		if pre.Status == "" {
 			sendCtx, stop := context.WithTimeout(ctx, 8*time.Second)
 			pre = r.reserveDistribution(sendCtx, *b)

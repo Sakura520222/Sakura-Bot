@@ -17,6 +17,7 @@ type Media struct {
 	File   string `json:"file_id,omitempty"`
 	Unique string `json:"file_unique_id"`
 	Origin string `json:"source_file_unique_id,omitempty"`
+	Size   int64  `json:"file_size,omitempty"`
 }
 type ForwardOrigin struct {
 	Peer int64  `json:"peer"`
@@ -34,6 +35,8 @@ type Content struct {
 	Kind         string                 `json:"kind"`
 	Media        Media                  `json:"media,omitempty"`
 	Forward      *ForwardOrigin         `json:"forward,omitempty"`
+	Forwarded    bool                   `json:"forwarded,omitempty"`
+	OriginKnown  bool                   `json:"origin_known,omitempty"`
 	Album        string                 `json:"album,omitempty"`
 	ReplyTo      int64                  `json:"reply_to,omitempty"`
 	Spoiler      bool                   `json:"has_media_spoiler,omitempty"`
@@ -52,6 +55,8 @@ type post struct {
 	CaptionEntities []models.MessageEntity `json:"caption_entities"`
 	Protected       bool                   `json:"has_protected_content"`
 	Paid            bool                   `json:"is_paid_post"`
+	ForwardOrigin   json.RawMessage        `json:"forward_origin"`
+	Forwarded       bool                   `json:"-"`
 	Spoiler         bool                   `json:"has_media_spoiler"`
 	CaptionAbove    bool                   `json:"show_caption_above_media"`
 	Album           string                 `json:"media_group_id"`
@@ -113,6 +118,8 @@ func normalizePost(m *post, edited bool) (Content, bool) {
 	if c.Protected {
 		return c, true
 	}
+	c.OriginKnown = true
+	c.Forwarded = m.Forwarded || (len(m.ForwardOrigin) > 0 && string(m.ForwardOrigin) != "null")
 	if m.Reply != nil {
 		c.ReplyTo = m.Reply.ID
 	}

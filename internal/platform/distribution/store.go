@@ -52,6 +52,7 @@ type Rule struct {
 	TargetChat           int64                 `json:"target_chat_id"`
 	Locale               string                `json:"-"`
 	Smart                *SmartPolicy          `json:"smart,omitempty"`
+	Filters              *RuleFilters          `json:"filters,omitempty"`
 	Reconciliation       *ReconciliationStatus `json:"reconciliation,omitempty"`
 	TargetReconciliation *ReconciliationStatus `json:"target_reconciliation,omitempty"`
 	Consent              bool                  `json:"-"`
@@ -60,7 +61,7 @@ type Rule struct {
 const ruleSelect = `SELECT r.id,r.tenant_id,r.community_id,COALESCE(r.source_asset,''),r.target_asset,r.mode,r.sync_edits,r.delete_policy,r.enabled,r.enabled_since,r.revision,
  COALESCE(src.telegram_chat_id,ext.telegram_chat_id),t.telegram_chat_id,(SELECT co.locale FROM communities co WHERE co.tenant_id=r.tenant_id AND co.id=r.community_id),
  COALESCE((SELECT p.policy_json FROM forward_smart_policies p WHERE p.tenant_id=r.tenant_id AND p.rule_id=r.id),''),
- COALESCE(ext.id,''),COALESCE(ext.username,''),COALESCE(ext.title,''),COALESCE(r.source_userbot,''),COALESCE(r.source_edge,'')
+ COALESCE(ext.id,''),COALESCE(ext.username,''),COALESCE(ext.title,''),COALESCE(r.source_userbot,''),COALESCE(r.source_edge,''),COALESCE(r.filters_json,'')
  FROM forwarding_rules r` + sourceJoins + `
  JOIN managed_chats t ON t.id=r.target_asset AND t.tenant_id=r.tenant_id AND t.community_id=r.community_id AND t.enabled=TRUE AND t.chat_type='channel'
  AND EXISTS (SELECT 1 FROM tenants tn WHERE tn.id=r.tenant_id AND tn.status='active') AND ` + usableSource
@@ -70,15 +71,18 @@ type scanner interface{ Scan(...any) error }
 func scanRule(row scanner) (Rule, error) {
 	var r Rule
 	var ext ExternalSource
-	var policy string
+	var policy, filters string
 	err := row.Scan(&r.ID, &r.Tenant, &r.Community, &r.Source, &r.Target, &r.Mode, &r.Edits, &r.Delete, &r.Enabled, &r.Since, &r.Revision,
-		&r.SourceChat, &r.TargetChat, &r.Locale, &policy, &ext.ID, &ext.Username, &ext.Title, &ext.UserBot, &ext.Edge)
+		&r.SourceChat, &r.TargetChat, &r.Locale, &policy, &ext.ID, &ext.Username, &ext.Title, &ext.UserBot, &ext.Edge, &filters)
 	if ext.ID != "" {
 		ext.ChatID = r.SourceChat
 		r.External = &ext
 	}
 	if err == nil && policy != "" {
 		err = json.Unmarshal([]byte(policy), &r.Smart)
+	}
+	if err == nil && filters != "" {
+		err = json.Unmarshal([]byte(filters), &r.Filters)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrMissing
@@ -154,6 +158,17 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 	if !valid(r) || r.Revision < 0 || c == "" {
 		return Rule{}, ErrRule
 	}
+	var filters string
+	if r.Filters != nil {
+		if _, err := compileFilters(r.Filters); err != nil {
+			return Rule{}, err
+		}
+		data, err := json.Marshal(r.Filters)
+		if err != nil {
+			return Rule{}, err
+		}
+		filters = string(data)
+	}
 	err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
 		if r.ID == "" {
 			if r.Revision != 0 || s.admit == nil {
@@ -182,9 +197,9 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 				return err
 			}
 			r.ID = database.NewUUIDv7Hex()
-			_, err = tx.ExecContext(ctx, `INSERT INTO forwarding_rules(id,tenant_id,community_id,source_asset,external_source,source_userbot,source_edge,target_asset,mode,sync_edits,delete_policy,enabled,enabled_since,revision,created_by,updated_by)
-        VALUES(?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,?,?,?,?,?,1,?,?)`,
-				r.ID, tc.TenantID, c, r.Source, external, account, edge, r.Target, r.Mode, r.Edits, r.Delete, r.Enabled, s.now().Unix(), tc.ActorID, tc.ActorID)
+			_, err = tx.ExecContext(ctx, `INSERT INTO forwarding_rules(id,tenant_id,community_id,source_asset,external_source,source_userbot,source_edge,target_asset,mode,sync_edits,delete_policy,enabled,enabled_since,revision,created_by,updated_by,filters_json)
+        VALUES(?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,?,?,?,?,?,1,?,?,NULLIF(?,''))`,
+				r.ID, tc.TenantID, c, r.Source, external, account, edge, r.Target, r.Mode, r.Edits, r.Delete, r.Enabled, s.now().Unix(), tc.ActorID, tc.ActorID, filters)
 			if err != nil {
 				return err
 			}
@@ -212,8 +227,9 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 			if r.Enabled && !current.Enabled {
 				since = s.now().Unix()
 			}
-			_, err = tx.ExecContext(ctx, `UPDATE forwarding_rules SET enabled=?,enabled_since=?,sync_edits=?,delete_policy=?,revision=revision+1,updated_by=?
-          WHERE tenant_id=? AND community_id=? AND id=?`, r.Enabled, since, r.Edits, r.Delete, tc.ActorID, tc.TenantID, c, r.ID)
+			_, err = tx.ExecContext(ctx, `UPDATE forwarding_rules SET enabled=?,enabled_since=?,sync_edits=?,delete_policy=?,revision=revision+1,updated_by=?,
+          filters_json=COALESCE(NULLIF(?,''),filters_json)
+          WHERE tenant_id=? AND community_id=? AND id=?`, r.Enabled, since, r.Edits, r.Delete, tc.ActorID, filters, tc.TenantID, c, r.ID)
 			if err != nil {
 				return err
 			}

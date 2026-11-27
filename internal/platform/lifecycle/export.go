@@ -58,7 +58,7 @@ var exportFields = map[string]string{
 	"managed_guard_reports":    "community_id asset_id command_id target_id reporter_id created_at",
 	"workflow_signals":         "community_id asset_id kind sample created_at",
 	"external_source_chats":    "id community_id telegram_chat_id username source_ref title",
-	"forwarding_rules":         "id community_id source_asset external_source source_userbot source_edge target_asset mode sync_edits delete_policy enabled revision",
+	"forwarding_rules":         "id community_id source_asset external_source source_userbot source_edge target_asset mode sync_edits delete_policy enabled revision filters_json",
 	"forward_message_mappings": "rule_id source_chat_id source_message_id target_chat_id target_message_id source_time sync_status reason_code",
 	"tenant_subscriptions":     "plan_code status current_period_start current_period_end grace_until",
 	"billing_accounts":         "available_balance_micros reserved_exposure_micros credit_limit_micros credit_tier updated_at",

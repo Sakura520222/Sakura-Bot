@@ -112,7 +112,7 @@ func validateForwardReport(report ForwardReport, work ForwardWork, now int64) (d
 
 func edgeContentValid(c distribution.Content, now int64) bool {
 	if c.Published <= 0 || c.Published > now+300 || c.Changed < c.Published || c.Changed > now+300 ||
-		c.ReplyTo < 0 || c.ReplyTo > math.MaxInt32 || len(c.Album) > 96 || len(c.Media.Unique) > 160 ||
+		c.ReplyTo < 0 || c.ReplyTo > math.MaxInt32 || c.Media.Size < 0 || len(c.Album) > 96 || len(c.Media.Unique) > 160 ||
 		len(c.Text) > 16<<10 || !utf8.ValidString(c.Text) || !distribution.ValidTextEntities(c.Text, c.Entities) ||
 		c.Kind != "text" && c.Kind != "poll" && distribution.ExternalMediaLimit(c.Kind) == 0 ||
 		c.Kind == "text" && c.Text == "" {

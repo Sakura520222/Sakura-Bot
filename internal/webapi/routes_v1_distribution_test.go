@@ -26,7 +26,10 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 	defer raw.Close()
 	raw.SetMaxOpenConns(1)
 	_, err = raw.Exec(`CREATE TABLE tenants(id TEXT,status TEXT);INSERT INTO tenants VALUES('a','active'),('b','active');
- CREATE TABLE communities(id TEXT,tenant_id TEXT,locale TEXT);INSERT INTO communities VALUES('c','a','en-US'),('other','b','en-US');
+ CREATE TABLE communities(id TEXT,tenant_id TEXT,locale TEXT,slug TEXT DEFAULT '',name TEXT DEFAULT '',telegram_admin_sync_policy TEXT DEFAULT 'off');
+ INSERT INTO communities(id,tenant_id,locale) VALUES('c','a','en-US'),('other','b','en-US');
+ CREATE TABLE team_community_grants(tenant_id TEXT,community_id TEXT,user_id TEXT);
+ INSERT INTO team_community_grants VALUES('a','c','u');
  CREATE TABLE tenant_userbots(id TEXT,tenant_id TEXT,owner_id TEXT,telegram_user_id INTEGER,state TEXT);
  CREATE TABLE platform_users(id TEXT,status TEXT);
  CREATE TABLE tenant_members(tenant_id TEXT,user_id TEXT,status TEXT,role TEXT);
@@ -39,7 +42,7 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
  CREATE TABLE managed_chats(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,telegram_chat_id INTEGER,chat_type TEXT,title TEXT,username TEXT,enabled INTEGER);
  INSERT INTO managed_chats VALUES('src','a','c',-1001,'channel','source','',TRUE),('dst','a','c',-1002,'channel','target','',TRUE),('foreign','b','other',-1003,'channel','foreign','',TRUE);
  CREATE TABLE external_source_chats(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,community_id TEXT NOT NULL,telegram_chat_id INTEGER,username TEXT,source_ref TEXT,title TEXT DEFAULT '',UNIQUE(tenant_id,community_id,source_ref));
- CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT,external_source TEXT,source_userbot TEXT,source_edge TEXT,target_asset TEXT,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT);
+ CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT,external_source TEXT,source_userbot TEXT,source_edge TEXT,target_asset TEXT,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT,filters_json TEXT);
  CREATE TABLE forward_message_mappings(tenant_id TEXT,community_id TEXT,rule_id TEXT,bot_id INTEGER,target_chat_id INTEGER,target_message_id INTEGER,applied_hash TEXT,sync_status TEXT);
  CREATE TABLE forward_reconciliation(rule_id TEXT NOT NULL,tenant_id TEXT,community_id TEXT,bot_id INTEGER,pts INTEGER DEFAULT 0,status TEXT DEFAULT '',checked_at INTEGER DEFAULT 0,due_at INTEGER DEFAULT 0,earliest_at INTEGER DEFAULT 0,lease_id TEXT DEFAULT '',lease_until INTEGER DEFAULT 0,side TEXT NOT NULL DEFAULT 'source',backfill_pts INTEGER NOT NULL DEFAULT 0,backfill_top_id INTEGER NOT NULL DEFAULT 0,backfill_before_id INTEGER NOT NULL DEFAULT 0,backfill_through_id INTEGER NOT NULL DEFAULT 0,backfill_mappings BOOLEAN NOT NULL DEFAULT FALSE,wake_revision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(rule_id,side));`)
 	if err != nil {
@@ -57,7 +60,7 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 	mux := http.NewServeMux()
 	s.registerDistribution(mux)
 	url := "/api/v1/communities/c/forwarding/rules"
-	req := func(community, role, method, body string, want int) {
+	req := func(community, role, method, body string, want int) string {
 		t.Helper()
 		r := httptest.NewRequest(method, url, strings.NewReader(body))
 		tc := tenant.Context{TenantID: "a", ActorID: "u", Roles: []string{tenant.RoleCommunityMember}, CommunityRoles: map[string]string{community: role}}
@@ -67,15 +70,31 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 		if w.Code != want {
 			t.Fatalf("%s %d %s", method, w.Code, w.Body.String())
 		}
+		return w.Body.String()
 	}
 	payload := `{"source_asset":"src","target_asset":"dst","mode":"copy","sync_edits":true,"delete_policy":"mark","enabled":true}`
+	url += "/preview"
+	sample := `{"mode":"copy","filters":{"keywords":["release"],"blacklist":["ads"]},"samples":[{"text":"Release ADS","kind":"text"}]}`
+	req("other", tenant.RoleOperator, "POST", sample, 403)
+	req("c", tenant.RoleAnalyst, "POST", sample, 403)
+	if body := req("c", tenant.RoleOperator, "POST", sample, 200); !strings.Contains(body, `"reason":"filter_keywords"`) {
+		t.Fatalf("preview did not apply the rule: %s", body)
+	}
+	invalid := `{"mode":"copy","filters":{"patterns":["["]},"samples":[{"text":"Release","kind":"text"}]}`
+	req("c", tenant.RoleOperator, "POST", invalid, 400)
+	var draftWrites int
+	if err := raw.QueryRow("SELECT COUNT(*) FROM forwarding_rules").Scan(&draftWrites); err != nil || draftWrites != 0 || checks != 0 {
+		t.Fatalf("preview changed a rule or contacted Telegram: %d %d %v", draftWrites, checks, err)
+	}
+	url = strings.TrimSuffix(url, "/preview")
 	req("other", tenant.RoleOperator, "GET", "", 403)
 	req("c", tenant.RoleAnalyst, "POST", payload, 403)
 	req("c", tenant.RoleOperator, "POST", strings.Replace(payload, "dst", "foreign", 1), 404)
 	if checks != 0 {
 		t.Fatal("checked Telegram before tenant ownership")
 	}
-	req("c", tenant.RoleOperator, "POST", payload, 201)
+	created := strings.TrimSuffix(payload, "}") + `,"filters":{"keywords":["release"]}}`
+	req("c", tenant.RoleOperator, "POST", created, 201)
 	if checks != 1 {
 		t.Fatal("missing live verification")
 	}
@@ -83,6 +102,9 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 	work, err := s.deps.Distribution.ClaimReconciliation(t.Context(), 81, distribution.ReconcileSource)
 	if err != nil || work == nil {
 		t.Fatalf("reconciliation work missing: %+v %v", work, err)
+	}
+	if work.Rule.Filters == nil || len(work.Rule.Filters.Keywords) != 1 || work.Rule.Filters.Keywords[0] != "release" {
+		t.Fatalf("stored filter set %+v", work.Rule.Filters)
 	}
 	if err := s.deps.Distribution.FinishReconciliation(t.Context(), *work, distribution.ReconciliationResult{
 		State: distribution.ReconciliationCurrent, PTS: 100, Delay: 5 * time.Minute,
@@ -163,5 +185,17 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 	req("c", tenant.RoleOperator, "POST", native, 201)
 	if nativeChecks != 2 {
 		t.Fatalf("native role checks = %d; want one per enable request", nativeChecks)
+	}
+	url += "/" + work.Rule.ID
+	legacyUpdate := strings.TrimSuffix(payload, "}") + `,"revision":1}`
+	req("c", tenant.RoleOperator, "PUT", legacyUpdate, 200)
+	var stored string
+	if err := raw.QueryRow("SELECT filters_json FROM forwarding_rules WHERE id=?", work.Rule.ID).Scan(&stored); err != nil || stored != `{"keywords":["release"]}` {
+		t.Fatalf("legacy update lost filters: %q, %v", stored, err)
+	}
+	clear := strings.TrimSuffix(payload, "}") + `,"revision":2,"filters":{}}`
+	req("c", tenant.RoleOperator, "PUT", clear, 200)
+	if err := raw.QueryRow("SELECT filters_json FROM forwarding_rules WHERE id=?", work.Rule.ID).Scan(&stored); err != nil || stored != "{}" {
+		t.Fatalf("filters were not cleared explicitly: %q, %v", stored, err)
 	}
 }

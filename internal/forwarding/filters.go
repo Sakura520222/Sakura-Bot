@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/forwarding/rulefilter"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/dlclark/regexp2"
 )
@@ -31,27 +32,7 @@ func ShouldForwardOriginalOnly(isForwarded, forwardOriginalOnly bool) bool {
 
 // ShouldForwardByKeywords 根据黑/白名单关键词（大小写不敏感子串）判断是否放行（对齐 filters.py:should_forward_by_keywords）。
 func ShouldForwardByKeywords(text string, keywords, blacklist []string) bool {
-	if len(keywords) == 0 && len(blacklist) == 0 {
-		return true
-	}
-	if text == "" {
-		return false
-	}
-	lowerText := strings.ToLower(text)
-	for _, kw := range blacklist {
-		if kw != "" && strings.Contains(lowerText, strings.ToLower(kw)) {
-			return false
-		}
-	}
-	if len(keywords) > 0 {
-		for _, kw := range keywords {
-			if kw != "" && strings.Contains(lowerText, strings.ToLower(kw)) {
-				return true
-			}
-		}
-		return false
-	}
-	return true
+	return rulefilter.Keywords(text, keywords, blacklist)
 }
 
 // ShouldForwardByRegex 根据黑/白名单正则表达式（大小写不敏感）判断是否放行（对齐 filters.py:should_forward_by_regex）。

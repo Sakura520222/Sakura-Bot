@@ -36,22 +36,27 @@ func (s *Store) publishNativeForward(ctx context.Context, l lease, access Access
 	if err != nil || b == nil {
 		return false, err
 	}
-	var pre distribution.Outcome
+	pre := b.FilterSource()
+	if pre.Status == "" {
+		pre = b.FilterOutput()
+	}
 	var source, target Peer
-	if err = s.bill.CheckResourceEntitlement(ctx, "userbots", 1); err != nil {
-		if !errors.Is(err, billing.ErrEntitlementExceeded) && !errors.Is(err, billing.ErrSubscriptionReadOnly) {
-			return true, err
-		}
-		pre = distribution.Outcome{Status: "blocked", Code: "native_userbot_plan"}
-	} else {
-		if source, err = s.readForwardingPeer(ctx, l, b.Rule.External.ID); err != nil {
-			return true, err
-		}
-		if target, err = s.readManagedPeer(ctx, l, b.Rule.Target); err != nil {
-			if errors.Is(err, ErrReauth) {
-				return true, s.failure(ctx, l, "", err)
+	if pre.Status == "" {
+		if err = s.bill.CheckResourceEntitlement(ctx, "userbots", 1); err != nil {
+			if !errors.Is(err, billing.ErrEntitlementExceeded) && !errors.Is(err, billing.ErrSubscriptionReadOnly) {
+				return true, err
 			}
-			return true, err
+			pre = distribution.Outcome{Status: "blocked", Code: "native_userbot_plan"}
+		} else {
+			if source, err = s.readForwardingPeer(ctx, l, b.Rule.External.ID); err != nil {
+				return true, err
+			}
+			if target, err = s.readManagedPeer(ctx, l, b.Rule.Target); err != nil {
+				if errors.Is(err, ErrReauth) {
+					return true, s.failure(ctx, l, "", err)
+				}
+				return true, err
+			}
 		}
 	}
 	// The account lease is renewed before entering the send transaction, which

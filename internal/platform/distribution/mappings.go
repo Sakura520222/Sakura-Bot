@@ -210,14 +210,15 @@ func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule
 		return nil
 	}
 	if exists && c.SourcePTS > 0 && !deleted && !c.Protected && c.Changed == m.Changed && r.Mode != "smart" {
-		if (m.Desired.Kind != "" && m.Desired.hash() == c.hash()) || (m.Status == "sent" && m.Applied.Kind != "" && m.Applied.hash() == c.hash()) {
+		if (m.Desired.Kind != "" && m.Desired.hash() == c.hash() && r.sameFilterMetadata(m.Desired, c)) ||
+			(m.Status == "sent" && m.Applied.Kind != "" && m.Applied.hash() == c.hash()) {
 			return rememberSourceSnapshot(ctx, tx, r, m, c.SourcePTS)
 		}
 	}
 	// Repeated delivery can have a different transport cursor for the
 	// exact same source revision. Keep an in-flight or sent rewrite intact.
 	if exists && r.Mode == "smart" && !deleted && !c.Protected && c.Changed == m.Changed {
-		if m.Desired.Kind != "" && m.Desired.hash() == c.hash() {
+		if m.Desired.Kind != "" && m.Desired.hash() == c.hash() && r.sameFilterMetadata(m.Desired, c) {
 			return rememberSourceSnapshot(ctx, tx, r, m, c.SourcePTS)
 		}
 		if m.Status == "sent" {

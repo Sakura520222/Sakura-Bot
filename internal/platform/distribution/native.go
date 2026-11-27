@@ -26,7 +26,10 @@ func FromNativeMTProto(msg *mtproto.IncomingMessage) (Content, bool) {
 		if _, plain := msg.Raw.(*tg.Message); !plain {
 			return Content{}, false
 		}
-		content = Content{ID: int64(msg.ID), Published: msg.Date.Unix(), Changed: msg.Date.Unix(), Kind: "native_opaque", Protected: msg.ProtectedContent}
+		content = Content{ID: int64(msg.ID), Published: msg.Date.Unix(), Changed: msg.Date.Unix(), Kind: "native_opaque", Protected: msg.ProtectedContent, OriginKnown: true, Forwarded: msg.FwdFrom != nil}
+		if msg.Media != nil {
+			content.Media.Size = max(msg.Media.FileSize, 0)
+		}
 		if msg.EditDate != nil {
 			content.Changed, content.Edited = msg.EditDate.Unix(), true
 		}
@@ -59,7 +62,7 @@ func FromMTProto(msg *mtproto.IncomingMessage, edited bool) (Content, bool) {
 	if msg == nil || msg.ID <= 0 || msg.Date.IsZero() || !msg.IsBroadcast {
 		return Content{}, false
 	}
-	m := post{ID: int64(msg.ID), Date: msg.Date.Unix(), Protected: msg.ProtectedContent}
+	m := post{ID: int64(msg.ID), Date: msg.Date.Unix(), Protected: msg.ProtectedContent, Forwarded: msg.FwdFrom != nil}
 	if raw, ok := msg.Raw.(*tg.Message); ok && raw != nil {
 		m.CaptionAbove = raw.InvertMedia
 		switch v := raw.Media.(type) {
@@ -130,7 +133,7 @@ func FromMTProto(msg *mtproto.IncomingMessage, edited bool) (Content, bool) {
 		m.Text, m.Entities = msg.Text, entities
 	} else {
 		m.Caption, m.CaptionEntities = msg.Text, entities
-		v := Media{File: msg.Media.BotFileID(), Unique: msg.Media.MediaID}
+		v := Media{File: msg.Media.BotFileID(), Unique: msg.Media.MediaID, Size: max(msg.Media.FileSize, 0)}
 		switch msg.Media.Kind {
 		case "photo":
 			m.Photos = []Media{v}

@@ -45,6 +45,9 @@ func (r *Runtime) prepareExternalAssets(ctx context.Context, b distribution.Batc
 		if a.Size <= 0 || a.Size > distribution.ExternalMediaLimit(c.Kind) {
 			return nil, distribution.Outcome{Status: "blocked", Code: "external_media_too_large"}
 		}
+		if f := b.Rule.Filters; f != nil && f.MaxMediaBytes > 0 && a.Size > f.MaxMediaBytes {
+			return nil, distribution.Outcome{Status: "blocked", Code: "filter_media_size"}
+		}
 		assets[m.SourceID] = a
 	}
 	return assets, distribution.Outcome{}

@@ -14,14 +14,18 @@ import (
 	"strconv"
 )
 
+const distributionRulesPath = "/api/v1/communities/{community_id}/forwarding/rules"
+
 func (s *Server) registerDistribution(mux *http.ServeMux) {
-	const p = "/api/v1/communities/{community_id}/forwarding/rules"
-	for _, pattern := range []string{"GET " + p, "POST " + p, "PUT " + p + "/{rule_id}", "DELETE " + p + "/{rule_id}", "GET " + p + "/{rule_id}/deliveries", "POST " + p + "/{rule_id}/deliveries/{mapping_id}/retry", "POST " + p + "/{rule_id}/reconcile"} {
+	const p = distributionRulesPath
+	for _, pattern := range []string{"GET " + p, "POST " + p, "POST " + p + "/preview", "PUT " + p + "/{rule_id}", "DELETE " + p + "/{rule_id}", "GET " + p + "/{rule_id}/deliveries", "POST " + p + "/{rule_id}/deliveries/{mapping_id}/retry", "POST " + p + "/{rule_id}/reconcile"} {
 		mux.HandleFunc(pattern, s.handleDistribution)
 	}
 }
 func (s *Server) distributionError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, distribution.ErrRuleFilters):
+		writeV1Error(w, 400, "INVALID_DISTRIBUTION_FILTERS", "请检查筛选表达式、媒体类型和大小", nil)
 	case errors.Is(err, distribution.ErrSmartConsent):
 		writeV1Error(w, 409, "SMART_AUTHORIZATION", "需要租户所有者授权、已启用 AI 及有效的模型报价或 BYOK 凭据", nil)
 	case errors.Is(err, distribution.ErrRule):
@@ -63,6 +67,10 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 	svc := s.deps.Distribution
 	if svc == nil || s.tenantRepo == nil {
 		writeV1Error(w, 503, "DISTRIBUTION_UNAVAILABLE", "请启用托管控制面", nil)
+		return
+	}
+	if r.Pattern == "POST "+distributionRulesPath+"/preview" {
+		s.previewDistributionFilters(w, r, c)
 		return
 	}
 	var data any
@@ -112,14 +120,16 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 			Enabled  bool                       `json:"enabled"`
 			Revision int64                      `json:"revision"`
 			Smart    *distribution.SmartPolicy  `json:"smart"`
+			Filters  *distribution.RuleFilters  `json:"filters,omitempty"`
 			Consent  bool                       `json:"consent"`
 		}
-		if readJSONStrict(r, &input, 4096) != nil {
+		if readJSONStrict(r, &input, 32<<10) != nil {
 			err = distribution.ErrRule
 			break
 		}
 		rule := distribution.Rule{ID: id, Source: input.Source, Target: input.Target, Mode: input.Mode, Edits: input.Edits, Delete: input.Delete, Enabled: input.Enabled, Revision: input.Revision}
 		rule.Smart, rule.Consent = input.Smart, input.Consent
+		rule.Filters = input.Filters
 		if input.External != nil {
 			if rule.Source != "" || (input.External.UserBot == "") == (input.External.Edge == "") ||
 				input.External.Edge != "" && rule.Mode == "native" {
@@ -227,6 +237,35 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 		s.recordAudit(r, "distribution."+r.Method, id, "community="+c, true, "已更新频道分发任务或规则", 0)
 	}
 	writeV1OK(w, code, data, "")
+}
+
+func (s *Server) previewDistributionFilters(w http.ResponseWriter, r *http.Request, community string) {
+	var input struct {
+		Mode    string                      `json:"mode"`
+		Filters *distribution.RuleFilters   `json:"filters,omitempty"`
+		Samples []distribution.FilterSample `json:"samples"`
+	}
+	if readJSONStrict(r, &input, 650<<10) != nil {
+		s.distributionError(w, distribution.ErrRuleFilters)
+		return
+	}
+	items, err := s.tenantRepo.ListCommunities(r.Context())
+	if err != nil {
+		s.distributionError(w, err)
+		return
+	}
+	for _, item := range items {
+		if item.ID == community {
+			result, err := distribution.PreviewFilters(input.Mode, input.Filters, input.Samples)
+			if err != nil {
+				s.distributionError(w, err)
+				return
+			}
+			writeV1OK(w, http.StatusOK, result, "")
+			return
+		}
+	}
+	s.distributionError(w, distribution.ErrMissing)
 }
 
 type externalDistributionInput struct {

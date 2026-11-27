@@ -29,7 +29,7 @@ const distributionSchema = `
  CREATE TABLE forward_smart_policies(rule_id TEXT PRIMARY KEY,tenant_id TEXT,policy_json TEXT);
  CREATE TABLE forward_smart_versions(billing_key TEXT PRIMARY KEY,tenant_id TEXT,rule_id TEXT,mapping_id TEXT,policy_hash TEXT,utc_day INTEGER,state TEXT,output_text TEXT);
  CREATE TABLE external_source_chats(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,community_id TEXT NOT NULL,telegram_chat_id INTEGER,username TEXT,source_ref TEXT,title TEXT DEFAULT '',UNIQUE(tenant_id,community_id,source_ref));
- CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT REFERENCES managed_chats(id) ON DELETE CASCADE,external_source TEXT,source_userbot TEXT,source_edge TEXT,target_asset TEXT REFERENCES managed_chats(id) ON DELETE CASCADE,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT,UNIQUE(tenant_id,community_id,source_asset,target_asset));
+ CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT REFERENCES managed_chats(id) ON DELETE CASCADE,external_source TEXT,source_userbot TEXT,source_edge TEXT,target_asset TEXT REFERENCES managed_chats(id) ON DELETE CASCADE,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT,filters_json TEXT,UNIQUE(tenant_id,community_id,source_asset,target_asset));
  CREATE TABLE forward_message_mappings(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,rule_id TEXT REFERENCES forwarding_rules(id) ON DELETE CASCADE,source_chat_id INTEGER,source_message_id INTEGER,source_grouped_id TEXT,target_chat_id INTEGER,target_message_id INTEGER DEFAULT 0,bot_id INTEGER,source_time INTEGER,source_update INTEGER,source_pts INTEGER NOT NULL DEFAULT 0,source_deleted BOOLEAN,desired_json TEXT,applied_json TEXT,applied_hash TEXT DEFAULT '',target_applied_at INTEGER NOT NULL DEFAULT 0,media_pending BOOLEAN NOT NULL DEFAULT FALSE,media_asset TEXT NOT NULL DEFAULT '',sync_status TEXT,reason_code TEXT,attempts INTEGER DEFAULT 0,due_at INTEGER,lease_id TEXT DEFAULT '',updated_at INTEGER,UNIQUE(tenant_id,rule_id,source_message_id));
  CREATE TABLE forward_reconciliation(rule_id TEXT NOT NULL REFERENCES forwarding_rules(id) ON DELETE CASCADE,tenant_id TEXT,community_id TEXT,bot_id INTEGER,pts INTEGER DEFAULT 0,status TEXT DEFAULT '',checked_at INTEGER DEFAULT 0,due_at INTEGER DEFAULT 0,earliest_at INTEGER DEFAULT 0,lease_id TEXT DEFAULT '',lease_until INTEGER DEFAULT 0,side TEXT NOT NULL DEFAULT 'source',backfill_pts INTEGER NOT NULL DEFAULT 0,backfill_top_id INTEGER NOT NULL DEFAULT 0,backfill_before_id INTEGER NOT NULL DEFAULT 0,backfill_through_id INTEGER NOT NULL DEFAULT 0,backfill_mappings BOOLEAN NOT NULL DEFAULT FALSE,wake_revision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(rule_id,side));
 `
@@ -279,6 +279,38 @@ func exerciseDist(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	if mapping(23).Status != "conflict" {
 		t.Fatal("manual target edit overwritten")
 	}
+	rule.Filters = &distribution.RuleFilters{OriginalOnly: true, Keywords: []string{"release"},
+		Blacklist: []string{"ads"}, OutputBlacklist: []string{"block-output"},
+		MediaKinds: []string{"photo"}, MaxMediaBytes: 100}
+	rule, err = r.distribution.Save(a, c.ID, rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorSends := sends.Load()
+	send(27, 40, 0, `"text":"release","forward_origin":{"type":"hidden_user","date":1,"sender_user_name":"Fixture"}`)
+	proc()
+	send(28, 41, 0, `"text":"Release ADS"`)
+	proc()
+	send(29, 42, 0, `"text":"release block-output"`)
+	proc()
+	if mapping(40).Reason != "filter_forwarded" || mapping(41).Reason != "filter_keywords" ||
+		mapping(42).Reason != "filter_output" || sends.Load() != priorSends {
+		t.Fatal("a blocked message reached Telegram")
+	}
+	send(32, 43, 0, `"text":"Release notes"`)
+	proc()
+	if m := mapping(43); m.Status != "sent" || m.TargetID != 1043 || sends.Load() != priorSends+1 {
+		t.Fatal("an allowed message was not delivered")
+	}
+	send(33, 50, 0, `"media_group_id":"filter-album","caption":"Release album","photo":[{"file_id":"c","file_unique_id":"c1","file_size":43}]`)
+	send(34, 51, 0, `"media_group_id":"filter-album","photo":[{"file_id":"d","file_unique_id":"d1","file_size":101}]`)
+	if _, err := db.Exec("UPDATE forward_message_mappings SET due_at=0 WHERE tenant_id=? AND rule_id=? AND source_grouped_id='filter-album'", ten.ID, rule.ID); err != nil {
+		t.Fatal(err)
+	}
+	proc()
+	if mapping(50).Reason != "filter_media_size" || mapping(51).Reason != "filter_media_size" || albums.Load() != 1 {
+		t.Fatal("the album attachment limit did not block the complete album")
+	}
 	if err = r.distribution.Remove(a, c.ID, rule.ID, rule.Revision); err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +323,7 @@ func exerciseDist(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	send(30, 8, 0, `"text":"native"`)
+	send(60, 8, 0, `"text":"native"`)
 	proc()
 	if err = r.distribution.EnqueueDeleted(a, *source, 81, []int64{8}); err != nil {
 		t.Fatal(err)
@@ -300,7 +332,7 @@ func exerciseDist(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	if deletes.Load() != 1 || mapping(8).Status != "removed" {
 		t.Fatal("explicit target deletion")
 	}
-	send(31, 31, 0, `"text":"pending private"`)
+	send(61, 31, 0, `"text":"pending private"`)
 	if err = r.repo.RemoveManagedChat(a, c.ID, target.ID); err != nil {
 		t.Fatal(err)
 	}
