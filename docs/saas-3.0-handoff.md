@@ -6,7 +6,7 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `linux-server:/root/Sakura-Bot` 原地运行 `05bf87d`（V46）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `linux-server:/root/Sakura-Bot` 原地运行 `e2e70cd`（V58）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。助手使用 Webhook。主 Bot 使用 MTProto 并重新累积交接回执。[原登录入口](https://pd.firefly520.top/login)
 
 ---
 
@@ -17,7 +17,7 @@
 | P0 | 版本化迁移、加密运行配置、总结与投票状态、跨进程通知、租户 SQL 检查 | 存量频道标识及全局表仍需逐域核对 |
 | P1 | 本地账号、OIDC、团队与社区权限、Bot 绑定、私有媒体和共享发送调度 | 原 QA 经 Webhook 接收，原主 Bot 正积累 MTProto 接收回执。真实个人授权需由账号本人完成 |
 | P2 | 模型准入、BYOK、可恢复用量账本、年/月付套餐、授权扣费、退款与财务核对 | 财务回归使用隔离网关，真实商户参数由运营方管理 |
-| P3 | 私有归档与向量、授权共享、Custom Bot、云端 UserBot、Edge Relay、原生/复制/智能分发、托管 Wiki 跨频道图谱、双侧核对、公开频道采集、规则筛选、正文替换、来源底栏、样例预演、投递审核与用量提醒 | 累计候选待原地升级。真实租户设备与会话仍待线上验收 |
+| P3 | 私有归档与向量、授权共享、Custom Bot、云端 UserBot、Edge Relay、原生/复制/智能分发、托管 Wiki 跨频道图谱、双侧核对、公开频道采集、规则筛选、正文替换、来源底栏、样例预演、投递审核与用量提醒 | V58 已原地部署。真实租户设备、会话和投递仍待线上验收 |
 | P4 | 持久工作流、预演、分区保序、受控 Agent、审批、取消与费用归属 | 实际工具范围见 §5.13、§5.14 |
 | P5 | 社区范围 API 密钥、签名 Webhook、团队协作、导出、冷静期注销、财务留存、可控自助注册和 Break-Glass | 原实例关闭公开注册。第三方审计及全平台规模压测仍待验收 |
 
@@ -717,6 +717,13 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 隔离 Redis 8.12.0 上，两份客户端共享一个合成 Bot 的桶。12 个租户持续发出 P2/P3 请求，每轮约 12 秒，共五轮。各轮均受每租户、后台和全局配额约束，每轮放行 249 次 P2/P3 配额申请，其余低优先级申请延后。另一租户的 120 次 P0/P1 配额申请均即时获准，各轮 Redis 申请耗时 p95 为 1.52–2.67 毫秒。突发、跨客户端 FloodWait 和断开 Redis 后停止申请也通过回归。
 - 隔离 MySQL 8.4.10 对助手公平派发、Guard、转发和核对、工作流信号，以及原主 Bot 的 MTProto 和 Webhook 收件路径共执行 10 项集成回归。助手队列中另一租户在第 2 次领取时获得处理机会，P0 先于 59 条更早入队的低优先级任务。本节测试使用合成 Telegram 回执。
 - Redis 和 MySQL 测试资源均已回收，原 8081 健康检查返回 200。
+
+## 5.37 原 8081 的 V58 部署与主 Bot 交接修复
+
+- 2026-11-27 16:44（北京时间），主 Bot 累计满 24 小时连续回执，`cdb537b` 通过交接预检。候选启动后通过健康检查，Telegram 尚未确认主 Bot Webhook，切换脚本恢复原镜像、MTProto 接收和 WebUI。数据库保留 V58 的增量迁移。该次备份保存在 `/root/Sakura-Bot/backups/main-webhook-cutover-ceyotpca/`。
+- 隔离 MySQL 复现工作进程先于主 Bot 激活交接时延后注册的问题。`e2e70cd` 在等待数据库状态切换期间每秒复查。实际 Telegram 注册出错仍间隔一分钟重试，确认脚本允许一次该类重试。回归三轮确认状态切换后注册事务完成，每轮只发出一次模拟注册请求，并显式设置 `drop_pending_updates=false`。原生 MTProto 路由、Webhook 收件与载荷保护的 MySQL 回归和 15 项切换脚本测试通过。
+- 2026-11-27 17:16（北京时间），同一 Compose 服务原地更新到 `sakura-bot:saas-inplace-e2e70cd`，镜像 ID 为 `sha256:cc10cf7862c54bed79c68509e29c4070bcdf62121dce78c4767742926d4f0a50`。端口、挂载、提示词及 `data/.env` 校验通过。原库为 V58，保留 2 个平台账号、2 个受管会话及 31,285 条 Wiki 页面。公网登录、会话和公开 Wiki API 返回 200，公开 Wiki 可列出 6 个频道。助手 Webhook 消费连接活跃。
+- 本次镜像替换保留主 Bot 的 MTProto 接收，已观察到重建后新的连续回执。交接已重新计时。通过当前镜像的只读预检后，使用已校验的 `/root/Sakura-Bot/backups/original-transport-EqHvUqSQ/guard-bootstrap-05bf87d/cutover-e2e70cd-8ed8b18.py` 在原服务切换接收方式。现行回滚备份在 `/root/Sakura-Bot/backups/original-v58-image-update-3qous0me/`，构建上下文及源代码包在本机 `D:\Sakura-Bot-releases\saas-inplace-e2e70cd`。
 
 ## 6. 验证命令速查（供接手者复核）
 

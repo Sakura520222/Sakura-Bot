@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -50,11 +51,25 @@ func (f *commandRecorder) IsConnected() bool                                    
 
 func TestMySQLOriginalWebhookBridge(t *testing.T) { withMySQLIngress(t, testOriginalBridge) }
 
+type registrationEvents chan struct{}
+
+func (w registrationEvents) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("Telegram Webhook 已注册")) {
+		select {
+		case w <- struct{}{}:
+		default:
+		}
+	}
+	return len(p), nil
+}
+
 func TestMySQLOriginalWebhookRegistersAfterCutover(t *testing.T) {
 	withMySQLIngress(t, func(t *testing.T, db *sql.DB, d database.Dialect) {
 		const endpoint = "https://console.example/webhooks/telegram/bot/main"
-		registered := make(chan struct{}, 1)
+		registered := make(registrationEvents, 1)
+		var providerCalls atomic.Int32
 		remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			providerCalls.Add(1)
 			var request struct {
 				URL                string `json:"url"`
 				DropPendingUpdates *bool  `json:"drop_pending_updates"`
@@ -66,7 +81,6 @@ func TestMySQLOriginalWebhookRegistersAfterCutover(t *testing.T) {
 				return
 			}
 			fmt.Fprint(w, `{"ok":true,"result":true}`)
-			registered <- struct{}{}
 		}))
 		defer remote.Close()
 		tmp := t.TempDir()
@@ -85,7 +99,7 @@ func TestMySQLOriginalWebhookRegistersAfterCutover(t *testing.T) {
 			t.Fatal(err)
 		}
 		rt, err := NewMain(config.New(env, filepath.Join(tmp, "config.json")), pdb, d,
-			tg.NewDirectBotAPI(tg.WithDirectBaseURL(remote.URL)), nil)
+			tg.NewDirectBotAPI(tg.WithDirectBaseURL(remote.URL)), slog.New(slog.NewTextHandler(registered, nil)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -117,10 +131,8 @@ func TestMySQLOriginalWebhookRegistersAfterCutover(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("worker did not reach the first registration attempt")
 		}
-		select {
-		case <-registered:
+		if providerCalls.Load() != 0 {
 			t.Fatal("registered before the original receiver activated Webhook mode")
-		default:
 		}
 		if err := q.ActivateWebhook(ctx, endpoint, func(context.Context) (originalwebhook.RemoteReceiver, error) {
 			return originalwebhook.RemoteReceiver{}, nil
@@ -132,6 +144,9 @@ func TestMySQLOriginalWebhookRegistersAfterCutover(t *testing.T) {
 		case <-registered:
 		case <-time.After(5 * time.Second):
 			t.Fatal("worker did not promptly register after the cutover")
+		}
+		if providerCalls.Load() != 1 {
+			t.Fatal("expected one provider registration after cutover")
 		}
 	})
 }
