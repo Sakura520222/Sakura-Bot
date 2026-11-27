@@ -19,7 +19,16 @@
               ><n-text :strong="!n.read">{{
                 t("pay.notice." + n.kind)
               }}</n-text>
-              <n-text depth="3"
+              <template v-if="n.forward_usage">
+                <n-text>{{ getChannelName(n.forward_usage.source.id, n.forward_usage.source.username, n.forward_usage.source.title) }}
+                  → {{ getChannelName(n.forward_usage.target.id, n.forward_usage.target.username, n.forward_usage.target.title) }}</n-text>
+                <n-text depth="3">{{ t('pay.notice.forwarding_usage_detail', {
+                  date: n.forward_usage.utc_date,
+                  tokens: n.forward_usage.tokens.toLocaleString(),
+                  threshold: n.forward_usage.threshold.toLocaleString(),
+                }) }}</n-text>
+              </template>
+              <n-text v-else depth="3"
                 >{{ date(n.created_at) }} ·
                 {{ formatMicrosUSD(n.amount_micros) }} · {{ n.ref }}</n-text
               >
@@ -265,6 +274,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useI18n } from "@/i18n";
+import { getChannelName } from "@/utils/formatters";
 import {
   formatMicrosUSD,
   type PlanInfo,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -111,12 +112,13 @@ func (r *PaymentRouter) RunRecurring(ctx context.Context, log *slog.Logger) {
 }
 
 type Notice struct {
-	ID      string `json:"id"`
-	Kind    string `json:"kind"`
-	Ref     string `json:"ref"`
-	Amount  int64  `json:"amount_micros"`
-	Created int64  `json:"created_at"`
-	Read    bool   `json:"read"`
+	ID           string                 `json:"id"`
+	Kind         string                 `json:"kind"`
+	Ref          string                 `json:"ref"`
+	Amount       int64                  `json:"amount_micros"`
+	Created      int64                  `json:"created_at"`
+	Read         bool                   `json:"read"`
+	ForwardUsage *ForwardingUsageNotice `json:"forward_usage,omitempty"`
 }
 type PaymentLine struct {
 	ID        string `json:"id"`
@@ -171,15 +173,22 @@ func (r *PaymentRouter) Summary(ctx context.Context) (RecurringSummary, error) {
 		if err != nil {
 			return err
 		}
-		rows, err = tx.QueryContext(ctx, `SELECT id,kind,reference_id,amount_micros,created_at,(read_at>0) FROM billing_notices WHERE tenant_id=? ORDER BY (read_at=0) DESC,created_at DESC,id DESC LIMIT 50`, tid)
+		rows, err = tx.QueryContext(ctx, `SELECT id,kind,reference_id,amount_micros,created_at,(read_at>0),forward_usage_json FROM billing_notices WHERE tenant_id=? ORDER BY (read_at=0) DESC,created_at DESC,id DESC LIMIT 50`, tid)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
 			var v Notice
-			if err = rows.Scan(&v.ID, &v.Kind, &v.Ref, &v.Amount, &v.Created, &v.Read); err != nil {
+			var forwardUsage sql.NullString
+			if err = rows.Scan(&v.ID, &v.Kind, &v.Ref, &v.Amount, &v.Created, &v.Read, &forwardUsage); err != nil {
 				rows.Close()
 				return err
+			}
+			if forwardUsage.Valid {
+				if err = json.Unmarshal([]byte(forwardUsage.String), &v.ForwardUsage); err != nil {
+					rows.Close()
+					return err
+				}
 			}
 			o.Notices = append(o.Notices, v)
 		}

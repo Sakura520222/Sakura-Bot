@@ -473,7 +473,8 @@ func (s *Service) SettleUsage(ctx context.Context, req SettleRequest) (*SettleRe
 	if err := accRow.Scan(&balance, &reserved, &creditLimit, &autoTopUp, &autoThreshold, &alertThreshold); err != nil {
 		return nil, err
 	}
-	nowStr := s.nowFn().Format("2006-01-02 15:04:05.000000")
+	settledAt := s.nowFn().UTC()
+	nowStr := settledAt.Format("2006-01-02 15:04:05.000000")
 
 	// 2. 幂等校验：若同一 idempotency_key 已落账，直接原样返回，绝不二次扣费！
 	var prevPublicID string
@@ -582,6 +583,13 @@ func (s *Service) SettleUsage(ctx context.Context, req SettleRequest) (*SettleRe
 		}
 		if alertThreshold > 0 && newBalance <= alertThreshold {
 			if err := s.notice(ctx, tx, "low_balance", recPublicID, "low:"+s.nowFn().UTC().Format(time.DateOnly), newBalance); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if strings.TrimSpace(req.FeatureCode) == SmartForward {
+		if rule := forwardUsageRule(idem); rule != "" {
+			if err := s.noticeForwardUsage(ctx, tx, strings.TrimSpace(req.CommunityID), rule, settledAt); err != nil {
 				return nil, err
 			}
 		}
@@ -759,10 +767,7 @@ func (s *Service) ListUsageRecords(ctx context.Context, limit int) ([]UsageRecor
 		}
 		r.UsageSource = llm.UsageSource(src)
 		if r.FeatureCode == SmartForward {
-			key := strings.TrimPrefix(r.IdempotencyKey, "completion:forward:")
-			if rule, _, ok := strings.Cut(key, ":"); ok && len(rule) == 32 {
-				r.DistributionRuleID = rule
-			}
+			r.DistributionRuleID = forwardUsageRule(r.IdempotencyKey)
 		}
 		if t, ok := parseDBTime(createdRaw); ok {
 			r.CreatedAt = t
@@ -789,7 +794,7 @@ func (s *Service) ForwardingUsage(ctx context.Context, community, rule string) (
 		return v, ErrInferenceInput
 	}
 	row, err := s.scoped.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0),COALESCE(SUM(total_cost_micros),0) FROM ai_usage_records
-		WHERE tenant_id=? AND community_id=? AND feature_code=? AND idempotency_key LIKE ?`, tid, community, SmartForward, "completion:forward:"+rule+":%")
+		WHERE tenant_id=? AND community_id=? AND feature_code=? AND idempotency_key LIKE ?`, tid, community, SmartForward, forwardUsageKey+rule+":%")
 	if err != nil {
 		return v, err
 	}

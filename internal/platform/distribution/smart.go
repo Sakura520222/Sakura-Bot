@@ -21,16 +21,18 @@ var ErrSmartOutput = errors.New("smart rewrite cannot fit Telegram message")
 var ErrSmartLimit = errors.New("daily rewrite limit reached")
 
 type SmartPolicy struct {
-	Owner        string `json:"authorized_by,omitempty"`
-	Model        string `json:"model"`
-	PriceVersion string `json:"price_version,omitempty"`
-	CredentialID string `json:"credential_id,omitempty"`
-	Instruction  string `json:"instruction"`
-	DailyLimit   int    `json:"daily_limit"`
+	Owner           string `json:"authorized_by,omitempty"`
+	Model           string `json:"model"`
+	PriceVersion    string `json:"price_version,omitempty"`
+	CredentialID    string `json:"credential_id,omitempty"`
+	Instruction     string `json:"instruction"`
+	DailyLimit      int    `json:"daily_limit"`
+	DailyTokenAlert *int64 `json:"daily_token_alert,omitempty"`
 }
 
 func (p SmartPolicy) valid() bool {
-	return p.DailyLimit >= 1 && p.DailyLimit <= 1000 && strings.TrimSpace(p.Instruction) != "" && utf8.RuneCountInString(p.Instruction) <= 512 &&
+	return (p.DailyTokenAlert == nil || *p.DailyTokenAlert >= 0 && *p.DailyTokenAlert <= (1<<53)-1) &&
+		p.DailyLimit >= 1 && p.DailyLimit <= 1000 && strings.TrimSpace(p.Instruction) != "" && utf8.RuneCountInString(p.Instruction) <= 512 &&
 		strings.TrimSpace(p.Model) != "" && len(p.Model) <= 128 &&
 		((p.CredentialID != "" && len(p.CredentialID) <= 32 && p.PriceVersion == "") ||
 			(p.CredentialID == "" && p.PriceVersion != "" && len(p.PriceVersion) <= 32))
@@ -104,9 +106,10 @@ func smartKey(r Rule, m Mapping) string {
 	return "forward:" + r.ID + ":" + hex.EncodeToString(h[:])
 }
 func policyDigest(p *SmartPolicy) string {
-	// A change to the rate ceiling does not change editorial authorization.
+	// Operational limits and notices do not change editorial authorization.
 	policy := *p
 	policy.DailyLimit = 0
+	policy.DailyTokenAlert = nil
 	b, _ := json.Marshal(policy)
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])

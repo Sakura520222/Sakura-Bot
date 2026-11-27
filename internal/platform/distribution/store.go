@@ -173,6 +173,7 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 		filters = string(data)
 	}
 	err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		var previousAlert *int64
 		if r.ID == "" {
 			if r.Revision != 0 || s.admit == nil {
 				return ErrRule
@@ -213,6 +214,9 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 			}
 			if r.Revision != current.Revision {
 				return ErrConflict
+			}
+			if current.Smart != nil {
+				previousAlert = current.Smart.DailyTokenAlert
 			}
 			if r.Source != current.Source || r.Target != current.Target || r.Mode != current.Mode || !sameExternalSource(r.External, current.External) {
 				return ErrRule
@@ -256,6 +260,9 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 				return ErrSmartConsent
 			}
 			policy := *r.Smart
+			if policy.DailyTokenAlert == nil {
+				policy.DailyTokenAlert = previousAlert
+			}
 			policy.Owner = tc.ActorID
 			r.Smart = &policy
 			r.Tenant = tc.TenantID

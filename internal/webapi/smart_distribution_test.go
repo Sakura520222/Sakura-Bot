@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
@@ -37,10 +38,7 @@ func TestMySQLSmartDistribution(t *testing.T) {
 	exerciseSmartDistribution(t, db, database.DialectMySQL)
 }
 
-func TestSQLiteSmartDistribution(t *testing.T) {
-	var db *sql.DB
-	openP2BillingServer(t, netpolicy.DeployModeSaaS, func(raw *sql.DB) { db = raw })
-	_, err := db.Exec(`
+const smartDistributionSchema = `
 CREATE TABLE communities(id TEXT PRIMARY KEY,tenant_id TEXT,slug TEXT,name TEXT,locale TEXT,telegram_admin_sync_policy TEXT,created_at TEXT,updated_at TEXT);
 CREATE TABLE managed_chats(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,telegram_chat_id INTEGER UNIQUE,chat_type TEXT,title TEXT,username TEXT,enabled INTEGER,verified_at TEXT,created_at TEXT,updated_at TEXT);
 CREATE TABLE telegram_webhook_send_limits(account_id TEXT,bot_id INTEGER,bucket_key TEXT,next_ms INTEGER DEFAULT 0,cooldown_until INTEGER DEFAULT 0,PRIMARY KEY(account_id,bot_id,bucket_key));
@@ -50,7 +48,12 @@ CREATE TABLE forward_message_mappings(id TEXT PRIMARY KEY,tenant_id TEXT,communi
 CREATE TABLE forward_delivery_reviews(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,community_id TEXT NOT NULL,rule_id TEXT NOT NULL REFERENCES forwarding_rules(id) ON DELETE CASCADE,rule_revision INTEGER NOT NULL,delivery_hash TEXT NOT NULL,state TEXT NOT NULL,item_count INTEGER NOT NULL,preview_json TEXT NOT NULL,created_at INTEGER NOT NULL,decided_at INTEGER NOT NULL DEFAULT 0,reviewer_id TEXT NOT NULL DEFAULT '');
 CREATE TABLE forward_reconciliation(rule_id TEXT NOT NULL,tenant_id TEXT,community_id TEXT,bot_id INTEGER,pts INTEGER DEFAULT 0,status TEXT DEFAULT '',checked_at INTEGER DEFAULT 0,due_at INTEGER DEFAULT 0,earliest_at INTEGER DEFAULT 0,lease_id TEXT DEFAULT '',lease_until INTEGER DEFAULT 0,side TEXT NOT NULL DEFAULT 'source',backfill_pts INTEGER NOT NULL DEFAULT 0,backfill_top_id INTEGER NOT NULL DEFAULT 0,backfill_before_id INTEGER NOT NULL DEFAULT 0,backfill_through_id INTEGER NOT NULL DEFAULT 0,backfill_mappings BOOLEAN NOT NULL DEFAULT FALSE,wake_revision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(rule_id,side));
 CREATE TABLE forward_smart_policies(rule_id TEXT PRIMARY KEY,tenant_id TEXT,policy_json TEXT);
-CREATE TABLE forward_smart_versions(billing_key TEXT PRIMARY KEY,tenant_id TEXT,rule_id TEXT,mapping_id TEXT,policy_hash TEXT,utc_day INTEGER,state TEXT,output_text TEXT);`)
+CREATE TABLE forward_smart_versions(billing_key TEXT PRIMARY KEY,tenant_id TEXT,rule_id TEXT,mapping_id TEXT,policy_hash TEXT,utc_day INTEGER,state TEXT,output_text TEXT);`
+
+func TestSQLiteSmartDistribution(t *testing.T) {
+	var db *sql.DB
+	openP2BillingServer(t, netpolicy.DeployModeSaaS, func(raw *sql.DB) { db = raw })
+	_, err := db.Exec(smartDistributionSchema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,11 +155,11 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	exec(`INSERT INTO tenant_members(tenant_id,user_id,role,status,created_at,updated_at) VALUES(?,?,'tenant_owner','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, ten.ID, owner)
 	tc := tenant.Context{ActorID: owner, TenantID: ten.ID, CommunityID: comm.ID, Roles: []string{tenant.RoleTenantOwner}}
 	ctx = tenant.WithContext(ctx, tc)
-	src, err := repo.BindManagedChat(ctx, comm.ID, from, tenant.ChatTypeChannel, "source", "")
+	src, err := repo.BindManagedChat(ctx, comm.ID, from, tenant.ChatTypeChannel, "source", "source_public")
 	if err != nil {
 		t.Fatal(err)
 	}
-	dst, err := repo.BindManagedChat(ctx, comm.ID, to, tenant.ChatTypeChannel, "target", "")
+	dst, err := repo.BindManagedChat(ctx, comm.ID, to, tenant.ChatTypeChannel, "target", "target_public")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +173,7 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	mux := http.NewServeMux()
 	s.registerDistribution(mux)
 	configure := func(role string, consent bool, want int) {
-		body := fmt.Sprintf(`{"source_asset":%q,"target_asset":%q,"mode":"smart","consent":%t,"enabled":true,"sync_edits":true,"delete_policy":"keep","smart":{"model":"editor","price_version":"v1","daily_limit":6,"instruction":"Polish without changing facts."}}`, src.ID, dst.ID, consent)
+		body := fmt.Sprintf(`{"source_asset":%q,"target_asset":%q,"mode":"smart","consent":%t,"enabled":true,"sync_edits":true,"delete_policy":"keep","smart":{"model":"editor","price_version":"v1","daily_limit":6,"daily_token_alert":30,"instruction":"Polish without changing facts."}}`, src.ID, dst.ID, consent)
 		req := httptest.NewRequest("POST", "/api/v1/communities/"+comm.ID+"/forwarding/rules", strings.NewReader(body))
 		at := tc
 		at.Roles = []string{role}
@@ -194,8 +197,8 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 		t.Fatalf("rules %v %v", rules, err)
 	}
 	rule := rules[0]
-	if rule.Smart.Owner != owner {
-		t.Fatal("payer not fixed")
+	if rule.Smart.Owner != owner || rule.Smart.DailyTokenAlert == nil || *rule.Smart.DailyTokenAlert != 30 {
+		t.Fatal("payer or token alert not saved", rule.Smart)
 	}
 	date := time.Now().Unix() + 1
 	observe := func(id int64, text string, version int64, guard bool) {
@@ -243,10 +246,21 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	if err != nil || len(usage) != 1 || usage[0].FeatureCode != billing.SmartForward || usage[0].CommunityID != comm.ID || usage[0].ManagedChatID != src.ID || usage[0].DistributionRuleID != rule.ID || usage[0].ActorUserID != owner || usage[0].TotalCostMicros != 18 {
 		t.Fatal("usage", usage, err)
 	}
+	assertForwardNoticeCount(t, db, ten.ID, rule.ID, 0)
 	observe(10, "Updated launch", 2, false)
 	run()
 	if edits.Load() != 1 || calls.Load() != 2 {
 		t.Fatal("edit missing")
+	}
+	assertForwardNoticeCount(t, db, ten.ID, rule.ID, 1)
+	var alertJSON string
+	if err := db.QueryRow(`SELECT forward_usage_json FROM billing_notices WHERE tenant_id=? AND kind='forwarding_usage' AND reference_id=?`, ten.ID, rule.ID).Scan(&alertJSON); err != nil {
+		t.Fatal(err)
+	}
+	var alert billing.ForwardingUsageNotice
+	if err := json.Unmarshal([]byte(alertJSON), &alert); err != nil || alert.Tokens != 30 || alert.Threshold != 30 ||
+		alert.Source.ID != from || alert.Source.Username != "source_public" || alert.Target.ID != to || alert.Target.Title != "target" {
+		t.Fatalf("rule notice %+v %v", alert, err)
 	}
 	if err = st.Observe(ctx, *dst, 81, 6, distribution.Content{ID: 901, Changed: date + 5, Kind: "text", Text: "Manual version", Edited: true}, false); err != nil {
 		t.Fatal(err)
@@ -326,9 +340,10 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	}
 	rule.Consent = true
 	rule.Smart.PriceVersion = "v2"
+	rule.Smart.DailyTokenAlert = nil // Older clients omit the new field.
 	rule, err = st.Save(ctx, comm.ID, rule)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || rule.Smart.DailyTokenAlert == nil || *rule.Smart.DailyTokenAlert != 30 {
+		t.Fatal("legacy rule edit did not preserve its alert", rule.Smart, err)
 	}
 	observe(32, "over daily limit", 1, false)
 	run()
@@ -367,6 +382,8 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	}
 	rule.Consent = true
 	rule.Filters.OutputBlacklist = nil
+	changedThreshold := int64(60)
+	rule.Smart.DailyTokenAlert = &changedThreshold
 	rule, err = st.Save(ctx, comm.ID, rule)
 	if err != nil {
 		t.Fatal(err)
@@ -379,6 +396,8 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	if m := record(34); m.Status != "sent" || m.Applied.Text != "Final body\n\nFooter" || calls.Load() != 8 || sends.Load() != 3 {
 		t.Fatal("treatment did not reuse the charged model result", m)
 	}
+	assertForwardNoticeCount(t, db, ten.ID, rule.ID, 1)
+	approved := *rule.Smart
 	foreign := *rule.Smart
 	foreign.CredentialID = database.NewUUIDv7Hex()
 	foreign.PriceVersion = ""
@@ -387,9 +406,55 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	if _, err = st.Save(ctx, comm.ID, rule); !errors.Is(err, distribution.ErrSmartConsent) {
 		t.Fatal("unowned BYOK", err)
 	}
+	if dialect == database.DialectMySQL {
+		other, err := repo.BindManagedChat(ctx, comm.ID, -100555333, tenant.ChatTypeChannel, "another target", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		limit := int64(30)
+		approved.DailyTokenAlert = &limit
+		parallelRule, err := st.Save(ctx, comm.ID, distribution.Rule{
+			Source: src.ID, Target: other.ID, Mode: "smart", Delete: "keep", Enabled: true, Consent: true, Smart: &approved,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start, completed := make(chan struct{}), make(chan error, 2)
+		for _, suffix := range []string{"parallel-a", "parallel-b"} {
+			go func() {
+				<-start
+				_, err := billing.NewService(pdb, dialect).SettleUsage(ctx, billing.SettleRequest{
+					IdempotencyKey: "completion:forward:" + parallelRule.ID + ":" + suffix, FeatureCode: billing.SmartForward,
+					CommunityID: comm.ID, ManagedChatID: src.ID, ActorUserID: owner, BillingMode: billing.BillingModeBYOK,
+					Usage: llm.Usage{PromptTokens: 12, CompletionTokens: 3},
+				})
+				completed <- err
+			}()
+		}
+		close(start)
+		for range 2 {
+			if err := <-completed; err != nil {
+				t.Fatal(err)
+			}
+		}
+		assertForwardNoticeCount(t, db, ten.ID, parallelRule.ID, 1)
+	}
 }
+
+func assertForwardNoticeCount(t *testing.T, db *sql.DB, tenantID, ruleID string, expected int) {
+	t.Helper()
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM billing_notices WHERE tenant_id=? AND kind='forwarding_usage' AND reference_id=?`, tenantID, ruleID).Scan(&count); err != nil || count != expected {
+		t.Fatalf("forwarding notices %d, want %d: %v", count, expected, err)
+	}
+}
+
 func TestSmartDistributionBYOK(t *testing.T) {
-	server, _ := openP2BillingServer(t, netpolicy.DeployModeSelfHosted)
+	var db *sql.DB
+	server, _ := openP2BillingServer(t, netpolicy.DeployModeSelfHosted, func(raw *sql.DB) { db = raw })
+	if _, err := db.Exec(smartDistributionSchema); err != nil {
+		t.Fatal(err)
+	}
 	ctx := tenant.WithContext(t.Context(), tenant.Context{TenantID: tenant.DefaultTenantID, CommunityID: tenant.DefaultCommunityID, ActorID: database.NewUUIDv7Hex()})
 	var calls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

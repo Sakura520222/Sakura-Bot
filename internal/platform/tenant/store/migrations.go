@@ -629,6 +629,7 @@ func P0Migrations() []database.Migration {
 		forwardRuleFiltersMigration(),
 		forwardSourceHashMigration(),
 		forwardDeliveryReviewMigration(),
+		forwardUsageNoticeMigration(),
 	}
 }
 

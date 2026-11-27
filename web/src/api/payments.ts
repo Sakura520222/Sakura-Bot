@@ -35,6 +35,18 @@ export interface PaymentNotice {
   amount_micros: number;
   created_at: number;
   read: boolean;
+  forward_usage?: {
+    utc_date: string;
+    tokens: number;
+    threshold: number;
+    source: ForwardingUsageChannel;
+    target: ForwardingUsageChannel;
+  };
+}
+interface ForwardingUsageChannel {
+  id: number;
+  username?: string;
+  title?: string;
 }
 export interface Payments {
   stripe: boolean;

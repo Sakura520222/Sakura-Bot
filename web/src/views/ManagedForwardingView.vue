@@ -62,6 +62,10 @@
         <template v-if="draft.mode==='smart' && mayPay && draft.enabled">
           <n-form-item :label="t('dist.instruction')"><n-input v-model:value="smart.instruction" type="textarea" maxlength="512" show-count /></n-form-item>
           <n-form-item :label="t('dist.daily_limit')"><n-input-number v-model:value="smart.daily_limit" :min="1" :max="1000" :precision="0"/></n-form-item>
+          <n-form-item :label="t('dist.daily_token_alert')">
+            <n-input-number v-model:value="smart.daily_token_alert" :min="0" :max="Number.MAX_SAFE_INTEGER" :precision="0" clearable />
+            <template #feedback>{{ t('dist.daily_token_alert_help') }}</template>
+          </n-form-item>
           <n-form-item :label="t('dist.model_source')"><n-select v-model:value="smart.credential_id" :options="credentialOptions"/></n-form-item>
           <n-form-item v-if="smart.credential_id" :label="t('dist.byok_model')"><n-input v-model:value="smart.model" maxlength="128"/></n-form-item>
           <n-text v-else depth="2">{{ quote }}</n-text>
@@ -119,7 +123,14 @@ import { edgeDevices, type EdgeDevice } from "@/api/edge-relay";
 import { filtersForMode, type DeliveryReview, type DistributionFilters } from "@/api/distribution";
 import ForwardingFiltersForm from "./ForwardingFiltersForm.vue";
 import ForwardingReviewQueue from "./ForwardingReviewQueue.vue";
-interface SmartPolicy {model:string;price_version:string;credential_id:string;instruction:string;daily_limit:number|null}
+interface SmartPolicy {
+  model: string;
+  price_version: string;
+  credential_id: string;
+  instruction: string;
+  daily_limit: number | null;
+  daily_token_alert: number | null;
+}
 interface ExternalSource { username: string; title?: string; telegram_chat_id?: number; userbot_id?: string; edge_device_id?: string }
 interface Rule {
   id: string;
@@ -181,7 +192,7 @@ function defaults(): Rule {
 const draft = ref<Rule>(defaults());
 const filters = ref<DistributionFilters>({});
 const editorRevision = ref(0);
-const smartDefaults=():SmartPolicy=>({model:"",price_version:"",credential_id:"",instruction:"",daily_limit:10});
+const smartDefaults=():SmartPolicy=>({model:"",price_version:"",credential_id:"",instruction:"",daily_limit:10,daily_token_alert:null});
 const smart=ref<SmartPolicy>(smartDefaults());
 const consent=ref(false);
 const mayPay=computed(()=>session.value?.roles?.includes("tenant_owner"));
@@ -398,7 +409,12 @@ async function save() {
   const source = external_source && {
     username: external_source.username, userbot_id: external_source.userbot_id, edge_device_id: external_source.edge_device_id,
   };
-  const policy=mode==="smart" && enabled ? {...smart.value,model:smart.value.credential_id?smart.value.model:price.value?.model,price_version:smart.value.credential_id?"":price.value?.price_version} : undefined;
+  const policy = mode === "smart" && enabled ? {
+    ...smart.value,
+    daily_token_alert: smart.value.daily_token_alert ?? 0,
+    model: smart.value.credential_id ? smart.value.model : price.value?.model,
+    price_version: smart.value.credential_id ? "" : price.value?.price_version,
+  } : undefined;
   const body = { revision, source_asset, external_source: source, target_asset, mode, delete_policy, sync_edits, enabled, filters: filtersForMode(filters.value, mode), smart:policy,consent:!!policy && consent.value };
   try {
     if (id) await api.put(base.value + "/" + id, body);
