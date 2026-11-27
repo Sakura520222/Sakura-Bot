@@ -4,8 +4,12 @@
 package webapi
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
@@ -22,6 +26,41 @@ func (s *Server) billingOperator(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	return true
+}
+
+func (s *Server) handlePlatformReconciliation(w http.ResponseWriter, r *http.Request) {
+	if !s.billingOperator(w, r) {
+		return
+	}
+	q := r.URL.Query()
+	format := q.Get("format")
+	if format != "" && format != "json" && format != "csv" {
+		writeV1Error(w, http.StatusBadRequest, "INVALID_REPORT_FORMAT", "请选择 JSON 或 CSV 格式", nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	report, err := s.billingSvc.ReconcilePlatform(ctx, q.Get("from"), q.Get("to"))
+	if errors.Is(err, billing.ErrReconciliationDateRange) {
+		writeV1Error(w, http.StatusBadRequest, "INVALID_DATE_RANGE", "请选择有效的 UTC 日期范围，最长 366 天", nil)
+		return
+	}
+	if err != nil {
+		writeV1Error(w, http.StatusServiceUnavailable, "BILLING_UNAVAILABLE", "暂时无法生成平台对账报表", nil)
+		return
+	}
+	if format != "csv" {
+		writeV1OK(w, http.StatusOK, report, "")
+		return
+	}
+	var data bytes.Buffer
+	if err := report.WriteCSV(&data); err != nil {
+		writeV1Error(w, http.StatusServiceUnavailable, "BILLING_UNAVAILABLE", "暂时无法生成平台对账报表", nil)
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=sakura-reconciliation-%s-%s.csv", report.From, report.To))
+	_, _ = data.WriteTo(w)
 }
 
 func (s *Server) handleBillingTenants(w http.ResponseWriter, r *http.Request) {

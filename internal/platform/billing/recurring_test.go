@@ -142,7 +142,8 @@ func TestRecurringWalletSQLite(t *testing.T) {
 	}
 	createWalletOwner(t, s, tid, actor)
 }
-func TestMySQLRecurringWallet(t *testing.T) {
+func withBillingMySQL(t *testing.T, exercise func(*database.PlatformDB)) {
+	t.Helper()
 	dsn := os.Getenv("MYSQL_TEST_DSN")
 	if dsn == "" {
 		t.Skip("MYSQL_TEST_DSN not configured")
@@ -181,16 +182,21 @@ func TestMySQLRecurringWallet(t *testing.T) {
 	if _, err = runner.Apply(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
-	pdb := database.NewPlatformDB(db)
-	tt, _, err := tenantstore.NewRepository(pdb).CreateTenant(t.Context(), "wallet-fixture", "Wallet fixture", "en-US", "UTC")
-	if err != nil {
-		t.Fatal(err)
-	}
-	actor := database.NewUUIDv7Hex()
-	if _, err = db.Exec(`INSERT INTO platform_users(id,username,display_name) VALUES(?,?,'Wallet fixture')`, actor, actor); err != nil {
-		t.Fatal(err)
-	}
-	createWalletOwner(t, NewService(pdb, database.DialectMySQL), tt.ID, actor)
+	exercise(database.NewPlatformDB(db))
+}
+
+func TestMySQLRecurringWallet(t *testing.T) {
+	withBillingMySQL(t, func(pdb *database.PlatformDB) {
+		tt, _, err := tenantstore.NewRepository(pdb).CreateTenant(t.Context(), "wallet-fixture", "Wallet fixture", "en-US", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		actor := database.NewUUIDv7Hex()
+		if _, err := pdb.Raw().Exec(`INSERT INTO platform_users(id,username,display_name) VALUES(?,?,'Wallet fixture')`, actor, actor); err != nil {
+			t.Fatal(err)
+		}
+		createWalletOwner(t, NewService(pdb, database.DialectMySQL), tt.ID, actor)
+	})
 }
 func createWalletOwner(t *testing.T, s *Service, tid, actor string) {
 	t.Helper()

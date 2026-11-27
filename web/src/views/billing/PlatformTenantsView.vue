@@ -28,6 +28,7 @@
       </n-form>
       <n-alert v-if="error" type="error" class="mt-md">{{ error }}</n-alert>
     </n-card>
+    <PlatformReconciliationPanel class="mt-md" />
   </section>
 </template>
 
@@ -38,6 +39,7 @@ import api from "@/api/client";
 import { formatMicrosUSD, getPlans, type PlanInfo } from "@/api/billing";
 import { saveError } from "@/composables/autosave";
 import { useI18n } from "@/i18n";
+import PlatformReconciliationPanel from "./PlatformReconciliationPanel.vue";
 
 interface Tenant { id: string; name: string; plan_code: string; period_end?: string }
 const { t } = useI18n();

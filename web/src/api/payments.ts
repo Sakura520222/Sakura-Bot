@@ -130,9 +130,9 @@ export async function inspectAuto(order: string, action: "inspect" | "cancel") {
     { action },
   );
 }
-export async function exportBill(kind: string, from: string, to: string) {
-  const res = await api.get("/v1/billing/export", {
-    params: { kind, from, to },
+async function downloadBillingCSV(path: string, params: Record<string, string>, filename: string) {
+  const res = await api.get(path, {
+    params,
     responseType: "blob",
     timeout: 0,
   });
@@ -142,11 +142,45 @@ export async function exportBill(kind: string, from: string, to: string) {
   try {
     const link = document.createElement("a");
     link.href = url;
-    link.download = `sakura-${kind}-${from}-${to}.csv`;
+    link.download = filename;
     link.click();
   } finally {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
+}
+export async function exportBill(kind: string, from: string, to: string) {
+  await downloadBillingCSV("/v1/billing/export", { kind, from, to }, `sakura-${kind}-${from}-${to}.csv`);
+}
+
+export interface ReconciliationGroup {
+  source: "live" | "retained";
+  provider: string;
+  currency: string;
+  code: string;
+  count: number;
+  amount_micros: string;
+  wallet_micros?: string;
+}
+
+export interface PlatformReconciliation {
+  from: string;
+  to: string;
+  snapshot_at: string;
+  wallets: { count: number; balance_micros: string; reserved_micros: string };
+  orders: ReconciliationGroup[];
+  ledger: ReconciliationGroup[];
+  adjustments: ReconciliationGroup[];
+}
+
+const reconciliationPath = "/v1/admin/billing/reconciliation";
+
+export async function getPlatformReconciliation(from: string, to: string): Promise<PlatformReconciliation> {
+  const response = await api.get<{ data: PlatformReconciliation }>(reconciliationPath, { params: { from, to } });
+  return response.data.data;
+}
+
+export async function downloadPlatformReconciliation(from: string, to: string) {
+  await downloadBillingCSV(reconciliationPath, { from, to, format: "csv" }, `sakura-reconciliation-${from}-${to}.csv`);
 }
 export async function listFinancialReviews(): Promise<FinancialReview[]> {
   return (await api.get("/v1/admin/billing/payment-reviews")).data.data.items;

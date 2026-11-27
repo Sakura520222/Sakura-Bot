@@ -27,6 +27,7 @@ func (s *Server) registerV1BillingRoutes(mux *http.ServeMux) {
 	s.registerV1AIRoutes(mux)
 	s.registerRecurringRoutes(mux)
 	mux.HandleFunc("GET /api/v1/admin/billing/tenants", s.handleBillingTenants)
+	mux.HandleFunc("GET /api/v1/admin/billing/reconciliation", s.handlePlatformReconciliation)
 	mux.HandleFunc("POST /api/v1/admin/billing/tenants/{tenant_id}/paid-terms", s.handleOfflinePlan)
 	mux.HandleFunc("GET /api/v1/plans", s.handleV1ListPlans)
 	mux.HandleFunc("GET /api/v1/billing/overview", s.handleV1BillingOverview)
