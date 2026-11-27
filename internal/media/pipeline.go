@@ -16,6 +16,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -154,6 +155,7 @@ type ImagePipeline struct {
 	publisher      IndexPublisher
 	wikiHook       WikiImageHook
 	logger         *slog.Logger
+	reclaimCache   bool
 
 	mu        sync.Mutex
 	fetcher   MediaFetcher
@@ -165,15 +167,16 @@ type ImagePipeline struct {
 
 // PipelineOptions 配置 ImagePipeline。
 type PipelineOptions struct {
-	Store          ImageRepo
-	RootDir        string
-	Workers        int
-	VisionProvider func() VisionSettings
-	LLMClient      *llm.Client
-	CustomRecog    func(ctx context.Context, asset *db.ImageAsset, forPoll bool, override *VisionSettings) (*RecognitionResult, error)
-	Publisher      IndexPublisher
-	WikiHook       WikiImageHook
-	Logger         *slog.Logger
+	Store                ImageRepo
+	RootDir              string
+	Workers              int
+	VisionProvider       func() VisionSettings
+	LLMClient            *llm.Client
+	CustomRecog          func(ctx context.Context, asset *db.ImageAsset, forPoll bool, override *VisionSettings) (*RecognitionResult, error)
+	Publisher            IndexPublisher
+	WikiHook             WikiImageHook
+	Logger               *slog.Logger
+	ReclaimDetachedCache bool
 }
 
 // NewImagePipeline 创建图片处理流水线。
@@ -203,6 +206,7 @@ func NewImagePipeline(opts PipelineOptions) *ImagePipeline {
 		publisher:      opts.Publisher,
 		wikiHook:       opts.WikiHook,
 		logger:         logger,
+		reclaimCache:   opts.ReclaimDetachedCache,
 	}
 	return p
 }
@@ -228,6 +232,9 @@ func (p *ImagePipeline) Start(ctx context.Context, fetcher MediaFetcher) error {
 			defer p.wg.Done()
 			p.workerLoop(runCtx)
 		}()
+	}
+	if p.reclaimCache {
+		p.wg.Go(func() { p.reclaimImageCache(runCtx) })
 	}
 	return nil
 }
@@ -308,16 +315,11 @@ func (p *ImagePipeline) StorePollImage(ctx context.Context, data []byte, mime, m
 	if len(data) == 0 || len(data) > PipelineMaxImageBytes || (mime != "image/png" && mime != "image/jpeg") {
 		return "", fmt.Errorf("invalid_poll_image")
 	}
-	digest, destPath, err := p.persistBytes(data)
-	if err != nil {
-		return "", err
-	}
-	if err := p.store.UpsertAsset(ctx, db.ImageAsset{
-		SHA256:      digest,
-		MimeType:    mime,
-		ByteSize:    int64(len(data)),
-		StoragePath: destPath,
-	}); err != nil {
+	digest := imageDigest(data)
+	lock := p.hashMutex(digest)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := p.persistAsset(ctx, digest, data, mime); err != nil {
 		return "", err
 	}
 	if mediaID != "" {
@@ -352,7 +354,7 @@ func (p *ImagePipeline) DescribeForPoll(ctx context.Context, digest string, over
 		lock.Unlock()
 		return nil, fmt.Errorf("image_source_not_registered")
 	}
-	res, recErr := p.runRecognizer(ctx, asset, true, override)
+	res, recErr := p.runRecognizer(ctx, asset, *job, true, override)
 	if recErr != nil {
 		_ = p.store.MarkAssetFailed(ctx, *job, "recognition_error", 3)
 		lock.Unlock()
@@ -453,48 +455,26 @@ func (p *ImagePipeline) ProcessJob(ctx context.Context, job db.MessageImageJob) 
 		digest = *job.SHA256
 	}
 	if digest == "" {
-		p.mu.Lock()
-		fetcher := p.fetcher
-		p.mu.Unlock()
-		if fetcher == nil {
-			return fmt.Errorf("media_fetcher_unavailable")
-		}
-		remote, err := fetcher.FetchMessageImage(ctx, job.ChannelID, job.MessageID)
-		if err != nil {
-			return err
-		}
-		if remote == nil || remote.MediaID != job.MediaID {
+		rawBytes, mime, err := p.fetchImageBytes(ctx, job)
+		if errors.Is(err, errImageSourceChanged) {
 			cur, _ := p.store.GetMessageImage(ctx, job.ChannelID, job.MessageID)
 			if cur != nil && cur.Revision == job.Revision {
 				_ = p.store.MarkMessageImageDeleted(ctx, job.ChannelID, job.MessageID)
 			}
 			return nil
 		}
-		if remote.FileSize > PipelineMaxImageBytes {
-			return fmt.Errorf("image_size_limit")
-		}
-		rawBytes, err := fetcher.DownloadRawMedia(ctx, remote.RawMedia, PipelineMaxImageBytes)
 		if err != nil {
 			return err
 		}
-		mime, err := ValidateImageBytes(rawBytes, PipelineMaxImageBytes)
+		digest = imageDigest(rawBytes)
+		lock := p.hashMutex(digest)
+		lock.Lock()
+		err = p.persistAsset(ctx, digest, rawBytes, mime)
+		if err == nil {
+			err = p.store.BindMessageImageSHA256(ctx, job.ChannelID, job.MessageID, job.Revision, digest)
+		}
+		lock.Unlock()
 		if err != nil {
-			return fmt.Errorf("unsupported_image_type")
-		}
-		var destPath string
-		digest, destPath, err = p.persistBytes(rawBytes)
-		if err != nil {
-			return err
-		}
-		if err := p.store.UpsertAsset(ctx, db.ImageAsset{
-			SHA256:      digest,
-			MimeType:    mime,
-			ByteSize:    int64(len(rawBytes)),
-			StoragePath: destPath,
-		}); err != nil {
-			return err
-		}
-		if err := p.store.BindMessageImageSHA256(ctx, job.ChannelID, job.MessageID, job.Revision, digest); err != nil {
 			return err
 		}
 	}
@@ -525,7 +505,7 @@ func (p *ImagePipeline) ProcessJob(ctx context.Context, job db.MessageImageJob) 
 		return err
 	}
 	if !asset.Recognized {
-		res, err := p.runRecognizer(ctx, asset, false, nil)
+		res, err := p.runRecognizer(ctx, asset, job, false, nil)
 		if err != nil {
 			lock.Unlock()
 			return err
@@ -616,7 +596,7 @@ func (p *ImagePipeline) visionEnabled() bool {
 	return vs.VisionEnabled && vs.SupportsVision
 }
 
-func (p *ImagePipeline) runRecognizer(ctx context.Context, asset *db.ImageAsset, forPoll bool, override *VisionSettings) (*RecognitionResult, error) {
+func (p *ImagePipeline) runRecognizer(ctx context.Context, asset *db.ImageAsset, job db.MessageImageJob, forPoll bool, override *VisionSettings) (*RecognitionResult, error) {
 	if p.recognizer != nil {
 		return p.recognizer(ctx, asset, forPoll, override)
 	}
@@ -634,20 +614,7 @@ func (p *ImagePipeline) runRecognizer(ctx context.Context, asset *db.ImageAsset,
 		return &RecognitionResult{OCR: "", Description: "", Model: vs.Model}, nil
 	}
 
-	absRoot, err := filepath.Abs(p.root)
-	if err != nil {
-		return nil, err
-	}
-	absPath, err := filepath.Abs(asset.StoragePath)
-	if err != nil {
-		return nil, fmt.Errorf("invalid_image_path")
-	}
-	relCheck, err := filepath.Rel(absRoot, absPath)
-	if err != nil || strings.HasPrefix(relCheck, "..") || filepath.IsAbs(relCheck) {
-		return nil, fmt.Errorf("invalid_image_path")
-	}
-
-	data, err := os.ReadFile(absPath)
+	data, err := p.recognitionImageBytes(ctx, asset, job)
 	if err != nil {
 		return nil, err
 	}
@@ -743,20 +710,33 @@ func (p *ImagePipeline) runRecognizer(ctx context.Context, asset *db.ImageAsset,
 	return out, nil
 }
 
-func (p *ImagePipeline) persistBytes(data []byte) (string, string, error) {
+func imageDigest(data []byte) string {
 	sum := sha256.Sum256(data)
-	digest := hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:])
+}
+
+func (p *ImagePipeline) persistAsset(ctx context.Context, digest string, data []byte, mime string) error {
+	destPath, err := p.persistBytes(digest, data)
+	if err != nil {
+		return err
+	}
+	return p.store.UpsertAsset(ctx, db.ImageAsset{
+		SHA256: digest, MimeType: mime, ByteSize: int64(len(data)), StoragePath: destPath,
+	})
+}
+
+func (p *ImagePipeline) persistBytes(digest string, data []byte) (string, error) {
 	dir := filepath.Join(p.root, digest[:2])
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", "", err
+		return "", err
 	}
 	dest := filepath.Join(dir, digest)
 	if fi, err := os.Stat(dest); err == nil && !fi.IsDir() {
-		return digest, dest, nil
+		return dest, nil
 	}
 	tmp, err := os.CreateTemp(dir, "img-*.tmp")
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	tmpName := tmp.Name()
 	cleanup := true
@@ -767,20 +747,20 @@ func (p *ImagePipeline) persistBytes(data []byte) (string, string, error) {
 	}()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return "", "", err
+		return "", err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return "", "", err
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
-		return "", "", err
+		return "", err
 	}
 	if err := os.Rename(tmpName, dest); err != nil {
-		return "", "", err
+		return "", err
 	}
 	cleanup = false
-	return digest, dest, nil
+	return dest, nil
 }
 
 func (p *ImagePipeline) hashMutex(digest string) *sync.Mutex {

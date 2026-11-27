@@ -220,6 +220,7 @@ func runBot(
 		Store: manager, RootDir: filepath.Join(cfg.DataDirectory(), "images"),
 		VisionProvider: func() media.VisionSettings { return visionSettings(cfg) },
 		LLMClient:      newLLM("vision"), Publisher: ragHandler, WikiHook: wikiRuntime.Collector, Logger: logger,
+		ReclaimDetachedCache: cfg.InPlaceSaaS(),
 	})
 	ragHandler.SetImagePipeline(images)
 	ragHandler.Start(ctx)
