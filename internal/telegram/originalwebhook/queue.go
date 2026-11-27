@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
@@ -469,11 +468,11 @@ func (q *Queue) Register(ctx context.Context, send func(context.Context) error) 
 	defer tx.Rollback()
 	var mode string
 	e = tx.QueryRowContext(ctx, "SELECT mode FROM main_bot_transport WHERE bot_id=? FOR UPDATE", q.bot).Scan(&mode)
-	if e != nil {
+	if e != nil && !errors.Is(e, sql.ErrNoRows) {
 		return e
 	}
 	if mode != "webhook" {
-		return fmt.Errorf("original receiver still uses %s", strings.TrimSpace(mode))
+		return ErrWebhookInactive
 	}
 	if e = send(ctx); e != nil {
 		return e

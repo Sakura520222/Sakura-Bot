@@ -22,6 +22,9 @@ type RemoteReceiver struct {
 
 var ErrNativeInactive = errors.New("original MTProto receiver is no longer active")
 
+// ErrWebhookInactive means the original receiver has not activated Webhook mode.
+var ErrWebhookInactive = errors.New("original Webhook cutover is not active")
+
 // RecordNative persists the protocol-independent facts before the original
 // dispatcher may act. No message, callback payload or access hash is stored.
 func (q *Queue) RecordNative(ctx context.Context, event mtproto.WebhookEvent) (bool, error) {

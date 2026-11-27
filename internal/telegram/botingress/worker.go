@@ -16,6 +16,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/originalwebhook"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/ratelimit"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 )
@@ -50,12 +51,17 @@ func (r *Runtime) consumeInbox(ctx context.Context, allowRegistration bool) erro
 		}
 		now := r.now()
 		if !registered && !now.Before(nextRegister) {
-			if err := r.register(ctx); err != nil {
-				r.logger.Warn("Telegram Webhook 注册失败，稍后重试", "account", r.account)
-				nextRegister = now.Add(time.Minute)
-			} else {
+			err := r.register(ctx)
+			switch {
+			case err == nil:
 				registered = true
 				r.logger.Info("Telegram Webhook 已注册", "account", r.account)
+			case errors.Is(err, originalwebhook.ErrWebhookInactive):
+				// The main process activates the cutover after its RPC client connects.
+				nextRegister = now.Add(time.Second)
+			default:
+				r.logger.Warn("Telegram Webhook 注册失败，稍后重试", "account", r.account)
+				nextRegister = now.Add(time.Minute)
 			}
 		}
 		if !now.Before(cleanup) {

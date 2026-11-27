@@ -49,6 +49,93 @@ func (f *commandRecorder) BotID() int64                                         
 func (f *commandRecorder) IsConnected() bool                                         { return true }
 
 func TestMySQLOriginalWebhookBridge(t *testing.T) { withMySQLIngress(t, testOriginalBridge) }
+
+func TestMySQLOriginalWebhookRegistersAfterCutover(t *testing.T) {
+	withMySQLIngress(t, func(t *testing.T, db *sql.DB, d database.Dialect) {
+		const endpoint = "https://console.example/webhooks/telegram/bot/main"
+		registered := make(chan struct{}, 1)
+		remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var request struct {
+				URL                string `json:"url"`
+				DropPendingUpdates *bool  `json:"drop_pending_updates"`
+			}
+			if r.URL.Path != "/bot139:synthetic/setWebhook" || json.NewDecoder(r.Body).Decode(&request) != nil ||
+				request.URL != endpoint || request.DropPendingUpdates == nil || *request.DropPendingUpdates {
+				t.Error("unexpected webhook registration")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
+			registered <- struct{}{}
+		}))
+		defer remote.Close()
+		tmp := t.TempDir()
+		env := filepath.Join(tmp, ".env")
+		settings := "SAKURA_DEPLOY_MODE=saas\nSAKURA_MAIN_TRANSPORT=webhook\n" +
+			"TELEGRAM_BOT_TOKEN=139:synthetic\nTELEGRAM_WEBHOOK_SECRET=synthetic-secret\n" +
+			"TELEGRAM_WEBHOOK_PUBLIC_URL=" + endpoint + "\n"
+		if err := os.WriteFile(env, []byte(settings), 0600); err != nil {
+			t.Fatal(err)
+		}
+		pdb := database.NewPlatformDB(db)
+		q := originalwebhook.New(pdb, 139, nil, originalwebhook.Policy{})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		if err := q.ActivateNative(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		rt, err := NewMain(config.New(env, filepath.Join(tmp, "config.json")), pdb, d,
+			tg.NewDirectBotAPI(tg.WithDirectBaseURL(remote.URL)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt.UseOriginalQueue(q)
+		firstAttemptFinished := make(chan struct{})
+		resume := make(chan struct{})
+		var clockReads atomic.Int32
+		rt.now = func() time.Time {
+			if clockReads.Add(1) == 2 {
+				// The first cleanup starts after the initial registration attempt.
+				close(firstAttemptFinished)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			}
+			return time.Now()
+		}
+		done := make(chan error, 1)
+		go func() { done <- rt.Run(ctx) }()
+		defer func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+		select {
+		case <-firstAttemptFinished:
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker did not reach the first registration attempt")
+		}
+		select {
+		case <-registered:
+			t.Fatal("registered before the original receiver activated Webhook mode")
+		default:
+		}
+		if err := q.ActivateWebhook(ctx, endpoint, func(context.Context) (originalwebhook.RemoteReceiver, error) {
+			return originalwebhook.RemoteReceiver{}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		close(resume)
+		select {
+		case <-registered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker did not promptly register after the cutover")
+		}
+	})
+}
+
 func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
 	ctx := t.Context()
 	const botID = int64(139)

@@ -124,6 +124,14 @@ class OriginalMainWebhookTest(unittest.TestCase):
             self.assertIn("telegram_qa_consumers WHERE bot_id=456", call.args[0])
             self.assertIn("IS_USED_LOCK", call.args[0])
 
+    def test_webhook_confirmation_allows_a_provider_retry(self):
+        plan = self.plan()
+        with patch.object(cutover, "receiver", side_effect=[("", 7), (plan.main_url, 7), (plan.qa_url, 0)]), \
+                patch.object(cutover, "mysql", side_effect=["webhook", "1"]), \
+                patch.object(cutover.time, "monotonic", side_effect=[0, 1, 65]), \
+                patch.object(cutover.time, "sleep"):
+            cutover.wait_for_receivers(plan, "webhook")
+
     def test_candidate_configuration_write_rolls_back_a_partial_update(self):
         plan, candidate = self.plan(), self.candidate()
         data_env, compose_env = Path("data/.env"), Path(".env")

@@ -365,7 +365,9 @@ def wait_for_health(plan, candidate=None):
 
 def wait_for_receivers(plan, expected_mode):
     expected_url = plan.main_url if expected_mode == "webhook" else ""
-    deadline = time.monotonic() + 45
+    # Allow one provider retry after the worker's one-minute retry delay.
+    deadline = time.monotonic() + (90 if expected_mode == "webhook" else 45)
+    upstream = "unavailable"
     while time.monotonic() < deadline:
         try:
             main, pending = receiver(plan.main_token)
@@ -374,6 +376,7 @@ def wait_for_receivers(plan, expected_mode):
             continue
         if main and main != expected_url:
             raise CutoverError("Telegram reports a different main Webhook endpoint")
+        upstream = "webhook" if main else "unset"
         if main == expected_url:
             try:
                 qa, _ = receiver(plan.qa_token)
@@ -386,7 +389,14 @@ def wait_for_receivers(plan, expected_mode):
                 print(f"main={mode} pending={pending} qa=webhook qa_worker=active")
                 return
         time.sleep(2)
-    raise CutoverError(f"the original receivers did not confirm {expected_mode} mode")
+    try:
+        mode = mysql(f"SELECT mode FROM main_bot_transport WHERE bot_id={plan.bot}", plan.database)
+    except CutoverError:
+        mode = "unavailable"
+    if mode not in {"mtproto", "webhook"}:
+        mode = "unavailable"
+    raise CutoverError(f"the original receivers did not confirm {expected_mode} mode "
+                       f"(main database mode={mode}, Telegram receiver={upstream})")
 
 
 def qa_consumer_active(plan):
