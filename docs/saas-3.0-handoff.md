@@ -8,7 +8,7 @@
 >
 > **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `894c8f3`（V65，含 §5.63 控制台响应热修和 §5.64 智能助手频道标签修复）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 生产升级和回滚点见 §5.58、§5.59、§5.63、§5.64。下一次 Webhook 交接候选从含 §5.62 至 §5.64 的实现分支构建，按 §5.37 的条件在原实例切换。
+> 生产升级和回滚点见 §5.58、§5.59、§5.63、§5.64。下一次 Webhook 交接候选为 §5.65 的 `8e62eba`，按 §5.37 的条件在原实例切换。
 
 ---
 
@@ -932,8 +932,10 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 
 ## 5.65 累计候选与 Windows Edge Relay
 
-- `b1835d4` 已编译含单进程启动、收件隔离和控制台响应改进的 V65 累计候选。全量 Go 单测及租户 SQL 门禁通过，服务器核验了三个程序、240 个 WebUI 文件、启动字段以及 Linux 主程序和 Edge Relay 入口。下一次生产交接构建须纳入 §5.64。
+- `b1835d4` 已编译含单进程启动、收件隔离和控制台响应改进的 V65 累计候选。全量 Go 单测及租户 SQL 门禁通过，服务器核验了三个程序、240 个 WebUI 文件、启动字段以及 Linux 主程序和 Edge Relay 入口。
 - Windows AMD64 便携包位于 `D:\Sakura-Bot-releases\saas-inplace-b1835d4\sakura-edge-relay-windows-amd64.zip`。解包运行通过，离线命令验证了加密状态更新及其余频道状态保留。真实设备授权与内容投递仍待验收。
+- 最新累计候选 `8e62eba` 已带上 §5.64 的频道标签修复及上一版页面资源。服务器核验了三个程序、236 个 WebUI 文件和容器启动字段。镜像为 `sakura-bot:saas-inplace-8e62eba`，ID 为 `sha256:03431950d3cb906a4ab6b8e89259125b0817a234deb6a6e97cdd81c760725693`。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-8e62eba\release.txt`。
+- 只读交接预检确认候选镜像和原 Compose 匹配。Telegram 待投递 1,007 条，原 MTProto 连续回执 717 秒，心跳延迟 2,358 毫秒，预检返回 2。原 8081 返回就绪 HTTP 200，继续积累交接回执。
 
 ## 6. 验证命令速查（供接手者复核）
 
