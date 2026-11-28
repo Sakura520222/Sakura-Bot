@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `7c7da4a`（V65，含助手状态修复和 WebUI 启动优化）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `ee8a670`（V65，含 §5.63 的 WebUI 响应热修）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 生产升级和回滚点见 §5.58、§5.59。§5.61 的累计候选含 §5.60 的收件隔离修复，主 Bot 达到 §5.37 的交接条件后可在原实例切换到 Webhook。
+> 生产升级和回滚点见 §5.58、§5.59、§5.63。下一次 Webhook 交接候选从含 §5.62 和 §5.63 的实现分支构建，按 §5.37 的条件在原实例切换。
 
 ---
 
@@ -912,6 +912,17 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 在 512 MiB 隔离测试容器中，连接隔离 MySQL 和模拟 Telegram，验证了进程内助手轮询、停止、Wiki 内部鉴权、全局内存配置和日志设定的保留。原 SaaS 双进程助手 Webhook 联合消费、全量 Go 单测、静态检查及租户 SQL 门禁通过。真实主 Bot 配合低内存整机启动仍待验收。
 - 累计候选镜像 `sakura-bot:saas-inplace-56ee729` 的 ID 为 `sha256:76378ea69e5a6be6dc18181aa8fa2eed63b5406f70f1c9e56cfc2acc1efe94b0`。已核验三个程序、220 个 WebUI 文件、启动字段和 Linux 主程序的 `--all-in-one` 入口。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-56ee729\release.txt`。
 - 原 8081 运行 `7c7da4a`，就绪检查返回 200，助手消费活跃。最新交接预检有 1,332 条上游待处理更新和 3,101 秒连续回执，尚未放行。
+
+## 5.62 单进程整机启动与普通 HTTP 登录验收
+
+- `5a43952` 使用 gotd 的 MTProto 测试服务器、模拟助手 Bot API 和隔离 MySQL 8.4.13 运行正常的单进程启动链。应用容器限额 512 MiB 并关闭额外交换空间，主 Bot、助手、内置工作任务和 WebUI 共同运行。无额外 Redis、S3、Qdrant 或 HTTPS 服务，容器峰值约 239 MiB，包含模拟器与测试程序。
+- 实测首次管理员设置、重新输入密码登录、管理员会话、WebUI HTML 和运维接口。运维状态的助手 PID 与同一进程 PID 一致。通过运维接口停止助手后，主服务仍健康。真实 Telegram 账号及长期资源负载仍待验收。
+
+## 5.63 原 8081 控制台响应热修
+
+- 首屏提前发出会话请求和资源加载。首页取得授权后预取仪表板主数据；会话失效或租户变化时丢弃已预取的内容。首次登录缺少刷新 Cookie 时省去额外的续期请求。语言目录按需加载，定时与运行状态接口独立更新，导航预取使用 Vue Router 实际路由加载器。
+- 50 毫秒延迟、4 MiB/s 的同一限速对照中，登录表单从 1.15 秒降至 0.63 秒，仪表板主数据约 1.09 秒，定时任务切页从 351 毫秒降至 119 毫秒。模拟定时接口延迟 1.75 秒时，仪表板主数据从 2.63 秒降至 1.08 秒。首屏压缩脚本从约 286 KB 降至 226 KB。
+- 实现分支为 `c37ef1a`，由现网基线单独回移得到 `ee8a670`，已更新原 8081。原端口和公网入口、启动资源、无缓存会话元数据及助手消费均已复核。镜像 ID 为 `sha256:960b6bf00a5084f6844b45e546473347fe9ac46a555334e9edc67d54ad59bc28`，回滚镜像为 `7c7da4a`，回滚点为 `/root/Sakura-Bot/backups/original-v65-response-63mc99k8/`。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-ee8a670\release.txt`。
 
 ## 6. 验证命令速查（供接手者复核）
 
