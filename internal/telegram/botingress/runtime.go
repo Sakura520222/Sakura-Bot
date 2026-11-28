@@ -67,6 +67,7 @@ type Runtime struct {
 	logger                            *slog.Logger
 	now                               func() time.Time
 	wake                              chan struct{}
+	mainInbox                         *mainInboxSlots
 	identityMu                        sync.Mutex
 	botUsername                       string
 	identityUntil                     time.Time
@@ -142,6 +143,9 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 		guard:        managedguard.New(db.Scoped(), dialect),
 		archive:      knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
 		api: api.ForAccount(opmetrics.Main), logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
+	if account == "main" {
+		r.mainInbox = &mainInboxSlots{active: make(map[string]int)}
+	}
 	if secret != "" {
 		r.Handler = botapi.NewWebhookHandler(func(_ context.Context, id string) (string, bool, error) { return secret, id == r.account, nil }, r.enqueue)
 	}

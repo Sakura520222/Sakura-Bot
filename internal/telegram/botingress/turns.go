@@ -4,9 +4,52 @@ package botingress
 
 import (
 	"context"
-	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"sync"
 	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 )
+
+const inboxConsumers = 4
+
+// A main runtime keeps one additional safety or interaction consumer. Limiting
+// each tenant to the ordinary capacity leaves a worker free for other tenants,
+// including when the busy tenant is itself submitting safety work.
+type mainInboxSlots struct {
+	mu     sync.Mutex
+	active map[string]int
+}
+
+func (s *mainInboxSlots) saturated() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var tenants []string
+	for tenant, count := range s.active {
+		if count >= inboxConsumers {
+			tenants = append(tenants, tenant)
+		}
+	}
+	return tenants
+}
+
+func (s *mainInboxSlots) acquire(tenant string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active[tenant] >= inboxConsumers {
+		return false
+	}
+	s.active[tenant]++
+	return true
+}
+
+func (s *mainInboxSlots) release(tenant string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active[tenant]--
+	if s.active[tenant] == 0 {
+		delete(s.active, tenant)
+	}
+}
 
 // A bot-wide monotonically increasing turn prevents a tenant with old jobs
 // from monopolizing claims. It remains ordered across replicas and clock ties.
@@ -44,17 +87,17 @@ func (r *Runtime) recordTurn(ctx context.Context, tid string) error {
 	}
 	return tx.Commit()
 }
-func (r *Runtime) runAdditionalConsumer(ctx context.Context) error {
+func (r *Runtime) runAdditionalConsumer(ctx context.Context, process func(context.Context) (bool, error)) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-r.wake:
 		case <-timer.C:
 		}
-		worked, err := r.ProcessOne(ctx)
+		worked, err := process(ctx)
 		delay := time.Second
 		if err == nil && worked {
 			delay = time.Millisecond
@@ -72,15 +115,20 @@ func (r *Runtime) RunAssistant(ctx context.Context) error {
 func (r *Runtime) runConcurrentInbox(ctx context.Context) error {
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
-	done := make(chan struct{}, 3)
-	for range 3 {
-		go func() { _ = r.runAdditionalConsumer(child); done <- struct{}{} }()
+	var workers sync.WaitGroup
+	for range inboxConsumers - 1 {
+		workers.Go(func() { r.runAdditionalConsumer(child, r.ProcessOne) })
+	}
+	if r.mainInbox != nil {
+		workers.Go(func() {
+			r.runAdditionalConsumer(child, func(ctx context.Context) (bool, error) {
+				return r.processOne(ctx, " AND ("+safetyInboxKind+" OR "+interactiveInboxKinds+")")
+			})
+		})
 	}
 	// Only the primary consumer registers the receiver and prunes the inbox.
 	err := r.consumeInbox(child, true)
 	cancel()
-	for range 3 {
-		<-done
-	}
+	workers.Wait()
 	return err
 }

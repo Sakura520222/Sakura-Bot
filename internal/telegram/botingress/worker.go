@@ -23,7 +23,11 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 )
 
-const maxAttempts = 10
+const (
+	maxAttempts           = 10
+	safetyInboxKind       = "i.kind='guard'"
+	interactiveInboxKinds = "i.kind IN ('picker','selection','agent_preview','agent_decision','guard_review','payment_support')"
+)
 
 type entry struct {
 	partition                   string
@@ -104,20 +108,33 @@ func (r *Runtime) processOne(ctx context.Context, kindFilter string, filterArgs 
 	}()
 	now := r.now().UnixMilli()
 	args := append([]any{r.account, r.botID, now}, filterArgs...)
+	if r.mainInbox != nil {
+		for _, tenant := range r.mainInbox.saturated() {
+			kindFilter += " AND i.tenant_id<>?"
+			args = append(args, tenant)
+		}
+	}
 	args = append(args, now)
-	err = r.db.Raw().QueryRowContext(ctx, `SELECT i.update_id,i.status,i.partition_key,i.kind FROM telegram_webhook_inbox i
+	err = r.db.Raw().QueryRowContext(ctx, `SELECT i.update_id,i.status,i.partition_key,i.kind,i.tenant_id FROM telegram_webhook_inbox i
         LEFT JOIN telegram_dispatch_turns turn ON turn.account_id=i.account_id AND turn.bot_id=i.bot_id AND turn.tenant_id=i.tenant_id
         WHERE i.account_id=? AND i.bot_id=? AND i.status IN ('pending','working','sending') AND i.available_at<=?`+kindFilter+`
         AND NOT EXISTS (SELECT 1 FROM telegram_webhook_partitions p WHERE p.account_id=i.account_id AND p.bot_id=i.bot_id AND p.partition_key=i.partition_key AND p.lease_until>?)
         AND NOT EXISTS (SELECT 1 FROM telegram_webhook_inbox prev WHERE prev.account_id=i.account_id AND prev.bot_id=i.bot_id
            AND prev.partition_key=i.partition_key AND prev.update_id<i.update_id AND prev.status IN ('pending','working','sending'))
-        ORDER BY CASE WHEN i.kind='guard' THEN 0 WHEN i.kind IN ('picker','selection','agent_preview','agent_decision','guard_review') THEN 1 WHEN i.kind IN ('assistant','qa_legacy') THEN 2 ELSE 3 END,
-          COALESCE(turn.served_at,0),i.available_at,i.update_id LIMIT 1`, args...).Scan(&e.id, &e.status, &e.partition, &e.kind)
+        ORDER BY CASE WHEN `+safetyInboxKind+` THEN 0 WHEN `+interactiveInboxKinds+` THEN 1 WHEN i.kind IN ('assistant','qa_legacy') THEN 2 ELSE 3 END,
+          COALESCE(turn.served_at,0),i.available_at,i.update_id LIMIT 1`, args...).Scan(&e.id, &e.status, &e.partition, &e.kind, &e.tenant)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if r.mainInbox != nil {
+		// Another consumer may have taken the final slot after the query.
+		if !r.mainInbox.acquire(e.tenant) {
+			return false, nil
+		}
+		defer r.mainInbox.release(e.tenant)
 	}
 	ctx = logging.WithOperation(ctx, logging.QueueTraceID("telegram-inbox", r.account,
 		strconv.FormatInt(r.botID, 10), strconv.FormatInt(e.id, 10)), r.account)
