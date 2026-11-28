@@ -8,7 +8,7 @@
 >
 > **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `7c7da4a`（V65，含助手状态修复和 WebUI 启动优化）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 生产升级和回滚点见 §5.58、§5.59。主 Bot 达到 §5.37 的交接条件后，使用 §5.60 的候选在原实例切换到 Webhook，并启用收件并发和租户隔离。
+> 生产升级和回滚点见 §5.58、§5.59。§5.61 的累计候选含 §5.60 的收件隔离修复，主 Bot 达到 §5.37 的交接条件后可在原实例切换到 Webhook。
 
 ---
 
@@ -121,7 +121,7 @@
 
 ### M1.8 拆除 `sakura-main` ↔ `sakura-qa` 单机回环与单活耦合 + 统一 Webhook 挂载
 - `internal/config/env.go` & `env_accessors.go`：新增 `SAKURA_MULTI_REPLICA`、`QA_BOT_EXEC_MODE`（`subprocess`/`external`）、`QA_BOT_WORKERS`、`INTERNAL_SERVICE_SECRET`、`WIKI_ASSISTANT_URL`、`WIKI_ASSISTANT_BIND`、`WIKI_RESEARCH_URL`、`TELEGRAM_WEBHOOK_SECRET`。
-- `internal/mainbot/bot.go` & `cmd/sakura-qa/{main.go,wiki_research.go,wiki_web.go}`：多副本/SaaS 模式下自动跳过单活租约锁（`HoldMainBotLease` / `HoldAssistantLease`）与子进程拉起，解除 `bot.WithWorkers(1)` 硬编码限制；内部助手/联网检索桥接支持可配置服务基址与独立内网密钥（彻底解耦 `127.0.0.1` 硬编码与 `QABotToken` 密钥耦合，自部署默认零配置平滑兼容）。
+- `internal/mainbot/bot.go` 与 `internal/qaruntime/{main.go,wiki_research.go,wiki_web.go}` 支持多副本 SaaS 下由编排器启动独立角色，Wiki 助手与联网检索可通过带独立密钥的内部服务通信。单进程自部署入口见 §5.61。
 - `internal/webapi/{server.go,routes_v1.go,routes_v1_tenant.go,routes_system.go}`：正式挂载 `POST /webhooks/telegram/bot/{account_id}`、`POST /api/v1/auth/{refresh,register,logout-all}`、`/api/v1/admin/invites` 与 `/api/v1/communities/*`（含 `DirectBotAPI` 实时 `getChatMember` 绑定核验适配器）；`SAKURA_DEPLOY_MODE=saas` 下强制返回 `403 Forbidden` 禁用宿主机重启/清库/子进程接口。
 
 ---
@@ -270,7 +270,7 @@ internal/db                       (兼容现有 Manager，组合 ScopedDB/Platfo
 3. **SaaS 模式禁用本地管理员自助初始化**。`/api/v1/auth/setup` 是公开接口且创建的是平台超级管理员；自部署先到先得是预期行为，但托管实例上通常永远不会创建本地管理员，放行等于任何人都能自助成为平台所有者。现在 `SAKURA_DEPLOY_MODE=saas` 下返回 `403 LOCAL_SETUP_DISABLED`，`/api/v1/auth/session` 也不再报告 `needs_local_setup`。
 4. **绑定接口暂只对部署所有者开放**。`managed-chats/verify` 的 `telegram_user_id` 完全由客户端自报，`getChatMember` 只能证明「某个 Telegram 用户是该群管理员」，无法证明其就是当前登录账号——受邀租户填入他人群组的真实管理员 ID 即可抢注「平台 Bot 已是管理员但尚未登记」的群。在 Bot 侧回执流落地之前，非部署所有者调用返回 `403 BIND_RECEIPT_REQUIRED`（判断在消费一次性令牌之前，不会烧掉令牌）。**P3 需先实现回执流**：主 Bot 收到 `startgroup` / `startchannel` 深链产生的 `/start bind_<token>` 后核验发送者并把回执写入 `interactive_sessions`，`verify` 接口只信任服务端回执，届时才能对普通租户开放。
 5. **配置导入脱敏**（`internal/platform/configstore/importer.go`）。导入器把整份 `config.json` 原样写入 MySQL，其中包含 `ai_profiles[].api_key` 与 `ai_providers[].api_key`。现在导入前把这些凭据字段置空，并在每次启动时清洗早期版本已明文写入的旧快照（只处理 `updated_by = legacy_importer` 的行，业务代码接管后的命名空间不受影响）。**已部署过本分支早期构建的实例（含生产测试实例）下次启动会自动完成清洗**，日志会打印 `namespaces_redacted`；此前生成的数据库备份中仍含有明文密钥，请按需轮换密钥并清理旧备份。
-6. **助手桥接的非回环监听要求独立密钥**（`cmd/sakura-qa/wiki_web.go`）。`WIKI_ASSISTANT_BIND` 不是回环地址时必须配置 `INTERNAL_SERVICE_SECRET`，否则拒绝监听并记录错误（原先 `0.0.0.0` 无条件放行，鉴权密钥回退为由 QA Bot Token 派生）。
+6. **助手桥接的非回环监听要求独立密钥**（`internal/qaruntime/wiki_web.go`）。`WIKI_ASSISTANT_BIND` 不是回环地址时必须配置 `INTERNAL_SERVICE_SECRET`，否则拒绝监听并记录错误（原先 `0.0.0.0` 无条件放行，鉴权密钥回退为由 QA Bot Token 派生）。
 
 ### 5.5.3 正确性修复
 
@@ -904,6 +904,14 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - Redis 持续负载验证中，另一租户的 24 次 P0/P1 发送全部获准，限流等待 P95 为 1.25 毫秒。Go 单测、静态检查和租户 SQL 门禁通过。候选继续使用 V65 数据库结构。
 - `server` 上的候选镜像 `sakura-bot:saas-inplace-7d98801` 的 ID 为 `sha256:630e67167cbae24e5c616bedf9558afd70ca20a2d27c76fe6614143d8cb2bf9e`。已核验三个程序、220 个原 WebUI 文件与 Compose 启动字段。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-7d98801\release.txt`。
 - 原 8081 就绪检查返回 200，助手消费活跃。候选与现网的交接预检记录 1,371 条上游待处理更新、1,122 秒连续回执，尚未达到主 Bot Webhook 交接条件。交接时使用本节候选及其镜像 ID。
+
+## 5.61 单进程自部署入口与助手生命周期
+
+- `sakura-main --all-in-one` 把轮询助手和既有内置工作任务接入同一进程。助手复用原有长轮询、配额、投稿、申诉和问答装配；控制台和 Bot 命令继续通过原管理器启停助手。重启等待上一轮退出。助手使用进程总内存与主日志配置。独立 `sakura-qa` 继续使用同一套运行时和现有 SaaS Webhook 接收方式。[自部署命令](go-deployment.md#单进程自部署)
+- Wiki 助手和联网检索在单进程模式通过本地 Handler 互相调用，沿用会话鉴权、流式响应和取消信号。独立进程的服务地址和鉴权设置继续有效。
+- 在 512 MiB 隔离测试容器中，连接隔离 MySQL 和模拟 Telegram，验证了进程内助手轮询、停止、Wiki 内部鉴权、全局内存配置和日志设定的保留。原 SaaS 双进程助手 Webhook 联合消费、全量 Go 单测、静态检查及租户 SQL 门禁通过。真实主 Bot 配合低内存整机启动仍待验收。
+- 累计候选镜像 `sakura-bot:saas-inplace-56ee729` 的 ID 为 `sha256:76378ea69e5a6be6dc18181aa8fa2eed63b5406f70f1c9e56cfc2acc1efe94b0`。已核验三个程序、220 个 WebUI 文件、启动字段和 Linux 主程序的 `--all-in-one` 入口。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-56ee729\release.txt`。
+- 原 8081 运行 `7c7da4a`，就绪检查返回 200，助手消费活跃。最新交接预检有 1,332 条上游待处理更新和 3,101 秒连续回执，尚未放行。
 
 ## 6. 验证命令速查（供接手者复核）
 
