@@ -1,8 +1,5 @@
-import { readonly, ref } from "vue";
+import { readonly, ref, shallowReactive } from "vue";
 import zhCN from "./locales/zh-CN.json" with { type: "json" };
-import enUS from "./locales/en-US.json" with { type: "json" };
-import zhTW from "./locales/zh-TW.json" with { type: "json" };
-import jaJP from "./locales/ja-JP.json" with { type: "json" };
 
 export type SupportedLocale = "zh-CN" | "en-US" | "zh-TW" | "ja-JP";
 
@@ -15,12 +12,13 @@ export const SUPPORTED_LOCALES: readonly { code: SupportedLocale; label: string 
 
 const LOCALE_STORAGE_KEY = "sakura_bot_locale";
 
-const catalogs: Record<SupportedLocale, Record<string, string>> = {
-  "zh-CN": zhCN,
-  "en-US": enUS,
-  "zh-TW": zhTW,
-  "ja-JP": jaJP,
+const catalogs = shallowReactive<Partial<Record<SupportedLocale, Record<string, string>>>>({ "zh-CN": zhCN });
+const loaders = {
+  "en-US": () => import("./locales/en-US.json", { with: { type: "json" } }),
+  "zh-TW": () => import("./locales/zh-TW.json", { with: { type: "json" } }),
+  "ja-JP": () => import("./locales/ja-JP.json", { with: { type: "json" } }),
 };
+const pendingCatalogs = new Map<SupportedLocale, Promise<void>>();
 
 export function normalizeLocale(raw: string | null | undefined): SupportedLocale | null {
   if (!raw) return null;
@@ -44,8 +42,27 @@ function detectInitialLocale(): SupportedLocale {
 }
 
 const currentLocale = ref<SupportedLocale>(detectInitialLocale());
+let selection = 0;
 
-export function setLocale(locale: SupportedLocale) {
+export function preloadLocale(locale: SupportedLocale = currentLocale.value): Promise<void> {
+  if (locale === "zh-CN" || catalogs[locale]) return Promise.resolve();
+  const pending = pendingCatalogs.get(locale);
+  if (pending) return pending;
+  const request = loaders[locale]().then(({ default: catalog }) => {
+    catalogs[locale] = catalog;
+  }).finally(() => pendingCatalogs.delete(locale));
+  pendingCatalogs.set(locale, request);
+  return request;
+}
+
+export async function setLocale(locale: SupportedLocale) {
+  const requested = ++selection;
+  try {
+    await preloadLocale(locale);
+  } catch {
+    return;
+  }
+  if (requested !== selection) return;
   currentLocale.value = locale;
   if (typeof window !== "undefined") {
     try {

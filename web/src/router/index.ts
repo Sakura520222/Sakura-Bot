@@ -1,6 +1,7 @@
 import { isTenantPage } from "./tenant-pages";
-import { createRouter, createWebHistory } from "vue-router";
+import { createRouter, createWebHistory, loadRouteLocation } from "vue-router";
 import { fetchSession } from "../api/auth";
+import { preloadLocale } from "../i18n";
 import { appRoutes } from "./routes.ts";
 
 const router = createRouter({
@@ -14,11 +15,14 @@ const router = createRouter({
 // P1 路由守卫：以服务端 HttpOnly Cookie 会话（/api/v1/auth/session）为权威真相源，
 // 并对 /admin/* 强制校验 platform_owner 权限。
 router.beforeEach(async (to) => {
+  const catalog = preloadLocale().catch(() => undefined);
   if (!to.matched.some((record) => record.name === "PublicWiki")) {
     // Start the shared providers while the router checks the session and resolves the view.
     void import("../components/AdminProviders.vue").catch(() => undefined);
   }
   if (to.meta.public) {
+    void loadRouteLocation(to).catch(() => undefined);
+    await catalog;
     return true;
   }
   try {
@@ -34,6 +38,8 @@ router.beforeEach(async (to) => {
     }
     if (to.meta.requiresSupportOperator && !session.break_glass_operator) return "/communities";
     if (session.legacy_admin_access === false && !isTenantPage(to.path) && !(to.name==="WikiAdmin" && session.original_wiki_admin_access)) return "/communities";
+    void loadRouteLocation(to).catch(() => undefined);
+    await catalog;
     return true;
   } catch {
     return "/login";

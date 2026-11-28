@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createMemoryHistory, createRouter } from "vue-router";
-import { normalizeLocale, SUPPORTED_LOCALES, translate } from "../src/i18n/index.ts";
+import { normalizeLocale, preloadLocale, SUPPORTED_LOCALES, translate } from "../src/i18n/index.ts";
 import { appRoutes } from "../src/router/routes.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -42,12 +42,13 @@ test("all 4 WebUI locale catalogs have complete keys and matching placeholders",
   }
 });
 
-test("locale normalization and translation interpolation work across all 4 locales", () => {
+test("locale normalization and translation interpolation work across all 4 locales", async () => {
   assert.equal(normalizeLocale("zh-Hant-TW"), "zh-TW");
   assert.equal(normalizeLocale("zh_CN"), "zh-CN");
   assert.equal(normalizeLocale("en-GB"), "en-US");
   assert.equal(normalizeLocale("ja"), "ja-JP");
   assert.equal(normalizeLocale("fr-FR"), null);
+  await Promise.all(SUPPORTED_LOCALES.map(({ code }) => preloadLocale(code)));
 
   assert.equal(
     translate("en-US", "platform.error.config_conflict", { version: 7 }),

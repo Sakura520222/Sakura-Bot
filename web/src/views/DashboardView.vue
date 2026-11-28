@@ -146,6 +146,8 @@ import { computed, h, onMounted, onUnmounted, ref } from "vue";
 import type { Component } from "vue";
 import { NIcon, useMessage } from "naive-ui";
 import { getDashboard, getSchedules, getSystemStatus } from "@/api/modules";
+import { useAuthSession } from "@/api/auth";
+import { takeStartupDashboard } from "@/api/startup";
 import type { BotStatus, ScheduleInfo } from "@/api/modules";
 import {
   BuildOutlined,
@@ -182,6 +184,7 @@ const POLL_MS = 30_000; // 轮询间隔：状态条与统计保持近实时，�
 
 const checkTime = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" });
 const message = useMessage();
+const { session } = useAuthSession();
 
 // ── 三态状态：每个数据源独立记录成功/失败，任何失败都有可见呈现 ──
 const attempted = ref(false); // 首次加载是否已完成（骨架屏只在首屏出现）
@@ -398,7 +401,7 @@ function formatNextRun(row: ScheduleInfo): string {
 // ── 数据加载：各源独立 try/catch 并落错误状态，失败绝不再被吞掉 ──
 async function loadDashboard() {
   try {
-    const res = await getDashboard();
+    const res = await takeStartupDashboard(session.value) ?? await getDashboard();
     if (res.success) {
       dash.value = res.data;
       dashError.value = false;
@@ -407,6 +410,8 @@ async function loadDashboard() {
     }
   } catch {
     dashError.value = true;
+  } finally {
+    attempted.value = true;
   }
 }
 
@@ -442,7 +447,6 @@ async function refreshAll(options: { silent?: boolean; showSpinner?: boolean } =
   // 三个数据源并行拉取，各自把结果（含失败）写入可见状态后汇聚
   await Promise.all([loadDashboard(), loadSchedules(), loadSystemStatus()]);
   lastChecked.value = new Date();
-  if (!attempted.value) attempted.value = true;
   if (options.showSpinner) refreshing.value = false;
   // 手动刷新失败时给一次性 toast；轮询失败由错误态/降级徽标承载，避免连续弹窗骚扰
   if (!options.silent && (dashError.value || schedError.value)) {

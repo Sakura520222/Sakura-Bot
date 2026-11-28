@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import axios from "axios";
 import apiClient from "../src/api/client.ts";
+import type { AuthSessionData } from "../src/api/auth.ts";
+import { discardStartup, takeStartupDashboard, type DashboardSnapshot } from "../src/api/startup.ts";
 
 // 会话续期逻辑位于 axios 响应拦截器中，这里用可脚本化的 adapter 驱动真实拦截器，
 // 验证：401 触发一次续期并重放、并发 401 共用同一次续期、认证接口与 Wiki 自有会话接口的 401 不触发续期、续期失败不重试。
@@ -13,6 +15,27 @@ const calls: Call[] = [];
 let responder: (method: string, url: string, attempt: number) => Reply | Promise<Reply> = () => ({ status: 200, data: {} });
 let redirectedTo: string | null = null;
 const localStore = new Map<string, string>();
+
+test("startup dashboard results cannot cross session invalidation or tenant boundaries", async () => {
+  installGlobals();
+  const session = { authenticated: true, user_id: "user", tenant_id: "tenant-a" } as AuthSessionData;
+  const response = { success: true, data: { connected: true } };
+  window.__sakuraStartup = {
+    session: null,
+    dashboard: Promise.resolve({ user: "user", tenant: "tenant-b", response }),
+  };
+  assert.equal(await takeStartupDashboard(session), null);
+
+  let deliver!: (result: DashboardSnapshot) => void;
+  window.__sakuraStartup = {
+    session: null,
+    dashboard: new Promise((resolve) => { deliver = resolve; }),
+  };
+  const waiting = takeStartupDashboard(session);
+  discardStartup();
+  deliver({ user: "user", tenant: "tenant-a", response });
+  assert.equal(await waiting, null);
+});
 
 function installGlobals() {
   Object.defineProperty(globalThis, "localStorage", {

@@ -1,8 +1,10 @@
 import { readonly, ref } from "vue";
 import apiClient, { setDisplayedTenant } from "./client";
+import { discardStartup, takeStartupSession } from "./startup";
 
 export interface AuthSessionData {
   authenticated: boolean;
+  can_refresh?: boolean;
   user_id?: string;
   username?: string;
   display_name?: string;
@@ -42,17 +44,20 @@ interface V1Envelope<T> {
 const sessionState = ref<AuthSessionData | null>(null);
 let inflight: Promise<AuthSessionData> | null = null;
 
-export async function fetchSession(force = false): Promise<AuthSessionData> {
+export async function fetchSession(force = false, options: { startup?: boolean } = {}): Promise<AuthSessionData> {
   if (!force && sessionState.value !== null) {
     return sessionState.value;
   }
   if (!force && inflight) {
     return inflight;
   }
-  inflight = apiClient
-    .get<V1Envelope<AuthSessionData>>("/v1/auth/session")
+  const prefetched = !force || options.startup ? takeStartupSession() : null;
+  if (force && !prefetched) discardStartup();
+  const fetchCurrent = () => apiClient.get<V1Envelope<AuthSessionData>>("/v1/auth/session").then((response) => response.data);
+  const load = prefetched ? prefetched.then((response) => response?.data ? response : fetchCurrent()) : fetchCurrent();
+  const request: Promise<AuthSessionData> = load
     .then((res) => {
-      const data: AuthSessionData = res.data?.data ?? {
+      const data: AuthSessionData = res?.data ?? {
         authenticated: false,
         https: false,
         deploy_mode: "self_hosted",
@@ -61,18 +66,23 @@ export async function fetchSession(force = false): Promise<AuthSessionData> {
         needs_local_setup: false,
         legacy_token_auth: true,
       };
-      sessionState.value = data;
-      setDisplayedTenant(data.tenant_id);
+      if (inflight === request) {
+        sessionState.value = data;
+        setDisplayedTenant(data.tenant_id);
+      }
       return data;
     })
     .finally(() => {
-      inflight = null;
+      if (inflight === request) inflight = null;
     });
-  return inflight;
+  inflight = request;
+  return request;
 }
 
 export function clearCachedSession() {
   sessionState.value = null;
+  inflight = null;
+  discardStartup();
 }
 
 export async function setupLocalAdmin(payload: {

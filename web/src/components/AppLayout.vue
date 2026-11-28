@@ -38,6 +38,8 @@
                       class="navigation-link"
                       :aria-label="item.label"
                       :title="collapsed && !isMobile ? item.label : undefined"
+                      @pointerenter="prefetchRoute(item.key)"
+                      @focus="prefetchRoute(item.key)"
                       @click="handleNavigationClick($event, item.key)"
                     >
                       <component :is="item.icon" class="navigation-icon" aria-hidden="true" />
@@ -150,7 +152,7 @@
 import { isTenantPage } from "@/router/tenant-pages";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Component } from "vue";
 import {refreshPaymentUnread,unreadPayments,resetPaymentUnread} from "@/api/payments";
-import { useRoute, useRouter } from "vue-router";
+import { loadRouteLocation, useRoute, useRouter } from "vue-router";
 import { version as webuiVersion } from "../../package.json";
 import { logoutV1, useAuthSession } from "@/api/auth";
 import apiClient from "@/api/client";
@@ -174,6 +176,9 @@ import {
 
 const router = useRouter();
 const route = useRoute();
+function prefetchRoute(path: string) {
+  void loadRouteLocation(router.resolve(path)).catch(() => undefined);
+}
 const { session, fetchSession } = useAuthSession();
 const { locale, locales, setLocale, t } = useI18n();
 const mobileViewport = window.matchMedia("(max-width: 760px)");

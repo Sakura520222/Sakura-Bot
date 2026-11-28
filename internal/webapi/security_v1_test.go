@@ -222,6 +222,16 @@ func TestV1DualStackCookieAuthCSRFAndAdminGuard(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"local_setup_available":true`) {
 		t.Fatal("configured setup should be advertised to this self-hosted console")
 	}
+	if !strings.Contains(w.Body.String(), `"can_refresh":false`) {
+		t.Fatal("a fresh login should not attempt session refresh")
+	}
+	refreshProbe := httptest.NewRequest(http.MethodGet, "/api/v1/auth/session", nil)
+	refreshProbe.AddCookie(&http.Cookie{Name: cookieRefreshHTTP, Value: "fixture-refresh-cookie"})
+	probe := httptest.NewRecorder()
+	server.ServeHTTP(probe, refreshProbe)
+	if probe.Code != http.StatusOK || !strings.Contains(probe.Body.String(), `"can_refresh":true`) || !strings.Contains(probe.Body.String(), `"authenticated":false`) {
+		t.Fatal("the probe should only advertise refresh and should not authenticate the request")
+	}
 
 	ownerFields := `{"username":"owner","display_name":"Owner","password":"StrongPassword!2026"`
 	for _, body := range []string{ownerFields + "}", ownerFields + `,"setup_token":"incorrect"}`} {

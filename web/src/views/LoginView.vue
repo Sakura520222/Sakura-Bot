@@ -349,7 +349,7 @@ async function handleTelegram(link: boolean) {
 
 onMounted(async () => {
   try {
-    let s = await fetchSession(true);
+    let s = await fetchSession(true, { startup: true });
     sessionChecked.value = true;
     isHTTPS.value = s.https;
     telegramReady.value = !!s.telegram_oidc_ready;
@@ -376,7 +376,7 @@ onMounted(async () => {
     }
     // 访问令牌刚过期但刷新令牌仍有效（例如隔天重新打开控制台）：静默续期后直接进入，无需重新输入密码。
     // 续期失败说明刷新令牌也已失效，正常停留在登录页。
-    if (s.local_auth_ready) {
+    if (s.local_auth_ready && s.can_refresh !== false) {
       try {
         await refreshSessionV1();
         s = await fetchSession(true);

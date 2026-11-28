@@ -311,6 +311,7 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 	u, tc, ok, _ := s.resolveRequestAuth(r, now)
 	data := map[string]any{
 		"authenticated":         ok,
+		"can_refresh":           !ok && extractRefreshCookie(r) != "",
 		"https":                 s.isRequestHTTPS(r),
 		"deploy_mode":           s.deployMode(),
 		"telegram_oidc_ready":   s.consoleOIDCReady(r),
