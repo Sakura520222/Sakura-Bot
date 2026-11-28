@@ -19,6 +19,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/automation"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
@@ -62,6 +63,7 @@ func runHostedRole(ctx context.Context, cfg *config.Config, serve, tasks bool) e
 	if err := manager.RunVersionedMigrations(ctx); err != nil {
 		return err
 	}
+	defer opmetrics.Start(ctx, manager.PlatformDB(), slog.Default())()
 	cache, err := sharedcache.Open(cfg)
 	if err != nil {
 		return err

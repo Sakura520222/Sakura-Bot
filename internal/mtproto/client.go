@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/filelock"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/telegram/updates"
@@ -402,6 +403,7 @@ func (c *Client) runBotOnce(
 		SessionStorage: sessionStore,
 		UpdateHandler:  handler,
 		NoUpdates:      opts.RPCOnly,
+		Middlewares:    []telegram.Middleware{ObserveFloodWaits(opmetrics.Main)},
 		OnConnectionState: func(state telegram.ConnectionState) {
 			if state == telegram.ConnectionStateDisconnected {
 				c.connected.Store(false)
@@ -827,6 +829,7 @@ func (m *UserBotManager) Start(ctx context.Context) error {
 	tgClient := telegram.NewClient(opts.APIID, opts.APIHash, telegram.Options{
 		SessionStorage: sessionStore,
 		UpdateHandler:  gaps,
+		Middlewares:    []telegram.Middleware{ObserveFloodWaits(opmetrics.UserBot)},
 		OnConnectionState: func(state telegram.ConnectionState) {
 			if state == telegram.ConnectionStateDisconnected {
 				c.connected.Store(false)

@@ -23,6 +23,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
@@ -131,9 +132,6 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 	if !ok {
 		return nil, errors.New("a valid main bot token is required for webhook ingress")
 	}
-	if api == nil {
-		api = tg.NewDirectBotAPI()
-	}
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -142,7 +140,7 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 		distribution: distribution.New(db, dialect, billing.NewService(db, dialect).AdmitForwardingRule),
 		guard:        managedguard.New(db.Scoped(), dialect),
 		archive:      knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
-		api: api, logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
+		api: api.ForAccount(opmetrics.Main), logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
 	if secret != "" {
 		r.Handler = botapi.NewWebhookHandler(func(_ context.Context, id string) (string, bool, error) { return secret, id == r.account, nil }, r.enqueue)
 	}

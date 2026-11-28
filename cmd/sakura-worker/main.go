@@ -15,6 +15,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/edgeclient"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	"github.com/Sakura520222/Sakura-Bot/internal/mainbot"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
@@ -72,6 +73,7 @@ func run(ctx context.Context) error {
 	if e := manager.RunVersionedMigrations(ctx); e != nil {
 		return e
 	}
+	defer opmetrics.Start(ctx, manager.PlatformDB(), slog.Default())()
 	pool, e := userbotpool.Open(cfg, manager.PlatformDB(), database.DialectMySQL)
 	if e != nil {
 		return e

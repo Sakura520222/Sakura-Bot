@@ -132,3 +132,5 @@ V28 起，主 Bot、助手和控制台使用默认租户的 MySQL 运行配置�
 `REDIS_URL` 连接本部署的私有 Redis 或 Valkey。`REDIS_NAMESPACE` 可分隔同一缓存实例上的多个部署。配置了 Redis 后，登录限流使用跨副本滑动窗口。缓存故障时认证接口返回 503。未配置 Redis 的托管控制台使用 MySQL 共享认证窗口。单实例自部署默认使用内存限流。`/api/health/ready` 检查 MySQL、已配置的 Redis 和 Qdrant。Qdrant 探针用配置中的凭据读取集合列表。平台所有者可在 `/admin/operations` 查看构建、数据库、队列与配置版本。
 
 为 `SAKURA_METRICS_TOKEN` 配置独立随机值后，Prometheus 可以用 Bearer 认证读取 `GET /metrics`。指标包含按固定入口划分的 HTTP 耗时、按账号类型聚合的 Telegram 收件积压、工作流积压与死信、当前账务预占，以及近 24 小时已结算的 Token 和费用。`sakura_operations_snapshot_up` 为 0 时，本次详细数据库采样失败，进程和既有数据库指标仍可读取。
+
+各运行角色在同一 MySQL 库累计 Telegram 上游限流响应和向量库检索耗时。FloodWait 计数按协议和账号类型汇总，向量耗时按 Qdrant 或 SQLite 分桶。托管 UserBot 在线人数取身份已核验、连接就绪且观测期限和租约有效的账号，在线率以已授权的就绪账号为分母。运行观测查询失败时，`sakura_runtime_observations_up` 为 0。计数每十秒批量写入，数据库写入结果未确认的批次会跳过重放。

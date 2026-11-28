@@ -10,6 +10,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/sharedcache"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
@@ -64,7 +65,7 @@ func openSharedQA(cfg *config.Config, db *database.PlatformDB, cache *sharedcach
 		return &qaAccount{runtime: rt, close: closeEngine}, nil
 	}
 	token := cfg.QABotToken()
-	pollAPI := tg.NewDirectBotAPI(tg.WithDirectTimeout(35 * time.Second))
+	pollAPI := tg.NewDirectBotAPI(tg.WithDirectTimeout(35 * time.Second)).ForAccount(opmetrics.Assistant)
 	return &qaAccount{runtime: rt, close: closeEngine, fetch: func(ctx context.Context, offset int64) ([]json.RawMessage, error) {
 		var batch []json.RawMessage
 		err := pollAPI.CallMethod(ctx, token, "getUpdates", map[string]any{"offset": offset, "timeout": 25, "limit": 20, "allowed_updates": allUpdateTypes}, &batch)

@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 )
 
 // Qdrant uses one cosine collection per trusted model ID and dimension.
@@ -279,6 +281,8 @@ func (q *Qdrant) Search(ctx context.Context, scope Scope, vector []float32, size
 	if err := validateSearch(ctx, scope, vector, size); err != nil {
 		return nil, err
 	}
+	started := time.Now()
+	defer func() { opmetrics.ObserveVectorSearch(opmetrics.Qdrant, time.Since(started)) }()
 	var response struct {
 		Points []struct {
 			ID      string        `json:"id"`

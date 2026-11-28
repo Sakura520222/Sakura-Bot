@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 )
@@ -81,8 +82,13 @@ func NewClient(b *bot.Bot, log Logger, timeout time.Duration) *Client {
 func (c *Client) Bot() *bot.Bot { return c.b }
 
 func (c *Client) GetFile(ctx context.Context, params *bot.GetFileParams) (*models.File, error) {
-	return call(ctx, 15*time.Second, func(ctx context.Context) (*models.File, error) { return c.b.GetFile(ctx, params) })
+	return c.GetFileWithTimeout(ctx, params, 15*time.Second)
 }
+
+func (c *Client) GetFileWithTimeout(ctx context.Context, params *bot.GetFileParams, timeout time.Duration) (*models.File, error) {
+	return call(ctx, timeout, func(ctx context.Context) (*models.File, error) { return c.b.GetFile(ctx, params) })
+}
+
 func (c *Client) FileDownloadLink(file *models.File) string { return c.b.FileDownloadLink(file) }
 
 // call 统一执行一次 TG API 调用：
@@ -118,7 +124,17 @@ func retryTelegram[T any](ctx context.Context, attempt func() (T, error)) (T, er
 func callOnce[T any](ctx context.Context, timeout time.Duration, fn func(context.Context) (T, error)) (T, error) {
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return fn(callCtx)
+	result, err := fn(callCtx)
+	ObserveAssistantBotAPIError(err)
+	return result, err
+}
+
+// ObserveAssistantBotAPIError also covers SDK calls that run outside Client, such as polling.
+func ObserveAssistantBotAPIError(err error) {
+	var flood *bot.TooManyRequestsError
+	if errors.As(err, &flood) {
+		opmetrics.ObserveFloodWait(opmetrics.BotAPI, opmetrics.Assistant)
+	}
 }
 
 // Rate waiting happens before the transport timeout. Every accepted retry

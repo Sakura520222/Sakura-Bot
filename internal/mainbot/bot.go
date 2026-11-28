@@ -26,6 +26,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/guard"
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
@@ -86,6 +87,7 @@ func runBot(
 	if err := manager.InitMainDatabase(ctx); err != nil {
 		return fmt.Errorf("初始化 MySQL: %w", err)
 	}
+	defer opmetrics.Start(ctx, manager.PlatformDB(), logger)()
 	cache, err := sharedcache.Open(cfg)
 	if err != nil {
 		return err
@@ -254,7 +256,7 @@ func runBot(
 	defer welcomeHandler.Stop()
 
 	summaryLLM := newLLM("summary")
-	directBot := tg.NewDirectBotAPI()
+	directBot := tg.NewDirectBotAPI().ForAccount(opmetrics.Main)
 	summaries := summary.NewService(summary.ServiceDeps{
 		ScopeSource: legacy.summaryScope, SourceAllowed: legacy.permitsOrigin,
 		Config: cfg, BotClient: botClient, HistoryClient: legacyHistory, DB: manager,

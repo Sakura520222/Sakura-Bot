@@ -10,9 +10,11 @@ import (
 	"image/png"
 	"math/big"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
@@ -41,9 +43,10 @@ func TelegramFromConfig(cfg *config.Config) (Telegram, error) {
 	return Telegram{AppID: id, AppHash: cfg.TelegramAPIHash()}, nil
 }
 
-func (t Telegram) client(mem *session.StorageMemory, handler telegram.UpdateHandler, guard func(context.Context) error) *telegram.Client {
+func (t Telegram) client(mem *session.StorageMemory, handler telegram.UpdateHandler, guard func(context.Context) error, onState func(telegram.ConnectionState)) *telegram.Client {
 	return telegram.NewClient(t.AppID, t.AppHash, telegram.Options{SessionStorage: mem, NoUpdates: handler == nil, UpdateHandler: handler,
-		Device: telegram.DeviceConfig{DeviceModel: "Sakura-Bot hosted read-only worker", AppVersion: "3.0"},
+		Device:            telegram.DeviceConfig{DeviceModel: "Sakura-Bot hosted read-only worker", AppVersion: "3.0"},
+		OnConnectionState: onState,
 		Middlewares: []telegram.Middleware{telegram.MiddlewareFunc(func(next tg.Invoker) telegram.InvokeFunc {
 			return func(ctx context.Context, in bin.Encoder, out bin.Decoder) error {
 				if e := guard(ctx); e != nil {
@@ -51,7 +54,7 @@ func (t Telegram) client(mem *session.StorageMemory, handler telegram.UpdateHand
 				}
 				return next.Invoke(ctx, in, out)
 			}
-		})},
+		}), mtproto.ObserveFloodWaits(opmetrics.UserBot)},
 	})
 }
 func classify(e error) error {
@@ -79,7 +82,7 @@ func (t Telegram) Login(ctx context.Context, expected int64, d Dialog) error {
 	var mem session.StorageMemory
 	dispatcher := tg.NewUpdateDispatcher()
 	loggedIn := qrlogin.OnLoginToken(dispatcher)
-	client := t.client(&mem, dispatcher, d.Guard)
+	client := t.client(&mem, dispatcher, d.Guard, nil)
 	return client.Run(ctx, func(ctx context.Context) error {
 		_, e := client.QR().Auth(ctx, loggedIn, func(c context.Context, token qrlogin.Token) error {
 			img, err := token.Image(1)
@@ -150,11 +153,16 @@ func (t Telegram) runClient(ctx context.Context, a Access, fn func(context.Conte
 	if e := mem.StoreSession(ctx, a.Session); e != nil {
 		return nil, e
 	}
-	c := t.client(&mem, nil, a.Guard)
+	var ready atomic.Bool
+	c := t.client(&mem, nil, a.Guard, func(state telegram.ConnectionState) {
+		ready.Store(state == telegram.ConnectionStateReady)
+	})
 	e := c.Run(ctx, func(ctx context.Context) error {
 		if e := verifySelf(ctx, c, a.Expected); e != nil {
 			return e
 		}
+		stop := a.observeConnection(ctx, ready.Load)
+		defer stop()
 		return fn(ctx, c)
 	})
 	if e != nil {

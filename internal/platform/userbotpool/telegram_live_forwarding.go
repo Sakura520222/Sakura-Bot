@@ -26,7 +26,7 @@ func (t Telegram) RunForwardingUpdates(ctx context.Context, access Access, short
 	if err := mem.StoreSession(ctx, access.Session); err != nil {
 		return nil, err
 	}
-	var verified atomic.Bool
+	var verified, ready atomic.Bool
 	handler := telegram.UpdateHandlerFunc(func(_ context.Context, updates tg.UpdatesClass) error {
 		if verified.Load() {
 			if hints := channelUpdateHints(updates); len(hints) > 0 {
@@ -40,6 +40,8 @@ func (t Telegram) RunForwardingUpdates(ctx context.Context, access Access, short
 			return guard(c)
 		}
 		return access.Guard(c)
+	}, func(state telegram.ConnectionState) {
+		ready.Store(state == telegram.ConnectionStateReady)
 	})
 	t.live = &telegramLiveSession{client: client, storage: &mem, expected: access.Expected, shortPoll: make(map[string]bool, len(shortPoll))}
 	for _, rule := range shortPoll {
@@ -56,6 +58,8 @@ func (t Telegram) RunForwardingUpdates(ctx context.Context, access Access, short
 		}
 		verified.Store(true)
 		defer verified.Store(false)
+		stop := access.observeConnection(c, ready.Load)
+		defer stop()
 		return run(c, t)
 	})
 	if err != nil {

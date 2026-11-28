@@ -101,9 +101,7 @@ type TelegramAPI interface {
 	DownloadLink(file *models.File) string
 }
 
-// TGClientAdapter TelegramAPI 的生产实现：复用 tg.Client 的统一 5s 超时与
-// 429 单次重试包装；GetFile/DownloadLink 经 tg.Client.Bot() 补齐（tg 包未导出
-// 的 call 泛型在此按同等语义复刻，避免改动已完成的兄弟包）。
+// TGClientAdapter TelegramAPI 的生产实现，复用 tg.Client 的超时与 429 单次重试。
 type TGClientAdapter struct {
 	Client *tg.Client
 }
@@ -125,41 +123,13 @@ func (a TGClientAdapter) AnswerCallbackQuery(ctx context.Context, params *bot.An
 
 // DownloadLink 实现 TelegramAPI。
 func (a TGClientAdapter) DownloadLink(file *models.File) string {
-	return a.Client.Bot().FileDownloadLink(file)
+	return a.Client.FileDownloadLink(file)
 }
 
 // GetFile 实现 TelegramAPI：5s 超时 + RetryAfter∈[0,60s] 单次睡眠重试
 // （README 硬规则 4，与 tg.api 的 call 泛型语义一致）。
 func (a TGClientAdapter) GetFile(ctx context.Context, fileID string) (*models.File, error) {
-	var (
-		res *models.File
-		err error
-	)
-	run := func(ctx context.Context) error {
-		res, err = a.Client.Bot().GetFile(ctx, &bot.GetFileParams{FileID: fileID})
-		return err
-	}
-
-	callCtx, cancel := context.WithTimeout(ctx, tg.DefaultAPITimeout)
-	err = run(callCtx)
-	cancel()
-	if err == nil {
-		return res, nil
-	}
-
-	var flood *bot.TooManyRequestsError
-	if !errors.As(err, &flood) || flood.RetryAfter < 0 || flood.RetryAfter > 60 {
-		return res, err
-	}
-	select {
-	case <-ctx.Done():
-		return res, ctx.Err()
-	case <-time.After(time.Duration(flood.RetryAfter)*time.Second + time.Second):
-	}
-	callCtx2, cancel2 := context.WithTimeout(ctx, tg.DefaultAPITimeout)
-	defer cancel2()
-	_ = run(callCtx2)
-	return res, err
+	return a.Client.GetFileWithTimeout(ctx, &bot.GetFileParams{FileID: fileID}, tg.DefaultAPITimeout)
 }
 
 // SubmissionRecord 一条投稿入库记录（字段与 submission_repo.py:76-92 的

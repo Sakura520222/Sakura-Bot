@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 )
@@ -163,6 +164,7 @@ type DirectBotAPI struct {
 	baseURL string
 	http    *http.Client
 	timeout time.Duration
+	account opmetrics.Account
 }
 
 // NewDirectBotAPI 构造 DirectBotAPI。
@@ -185,6 +187,23 @@ func NewDirectBotAPI(opts ...DirectBotOption) *DirectBotAPI {
 		d.timeout = DefaultDirectBotAPITimeout
 	}
 	return d
+}
+
+// ForAccount shares the HTTP client while tagging observations for this receiver.
+func (d *DirectBotAPI) ForAccount(account opmetrics.Account) *DirectBotAPI {
+	if d == nil {
+		d = NewDirectBotAPI()
+	}
+	configured := *d
+	configured.account = account
+	return &configured
+}
+
+func (d *DirectBotAPI) effectiveAccount() opmetrics.Account {
+	if d == nil {
+		return opmetrics.Other
+	}
+	return d.account
 }
 
 func (d *DirectBotAPI) effectiveBaseURL() string {
@@ -238,7 +257,7 @@ func (d *DirectBotAPI) CallMethodOnce(ctx context.Context, token, method string,
 func (d *DirectBotAPI) withoutRedirects() *DirectBotAPI {
 	client := *d.effectiveClient()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("unexpected Telegram API redirect") }
-	return &DirectBotAPI{baseURL: d.effectiveBaseURL(), timeout: d.effectiveTimeout(), http: &client}
+	return &DirectBotAPI{baseURL: d.effectiveBaseURL(), timeout: d.effectiveTimeout(), http: &client, account: d.effectiveAccount()}
 }
 
 // CallMethod 调用任意 Telegram Bot API 方法，并将 result 字段反序列化到 out（out 为 nil 时忽略返回值）。
@@ -283,6 +302,10 @@ func (d *DirectBotAPI) callHTTP(ctx context.Context, token, method, contentType 
 		return classifyTransportError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	limited := resp.StatusCode == http.StatusTooManyRequests
+	if limited {
+		opmetrics.ObserveFloodWait(opmetrics.BotAPI, d.effectiveAccount())
+	}
 
 	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
@@ -317,7 +340,10 @@ func (d *DirectBotAPI) callHTTP(ctx context.Context, token, method, contentType 
 		code = resp.StatusCode
 	}
 
-	if resp.StatusCode == http.StatusTooManyRequests || code == http.StatusTooManyRequests {
+	if limited || code == http.StatusTooManyRequests {
+		if !limited {
+			opmetrics.ObserveFloodWait(opmetrics.BotAPI, d.effectiveAccount())
+		}
 		retryAfter := 1.0
 		if env.Parameters != nil && env.Parameters.RetryAfter != nil {
 			retryAfter = *env.Parameters.RetryAfter

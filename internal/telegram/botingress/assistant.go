@@ -17,6 +17,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
@@ -78,13 +79,10 @@ func NewAssistant(cfg *config.Config, pdb *database.PlatformDB, d database.Diale
 	return r, nil
 }
 func assistantRuntime(pdb *database.PlatformDB, d database.Dialect, api *tg.DirectBotAPI, logger *slog.Logger, token string, id int64) *Runtime {
-	if api == nil {
-		api = tg.NewDirectBotAPI()
-	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Runtime{account: "assistant", token: token, botID: id, db: pdb, dialect: d, repo: tenantstore.NewRepository(pdb), archive: knowledgearchive.NewStore(pdb.Scoped(), d), api: api, logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
+	return &Runtime{account: "assistant", token: token, botID: id, db: pdb, dialect: d, repo: tenantstore.NewRepository(pdb), archive: knowledgearchive.NewStore(pdb.Scoped(), d), api: api.ForAccount(opmetrics.Assistant), logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
 }
 func commandWord(input string) (string, string) {
 	input = strings.TrimSpace(input)

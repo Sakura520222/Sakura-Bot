@@ -24,6 +24,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
@@ -104,9 +105,6 @@ func OpenCustomAccounts(cfg *config.Config, db *database.PlatformDB, dialect dat
 	if err != nil {
 		return nil, errors.New("invalid Custom Bot KEK")
 	}
-	if api == nil {
-		api = tg.NewDirectBotAPI()
-	}
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -116,7 +114,7 @@ func OpenCustomAccounts(cfg *config.Config, db *database.PlatformDB, dialect dat
 			reserved[id] = true
 		}
 	}
-	return &CustomAccounts{db: db, dialect: dialect, keys: keys, api: api, billing: bill, origin: u.Scheme + "://" + u.Host, reserved: reserved, logger: logger}, nil
+	return &CustomAccounts{db: db, dialect: dialect, keys: keys, api: api.ForAccount(opmetrics.Custom), billing: bill, origin: u.Scheme + "://" + u.Host, reserved: reserved, logger: logger}, nil
 }
 
 const customColumns = "c.id,c.bot_id,c.username,c.display_name,c.status,c.generation,c.tenant_id,c.credential,c.registered_url"

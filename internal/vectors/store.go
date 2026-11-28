@@ -36,6 +36,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	_ "modernc.org/sqlite" // 注册 "sqlite" 驱动（纯 Go，支持 file: URI 的 mode=ro）
 )
 
@@ -222,6 +223,8 @@ func (s *Store) Search(ctx context.Context, queryVec []float32, opts Options) ([
 	if s.expectedDim > 0 && len(queryVec) != s.expectedDim {
 		return nil, ErrDimensionMismatch
 	}
+	started := time.Now()
+	defer func() { opmetrics.ObserveVectorSearch(opmetrics.SQLite, time.Since(started)) }()
 	topK := opts.TopK
 	if topK <= 0 {
 		topK = defaultTopK

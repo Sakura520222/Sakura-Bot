@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
 )
 
 var telegramAccountClasses = [...]string{"main", "assistant", "custom", "other"}
@@ -29,6 +31,10 @@ type operationsScrape struct {
 	deadLetters    int64
 	exposureMicros string
 	usage          []opsAIUsage
+	runtimeTotals  map[string]uint64
+	runtimeOK      bool
+	userBotsReady  int64
+	userBotsOnline int64
 }
 
 func (s *Server) sampleOperationsScrape(ctx context.Context) (operationsScrape, error) {
@@ -39,7 +45,8 @@ func (s *Server) sampleOperationsScrape(ctx context.Context) (operationsScrape, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	source := s.deps.DB.PlatformDB().Raw()
+	platform := s.deps.DB.PlatformDB()
+	source := platform.Raw()
 	v := operationsScrape{at: time.Now()}
 	//nolint:tenantsql // Platform monitoring emits only fixed account classes and counts.
 	rows, err := source.QueryContext(ctx, `SELECT CASE
@@ -87,6 +94,11 @@ func (s *Server) sampleOperationsScrape(ctx context.Context) (operationsScrape, 
 	if err != nil {
 		return v, err
 	}
+	v.runtimeTotals, err = opmetrics.Read(ctx, platform)
+	if err == nil {
+		v.userBotsReady, v.userBotsOnline, err = userbotpool.PlatformOnlineCounts(ctx, platform)
+	}
+	v.runtimeOK = err == nil
 	s.ops.scrape = v
 	return v, nil
 }
@@ -151,4 +163,14 @@ func (v operationsScrape) write(w io.Writer) {
 	for _, u := range v.usage {
 		fmt.Fprintf(w, "sakura_ai_usage_cost_micros_24h{mode=%q,usage_source=%q} %s\n", u.mode, u.source, u.cost)
 	}
+	fmt.Fprintln(w, "# TYPE sakura_runtime_observations_up gauge")
+	if !v.runtimeOK {
+		fmt.Fprintln(w, "sakura_runtime_observations_up 0")
+		return
+	}
+	fmt.Fprintln(w, "sakura_runtime_observations_up 1")
+	opmetrics.WritePrometheus(w, v.runtimeTotals)
+	fmt.Fprintf(w, "# TYPE sakura_userbot_ready_accounts gauge\nsakura_userbot_ready_accounts %d\n", v.userBotsReady)
+	fmt.Fprintf(w, "# TYPE sakura_userbot_online_accounts gauge\nsakura_userbot_online_accounts %d\n", v.userBotsOnline)
+	fmt.Fprintf(w, "# TYPE sakura_userbot_online_ratio gauge\nsakura_userbot_online_ratio %g\n", float64(v.userBotsOnline)/float64(max(1, v.userBotsReady)))
 }

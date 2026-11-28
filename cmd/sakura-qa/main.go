@@ -55,6 +55,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/engine"
 	"github.com/Sakura520222/Sakura-Bot/internal/handlers"
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
@@ -81,7 +82,7 @@ func run() int {
 	// 信号：SIGTERM（主进程 stop）/ SIGINT（Ctrl-C）→ ctx 取消。
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	cfg, api := config.Default(), tg.NewDirectBotAPI()
+	cfg, api := config.Default(), tg.NewDirectBotAPI().ForAccount(opmetrics.Assistant)
 	if len(os.Args) == 2 && os.Args[1] == "--register-webhook" {
 		call, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -177,6 +178,7 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 		}
 		defer detach()
 	}
+	defer opmetrics.Start(ctx, dbMgr.PlatformDB(), logger)()
 	// ── 3. 语言与申诉菜单文案（core/config.py:438 的 import 期求值语义；
 	// QA_MENU_APPEAL = t("appeal.menu") 每进程只求值一次）。
 	i18n.SetLanguage(cfg.Language())
@@ -293,6 +295,7 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 		bot.WithNotAsyncHandlers(),
 		// 长轮询错误经 slog（库默认 log.Printf 与组件日志格式不一致）。
 		bot.WithErrorsHandler(func(err error) {
+			tg.ObserveAssistantBotAPIError(err)
 			logger.Error(fmt.Sprintf("TG 长轮询错误: %v", err))
 		}),
 		bot.WithDefaultHandler(func(ctx context.Context, _ *bot.Bot, upd *models.Update) {
@@ -309,6 +312,7 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 	botOpts = append(botOpts, extra...)
 	qaBot, err := bot.New(token, botOpts...)
 	if err != nil {
+		tg.ObserveAssistantBotAPIError(err)
 		logger.Error("QA Bot 初始化失败", "type", fmt.Sprintf("%T", err))
 		return 1
 	}
@@ -529,6 +533,7 @@ func registerBotCommands(ctx context.Context, b *bot.Bot, logger *slog.Logger) {
 	callCtx, cancel := context.WithTimeout(ctx, tg.DefaultAPITimeout)
 	defer cancel()
 	if _, err := b.SetMyCommands(callCtx, &bot.SetMyCommandsParams{Commands: cmds}); err != nil {
+		tg.ObserveAssistantBotAPIError(err)
 		logger.Error(fmt.Sprintf("注册命令菜单失败: %T: %v", err, err))
 		return
 	}

@@ -279,6 +279,30 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 		if string(acc.Session) != rawSession || acc.Expected != 1001 || target.ID != chat.ID || peer.ID != 0 {
 			return Page{}, nil, ErrMismatch
 		}
+		checkOnline := func(want int64) {
+			t.Helper()
+			ready, online, err := PlatformOnlineCounts(c, pdb)
+			if err != nil || ready != 1 || online != want {
+				t.Fatalf("hosted connection counts ready=%d online=%d want=%d: %v", ready, online, want, err)
+			}
+		}
+		// A lease alone and an observation from its retired owner both stay offline.
+		s.recordConnection(c, stale, true)
+		checkOnline(0)
+		func() {
+			stop := acc.observeConnection(c, func() bool { return true })
+			defer stop()
+			checkOnline(1)
+			s.recordConnection(c, stale, false)
+			checkOnline(1)
+			if _, err := db.ExecContext(c, `UPDATE tenant_userbots SET online_until=0 WHERE id=?`, id); err != nil {
+				t.Fatal(err)
+			}
+			checkOnline(0)
+			acc.online(c, true)
+			checkOnline(1)
+		}()
+		checkOnline(0)
 		return Page{Seen: 1, Offset: 150, Peer: Peer{1234567890, hash}, Items: []knowledgearchive.Mutation{{MessageID: 150, PublishedAt: marker, ChangedAt: marker, Text: "historical fixture"}}}, acc.Session, nil
 	}
 	if ok, e := s.Step(ctx, mock); e != nil || !ok {
