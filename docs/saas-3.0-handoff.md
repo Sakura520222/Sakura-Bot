@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `e9e68f6`（V65，含助手状态修复）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `7c7da4a`（V65，含助手状态修复和 WebUI 启动优化）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 生产升级与回滚点见 §5.58。主 Bot 达到 §5.37 的交接条件后，可用当前镜像切换到 Webhook 并启用四路收件。
+> 生产升级和回滚点见 §5.58、§5.59。主 Bot 达到 §5.37 的交接条件后，可用当前镜像切换到 Webhook 并启用四路收件。
 
 ---
 
@@ -889,6 +889,13 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 在断开外部网络的 MySQL 8.4.13 上还原生产 V61 一致性快照，验证 V65 升级、重复迁移及 V61 程序对 V65 库的兼容。六张核心表的校验和一致，六张新增账务表齐全。Paddle 调整、Stars Webhook 与账单补核、助手状态及同会话保序回归通过。四路收件回归通过，隔离 Redis 压测中 P0/P1 限流等待 P95 为 1.17 毫秒。
 - 2026-11-28 20:45（北京时间），原 8081 和公网返回 `e9e68f6`，就绪、登录与 Wiki 均返回 200。上线复核了原配置、挂载、依赖容器和助手消费连接。主 Bot 的 MTProto 心跳正常，交接预检有 1,376 条上游待处理更新和 35 秒连续回执。
 - 已校验的回滚快照与原 Compose 镜像配置位于 `/root/Sakura-Bot/backups/original-v65-image-update.Ca4Eu2AD/`。回滚镜像为 `527ecb2`，其程序已通过 V65 数据库兼容检查。真实商户付款与主 Bot 线上 Webhook 交接仍待验收。
+
+## 5.59 WebUI 按页面加载组件与静态缓存
+
+- 旧版进入控制台前会加载完整的 Naive UI。该资源原始体积为 1.36 MB，本机公网读取压缩资源耗时 7.35 秒。源站登录页面和会话接口的抽样耗时为毫秒级。新版本按页面导入组件，并行加载控制台公共组件和页面依赖，并合并小型分包。
+- 同一限速浏览器环境下，登录页可见耗时由 6.20 秒降至 3.63 秒，已登录的仪表板由 6.73 秒降至 4.17 秒。登录页加载的压缩脚本由 527,323 字节降至 286,091 字节。58 项 WebUI 单测、生产构建、浏览器渲染及 Go 静态资源和鉴权回归通过。
+- `7c7da4a` 已更新到原 8081。带内容哈希的脚本和样式可以长期缓存，HTML 会重新验证，授权接口返回 `no-store`。镜像留有上一版的有哈希资源供已打开的页面继续请求。生产确认主 Bot 的 MTProto 心跳、助手消费、就绪、登录及 Wiki 可用。
+- 镜像 `sakura-bot:saas-inplace-7c7da4a` 的 ID 为 `sha256:07cfde5c73978ef89c3d53647e1d6504ae4f3ab648285b0d9211f91b34fd3873`。回滚镜像为 `e9e68f6`，Compose 回滚点位于 `/root/Sakura-Bot/backups/original-v65-webui-2jh9y5vk/`。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-7c7da4a\release.txt`。
 
 ## 6. 验证命令速查（供接手者复核）
 
