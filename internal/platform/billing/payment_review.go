@@ -26,6 +26,9 @@ func (r *PaymentRouter) Reviews(ctx context.Context) ([]PaymentReview, error) {
 	 UNION ALL SELECT transaction_id,tenant_id,'paddle_adjustment',state,refund_micros+dispute_micros,serial,'USD' FROM billing_paddle_adjustments WHERE state='review'
 	 UNION ALL SELECT order_id,tenant_id,'subscription',term_state,refund_micros+dispute_micros,revision,'USD' FROM billing_paddle_adjustments WHERE term_state='review'
 	 UNION ALL SELECT order_id,tenant_id,'subscription',term_state,refund_micros,revision,'XTR' FROM billing_stars_checkouts WHERE term_state='review'
+	 UNION ALL SELECT c.invoice_payload,c.tenant_id,'stars_history','review',o.amount_micros,0,'XTR'
+	   FROM billing_stars_checkouts c JOIN payment_orders o ON o.id=c.order_id AND o.tenant_id=c.tenant_id
+	   WHERE EXISTS (SELECT 1 FROM billing_stars_history_reviews v WHERE v.tenant_id=c.tenant_id AND v.order_id=c.order_id)
 	 UNION ALL SELECT order_id,tenant_id,'auto_charge',state,amount_cents*10000,0,'USD' FROM billing_auto_charges WHERE state='review' ORDER BY 1 LIMIT 100`)
 	if err != nil {
 		return nil, err
@@ -42,6 +45,9 @@ func (r *PaymentRouter) Reviews(ctx context.Context) ([]PaymentReview, error) {
 	return out, rows.Err()
 }
 func (r *PaymentRouter) RetryAdjustment(ctx context.Context, id string) error {
+	if OwnStarsInvoice(id) {
+		return r.retryStarsHistory(ctx, id)
+	}
 	var res sql.Result
 	var err error
 	if paddleTransactionID.MatchString(id) {

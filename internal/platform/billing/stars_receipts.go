@@ -158,7 +158,7 @@ func (r *PaymentRouter) RecordStarsReceipt(ctx context.Context, bot, buyer int64
 		} else if err != nil {
 			return err
 		}
-		if payer <= 0 || !refund && payer != buyer ||
+		if payer <= 0 || (!refund || buyer > 0) && payer != buyer ||
 			charged.Valid && charged.String != receipt.ChargeID || reverse.Valid && reverse.String != receipt.ChargeID ||
 			(status != "pending" && status != "paid") {
 			return ErrPaymentOrderMismatch
@@ -169,13 +169,34 @@ func (r *PaymentRouter) RecordStarsReceipt(ctx context.Context, bot, buyer int64
 					return err
 				}
 			}
-			if status == "pending" || refunded != 0 {
-				return nil
+			if status == "paid" && refunded == 0 {
+				if !charged.Valid {
+					return ErrPaymentOrderMismatch
+				}
+				if err = s.recordStarsRefund(ctx, tx, tid, order, receipt.ChargeID, amount, revision, "review"); err != nil {
+					return err
+				}
 			}
-			if !charged.Valid {
-				return ErrPaymentOrderMismatch
+			if _, err = tx.ExecContext(ctx, `DELETE FROM billing_stars_history_refunds WHERE tenant_id=? AND bot_id=? AND receipt_key=?`,
+				tid, bot, starsRefundKey(bot, receipt.ChargeID, payer, receipt.Total)); err != nil {
+				return err
 			}
-			return s.recordStarsRefund(ctx, tx, tid, order, receipt.ChargeID, amount, revision, "review")
+			return clearStarsHistoryReview(ctx, tx, tid, order, true)
+		}
+		marker, err := tx.ExecContext(ctx, `DELETE FROM billing_stars_history_refunds WHERE tenant_id=? AND bot_id=? AND receipt_key=?`,
+			tid, bot, starsRefundKey(bot, receipt.ChargeID, payer, receipt.Total))
+		if err != nil {
+			return err
+		}
+		matched, err := marker.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if matched > 0 && !reverse.Valid {
+			if _, err = tx.ExecContext(ctx, `UPDATE billing_stars_checkouts SET refunded_charge_id=? WHERE tenant_id=? AND order_id=?`, receipt.ChargeID, tid, order); err != nil {
+				return err
+			}
+			reverse.Valid = true
 		}
 		if !charged.Valid {
 			if _, err = tx.ExecContext(ctx, `UPDATE billing_stars_checkouts SET charge_id=? WHERE tenant_id=? AND order_id=?`, receipt.ChargeID, tid, order); err != nil {
@@ -189,9 +210,20 @@ func (r *PaymentRouter) RecordStarsReceipt(ctx context.Context, bot, buyer int64
 			return err
 		}
 		if earlyRefund {
-			return s.recordStarsRefund(ctx, tx, tid, order, receipt.ChargeID, amount, revision, "ended")
+			if err = s.recordStarsRefund(ctx, tx, tid, order, receipt.ChargeID, amount, revision, "ended"); err != nil {
+				return err
+			}
+		} else if matched > 0 && refunded == 0 {
+			if err = s.recordStarsRefund(ctx, tx, tid, order, receipt.ChargeID, amount, revision, "review"); err != nil {
+				return err
+			}
 		}
-		return nil
+		if earlyRefund || matched > 0 {
+			if err := clearStarsHistoryReview(ctx, tx, tid, order, true); err != nil {
+				return err
+			}
+		}
+		return clearStarsHistoryReview(ctx, tx, tid, order, false)
 	})
 }
 

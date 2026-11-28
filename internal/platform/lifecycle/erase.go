@@ -597,6 +597,7 @@ func (s *Service) recordFinances(ctx context.Context, tx *sql.Tx, c catalogue, j
 		{"billing_stripe_adjustments", "state IN ('pending','review')"}, {"billing_stripe_links", "term_state='review'"},
 		{"billing_paddle_adjustments", "(state IN ('pending','review') OR term_state='review')"},
 		{"billing_stars_checkouts", "(term_state='review' OR (refunded_charge_id IS NOT NULL AND charge_id IS NULL))"},
+		{"billing_stars_history_reviews", "1=1"},
 	} {
 		if c[pending.table]["tenant_id"] {
 			var n int

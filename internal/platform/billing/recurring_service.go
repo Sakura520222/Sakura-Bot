@@ -18,7 +18,7 @@ import (
 )
 
 // ProcessRecurring discovers routing identifiers only. Each cash operation rechecks
-// the quote, consent, lifecycle, available funds, or authoritative Stripe state.
+// the quote, consent, lifecycle, available funds, or authoritative provider state.
 func (r *PaymentRouter) ProcessRecurring(ctx context.Context) error {
 	s := r.billing
 	now := s.nowFn().Unix()
@@ -100,6 +100,11 @@ func (r *PaymentRouter) ProcessRecurring(ctx context.Context) error {
 			err = s.renewWallet(work)
 		}
 		if err != nil && first == nil {
+			first = err
+		}
+	}
+	if stars := r.starsCheckout(); stars != nil && ctx.Err() == nil {
+		if err := r.reconcileStarsHistory(ctx, stars); err != nil && first == nil {
 			first = err
 		}
 	}
