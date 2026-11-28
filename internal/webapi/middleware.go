@@ -12,16 +12,19 @@ package webapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
@@ -245,32 +248,52 @@ func (s *Server) wrapMiddlewares(router http.Handler) http.Handler {
 	// 401 才能触发续期或跳转登录（否则浏览器会把它当成不可读的 CORS 网络错误）。
 	withAuth := s.authMiddleware(router)
 	withCORS := s.corsMiddleware(withAuth)
-	return s.accessLogMiddleware(s.wikiDomainMiddleware(withCORS))
+	mux, _ := router.(*http.ServeMux)
+	return s.accessLogMiddleware(s.wikiDomainMiddleware(withCORS), mux)
 }
 
-func (s *Server) accessLogMiddleware(next http.Handler) http.Handler {
+const requestIDHeader = "X-Request-ID"
+
+type accessScopeKey struct{}
+type accessScope struct{ tenant tenant.Context }
+
+func (s *Server) accessLogMiddleware(next http.Handler, mux *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
+		trace := logging.NewTraceID()
+		w.Header().Set(requestIDHeader, trace)
+		ctx := logging.WithOperation(r.Context(), trace, "")
+		scope := &accessScope{}
+		r = r.WithContext(context.WithValue(ctx, accessScopeKey{}, scope))
+		route := "unmatched"
+		// CONNECT redirects can return a request path as their pattern.
+		if mux != nil && r.Method != http.MethodConnect {
+			if _, pattern := mux.Handler(r); pattern != "" {
+				route = pattern
+			}
+		}
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		defer func() {
+			if scope.tenant.TenantID != "" {
+				ctx = tenant.WithContext(ctx, scope.tenant)
+			}
 			if recov := recover(); recov != nil {
 				if r.URL.Path == "/api/wiki/account/callback" {
-					s.logger.Warn("Wiki Telegram 回调异常")
+					s.logger.WarnContext(ctx, "Wiki Telegram 回调异常")
 				} else {
-					s.logger.Error("WebUI 请求处理 panic", "path", r.URL.Path, "panic", fmt.Sprintf("%v", recov))
+					s.logger.ErrorContext(ctx, "WebUI 请求处理 panic", "route", route, "panic_type", fmt.Sprintf("%T", recov))
 				}
 				if !rec.wroteHeader {
 					writeHTTPError(rec, http.StatusInternalServerError, "服务器内部错误")
 				}
 			}
 			elapsedMS := float64(time.Since(started).Microseconds()) / 1000.0
-			msg := fmt.Sprintf("WebUI 请求: %s %s status=%d client=%s elapsed=%.1fms",
-				r.Method, r.URL.Path, rec.status, s.realClientIP(r), elapsedMS)
+			level := slog.LevelInfo
 			if r.URL.Path == "/api/health" || r.URL.Path == "/api/health/live" {
-				s.logger.Debug(msg)
-			} else {
-				s.logger.Info(msg)
+				level = slog.LevelDebug
 			}
+			s.logger.LogAttrs(ctx, level, "WebUI 请求", slog.String("method", r.Method), slog.String("route", route),
+				slog.Int("status", rec.status), slog.String("client", s.realClientIP(r)), slog.Float64("elapsed_ms", elapsedMS))
 		}()
 		next.ServeHTTP(rec, r)
 	})
@@ -420,6 +443,10 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				writeHTTPError(w, http.StatusUnauthorized, "Token 无效或已过期")
 			}
 			return
+		}
+		tc.TraceID = logging.TraceID(r.Context())
+		if scope, ok := r.Context().Value(accessScopeKey{}).(*accessScope); ok {
+			scope.tenant = tc
 		}
 		// Reject writes composed in a browser tab displaying the previously selected tenant.
 		if expected := r.Header.Get("X-Tenant-ID"); expected != "" && expected != tc.TenantID && isStateChangingMethod(r.Method) {

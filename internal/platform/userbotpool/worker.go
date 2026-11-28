@@ -8,11 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"log/slog"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/logging"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -354,11 +355,22 @@ func (s *Store) readHistoryWork(ctx context.Context, l lease, acc Access, api Tr
 	return true, nil
 }
 func (s *Store) Step(ctx context.Context, api Transport) (bool, error) {
+	return s.step(ctx, api, nil)
+}
+
+func (s *Store) step(ctx context.Context, api Transport, logger *slog.Logger) (worked bool, err error) {
+	defer func() {
+		if logger != nil && err != nil && ctx.Err() == nil {
+			logger.WarnContext(ctx, "UserBot 工作暂缓", "error_type", fmt.Sprintf("%T", err))
+		}
+	}()
 	_, online := api.(liveForwardingTransport)
 	l, ok, e := s.take(ctx, online)
 	if e != nil || !ok {
 		return ok, e
 	}
+	ctx = logging.WithOperation(ctx, logging.QueueTraceID("hosted-userbot-lease", l.key), l.id)
+	ctx = logging.WithSubject(ctx, l.tid, "", l.owner)
 	child, cancel := context.WithCancel(ctx)
 	end := make(chan struct{})
 	go func() {
@@ -418,9 +430,8 @@ func (s *Store) Run(ctx context.Context, api Transport, logger *slog.Logger) err
 				case <-t.C:
 				}
 				d := time.Second
-				ok, e := s.Step(work, api)
+				ok, e := s.step(work, api, logger)
 				if e != nil && work.Err() == nil {
-					logger.Warn("UserBot 工作暂缓")
 					d = 3 * time.Second
 				} else if ok {
 					d = 100 * time.Millisecond

@@ -50,6 +50,7 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		return err
 	}
+	slog.SetDefault(logger)
 	i18n.SetLanguage(cfg.Language())
 	if level, ok := cfg.RawSnapshot()["log_level"].(string); ok {
 		logging.SetDefaultLevel(level)

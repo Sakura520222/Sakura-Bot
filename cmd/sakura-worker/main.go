@@ -16,6 +16,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/edgeclient"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
+	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/mainbot"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
@@ -32,6 +33,7 @@ func main() {
 		}
 		return
 	}
+	logging.InstallProcessLogger("worker")
 	show := flag.Bool("version", false, "show version")
 	role := flag.String("role", "userbots", "worker role: platform, original, service-group or userbots")
 	flag.Parse()

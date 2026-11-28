@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
@@ -38,6 +40,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 	return r.consumeInbox(ctx, true)
 }
 func (r *Runtime) consumeInbox(ctx context.Context, allowRegistration bool) error {
+	ctx = logging.WithOperation(ctx, "", r.account)
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	var cleanup, nextRegister time.Time
@@ -55,26 +58,24 @@ func (r *Runtime) consumeInbox(ctx context.Context, allowRegistration bool) erro
 			switch {
 			case err == nil:
 				registered = true
-				r.logger.Info("Telegram Webhook 已注册", "account", r.account)
+				r.logger.InfoContext(ctx, "Telegram Webhook 已注册")
 			case errors.Is(err, originalwebhook.ErrWebhookInactive):
 				// The main process activates the cutover after its RPC client connects.
 				nextRegister = now.Add(time.Second)
 			default:
-				r.logger.Warn("Telegram Webhook 注册失败，稍后重试", "account", r.account)
+				r.logger.WarnContext(ctx, "Telegram Webhook 注册失败，稍后重试")
 				nextRegister = now.Add(time.Minute)
 			}
 		}
 		if !now.Before(cleanup) {
 			if err := r.prune(ctx); err != nil && ctx.Err() == nil {
-				r.logger.Warn("Telegram Webhook 队列清理失败", "account", r.account)
+				r.logger.WarnContext(ctx, "Telegram Webhook 队列清理失败")
 			}
 			cleanup = now.Add(time.Minute)
 		}
 		worked, err := r.ProcessOne(ctx)
 		delay := time.Second
-		if err != nil && ctx.Err() == nil {
-			r.logger.Warn("Telegram Webhook 消费暂缓", "account", r.account)
-		} else if worked {
+		if err == nil && worked {
 			delay = time.Millisecond
 		}
 		timer.Reset(delay)
@@ -90,12 +91,18 @@ func (r *Runtime) ProcessOne(ctx context.Context) (bool, error) {
 	}
 	return r.processOne(ctx, "")
 }
-func (r *Runtime) processOne(ctx context.Context, kindFilter string, filterArgs ...any) (bool, error) {
+func (r *Runtime) processOne(ctx context.Context, kindFilter string, filterArgs ...any) (worked bool, err error) {
 	var e entry
+	ctx = logging.WithOperation(ctx, "", r.account)
+	defer func() {
+		if err != nil && ctx.Err() == nil && r.logger != nil {
+			r.logger.WarnContext(ctx, "Telegram Webhook 消费暂缓", "kind", e.kind, "error_type", fmt.Sprintf("%T", err))
+		}
+	}()
 	now := r.now().UnixMilli()
 	args := append([]any{r.account, r.botID, now}, filterArgs...)
 	args = append(args, now)
-	err := r.db.Raw().QueryRowContext(ctx, `SELECT i.update_id,i.status,i.partition_key,i.kind FROM telegram_webhook_inbox i
+	err = r.db.Raw().QueryRowContext(ctx, `SELECT i.update_id,i.status,i.partition_key,i.kind FROM telegram_webhook_inbox i
         LEFT JOIN telegram_dispatch_turns turn ON turn.account_id=i.account_id AND turn.bot_id=i.bot_id AND turn.tenant_id=i.tenant_id
         WHERE i.account_id=? AND i.bot_id=? AND i.status IN ('pending','working','sending') AND i.available_at<=?`+kindFilter+`
         AND NOT EXISTS (SELECT 1 FROM telegram_webhook_partitions p WHERE p.account_id=i.account_id AND p.bot_id=i.bot_id AND p.partition_key=i.partition_key AND p.lease_until>?)
@@ -109,6 +116,8 @@ func (r *Runtime) processOne(ctx context.Context, kindFilter string, filterArgs 
 	if err != nil {
 		return false, err
 	}
+	ctx = logging.WithOperation(ctx, logging.QueueTraceID("telegram-inbox", r.account,
+		strconv.FormatInt(r.botID, 10), strconv.FormatInt(e.id, 10)), r.account)
 	e.lease = database.NewUUIDv7Hex()
 	locked, err := r.acquirePartition(ctx, e, now)
 	if err != nil || !locked {
@@ -148,6 +157,11 @@ func (r *Runtime) processOne(ctx context.Context, kindFilter string, filterArgs 
 	if err = json.Unmarshal([]byte(raw), &e.body); err != nil {
 		return true, r.finish(ctx, e, "invalid")
 	}
+	var actor string
+	if e.body.User > 0 {
+		actor = "telegram:" + strconv.FormatInt(e.body.User, 10)
+	}
+	ctx = logging.WithSubject(ctx, e.tenant, e.body.Community, actor)
 	if err = r.recordTurn(ctx, e.tenant); err != nil {
 		return true, r.retry(ctx, e)
 	}

@@ -11,9 +11,6 @@
 package webapi
 
 import (
-	"crypto/rand"
-	"encoding/hex"
-	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -370,12 +367,4 @@ func isStateChangingMethod(method string) bool {
 	default:
 		return false
 	}
-}
-
-func newRequestID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return hex.EncodeToString([]byte(net.JoinHostPort("req", "0")))
-	}
-	return hex.EncodeToString(b[:])
 }

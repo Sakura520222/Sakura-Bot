@@ -12,9 +12,11 @@ package tg
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/go-telegram/bot/models"
 )
 
@@ -203,21 +205,33 @@ func TestIsAppealCallbackData(t *testing.T) {
 }
 
 // TestUpdateJSONSummary 验证摘要生成与 rune 截断。
-func TestUpdateJSONSummary(t *testing.T) {
-	upd := msgUpdate("你好世界")
-	summary := UpdateJSONSummary(upd, 0)
-	if !strings.Contains(summary, "你好世界") {
-		t.Fatalf("摘要应包含原文: %q", summary)
-	}
+type dispatchErrorLog struct {
+	NopLogger
+	trace, account, line string
+}
 
-	// 截断：按 rune 计数，中文不出现半字符乱码。
-	truncated := UpdateJSONSummary(upd, 5)
-	runes := []rune(strings.TrimSuffix(truncated, "…"))
-	if len(runes) > 5 {
-		t.Fatalf("截断后应 ≤5 rune: %q (%d)", truncated, len(runes))
-	}
+func (l *dispatchErrorLog) ErrorfContext(ctx context.Context, format string, args ...any) {
+	l.trace = logging.TraceID(ctx)
+	l.account = logging.AccountID(ctx)
+	l.line = fmt.Sprintf(format, args...)
+}
 
-	if UpdateJSONSummary(nil, 10) != "" {
-		t.Fatalf("nil update 摘要应为空串")
+func TestDispatcherPanicKeepsTraceWithoutPayload(t *testing.T) {
+	d, _, appeal, _, _ := newTestDispatcher(true)
+	d.Log = &dispatchErrorLog{}
+	log := d.Log.(*dispatchErrorLog)
+	appeal.panicAt = "message"
+	upd := msgUpdate("private-payload-canary")
+	upd.ID = 931
+	if err := d.HandleWebhookUpdate(t.Context(), upd); err == nil {
+		t.Fatal("durable panic must return an error")
+	}
+	first := log.trace
+	if first == "" || log.account != "assistant" || !strings.Contains(log.line, "931") || strings.Contains(log.line, "private-payload") {
+		t.Fatalf("unexpected panic log %#v", log)
+	}
+	_ = d.HandleWebhookUpdate(t.Context(), upd)
+	if log.trace != first {
+		t.Fatal("same update generated different trace IDs")
 	}
 }

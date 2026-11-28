@@ -15,6 +15,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
@@ -265,6 +266,16 @@ func (q *Queue) checkpoint(ctx context.Context, tx *sql.Tx, p Pin, id int64, ev 
 // A crash before dispatch retains pending. A crash during a side effect leaves
 // an uncertain receipt; operators can reconcile it without resending it.
 func (q *Queue) ProcessOne(ctx context.Context, deliver Deliver) (bool, error) {
+	return q.processOne(ctx, deliver, nil)
+}
+
+func (q *Queue) processOne(ctx context.Context, deliver Deliver, log *slog.Logger) (worked bool, err error) {
+	ctx = logging.WithOperation(ctx, "", "main")
+	defer func() {
+		if log != nil && err != nil && ctx.Err() == nil {
+			log.WarnContext(ctx, "旧 Bot 兼容事件处理暂缓", "error_type", fmt.Sprintf("%T", err))
+		}
+	}()
 	tx, e := q.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if e != nil {
 		return false, e
@@ -284,6 +295,9 @@ func (q *Queue) ProcessOne(ctx context.Context, deliver Deliver) (bool, error) {
 	if e != nil {
 		return false, e
 	}
+	ctx = logging.WithOperation(ctx, logging.QueueTraceID("original-main-inbox",
+		strconv.FormatInt(q.bot, 10), strconv.FormatInt(id, 10)), "main")
+	ctx = logging.WithSubject(ctx, p.Tenant, p.Community, "")
 	if now.Sub(time.UnixMilli(at)) > telegramRetention {
 		return q.discardPending(ctx, tx, p, id)
 	}
@@ -291,6 +305,7 @@ func (q *Queue) ProcessOne(ctx context.Context, deliver Deliver) (bool, error) {
 	if e != nil {
 		return q.delayPending(ctx, tx, p, id, e)
 	}
+	ctx = logging.WithSubject(ctx, p.Tenant, p.Community, "tg:"+strconv.FormatInt(ev.Actor, 10))
 	current, allow, e := q.scope(ctx, tx, ev, true)
 	if e != nil {
 		return q.delayPending(ctx, tx, p, id, e)
@@ -407,10 +422,7 @@ func (q *Queue) Run(ctx context.Context, deliver Deliver, log *slog.Logger) erro
 			_, _ = q.db.ExecContext(ctx, "DELETE FROM original_main_updates WHERE bot_id=? AND status IN ('delivered','discarded','ignored','uncertain') AND created_ms<? LIMIT 2000", q.bot, time.Now().Add(-30*24*time.Hour).UnixMilli())
 			next = time.Now().Add(time.Minute)
 		}
-		worked, e := q.ProcessOne(ctx, deliver)
-		if e != nil && ctx.Err() == nil {
-			log.Warn("旧 Bot 兼容事件处理暂缓")
-		}
+		worked, e := q.processOne(ctx, deliver, log)
 		if worked && e == nil {
 			continue
 		}

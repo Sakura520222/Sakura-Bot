@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/channelidentity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -43,7 +44,7 @@ func writeV1OK(w http.ResponseWriter, status int, data any, message string) {
 		Code:      "OK",
 		Message:   message,
 		Data:      data,
-		RequestID: newRequestID(),
+		RequestID: responseRequestID(w),
 	})
 }
 
@@ -52,8 +53,17 @@ func writeV1Error(w http.ResponseWriter, status int, code, message string, param
 		Code:      code,
 		Message:   message,
 		Params:    params,
-		RequestID: newRequestID(),
+		RequestID: responseRequestID(w),
 	})
+}
+
+func responseRequestID(w http.ResponseWriter) string {
+	if id := w.Header().Get(requestIDHeader); id != "" {
+		return id
+	}
+	id := logging.NewTraceID()
+	w.Header().Set(requestIDHeader, id)
+	return id
 }
 
 func (s *Server) registerV1Routes(mux *http.ServeMux) {

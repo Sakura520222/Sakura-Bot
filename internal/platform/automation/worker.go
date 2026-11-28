@@ -7,18 +7,20 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/Sakura520222/Sakura-Bot/internal/platform/wikispaces"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/wikispaces"
 )
 
 type head struct {
 	tenant, community, asset string
 	seq                      int64
-	run                      string
+	run, actor               string
 	step                     int
 }
 
@@ -34,14 +36,11 @@ func (s *Store) Run(ctx context.Context, log *slog.Logger) {
 		if !s.now().Before(scheduleCheck) {
 			_, err := s.TickSchedule(ctx)
 			if err != nil && ctx.Err() == nil {
-				log.Warn("定时工作流调度失败", "error", err)
+				log.WarnContext(ctx, "定时工作流调度失败", "error", err)
 			}
 			scheduleCheck = s.now().Add(time.Second)
 		}
-		worked, err := s.ProcessOne(ctx)
-		if err != nil && ctx.Err() == nil {
-			log.Warn("自动化工作流稍后重试", "error", err)
-		}
+		worked, err := s.processOne(ctx, log)
 		if worked && err == nil {
 			continue
 		}
@@ -56,12 +55,28 @@ func (s *Store) Run(ctx context.Context, log *slog.Logger) {
 }
 
 func (s *Store) ProcessOne(ctx context.Context) (bool, error) {
+	return s.processOne(ctx, nil)
+}
+
+func (s *Store) processOne(ctx context.Context, log *slog.Logger) (worked bool, err error) {
+	var h head
+	defer func() {
+		if log == nil || err == nil || ctx.Err() != nil {
+			return
+		}
+		trace := h.run
+		if trace == "" && h.tenant != "" {
+			trace = logging.QueueTraceID("workflow-head", h.tenant, h.asset, strconv.FormatInt(h.seq, 10))
+		}
+		ctx = logging.WithOperation(ctx, trace, "")
+		ctx = logging.WithSubject(ctx, h.tenant, h.community, h.actor)
+		log.WarnContext(ctx, "自动化工作流稍后重试", "error", err)
+	}()
 	tx, err := s.db.Raw().BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	var h head
 	q := `SELECT tenant_id,community_id,asset_id,head_seq FROM event_partition_locks p WHERE head_seq<=tail_seq AND due_at>0 AND due_at<=? AND EXISTS (SELECT 1 FROM tenants t WHERE t.id=p.tenant_id AND t.status='active') ORDER BY due_at,asset_id LIMIT 1`
 	if s.dialect == database.DialectMySQL {
 		q += " FOR UPDATE SKIP LOCKED"
@@ -106,6 +121,9 @@ func (s *Store) advance(ctx context.Context, tx *sql.Tx, h *head) error {
 	if err != nil {
 		return err
 	}
+	h.actor = actor
+	ctx = logging.WithOperation(ctx, h.run, "")
+	ctx = logging.WithSubject(ctx, h.tenant, h.community, h.actor)
 	if !enabled || state == "cancelled" {
 		return s.finish(ctx, tx, *h, "cancelled")
 	}

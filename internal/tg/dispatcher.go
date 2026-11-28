@@ -18,7 +18,7 @@
 // 的默认串行语义（B-1）。本包自身不创建任何 goroutine。
 //
 // panic 纪律：每次 handleUpdate 顶层 defer recover（B-4），记 error 日志
-// （含 update JSON 摘要）后返回，进程存活、后续 update 照常处理。
+// （包含更新编号和异常类型）后返回，进程存活、后续 update 照常处理。
 //
 // 链序（复刻 qa_bot.py:981-1048 的组 -1 → 组 0 注册优先级，首个消费即短路）：
 //
@@ -34,17 +34,15 @@ package tg
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/go-telegram/bot/models"
 )
-
-// updateSummaryLimit panic 日志中 update JSON 摘要的最大长度（rune）。
-const updateSummaryLimit = 1000
 
 // AppealLayer 申诉层（组 -1）窄接口：生产实现为 *handlers.AppealHandler，
 // 测试注入假层。bool 返回值语义 = Python ApplicationHandlerStop（true 终止
@@ -136,26 +134,36 @@ func (d *Dispatcher) HandleWebhookUpdate(ctx context.Context, upd *models.Update
 func (d *Dispatcher) dispatch(ctx context.Context, upd *models.Update, durable bool) (out error) {
 	d.inFlight.Add(1)
 	defer d.inFlight.Add(-1)
+	if upd == nil {
+		return nil
+	}
+	trace := logging.TraceID(ctx)
+	if trace == "" {
+		trace = logging.QueueTraceID("assistant-poll", strconv.FormatInt(upd.ID, 10))
+	}
+	ctx = logging.WithOperation(ctx, trace, "assistant")
+	logError := d.Log.Errorf
+	if logger, ok := d.Log.(interface {
+		ErrorfContext(context.Context, string, ...any)
+	}); ok {
+		logError = func(format string, args ...any) { logger.ErrorfContext(ctx, format, args...) }
+	}
 	verification := false
 	defer func() {
 		if r := recover(); r != nil {
 			if durable {
 				out = fmt.Errorf("legacy QA handler panic: %T", r)
-				d.Log.Errorf("Webhook QA 更新处理异常: %T", r)
+				logError("Webhook QA 更新处理异常，update_id=%d，类型 %T", upd.ID, r)
 				return
 			}
 			if verification {
-				d.Log.Errorf("入群验证更新处理失败: %T", r)
+				logError("入群验证更新处理失败，update_id=%d，类型 %T", upd.ID, r)
 				return
 			}
-			d.Log.Errorf("处理更新失败（已跳过）: %T: %v | update摘要: %s",
-				r, r, UpdateJSONSummary(upd, updateSummaryLimit))
+			logError("处理更新失败（已跳过），update_id=%d，类型 %T", upd.ID, r)
 		}
 	}()
 
-	if upd == nil {
-		return
-	}
 	if d.Verification != nil && d.Verification.Matches(upd) {
 		verification = true
 		d.Verification.HandleUpdate(ctx, upd)
@@ -193,23 +201,4 @@ func (d *Dispatcher) dispatch(ctx context.Context, upd *models.Update, durable b
 		d.Commands.Route(ctx, upd)
 	}
 	return nil
-}
-
-// UpdateJSONSummary 生成 update 的 JSON 摘要（panic 日志用）：序列化失败
-// 回退 %+v 形态；超过 limit 个 rune 时按码点截断（README 硬规则 3）。
-func UpdateJSONSummary(upd *models.Update, limit int) string {
-	if upd == nil {
-		return ""
-	}
-	raw, err := json.Marshal(upd)
-	text := string(raw)
-	if err != nil {
-		// json.Marshal 失败（理论上 models.Update 不会）：回退 %+v 形态。
-		text = fmt.Sprintf("%+v", upd)
-	}
-	runes := []rune(text)
-	if limit > 0 && len(runes) > limit {
-		return string(runes[:limit]) + "…"
-	}
-	return text
 }

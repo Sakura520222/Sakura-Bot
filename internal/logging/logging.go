@@ -248,6 +248,15 @@ func GetDefaultLevel() string {
 	return h.GetLevel()
 }
 
+// InstallProcessLogger protects early startup and command errors before configuration is loaded.
+func InstallProcessLogger(component string) {
+	st := &handlerState{opts: Options{Component: component}, console: os.Stderr}
+	st.level.Store(int64(slog.LevelInfo))
+	h := &Handler{st: st, name: "sakura_bot"}
+	SetDefaultHandler(h)
+	slog.SetDefault(slog.New(h))
+}
+
 func activeDefaultHandler() *Handler {
 	if def := slog.Default(); def != nil {
 		if h, ok := def.Handler().(*Handler); ok && h != nil {
@@ -352,6 +361,7 @@ type Handler struct {
 	st    *handlerState
 	name  string
 	attrs []slog.Attr
+	group string
 }
 
 // SetLevel 线程安全地动态修改日志级别（不区分大小写校验 DEBUG|INFO|WARNING|ERROR|CRITICAL）。
@@ -378,7 +388,9 @@ func (h *Handler) GetLevel() string {
 
 // WithName 返回带指定 logger 名的新 *slog.Logger（等价 Python logging.getLogger(name)）。
 func (h *Handler) WithName(name string) *slog.Logger {
-	return slog.New(&Handler{st: h.st, name: name, attrs: h.attrs})
+	next := *h
+	next.name = name
+	return slog.New(&next)
 }
 
 // Enabled 报告该级别是否启用。
@@ -396,12 +408,29 @@ func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	}
 	merged := make([]slog.Attr, 0, len(h.attrs)+len(attrs))
 	merged = append(merged, h.attrs...)
-	merged = append(merged, attrs...)
-	return &Handler{st: h.st, name: h.name, attrs: merged}
+	if h.group == "" {
+		merged = append(merged, attrs...)
+	} else {
+		merged = append(merged, slog.Attr{Key: h.group, Value: slog.GroupValue(attrs...)})
+	}
+	next := *h
+	next.attrs = merged
+	return &next
 }
 
-// WithGroup 本实现不分组渲染，返回自身（QA 日志不需要组语义）。
-func (h *Handler) WithGroup(string) slog.Handler { return h }
+// WithGroup qualifies subsequent fields with a dotted path.
+func (h *Handler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	next := *h
+	if next.group == "" {
+		next.group = name
+	} else {
+		next.group += "." + name
+	}
+	return &next
+}
 
 // Close 关闭底层日志文件句柄（进程优雅退出时调用；幂等）。
 // 对齐 Python handler.close() 的位置——shutdown 阶段释放文件。
@@ -417,17 +446,14 @@ func (h *Handler) Close() error {
 }
 
 // Handle 渲染并双写一行日志。
-func (h *Handler) Handle(_ context.Context, r slog.Record) error {
+func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 	if h == nil || h.st == nil {
 		return nil
 	}
 	if r.Level < slog.Level(h.st.level.Load()) {
 		return nil
 	}
-	msg := r.Message
-	if extra := renderAttrs(h.attrs, r); extra != "" {
-		msg += extra
-	}
+	msg := safeLine(RedactText(r.Message)) + renderAttrs(ctx, h.attrs, h.group, r)
 	now := r.Time.Format(timeLayout)
 	level := LevelName(r.Level)
 
@@ -445,28 +471,6 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 		_, _ = h.st.file.Write([]byte(line))
 	}
 	return nil
-}
-
-// renderAttrs 把 WithAttrs 与记录级属性渲染为 " k=v k2=v2" 形式。
-func renderAttrs(pre []slog.Attr, r slog.Record) string {
-	var b strings.Builder
-	appendAttr := func(a slog.Attr) {
-		if a.Equal(slog.Attr{}) {
-			return
-		}
-		b.WriteByte(' ')
-		b.WriteString(a.Key)
-		b.WriteByte('=')
-		b.WriteString(a.Value.String())
-	}
-	for _, a := range pre {
-		appendAttr(a)
-	}
-	r.Attrs(func(a slog.Attr) bool {
-		appendAttr(a)
-		return true
-	})
-	return b.String()
 }
 
 // ConsoleLine 渲染控制台行（config.py:30 CONSOLE_FORMAT + ComponentFormatter 前缀）。

@@ -74,6 +74,7 @@ const shutdownGrace = 3 * time.Second
 const defaultMemoryLimit = 96 << 20
 
 func main() {
+	logging.InstallProcessLogger("qa")
 	os.Exit(run())
 }
 
@@ -296,7 +297,18 @@ func runQA(ctx context.Context, stop context.CancelFunc, cfg *config.Config, dir
 		// 长轮询错误经 slog（库默认 log.Printf 与组件日志格式不一致）。
 		bot.WithErrorsHandler(func(err error) {
 			tg.ObserveAssistantBotAPIError(err)
-			logger.Error(fmt.Sprintf("TG 长轮询错误: %v", err))
+			// The SDK's decode errors can contain the original update JSON.
+			var flood *bot.TooManyRequestsError
+			switch {
+			case errors.As(err, &flood):
+				logger.Warn("Telegram 限流，暂停长轮询", "account_id", "assistant", "retry_after_s", flood.RetryAfter)
+			case errors.Is(err, bot.ErrorConflict):
+				logger.Error("Telegram 长轮询接收冲突", "account_id", "assistant")
+			case errors.Is(err, bot.ErrorUnauthorized):
+				logger.Error("Telegram 长轮询认证失败", "account_id", "assistant")
+			default:
+				logger.Error("TG 长轮询错误", "account_id", "assistant", "error_type", fmt.Sprintf("%T", errors.Unwrap(err)))
+			}
 		}),
 		bot.WithDefaultHandler(func(ctx context.Context, _ *bot.Bot, upd *models.Update) {
 			disp.HandleUpdate(ctx, upd)

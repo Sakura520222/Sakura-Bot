@@ -5,16 +5,18 @@ package mainbot
 
 import (
 	"context"
-	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
+	"fmt"
 	"log/slog"
 	"strings"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/botcmd"
 	"github.com/Sakura520222/Sakura-Bot/internal/forwarding"
+	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
 	"github.com/Sakura520222/Sakura-Bot/internal/rag"
 	"github.com/Sakura520222/Sakura-Bot/internal/submission"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/welcome"
 	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
 	"golang.org/x/sync/errgroup"
@@ -24,11 +26,12 @@ const eventShards = 8
 
 type eventQueue struct {
 	ctx   context.Context
+	log   *slog.Logger
 	lanes [eventShards]chan func(context.Context)
 }
 
 func newEventQueue(ctx context.Context, group *errgroup.Group, logger *slog.Logger) *eventQueue {
-	q := &eventQueue{ctx: ctx}
+	q := &eventQueue{ctx: ctx, log: logger}
 	for i := range q.lanes {
 		lane := make(chan func(context.Context), 32)
 		q.lanes[i] = lane
@@ -38,14 +41,7 @@ func newEventQueue(ctx context.Context, group *errgroup.Group, logger *slog.Logg
 				case <-ctx.Done():
 					return nil
 				case job := <-lane:
-					func() {
-						defer func() {
-							if err := recover(); err != nil {
-								logger.Error("处理 Telegram 事件时发生 panic", "panic_type", slog.AnyValue(err).Kind())
-							}
-						}()
-						job(ctx)
-					}()
+					job(ctx)
 				}
 			}
 			return nil
@@ -63,8 +59,24 @@ func (q *eventQueue) submit(eventCtx context.Context, peerID int64, job func(con
 		}
 		return
 	}
+	trace, account := logging.TraceID(eventCtx), logging.AccountID(eventCtx)
+	if trace == "" {
+		trace = logging.NewTraceID()
+	}
+	if account == "" {
+		account = "main"
+	}
+	run := func(ctx context.Context) {
+		ctx = logging.WithOperation(ctx, trace, account)
+		defer func() {
+			if err := recover(); err != nil {
+				q.log.ErrorContext(ctx, "处理 Telegram 事件时发生 panic", "panic_type", fmt.Sprintf("%T", err))
+			}
+		}()
+		job(ctx)
+	}
 	select {
-	case q.lanes[uint64(peerID)%eventShards] <- job:
+	case q.lanes[uint64(peerID)%eventShards] <- run:
 	case <-q.ctx.Done():
 	case <-eventCtx.Done():
 	}
@@ -143,7 +155,7 @@ func bindMessages(
 	}
 	user.OnNewMessage(func(ctx context.Context, msg *mtproto.IncomingMessage) {
 		if msg != nil {
-			queue.submit(ctx, msg.ChatID, func(ctx context.Context) {
+			queue.submit(logging.WithOperation(ctx, "", "userbot"), msg.ChatID, func(ctx context.Context) {
 				if !knowledge.message(ctx, msg, false, false) {
 					return
 				}
@@ -155,7 +167,7 @@ func bindMessages(
 	})
 	user.OnMessageEdited(func(ctx context.Context, msg *mtproto.IncomingMessage) {
 		if msg != nil {
-			queue.submit(ctx, msg.ChatID, func(ctx context.Context) {
+			queue.submit(logging.WithOperation(ctx, "", "userbot"), msg.ChatID, func(ctx context.Context) {
 				if !knowledge.message(ctx, msg, false, true) {
 					return
 				}
@@ -165,7 +177,7 @@ func bindMessages(
 		}
 	})
 	user.OnMessageDeleted(func(ctx context.Context, ev mtproto.DeletedMessagesEvent) {
-		queue.submit(ctx, ev.ChatID, func(ctx context.Context) {
+		queue.submit(logging.WithOperation(ctx, "", "userbot"), ev.ChatID, func(ctx context.Context) {
 			if !knowledge.deleted(ctx, ev, false) {
 				return
 			}

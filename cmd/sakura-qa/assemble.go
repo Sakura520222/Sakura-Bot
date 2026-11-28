@@ -63,6 +63,10 @@ func (b slogBridge) Errorf(format string, args ...any) {
 	b.l.Error(fmt.Sprintf(format, args...))
 }
 
+func (b slogBridge) ErrorfContext(ctx context.Context, format string, args ...any) {
+	b.l.ErrorContext(ctx, fmt.Sprintf(format, args...))
+}
+
 // ────────────────────────────── GOMEMLIMIT ──────────────────────────────
 
 // parseMemLimit 解析 Go 运行时语法的内存上限值（如 "96MiB"、"1GiB"、

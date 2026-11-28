@@ -278,7 +278,7 @@ func TestSetupDualWriteAndLevelFilter(t *testing.T) {
 	if !strings.Contains(content, " - qa_bot - INFO - logging_test.go:") {
 		t.Fatalf("文件行格式不符: %q", content)
 	}
-	if !strings.HasSuffix(strings.TrimRight(content, "\n"), " - 信息一条") {
+	if !strings.HasSuffix(strings.TrimRight(content, "\n"), ` - 信息一条 tenant_id="" community_id="" actor_id="" trace_id="" account_id=""`) {
 		t.Fatalf("消息体缺失: %q", content)
 	}
 }
@@ -469,7 +469,7 @@ func TestSetupMainDefaultsAndConsolePrefix(t *testing.T) {
 	h.st.mu.Unlock()
 
 	logger.Info("主进程启动")
-	if !strings.Contains(consoleBuf.String(), " - sakura_bot - INFO - [main] 主进程启动\n") {
+	if !strings.Contains(consoleBuf.String(), ` - sakura_bot - INFO - [main] 主进程启动 tenant_id="" community_id="" actor_id="" trace_id="" account_id=""`+"\n") {
 		t.Fatalf("主进程控制台格式不符: %q", consoleBuf.String())
 	}
 
