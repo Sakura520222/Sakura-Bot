@@ -65,7 +65,7 @@ func OpenTenantLifecycle(cfg *config.Config, db *database.PlatformDB, index *pri
 func (s *Server) registerLifecycle(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/admin/tenant-lifecycle", s.handleLifecycleQueue)
 	const base = "/api/v1/tenant/lifecycle"
-	for _, pattern := range []string{"GET " + base, "POST " + base + "/deletion", "POST " + base + "/deletion/cancel", "POST " + base + "/exports", "POST " + base + "/exports/{id}/ticket", "GET " + base + "/exports/{id}/download"} {
+	for _, pattern := range []string{"GET " + base, "GET " + base + "/notices", "POST " + base + "/deletion", "POST " + base + "/deletion/cancel", "POST " + base + "/exports", "POST " + base + "/exports/{id}/ticket", "GET " + base + "/exports/{id}/download"} {
 		mux.HandleFunc(pattern, s.handleLifecycle)
 	}
 }
@@ -118,6 +118,10 @@ func (s *Server) handleLifecycle(w http.ResponseWriter, r *http.Request) {
 	switch r.Pattern {
 	case "GET /api/v1/tenant/lifecycle":
 		data, err = svc.State(r.Context())
+	case "GET /api/v1/tenant/lifecycle/notices":
+		var items []lifecycle.MemberNotice
+		items, err = svc.MemberNotices(r.Context())
+		data = map[string]any{"items": items}
 	case "POST /api/v1/tenant/lifecycle/deletion":
 		var input struct {
 			Tenant string `json:"confirm_tenant"`

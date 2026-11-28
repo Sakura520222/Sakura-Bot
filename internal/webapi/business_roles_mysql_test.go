@@ -33,8 +33,8 @@ func TestMySQLTimedCustomRolesHTTP(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	migrations := slices.DeleteFunc(tenantstore.P0Migrations(), func(m database.Migration) bool { return m.Version > 37 })
-	runner, e := database.NewMigrationRunner(migrations...)
+	// Draft readback uses the current Wiki graph schema alongside the role grants.
+	runner, e := database.NewMigrationRunner(tenantstore.P0Migrations()...)
 	must(e)
 	runner.LockName = "role-" + database.NewUUIDv7Hex()
 	_, e = runner.Apply(ctx, raw)

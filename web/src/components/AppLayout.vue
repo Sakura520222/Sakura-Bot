@@ -122,9 +122,20 @@
       </header>
 
       <main id="admin-content" ref="content" class="app-content" tabindex="-1" :aria-label="pageTitle">
-        <n-alert v-if="session?.tenant_closing" type="warning" class="mb-md">
-          {{ t("life.frozen") }} <RouterLink to="/team">{{ t("team.title") }}</RouterLink>
-        </n-alert>
+        <div role="status" aria-live="polite">
+          <n-alert v-if="showLifecycleAlert" type="warning" class="mb-md">
+            <template v-if="lifecycleNotices?.length">
+              <div v-for="notice in lifecycleNotices" :key="notice.tenant_id" class="lifecycle-notice">
+                {{ t(notice.status === "cooling" ? "life.member_cooling" : "life.member_deleting", { tenant: notice.tenant_name }) }}
+                <template v-if="notice.status === 'cooling' && notice.deadline > 0">
+                  {{ t("life.until", { date: lifecycleDate(notice.deadline) }) }}
+                </template>
+              </div>
+            </template>
+            <div v-else>{{ t("life.frozen") }}</div>
+            <RouterLink to="/team">{{ t("team.title") }}</RouterLink>
+          </n-alert>
+        </div>
         <RouterView />
       </main>
 
@@ -142,6 +153,7 @@ import {refreshPaymentUnread,unreadPayments,resetPaymentUnread} from "@/api/paym
 import { useRoute, useRouter } from "vue-router";
 import { version as webuiVersion } from "../../package.json";
 import { logoutV1, useAuthSession } from "@/api/auth";
+import apiClient from "@/api/client";
 import { useI18n, type SupportedLocale } from "@/i18n";
 import {
   AutoAwesomeOutlined,
@@ -173,6 +185,55 @@ const drawerOpen = ref(false);
 const botOnline = ref(false);
 const isDark = ref(document.documentElement.classList.contains("dark"));
 let healthTimer: ReturnType<typeof setInterval> | null = null;
+
+interface LifecycleNotice {
+  tenant_id: string;
+  tenant_name: string;
+  status: "cooling" | "deleting";
+  deadline: number;
+}
+
+const lifecycleNotices = ref<LifecycleNotice[] | null>(null);
+const noticeScope = computed(() => {
+  const auth = session.value;
+  if (!auth?.authenticated || !auth.user_id || !auth.csrf_token || !auth.tenant_lifecycle_available) return "";
+  return auth.user_id + "/" + (auth.tenant_id ?? "");
+});
+const showLifecycleAlert = computed(() => Boolean(
+  lifecycleNotices.value?.length || (lifecycleNotices.value === null && session.value?.tenant_closing),
+));
+const lifecycleDate = (epoch: number) => new Date(epoch * 1000).toLocaleString(locale.value, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+let lifecycleRequest: AbortController | undefined;
+
+async function refreshLifecycleNotices() {
+  if (!noticeScope.value || document.hidden || lifecycleRequest) return;
+  const request = new AbortController();
+  lifecycleRequest = request;
+  try {
+    const { data, status } = await apiClient.get<{ data?: { items: LifecycleNotice[] } }>("/v1/tenant/lifecycle/notices", {
+      signal: request.signal,
+      // A background notice check does not extend an expired access session.
+      validateStatus: (code) => code === 200 || code === 401 || code === 403,
+    });
+    if (lifecycleRequest === request) {
+      lifecycleNotices.value = status === 200 ? data.data?.items ?? [] : [];
+    }
+  } catch {
+    // Keep the last confirmed notices through a temporary read failure.
+  } finally {
+    if (lifecycleRequest === request) lifecycleRequest = undefined;
+  }
+}
+
+watch([noticeScope, () => session.value?.tenant_closing], () => {
+  lifecycleRequest?.abort();
+  lifecycleRequest = undefined;
+  lifecycleNotices.value = null;
+  void refreshLifecycleNotices();
+}, { immediate: true });
 
 function handleLocaleChange(event: Event) {
   const target = event.target as HTMLSelectElement | null;
@@ -375,20 +436,30 @@ onMounted(() => {
   paymentTimer=setInterval(pollPayments,60000);
   mobileViewport.addEventListener("change", handleViewportChange);
   window.addEventListener("theme-change", syncTheme);
+  document.addEventListener("visibilitychange", refreshLifecycleNotices);
   void fetchSession();
   void checkBotStatus();
-  healthTimer = setInterval(checkBotStatus, 30_000);
+  healthTimer = setInterval(() => {
+    void checkBotStatus();
+    void refreshLifecycleNotices();
+  }, 30_000);
 });
 
 onUnmounted(() => {
   clearInterval(paymentTimer);
   mobileViewport.removeEventListener("change", handleViewportChange);
   window.removeEventListener("theme-change", syncTheme);
+  document.removeEventListener("visibilitychange", refreshLifecycleNotices);
+  lifecycleRequest?.abort();
+  lifecycleRequest = undefined;
   if (healthTimer !== null) clearInterval(healthTimer);
 });
 </script>
 
 <style scoped>
+.lifecycle-notice {
+  overflow-wrap: anywhere;
+}
 :global(html:has(.app-layout)) {
   --app-bar-height: 64px;
   scroll-padding-block-start: var(--app-bar-height);

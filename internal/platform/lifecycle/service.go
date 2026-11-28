@@ -161,6 +161,43 @@ func (s *Service) Frozen(ctx context.Context, tid string) (bool, error) {
 	}
 	return status == "cooling" || status == "deleting", err
 }
+
+type MemberNotice struct {
+	TenantID   string `json:"tenant_id"`
+	TenantName string `json:"tenant_name"`
+	Status     string `json:"status"`
+	Deadline   int64  `json:"deadline"`
+}
+
+// MemberNotices follows the authenticated actor's memberships across tenants.
+// Receipt and internal erasure progress remain in the owner and operator views.
+func (s *Service) MemberNotices(ctx context.Context) ([]MemberNotice, error) {
+	tc, err := tenant.RequireContext(ctx)
+	if err != nil || tc.ActorID == "" {
+		return nil, ErrDenied
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT t.id,t.name,t.status,e.deadline
+		FROM tenant_members m
+		JOIN platform_users u ON u.id=m.user_id AND u.status='active'
+		JOIN tenants t ON t.id=m.tenant_id AND t.status IN ('cooling','deleting')
+		JOIN tenant_erasure_jobs e ON e.tenant_id=m.tenant_id
+		WHERE m.user_id=? AND m.status='active'
+		ORDER BY e.deadline,t.id`, tc.ActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MemberNotice{}
+	for rows.Next() {
+		var item MemberNotice
+		if err := rows.Scan(&item.TenantID, &item.TenantName, &item.Status, &item.Deadline); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 func (s *Service) Schedule(ctx context.Context, confirm string) error {
 	return s.withOwner(ctx, func(tx *sql.Tx, tc tenant.Context, status string) error {
 		if confirm != tc.TenantID || tc.TenantID == tenant.DefaultTenantID {
