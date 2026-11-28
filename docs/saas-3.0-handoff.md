@@ -6,7 +6,7 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `f43b64c`（V61）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。助手使用 Webhook。主 Bot 使用 MTProto，四路并发候选 `d22ef62` 等待原地交接预检。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `f43b64c`（V61）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。助手使用 Webhook。主 Bot 使用 MTProto，含四路并发的累计候选 `1ed4e61`（V62）等待原地交接预检。[原登录入口](https://pd.firefly520.top/login)
 
 ---
 
@@ -854,6 +854,8 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - V62 持久化 Paddle 预付月付和年付套餐的结账预占。同一个租户和请求只发起一次交易创建，付款链接在本地订单和报价写入后返回。创建响应不明确时保留预占，`transaction.created` 的签名回调可按服务器签发的关联标识恢复订单。迁移只增加 `billing_paddle_checkouts`。[Paddle API 重试语义](https://developer.paddle.com/sdks/libraries/)
 - 账单页沿用现有套餐、时长和支付入口。`transaction.completed` 回调按原始请求体验签。金额、币种与本地报价相符后，既有套餐服务推进权益并幂等入账。旧 Paddle 中转继续凭原闭环处理其订单。[Paddle 回调签名](https://developer.paddle.com/webhooks/about/signature-verification)
 - 两轮隔离 MySQL 8.4.13 验证并发创建只向上游发一次请求、响应丢失后回调恢复、报价不符拒绝、重复付款仅入一次账和套餐生效。Go 检查、租户 SQL 检查、四语种一致性及生产 WebUI 构建通过。线上尚无 Paddle 商户参数，支付验收使用模拟网关。真实商户扣款仍待验收，Paddle 原生退款和争议仍待接入。
+- 累计候选 `1ed4e61` 包含 §5.53 的四路收件。镜像 `sakura-bot:saas-inplace-1ed4e61` 已在 `server` 验证，ID 为 `sha256:0422113b78b99ffe6b553d2581a848d349becbfaece03ff7c1fab0b51cc76a38`。核对通过三个程序和 123 个 WebUI 文件。前一候选 `d22ef62` 的服务器镜像已清理，本机发布包仍在。累计发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-1ed4e61\release.txt`。
+- 原 8081 就绪检查返回 200。此次候选预检有 1,315 条上游待处理更新、7,042 秒连续回执和 1,868 毫秒心跳延迟。助手 Webhook 消费活跃。主 Bot 放行后使用当前候选一次原地切换。
 
 ## 6. 验证命令速查（供接手者复核）
 
