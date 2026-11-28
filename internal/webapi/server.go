@@ -363,7 +363,13 @@ func (s *Server) registerOriginalWiki(mux *http.ServeMux) {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	s.ops.active.Add(1)
-	defer func() { s.ops.active.Add(-1); s.ops.total.Add(1); s.ops.duration.Add(uint64(time.Since(start))) }()
+	defer func() {
+		elapsed := time.Since(start)
+		s.ops.active.Add(-1)
+		s.ops.total.Add(1)
+		s.ops.duration.Add(uint64(elapsed))
+		s.ops.observeHTTP(r.URL.Path, elapsed)
+	}()
 	s.handler.ServeHTTP(w, r)
 }
 

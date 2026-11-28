@@ -746,6 +746,13 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 全量 Go、Go vet 和租户 SQL 门禁通过。最终提交在隔离 MySQL 8.4.10 中两轮验证 V58→V59、重复迁移、回切版本兼容、跳过忙碌分区、写入失败事务回滚、月桶、去重、原历史还原与解绑级联。租户导出回归覆盖合并历史与作用域。原服务器当前工作流 Outbox 为空，已有表结构与候选迁移兼容。
 - 累计候选 `8e058c6` 已在 `linux-server` 装载为 `sakura-bot:saas-inplace-8e058c6`，镜像 ID 为 `sha256:1e74a661223e352b3d471b88cafb639b02d14a37b8136d8c4bedd860898b7633`。已验证三份程序、原 WebUI 入口及归档命令。原 8081 仍健康运行 `e2e70cd`（V58）。通过 §5.37 原主 Bot 的交接预检后，可用候选镜像和 ID 一并原地升级。构建上下文和源码包位于 `D:\Sakura-Bot-releases\saas-inplace-8e058c6`。
 
+## 5.41 原 8081 迁机与当前生产基线
+
+- 2026-11-28，原 Sakura-Bot 从 `linux-server` 经两机 SSH 直传迁往 `server:/root/Sakura-Bot`。生产仍使用修订 `e2e70cd` 和数据库 V58。目标机使用原 8081、原域名 `pd.firefly520.top` 及原 Compose 项目 `sakura-bot-go`。Cloudflare 回源到目标机 8443，由 Caddy 提供在目标机签发的证书。
+- 原 `sakura-summary-bot` 服务依次使用 `docker-compose.yml`、`docker-compose.override.yml`、`deploy/compose.inplace.yml` 和 `deploy/compose.server.yml`。新机的 MySQL 容器 `db-mysql` 在 `db-net` 上提供独立的 `sakura_bot` 库。Redis、Qdrant 和对象存储使用迁移后的专用数据卷。模型仍通过目标机专用网桥及 HTTPS 访问 `linux-server` 上的 New API。
+- 停写后文件校验无差异。源库和目标库核对了 242 张表、24 个触发器、2 个平台账号、31,285 条 Wiki 页面，以及受管会话、图片和 Telegram 队列的行数。目标机的原 WebUI、公开 Wiki、主 Bot 心跳、助手消费连接和模型列表均完成上线复核。
+- 源机上的 Sakura-Bot 容器、专用库、数据卷、部署目录、镜像、旧回滚文件及反向代理已按用户授权移除。后续生产备份、候选镜像和切换脚本部署都以 `server` 的实例为准。主 Bot 的连续 MTProto 回执在迁机后重新计时。
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash

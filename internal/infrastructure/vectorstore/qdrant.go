@@ -42,6 +42,21 @@ func NewQdrant(endpoint, apiKey string) (*Qdrant, error) {
 	}, nil
 }
 
+// CheckReady verifies the configured credentials against the collection API.
+// The service may be ready before the first collection has been created.
+func (q *Qdrant) CheckReady(ctx context.Context) error {
+	var result struct {
+		Collections []json.RawMessage `json:"collections"`
+	}
+	if err := q.call(ctx, http.MethodGet, "/collections", nil, &result); err != nil {
+		return err
+	}
+	if result.Collections == nil {
+		return errors.New("invalid Qdrant collection inventory")
+	}
+	return nil
+}
+
 type qdrantStatus int
 
 func (e qdrantStatus) Error() string { return fmt.Sprintf("Qdrant HTTP status %d", e) }

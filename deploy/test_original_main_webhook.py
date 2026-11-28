@@ -112,6 +112,50 @@ class OriginalMainWebhookTest(unittest.TestCase):
             self.assertEqual(cutover.compose_config(), config)
         compose.assert_called_once_with("config", "--no-env-resolution", "--format", "json")
 
+    def test_mysql_clients_use_the_selected_container_socket(self):
+        with patch.dict(os.environ, {cutover.MYSQL_CONTAINER_ENV: ""}):
+            self.assertEqual(cutover.mysql_command("mysql"), ("mysql",))
+        with patch.dict(os.environ, {cutover.MYSQL_CONTAINER_ENV: "db-mysql"}):
+            with patch.object(cutover, "run", return_value=b"58\n") as run:
+                self.assertEqual(cutover.mysql("SELECT MAX(version) FROM schema_migrations", "sakura_bot"), "58")
+            args = run.call_args.args
+            self.assertEqual(args[:5], ("docker", "exec", "db-mysql", "sh", "-ec"))
+            self.assertIn('exec "$program" --protocol=socket -uroot "$@"', args[5])
+            self.assertEqual(args[6:12], ("sakura-mysql", "mysql", "-N", "-B", "sakura_bot", "-e"))
+            self.assertEqual(cutover.mysql_command("mysqldump")[-1], "mysqldump")
+        with patch.dict(os.environ, {cutover.MYSQL_CONTAINER_ENV: "--invalid"}):
+            with self.assertRaises(cutover.CutoverError):
+                cutover.mysql_command("mysql")
+
+    def test_docker_database_requires_the_original_compose_files_and_network(self):
+        files = [str(Path(name).resolve()) for name in ("docker-compose.yml", "deploy/compose.server.yml")]
+        container = {
+            "Config": {"Labels": {
+                "com.docker.compose.project": "sakura-bot-go",
+                "com.docker.compose.project.config_files": ",".join(files),
+            }},
+            "NetworkSettings": {"Networks": {"db-net": {}}},
+        }
+        database = {"Name": "/db-mysql", "State": {"Running": True}, "NetworkSettings": {"Networks": {"db-net": {}}}}
+        env = {"MYSQL_HOST": "db-mysql"}
+        shell = {
+            cutover.MYSQL_CONTAINER_ENV: "db-mysql",
+            "COMPOSE_PROJECT_NAME": "sakura-bot-go",
+            "COMPOSE_PATH_SEPARATOR": os.pathsep,
+            "COMPOSE_FILE": os.pathsep.join(files),
+        }
+        with patch.dict(os.environ, shell), patch.object(cutover, "run", return_value=json.dumps([database]).encode()) as run:
+            cutover.verify_database_target(container, env)
+            run.assert_called_once_with("docker", "inspect", "--type", "container", "db-mysql")
+            with self.assertRaises(cutover.CutoverError):
+                cutover.verify_database_target(container, {"MYSQL_HOST": "another-mysql"})
+            with patch.dict(os.environ, {"COMPOSE_FILE": files[0]}):
+                with self.assertRaises(cutover.CutoverError):
+                    cutover.verify_database_target(container, env)
+            with patch.object(cutover, "run", return_value=json.dumps([{**database, "NetworkSettings": {"Networks": {"another": {}}}}]).encode()):
+                with self.assertRaises(cutover.CutoverError):
+                    cutover.verify_database_target(container, env)
+
     def test_receiver_check_requires_a_live_qa_consumer(self):
         plan = self.plan()
         with patch.object(cutover, "receiver", side_effect=[(plan.main_url, 0), (plan.qa_url, 0)] * 2), \
@@ -162,8 +206,11 @@ class OriginalMainWebhookTest(unittest.TestCase):
             if args[:2] == ("docker", "cp"):
                 Path(args[-1], "index.html").write_bytes(index)
             elif args[0] == "timeout":
-                self.assertEqual(args[-2], plan.database)
-                Path(args[-1]).write_bytes(b"backup fixture")
+                self.assertEqual(args[-1], plan.database)
+                output = args.index("sakura-backup") + 1
+                self.assertEqual(args[output + 1], "mysqldump")
+                self.assertIn("--hex-blob", args)
+                Path(args[output]).write_bytes(b"backup fixture")
 
         with tempfile.TemporaryDirectory() as work, patch.object(cutover, "run", side_effect=run) as commands, \
                 patch.object(cutover, "verify_webui") as verify:

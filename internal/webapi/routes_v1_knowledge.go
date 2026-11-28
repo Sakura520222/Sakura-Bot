@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/embedder"
@@ -24,6 +25,20 @@ type privateKnowledge struct {
 	store            vectorstore.Store
 	model            vectorstore.Model
 	backend          string
+}
+
+func (s *Server) vectorReadiness(ctx context.Context) (configured, ready bool) {
+	var qdrant *vectorstore.Qdrant
+	if s.privateIndex != nil {
+		qdrant, _ = s.privateIndex.store.(*vectorstore.Qdrant)
+	}
+	if qdrant == nil {
+		cfg := s.deps.Config
+		return cfg != nil && cfg.Env != nil && strings.TrimSpace(cfg.Env.Get(config.KeyQdrantURL)) != "", false
+	}
+	ping, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return true, qdrant.CheckReady(ping) == nil
 }
 
 func newPrivateKnowledge(cfg *config.Config) (*privateKnowledge, error) {

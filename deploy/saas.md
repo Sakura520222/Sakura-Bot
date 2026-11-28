@@ -129,4 +129,6 @@ V28 起，主 Bot、助手和控制台使用默认租户的 MySQL 运行配置�
 
 用 `sakura-main --migrate-default-config` 可预先执行导入。回切到文件配置版本前，用当前镜像执行 `sakura-main --export-deployment-state /私有目录/新目录` 导出一致的 `config.json` 和已有的两种隐藏状态文件。导出目标需为新目录，文件中含部署凭据。回切旧程序时，需将 `data/.sakura-secrets/keyring` 中的密钥环通过受保护的 `SAKURA_MASTER_KEK` 配置提供给旧程序，才能读取迁移后新保存的凭据。
 
-`REDIS_URL` 连接本部署的私有 Redis 或 Valkey。`REDIS_NAMESPACE` 可分隔同一缓存实例上的多个部署。配置了 Redis 后，登录限流使用跨副本滑动窗口；缓存故障时认证接口返回 503。未配置 Redis 的托管控制台使用 MySQL 共享认证窗口。单实例自部署默认使用内存限流。`/api/health/ready` 检查 MySQL 和已配置的 Redis。平台所有者可在 `/admin/operations` 查看构建、数据库、队列与配置版本。为 `SAKURA_METRICS_TOKEN` 配置独立随机值后，Prometheus 可以用 Bearer 认证读取 `GET /metrics`。指标仅含聚合值。
+`REDIS_URL` 连接本部署的私有 Redis 或 Valkey。`REDIS_NAMESPACE` 可分隔同一缓存实例上的多个部署。配置了 Redis 后，登录限流使用跨副本滑动窗口。缓存故障时认证接口返回 503。未配置 Redis 的托管控制台使用 MySQL 共享认证窗口。单实例自部署默认使用内存限流。`/api/health/ready` 检查 MySQL、已配置的 Redis 和 Qdrant。Qdrant 探针用配置中的凭据读取集合列表。平台所有者可在 `/admin/operations` 查看构建、数据库、队列与配置版本。
+
+为 `SAKURA_METRICS_TOKEN` 配置独立随机值后，Prometheus 可以用 Bearer 认证读取 `GET /metrics`。指标包含按固定入口划分的 HTTP 耗时、按账号类型聚合的 Telegram 收件积压、工作流积压与死信、当前账务预占，以及近 24 小时已结算的 Token 和费用。`sakura_operations_snapshot_up` 为 0 时，本次详细数据库采样失败，进程和既有数据库指标仍可读取。

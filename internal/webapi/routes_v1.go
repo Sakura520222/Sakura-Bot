@@ -162,6 +162,13 @@ func (s *Server) handleHealthReady(w http.ResponseWriter, r *http.Request) {
 			checks["redis"] = "ok"
 		}
 	}
+	if configured, reachable := s.vectorReadiness(r.Context()); configured {
+		checks["qdrant"] = "ok"
+		if !reachable {
+			checks["qdrant"] = "unreachable"
+			ready = false
+		}
+	}
 	if !ready {
 		writeV1Error(w, http.StatusServiceUnavailable, "SERVICE_NOT_READY", "核心依赖尚未就绪", checks)
 		return

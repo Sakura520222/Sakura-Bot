@@ -631,6 +631,7 @@ func P0Migrations() []database.Migration {
 		forwardDeliveryReviewMigration(),
 		forwardUsageNoticeMigration(),
 		workflowArchiveMigration(),
+		operationsScrapeMigration(),
 	}
 }
 

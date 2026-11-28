@@ -23,6 +23,7 @@ TRANSPORT = "SAKURA_MAIN_TRANSPORT"
 MAIN_URL = "TELEGRAM_WEBHOOK_PUBLIC_URL"
 MAIN_SECRET = "TELEGRAM_WEBHOOK_SECRET"
 COMPOSE_IMAGE = "SAKURA_BOT_IMAGE"
+MYSQL_CONTAINER_ENV = "SAKURA_CUTOVER_MYSQL_CONTAINER"
 SETTINGS = {TRANSPORT, MAIN_URL, MAIN_SECRET}
 ASSIGNMENT = re.compile(rb"^([ \t]*(?:export[ \t]+)?([A-Z0-9_]+)[ \t]*=[ \t]*)([^\r\n]*)(\r?\n)?$")
 BOT_TOKEN = re.compile(r"([1-9][0-9]*):[a-zA-Z0-9_-]+")
@@ -153,8 +154,53 @@ def require_image(image_id):
         raise CutoverError("Compose would start a different image")
 
 
+def mysql_container():
+    name = os.environ.get(MYSQL_CONTAINER_ENV, "")
+    if name and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name):
+        raise CutoverError("invalid MySQL container name")
+    return name
+
+
+def mysql_command(program):
+    name = mysql_container()
+    if not name:
+        return (program,)
+    credentials = """program=$1
+shift
+if [ -n "$MYSQL_ROOT_PASSWORD_FILE" ] && [ -r "$MYSQL_ROOT_PASSWORD_FILE" ]; then
+    MYSQL_ROOT_PASSWORD=$(cat "$MYSQL_ROOT_PASSWORD_FILE")
+fi
+[ -n "$MYSQL_ROOT_PASSWORD" ]
+export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"
+exec "$program" --protocol=socket -uroot "$@"
+"""
+    return ("docker", "exec", name, "sh", "-ec", credentials, "sakura-mysql", program)
+
+
+def verify_database_target(current, env):
+    name = mysql_container()
+    if not name:
+        return
+    if env.get("MYSQL_HOST") != name or env.get("MYSQL_PORT", "3306") != "3306":
+        raise CutoverError("the selected MySQL container differs from the application's database endpoint")
+    labels = current["Config"]["Labels"]
+    files = os.environ.get("COMPOSE_FILE", "")
+    separator = os.environ.get("COMPOSE_PATH_SEPARATOR", os.pathsep)
+    if (not files or not separator
+            or os.environ.get("COMPOSE_PROJECT_NAME") != labels.get("com.docker.compose.project")
+            or [str(Path(path).resolve()) for path in files.split(separator)]
+            != labels.get("com.docker.compose.project.config_files", "").split(",")):
+        raise CutoverError("select the original container's complete Compose project and file list")
+    database, = json.loads(run("docker", "inspect", "--type", "container", name))
+    networks = current.get("NetworkSettings", {}).get("Networks", {})
+    if (database.get("Name") != "/" + name
+            or not database.get("State", {}).get("Running")
+            or not networks.keys() & database.get("NetworkSettings", {}).get("Networks", {}).keys()):
+        raise CutoverError("the selected MySQL container is unavailable on the original service network")
+
+
 def mysql(sql, database):
-    return run("mysql", "-N", "-B", database, "-e", sql).decode().strip()
+    return run(*mysql_command("mysql"), "-N", "-B", database, "-e", sql).decode().strip()
 
 
 @dataclass(frozen=True)
@@ -249,6 +295,7 @@ def inspect_plan(settings):
     original = path.read_bytes()
     env = environment(current)
     env.update(dotenv(original))
+    verify_database_target(current, env)
     if env.get("SAKURA_DEPLOY_MODE") != "saas" or env.get("SAKURA_IN_PLACE", "").lower() not in {"true", "1", "on", "yes"}:
         raise CutoverError("the running service is outside the in-place SaaS mode")
     if env.get("QA_BOT_TRANSPORT") != "webhook" or not env.get("ASSISTANT_WEBHOOK_PUBLIC_URL") or not env.get("ASSISTANT_WEBHOOK_SECRET"):
@@ -444,8 +491,9 @@ def backup_candidate(plan, candidate, backup):
     scratch = backup / "database.sql.gz.part"
     try:
         run("timeout", "--kill-after=10s", "300s", "bash", "-o", "pipefail", "-c",
-            'mysqldump --single-transaction --quick --skip-lock-tables --no-tablespaces "$1" '
-            '| gzip -1 > "$2"', "sakura-backup", plan.database, str(scratch), timeout=320)
+            'out=$1; shift; "$@" | gzip -1 > "$out"', "sakura-backup", str(scratch),
+            *mysql_command("mysqldump"), "--single-transaction", "--quick", "--skip-lock-tables",
+            "--no-tablespaces", "--hex-blob", "--set-gtid-purged=OFF", plan.database, timeout=320)
         if not scratch.stat().st_size:
             raise CutoverError("the database backup is empty")
         run("gzip", "-t", str(scratch), timeout=60)

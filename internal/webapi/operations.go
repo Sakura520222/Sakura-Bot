@@ -26,6 +26,9 @@ type operationsStats struct {
 	duration atomic.Uint64
 	mu       sync.Mutex
 	cache    operationsSample
+	latency  [len(httpSurfaces)]httpLatencyHistogram
+	scrapeMu sync.Mutex
+	scrape   operationsScrape
 }
 type operationsSample struct {
 	At          int64 `json:"sampled_at"`
@@ -114,6 +117,7 @@ func (s *Server) prometheus(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(503)
 		return
 	}
+	scrape, scrapeErr := s.sampleOperationsScrape(r.Context())
 	stats := s.deps.DB.DB.Stats()
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	for _, samp := range []struct {
@@ -128,4 +132,12 @@ func (s *Server) prometheus(w http.ResponseWriter, r *http.Request) {
 	} {
 		fmt.Fprintf(w, "# TYPE %s %s\n%s %v\n", samp.name, samp.kind, samp.name, samp.value)
 	}
+	s.ops.writeHTTPLatency(w)
+	fmt.Fprintln(w, "# TYPE sakura_operations_snapshot_up gauge")
+	if scrapeErr != nil {
+		fmt.Fprintln(w, "sakura_operations_snapshot_up 0")
+		return
+	}
+	fmt.Fprintln(w, "sakura_operations_snapshot_up 1")
+	scrape.write(w)
 }
