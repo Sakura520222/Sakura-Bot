@@ -14,7 +14,7 @@
       ><n-list-item v-for="row in items" :key="row.id">
         <n-space vertical :size="4"
           ><strong
-            >{{ row.kind }} · {{ formatMicrosUSD(row.amount_micros) }}</strong
+            >{{ row.kind === "paddle_adjustment" ? "Paddle" : row.kind }} · {{ formatMicrosUSD(row.amount_micros) }}</strong
           ><n-text depth="3">{{ row.tenant_id }} · {{ row.id }}</n-text>
           <n-button size="small" secondary @click="open(row)">{{
             t("ai.review.process")
@@ -83,7 +83,7 @@ const actions = computed(() => {
       ? ["honor", "end"]
       : row?.kind === "auto_charge"
         ? ["inspect", "cancel"]
-        : row?.tenant_id
+        : row?.tenant_id && row.kind !== "paddle_adjustment"
           ? ["retry", "confirm_adjustment"]
           : ["retry"]
   ).map((value) => ({ value, label: t("pay.action." + value) }));

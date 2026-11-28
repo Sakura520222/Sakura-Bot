@@ -634,6 +634,7 @@ func P0Migrations() []database.Migration {
 		operationsScrapeMigration(),
 		runtimeObservabilityMigration(),
 		paddleCheckoutMigration(),
+		paddleAdjustmentMigration(),
 	}
 }
 

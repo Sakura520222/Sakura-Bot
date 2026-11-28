@@ -22,6 +22,13 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
+func paddleTestSignature(secret string, now time.Time, body []byte) string {
+	ts := strconv.FormatInt(now.Unix(), 10)
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = fmt.Fprintf(mac, "%s:%s", ts, body)
+	return "ts=" + ts + ";h1=" + hex.EncodeToString(mac.Sum(nil))
+}
+
 func TestMySQLPaddleCheckout(t *testing.T) {
 	withBillingMySQL(t, func(db *database.PlatformDB) {
 		ctx := tenant.WithContext(t.Context(), tenant.Context{TenantID: tenant.DefaultTenantID})
@@ -87,10 +94,7 @@ func TestMySQLPaddleCheckout(t *testing.T) {
 		defer releaseFirst()
 		p.apiOrigin = upstream.URL
 		signed := func(body []byte, delta time.Duration) string {
-			ts := strconv.FormatInt(now.Add(delta).Unix(), 10)
-			mac := hmac.New(sha256.New, []byte(cfg.WebhookSecret))
-			_, _ = fmt.Fprintf(mac, "%s:%s", ts, body)
-			return "ts=" + ts + ";h1=" + hex.EncodeToString(mac.Sum(nil))
+			return paddleTestSignature(cfg.WebhookSecret, now.Add(delta), body)
 		}
 		event := func(kind, status, grand string, sequence int, tx created) []byte {
 			return []byte(fmt.Sprintf(`{"event_id":%q,"event_type":%q,"data":{"id":%q,"status":%q,"currency_code":"USD","checkout":{"url":%q},"custom_data":{"sakura_checkout":%q},"details":{"totals":{"grand_total":%q,"balance":"0"}}}}`,

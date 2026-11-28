@@ -41,6 +41,7 @@ var (
 	paddleProductID     = regexp.MustCompile(`^pro_[a-z0-9]{26}$`)
 	paddleTransactionID = regexp.MustCompile(`^txn_[a-z0-9]{26}$`)
 	paddleEventID       = regexp.MustCompile(`^evt_[a-z0-9]{26}$`)
+	paddleAdjustmentID  = regexp.MustCompile(`^adj_[a-z0-9]{26}$`)
 	paddleCheckoutClaim = regexp.MustCompile(`^[a-f0-9]{32}$`)
 	errPaddleRejected   = errors.New("Paddle 未创建交易")
 	ErrCheckoutPending  = errors.New("支付渠道正在确认此订单，请稍后重试")
@@ -106,27 +107,6 @@ func (p *PaddleCheckout) create(ctx context.Context, cents int64, claim string, 
 	if err != nil {
 		return "", "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.apiOrigin+"/transactions", bytes.NewReader(body))
-	if err != nil {
-		return "", "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+p.apiKey)
-	req.Header.Set("Paddle-Version", "1")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	response, err := p.client.Do(req)
-	if err != nil {
-		return "", "", fmt.Errorf("Paddle 交易确认失败: %w", err)
-	}
-	defer response.Body.Close() //nolint:errcheck
-	if code := response.StatusCode; code < 200 || code >= 300 {
-		switch code {
-		case 400, 401, 403, 404, 422, 429:
-			return "", "", fmt.Errorf("%w: HTTP %d", errPaddleRejected, code)
-		default:
-			return "", "", fmt.Errorf("Paddle 交易状态待确认: HTTP %d", code)
-		}
-	}
 	var output struct {
 		Data struct {
 			ID, Status   string
@@ -134,13 +114,42 @@ func (p *PaddleCheckout) create(ctx context.Context, cents int64, claim string, 
 			Checkout     struct{ URL string }
 		}
 	}
-	err = json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&output)
+	if err := p.request(ctx, http.MethodPost, "/transactions", bytes.NewReader(body), &output); err != nil {
+		return "", "", err
+	}
 	t := output.Data
-	if err != nil || !paddleTransactionID.MatchString(t.ID) || t.CurrencyCode != "USD" ||
+	if !paddleTransactionID.MatchString(t.ID) || t.CurrencyCode != "USD" ||
 		(t.Status != "draft" && t.Status != "ready") || !p.validCheckoutURL(t.Checkout.URL, t.ID) {
 		return "", "", errors.New("Paddle 返回的交易资料不完整")
 	}
 	return t.ID, t.Checkout.URL, nil
+}
+
+func (p *PaddleCheckout) request(ctx context.Context, method, path string, body io.Reader, out any) error {
+	req, err := http.NewRequestWithContext(ctx, method, p.apiOrigin+path, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	req.Header.Set("Paddle-Version", "1")
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	response, err := p.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("Paddle 请求失败: %w", err)
+	}
+	defer response.Body.Close() //nolint:errcheck
+	if code := response.StatusCode; code < 200 || code >= 300 {
+		switch code {
+		case 400, 401, 403, 404, 422, 429:
+			return fmt.Errorf("%w: HTTP %d", errPaddleRejected, code)
+		default:
+			return fmt.Errorf("Paddle 交易状态待确认: HTTP %d", code)
+		}
+	}
+	return json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(out)
 }
 
 func (p *PaddleCheckout) signed(payload []byte, signature string) bool {
@@ -197,10 +206,12 @@ func (p *PaddleCheckout) VerifyWebhook(payload []byte, signature string) (*Payme
 		ID   string `json:"event_id"`
 		Kind string `json:"event_type"`
 		Data struct {
-			ID, Status   string
-			CurrencyCode string `json:"currency_code"`
-			Checkout     struct{ URL string }
-			CustomData   struct {
+			ID, Status, Action string
+			TransactionID      string    `json:"transaction_id"`
+			UpdatedAt          time.Time `json:"updated_at"`
+			CurrencyCode       string    `json:"currency_code"`
+			Checkout           struct{ URL string }
+			CustomData         struct {
 				Claim string `json:"sakura_checkout"`
 			} `json:"custom_data"`
 			Details struct {
@@ -213,6 +224,20 @@ func (p *PaddleCheckout) VerifyWebhook(payload []byte, signature string) (*Payme
 	}
 	if err := json.Unmarshal(payload, &output); err != nil {
 		return nil, err
+	}
+	if output.Kind == "adjustment.created" || output.Kind == "adjustment.updated" {
+		a := output.Data
+		if !paddleCashAdjustment(a.Action) {
+			return nil, nil
+		}
+		if !paddleEventID.MatchString(output.ID) || !paddleTransactionID.MatchString(a.TransactionID) ||
+			!paddleAdjustmentID.MatchString(a.ID) || a.UpdatedAt.IsZero() {
+			return nil, ErrPaymentOrderMismatch
+		}
+		return &PaymentWebhookEvent{
+			Provider: p.Name(), ExternalOrderID: a.TransactionID, ExternalEventID: output.ID,
+			nativeKind: "paddle_adjustment", adjustmentID: a.ID, adjustmentAt: a.UpdatedAt.UnixMicro(),
+		}, nil
 	}
 	if output.Kind != "transaction.created" && output.Kind != "transaction.completed" {
 		return nil, nil
@@ -355,6 +380,9 @@ func (r *PaymentRouter) finishPaddleCheckout(ctx context.Context, p *PaddleCheck
 }
 
 func (r *PaymentRouter) handlePaddleEvent(ctx context.Context, p *PaddleCheckout, ev *PaymentWebhookEvent) (*PaymentProcessResult, error) {
+	if ev.nativeKind == "paddle_adjustment" {
+		return nil, r.enqueuePaddleAdjustment(ctx, ev)
+	}
 	if ev.checkoutClaim != "" {
 		var tid string
 		// A signed event supplies a server-created opaque claim. Only the

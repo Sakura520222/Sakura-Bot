@@ -304,16 +304,21 @@ func (r *PaymentRouter) applyAdjustment(ctx context.Context, tid, order, id, kin
 			return err
 		}
 		if total > prior {
-			if _, err = tx.ExecContext(ctx, `UPDATE billing_autopay_consents SET state='paused' WHERE tenant_id=? AND active_marker=1 AND state IN ('active','setup','creating')`, tid); err != nil {
-				return err
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE billing_accounts SET auto_topup_enabled=FALSE WHERE tenant_id=?`, tid); err != nil {
-				return err
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE billing_wallet_renewals SET state='paused' WHERE tenant_id=? AND state='active'`, tid); err != nil {
+			if err = s.pausePaymentsAfterLoss(ctx, tx, tid); err != nil {
 				return err
 			}
 		}
 		return s.notice(ctx, tx, event, order, ref, prior-total)
 	})
+}
+
+func (s *Service) pausePaymentsAfterLoss(ctx context.Context, tx *database.TenantTx, tid string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE billing_autopay_consents SET state='paused' WHERE tenant_id=? AND active_marker=1 AND state IN ('active','setup','creating')`, tid); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE billing_accounts SET auto_topup_enabled=FALSE WHERE tenant_id=?`, tid); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE billing_wallet_renewals SET state='paused' WHERE tenant_id=? AND state='active'`, tid)
+	return err
 }

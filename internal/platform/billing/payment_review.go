@@ -22,6 +22,8 @@ type PaymentReview struct {
 func (r *PaymentRouter) Reviews(ctx context.Context) ([]PaymentReview, error) {
 	rows, err := r.billing.platform.Raw().QueryContext(ctx, `SELECT object_id,COALESCE(tenant_id,''),kind,state,principal_micros,serial FROM billing_stripe_adjustments WHERE state='review'
 	 UNION ALL SELECT order_id,tenant_id,'subscription',term_state,loss_micros,revision FROM billing_stripe_links WHERE term_state='review'
+	 UNION ALL SELECT transaction_id,tenant_id,'paddle_adjustment',state,refund_micros+dispute_micros,serial FROM billing_paddle_adjustments WHERE state='review'
+	 UNION ALL SELECT order_id,tenant_id,'subscription',term_state,refund_micros+dispute_micros,revision FROM billing_paddle_adjustments WHERE term_state='review'
 	 UNION ALL SELECT order_id,tenant_id,'auto_charge',state,amount_cents*10000,0 FROM billing_auto_charges WHERE state='review' ORDER BY 1 LIMIT 100`)
 	if err != nil {
 		return nil, err
@@ -38,8 +40,15 @@ func (r *PaymentRouter) Reviews(ctx context.Context) ([]PaymentReview, error) {
 	return out, rows.Err()
 }
 func (r *PaymentRouter) RetryAdjustment(ctx context.Context, id string) error {
-	//nolint:tenantsql // Platform financial queue; this only schedules another authenticated Stripe GET.
-	res, err := r.billing.platform.Raw().ExecContext(ctx, `UPDATE billing_stripe_adjustments SET state='pending',serial=serial+1,next_at=0,lease_id='',failures=0 WHERE object_id=? AND state='review'`, id)
+	var res sql.Result
+	var err error
+	if paddleTransactionID.MatchString(id) {
+		//nolint:tenantsql // A platform financial decision only reschedules the authenticated Paddle GET.
+		res, err = r.billing.platform.Raw().ExecContext(ctx, `UPDATE billing_paddle_adjustments SET state='pending',serial=serial+1,next_at=0,lease_id='',failures=0 WHERE transaction_id=? AND state='review'`, id)
+	} else {
+		//nolint:tenantsql // A platform financial decision only reschedules the authenticated Stripe GET.
+		res, err = r.billing.platform.Raw().ExecContext(ctx, `UPDATE billing_stripe_adjustments SET state='pending',serial=serial+1,next_at=0,lease_id='',failures=0 WHERE object_id=? AND state='review'`, id)
+	}
 	if err != nil {
 		return err
 	}

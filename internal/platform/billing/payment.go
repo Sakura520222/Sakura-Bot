@@ -46,6 +46,8 @@ type PaymentWebhookEvent struct {
 	intentID        string
 	checkoutClaim   string
 	checkoutURL     string
+	adjustmentID    string
+	adjustmentAt    int64
 	Provider        string `json:"provider"`
 	ExternalOrderID string `json:"external_order_id"`
 	ExternalEventID string `json:"external_event_id"`

@@ -595,6 +595,7 @@ func (s *Service) recordFinances(ctx context.Context, tx *sql.Tx, c catalogue, j
 	for _, pending := range []struct{ table, condition string }{
 		{"billing_auto_charges", "state IN ('new','creating','prepared','confirming','pending','review')"},
 		{"billing_stripe_adjustments", "state IN ('pending','review')"}, {"billing_stripe_links", "term_state='review'"},
+		{"billing_paddle_adjustments", "(state IN ('pending','review') OR term_state='review')"},
 	} {
 		if c[pending.table]["tenant_id"] {
 			var n int

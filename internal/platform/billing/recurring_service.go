@@ -51,6 +51,13 @@ func (r *PaymentRouter) ProcessRecurring(ctx context.Context) error {
 			return err
 		}
 	}
+	provider, _ := r.hasProvider(PaymentProviderPaddle)
+	paddle, _ := provider.(*PaddleCheckout)
+	if paddle != nil {
+		if err := collect(`SELECT tenant_id,transaction_id,'paddle_adjustment' FROM billing_paddle_adjustments WHERE state='pending' AND next_at<=? ORDER BY next_at,transaction_id LIMIT 32`); err != nil {
+			return err
+		}
+	}
 	if err := collect(`SELECT r.tenant_id,r.tenant_id,'renew' FROM billing_wallet_renewals r JOIN tenants t ON t.id=r.tenant_id AND t.status='active' WHERE r.state='active' AND r.next_at<=? ORDER BY r.next_at,r.tenant_id LIMIT 32`); err != nil {
 		return err
 	}
@@ -87,6 +94,8 @@ func (r *PaymentRouter) ProcessRecurring(ctx context.Context) error {
 			err = r.processCharge(work, p, j.id)
 		case "adjust":
 			err = r.reconcileAdjustment(ctx, p, j.id)
+		case "paddle_adjustment":
+			err = r.reconcilePaddleAdjustment(work, paddle, j.id)
 		case "renew":
 			err = s.renewWallet(work)
 		}
@@ -155,8 +164,12 @@ func (r *PaymentRouter) Summary(ctx context.Context) (RecurringSummary, error) {
 		if err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT o.id,o.provider,COALESCE(c.state,o.status),o.amount_micros,COALESCE(l.loss_micros,0),COALESCE(l.term_state,''),CAST(o.created_at AS CHAR)
-		 FROM payment_orders o LEFT JOIN billing_auto_charges c ON c.order_id=o.id AND c.tenant_id=o.tenant_id LEFT JOIN billing_stripe_links l ON l.order_id=o.id AND l.tenant_id=o.tenant_id WHERE o.tenant_id=? ORDER BY o.created_at DESC,o.id DESC LIMIT 50`, tid)
+		rows, err := tx.QueryContext(ctx, `SELECT o.id,o.provider,COALESCE(c.state,o.status),o.amount_micros,
+		 COALESCE(l.loss_micros,a.refund_micros+a.dispute_micros,0),COALESCE(NULLIF(l.term_state,''),a.term_state,''),CAST(o.created_at AS CHAR)
+		 FROM payment_orders o LEFT JOIN billing_auto_charges c ON c.order_id=o.id AND c.tenant_id=o.tenant_id
+		 LEFT JOIN billing_stripe_links l ON l.order_id=o.id AND l.tenant_id=o.tenant_id
+		 LEFT JOIN billing_paddle_adjustments a ON a.order_id=o.id AND a.tenant_id=o.tenant_id
+		 WHERE o.tenant_id=? ORDER BY o.created_at DESC,o.id DESC LIMIT 50`, tid)
 		if err != nil {
 			return err
 		}
