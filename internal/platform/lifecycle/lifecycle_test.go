@@ -122,6 +122,110 @@ func lifecycleTenant(t *testing.T, db *sql.DB, name string) (context.Context, st
 	return tenant.WithContext(t.Context(), tenant.Context{TenantID: ten.ID, ActorID: actor}), ten.ID, community.ID
 }
 
+var errInterruptedExport = errors.New("fixture interrupted export")
+
+type interruptedExportStorage struct {
+	storage.ObjectStorage
+	storage.ModuleEraser
+	firstPart string
+}
+
+func (s *interruptedExportStorage) Put(ctx context.Context, module, id string, data []byte, contentType string) (*storage.ObjectMeta, error) {
+	if s.firstPart != "" {
+		return nil, errInterruptedExport
+	}
+	meta, err := s.ObjectStorage.Put(ctx, module, id, data, contentType)
+	if err == nil {
+		s.firstPart = id
+	}
+	return meta, err
+}
+
+func exerciseExportRetry(t *testing.T, svc *Service, owner, other context.Context, tid, id string, clock *time.Time) {
+	t.Helper()
+	objects := svc.objects
+	interrupted := &interruptedExportStorage{ObjectStorage: objects, ModuleEraser: objects.(storage.ModuleEraser)}
+	svc.objects = interrupted
+	worked, err := svc.Step(t.Context())
+	svc.objects = objects
+	if !worked || !errors.Is(err, errInterruptedExport) {
+		t.Fatalf("interrupted export: worked=%v err=%v", worked, err)
+	}
+	scope := module(id)
+	part, err := objects.Get(owner, scope, interrupted.firstPart)
+	if err != nil || len(part) != partSize {
+		t.Fatalf("first part was not staged: bytes=%d err=%v", len(part), err)
+	}
+
+	// Keep more leftovers than a single purge can remove, including parts from
+	// previous attempts. Nothing should be published after only one batch.
+	for n := range 128 {
+		if _, err = objects.Put(owner, scope, partKey("abandoned", n), []byte("old"), "text/plain"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sibling := module(database.NewUUIDv7Hex())
+	const sentinel = "keep this part"
+	if _, err = objects.Put(owner, sibling, interrupted.firstPart, []byte(sentinel), "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = objects.Put(other, scope, interrupted.firstPart, []byte(sentinel), "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+
+	readState := func() (state, generation string) {
+		t.Helper()
+		if err := svc.db.QueryRowContext(t.Context(), `SELECT state,generation FROM tenant_exports WHERE tenant_id=? AND id=?`, tid, id).Scan(&state, &generation); err != nil {
+			t.Fatal(err)
+		}
+		return state, generation
+	}
+	if state, generation := readState(); state != "queued" || partKey(generation, 0) != interrupted.firstPart {
+		t.Fatalf("failed generation was not queued: state=%s generation=%s", state, generation)
+	}
+	step := func() {
+		t.Helper()
+		if worked, err := svc.Step(t.Context()); err != nil || !worked {
+			t.Fatalf("export recovery: worked=%v err=%v", worked, err)
+		}
+	}
+	*clock = clock.Add(time.Minute)
+	step()
+	state, generation := readState()
+	if state != "queued" || partKey(generation, 0) == interrupted.firstPart {
+		t.Fatalf("partial cleanup did not requeue the export: state=%s generation=%s", state, generation)
+	}
+	if exists, err := objects.Exists(owner, scope, partKey(generation, 0)); err != nil || exists {
+		t.Fatalf("new generation wrote before cleanup finished: exists=%v err=%v", exists, err)
+	}
+
+	// Resume the same cleanup after an owner left a building lease behind.
+	if _, err = svc.db.ExecContext(t.Context(), `UPDATE tenant_exports SET state='building',due_at=? WHERE tenant_id=? AND id=? AND generation=?`, clock.Add(jobLease).Unix(), tid, id, generation); err != nil {
+		t.Fatal(err)
+	}
+	*clock = clock.Add(jobLease)
+	for range 4 {
+		step()
+		if state, _ = readState(); state == "ready" {
+			break
+		}
+	}
+	if state != "ready" {
+		t.Fatalf("export did not recover: state=%s", state)
+	}
+	for _, key := range []string{interrupted.firstPart, partKey("abandoned", 127)} {
+		if exists, err := objects.Exists(owner, scope, key); err != nil || exists {
+			t.Fatalf("stale part survived: key=%s exists=%v err=%v", key, exists, err)
+		}
+	}
+	if part, err := objects.Get(owner, sibling, interrupted.firstPart); err != nil || string(part) != sentinel {
+		t.Fatalf("sibling export was affected: %v", err)
+	}
+	if part, err := objects.Get(other, scope, interrupted.firstPart); err != nil || string(part) != sentinel {
+		t.Fatalf("other tenant was affected: %v", err)
+	}
+}
+
 func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	t.Helper()
 	base := database.NewPlatformDB(db)
@@ -291,7 +395,11 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 			t.Fatalf("step: %v %v", ok, err)
 		}
 	}
-	step()
+	if !t.Run("retry_cleans_partial_export", func(t *testing.T) {
+		exerciseExportRetry(t, svc, a, b, tid, id, &clock)
+	}) {
+		return
+	}
 	ticket, err := svc.Ticket(a, id)
 	if err != nil {
 		t.Fatal(err)

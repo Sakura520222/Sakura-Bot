@@ -312,10 +312,10 @@ func (s *Service) stepExport(ctx context.Context) (bool, error) {
 	work, cancel := context.WithTimeout(ctx, jobTimeout)
 	defer cancel()
 	now := s.now().Unix()
-	var tid, id, state, backend string
+	var tid, id, state, backend, previousGeneration string
 	var expires int64
-	err := s.db.QueryRowContext(work, `SELECT e.tenant_id,e.id,e.state,e.backend,e.expires_at FROM tenant_exports e JOIN tenants t ON t.id=e.tenant_id AND t.status IN ('active','cooling')
- WHERE e.due_at<=? AND (e.state IN ('queued','building','expiring') OR e.expires_at<=?) ORDER BY e.due_at,e.created_at LIMIT 1`, now, now).Scan(&tid, &id, &state, &backend, &expires)
+	err := s.db.QueryRowContext(work, `SELECT e.tenant_id,e.id,e.state,e.backend,e.expires_at,e.generation FROM tenant_exports e JOIN tenants t ON t.id=e.tenant_id AND t.status IN ('active','cooling')
+	 WHERE e.due_at<=? AND (e.state IN ('queued','building','expiring') OR e.expires_at<=?) ORDER BY e.due_at,e.created_at LIMIT 1`, now, now).Scan(&tid, &id, &state, &backend, &expires, &previousGeneration)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -323,9 +323,9 @@ func (s *Service) stepExport(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	gen := database.NewUUIDv7Hex()
-	next := "building"
+	claimedState, retryState := "building", "queued"
 	if expires <= now || state == "expiring" {
-		next = "expiring"
+		claimedState, retryState = "expiring", "expiring"
 	}
 	tx, err := s.beginWork(work)
 	if err != nil {
@@ -345,7 +345,8 @@ func (s *Service) stepExport(ctx context.Context) (bool, error) {
 	if status != "active" && status != "cooling" {
 		return false, nil
 	}
-	res, err := tx.ExecContext(work, `UPDATE tenant_exports SET state=?,generation=?,due_at=? WHERE tenant_id=? AND id=? AND state=? AND due_at<=?`, next, gen, now+int64(jobLease/time.Second), tid, id, state, now)
+	res, err := tx.ExecContext(work, `UPDATE tenant_exports SET state=?,generation=?,due_at=? WHERE tenant_id=? AND id=? AND state=? AND generation=? AND due_at<=?`,
+		claimedState, gen, now+int64(jobLease/time.Second), tid, id, state, previousGeneration, now)
 	if err != nil {
 		return false, err
 	}
@@ -357,35 +358,40 @@ func (s *Service) stepExport(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	work = tenant.WithContext(work, tenant.Context{TenantID: tid})
-	var count int
-	var size int64
-	if backend != s.objectID || s.objects == nil {
+	switch {
+	case backend != s.objectID || s.objects == nil:
 		err = ErrUnavailable
-	} else if next == "expiring" {
+	case claimedState == "expiring" || previousGeneration != "":
+		// The lease owns this export's private module. Remove abandoned parts
+		// before a retry can write a new generation, including after a crash.
 		eraser, ok := s.objects.(storage.ModuleEraser)
 		if !ok {
 			err = ErrUnavailable
-		} else {
-			var done bool
-			done, err = eraser.PurgeModule(work, module(id))
-			if err == nil {
-				if done {
-					_, err = s.db.ExecContext(ctx, `DELETE FROM tenant_exports WHERE tenant_id=? AND id=? AND generation=?`, tid, id, gen)
-				} else {
-					_, err = s.db.ExecContext(ctx, `UPDATE tenant_exports SET due_at=0 WHERE tenant_id=? AND id=? AND generation=?`, tid, id, gen)
-				}
-				return true, err
-			}
+			break
 		}
-	} else {
+		var done bool
+		done, err = eraser.PurgeModule(work, module(id))
+		if err != nil {
+			break
+		}
+		if !done {
+			_, err = s.db.ExecContext(ctx, `UPDATE tenant_exports SET state=?,due_at=? WHERE tenant_id=? AND id=? AND generation=? AND state=?`,
+				retryState, s.now().Unix(), tid, id, gen, claimedState)
+			return true, err
+		}
+		if claimedState == "expiring" {
+			_, err = s.db.ExecContext(ctx, `DELETE FROM tenant_exports WHERE tenant_id=? AND id=? AND generation=? AND state=?`, tid, id, gen, claimedState)
+			return true, err
+		}
+	}
+	var count int
+	var size int64
+	if err == nil {
 		count, size, err = s.build(work, tid, id, gen)
 	}
 	if err != nil {
-		code := errorCode(err)
-		if next != "expiring" {
-			next = "queued"
-		}
-		_, record := s.db.ExecContext(ctx, `UPDATE tenant_exports SET state=?,due_at=?,reason_code=? WHERE tenant_id=? AND id=? AND generation=?`, next, s.now().Add(time.Minute).Unix(), code, tid, id, gen)
+		_, record := s.db.ExecContext(ctx, `UPDATE tenant_exports SET state=?,due_at=?,reason_code=? WHERE tenant_id=? AND id=? AND generation=? AND state=?`,
+			retryState, s.now().Add(time.Minute).Unix(), errorCode(err), tid, id, gen, claimedState)
 		return true, errors.Join(err, record)
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE tenant_exports SET state='ready',parts=?,byte_count=?,due_at=expires_at,reason_code='' WHERE tenant_id=? AND id=? AND generation=? AND state='building'`, count, size, tid, id, gen)
