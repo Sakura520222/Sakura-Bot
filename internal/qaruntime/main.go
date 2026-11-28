@@ -102,9 +102,14 @@ type embeddedAssistant struct {
 	wiki   *WikiLinks
 }
 
+type TelegramAPI struct {
+	Direct  *tg.DirectBotAPI
+	Options []bot.Option
+}
+
 // RunEmbedded uses the main process's initialized configuration, logging and
 // Wiki services. Its cancellation cannot stop the main bot.
-func RunEmbedded(ctx context.Context, cfg *config.Config, logger *slog.Logger, links *WikiLinks) error {
+func RunEmbedded(ctx context.Context, cfg *config.Config, logger *slog.Logger, links *WikiLinks, api TelegramAPI) error {
 	if cfg.IsSaaSMode() || cfg.QABotExternal() || cfg.QAUsesWebhook() {
 		return errors.New("the in-process assistant requires self-hosted polling mode")
 	}
@@ -117,7 +122,7 @@ func RunEmbedded(ctx context.Context, cfg *config.Config, logger *slog.Logger, l
 		links = &WikiLinks{}
 	}
 	assistant := &embeddedAssistant{logger: logger.With("component", "qa"), wiki: links}
-	if code := runAssistant(ctx, cancel, cfg, tg.NewDirectBotAPI().ForAccount(opmetrics.Assistant), nil, assistant); code != 0 && ctx.Err() == nil {
+	if code := runAssistant(ctx, cancel, cfg, api.Direct.ForAccount(opmetrics.Assistant), api.Options, assistant); code != 0 && ctx.Err() == nil {
 		return fmt.Errorf("assistant exited with status %d", code)
 	}
 	return nil

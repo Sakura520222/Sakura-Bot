@@ -45,6 +45,7 @@ type BotOptions struct {
 	Dispatcher  *Dispatcher
 	PeerCache   *PeerCache
 	OnReady     func(ctx context.Context, self *ProfileSummary)
+	Configure   func(*telegram.Options)
 }
 
 // UserBotOptions 配置长期运行的 UserBot 客户端管理器参数。
@@ -399,7 +400,7 @@ func (c *Client) runBotOnce(
 		handler = gaps
 	}
 
-	tgClient := telegram.NewClient(opts.APIID, opts.APIHash, telegram.Options{
+	clientOptions := telegram.Options{
 		SessionStorage: sessionStore,
 		UpdateHandler:  handler,
 		NoUpdates:      opts.RPCOnly,
@@ -411,7 +412,11 @@ func (c *Client) runBotOnce(
 				c.connected.Store(true)
 			}
 		},
-	})
+	}
+	if opts.Configure != nil {
+		opts.Configure(&clientOptions)
+	}
+	tgClient := telegram.NewClient(opts.APIID, opts.APIHash, clientOptions)
 
 	c.mu.Lock()
 	c.tgClient = tgClient

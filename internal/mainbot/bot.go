@@ -60,8 +60,9 @@ import (
 func runBot(
 	ctx context.Context, stop context.CancelFunc, restart func(string), releaseRestart func(string, string, string),
 	cfg *config.Config, logger *slog.Logger,
-	botOpts mtproto.BotOptions, userOpts mtproto.UserBotOptions, originalWorker, allInOne bool,
+	botOpts mtproto.BotOptions, userOpts mtproto.UserBotOptions, opts Options,
 ) error {
+	originalWorker, allInOne := opts.OriginalWorker, opts.AllInOne
 	startedAt := time.Now()
 	manager := db.NewMain(cfg)
 	if err := manager.OpenMain(ctx); err != nil {
@@ -315,7 +316,7 @@ func runBot(
 	if allInOne {
 		wikiLinks = &qaruntime.WikiLinks{}
 		assistant = process.NewEmbeddedQAManager(ctx, cfg, logger, func(ctx context.Context) error {
-			return qaruntime.RunEmbedded(ctx, cfg, logger, wikiLinks)
+			return qaruntime.RunEmbedded(ctx, cfg, logger, wikiLinks, opts.assistantAPI)
 		})
 	}
 	defer assistant.Stop(5 * time.Second)
@@ -457,7 +458,7 @@ func runBot(
 		}
 	}
 	var onboardingSvc *tenantstore.OnboardingService
-	if cfg.WebUIEnabled() || originalWorker || allInOne {
+	if cfg.WebUIEnabled() || originalWorker {
 		if botID, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
 			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo).WithChatBinding(workflows.ChatBound).WithChatBinding(external.ChatBound)
 			if !cfg.MainWebhookTransport() && (cfg.InPlaceSaaS() || cfg.Env.Get("TELEGRAM_BINDING_TRANSPORT") != "webhook") {
@@ -505,7 +506,7 @@ func runBot(
 			return nil
 		})
 	}
-	if cfg.WebUIEnabled() || originalWorker {
+	if cfg.WebUIEnabled() || originalWorker || allInOne {
 		deps := platformDeps
 		deps.BotClient, deps.UserBot, deps.CommandRouter = bot, user, router
 		deps.Scheduler, deps.SummaryService, deps.TimeManager, deps.PollRegenerations = tasks, summaries, timeManager, polls.RegenStore()

@@ -22,8 +22,10 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/qaruntime"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/Sakura520222/Sakura-Bot/internal/webapi"
+	"github.com/gotd/td/telegram"
 )
 
 type Options struct {
@@ -31,10 +33,15 @@ type Options struct {
 	WebOnly        bool
 	LoginUserBot   bool
 	AllInOne       bool
+	configureMain  func(*telegram.Options)
+	assistantAPI   qaruntime.TelegramAPI
 }
 
 func Run(ctx context.Context, opts Options) error {
-	cfg := config.Default()
+	return run(ctx, config.Default(), opts)
+}
+
+func run(ctx context.Context, cfg *config.Config, opts Options) error {
 	if err := ensureConfig(ctx, cfg.ConfigPath()); err != nil {
 		return err
 	}
@@ -115,8 +122,8 @@ func Run(ctx context.Context, opts Options) error {
 		err := runBot(runCtx, stop, requestRestart, requestReleaseRestart, cfg, logger, mtproto.BotOptions{
 			APIID: apiID, APIHash: hash, BotToken: token,
 			SessionPath: filepath.Join(cfg.DataDirectory(), "sessions", "bot_session"),
-			Logger:      logger,
-		}, userOpts, opts.OriginalWorker, opts.AllInOne)
+			Logger:      logger, Configure: opts.configureMain,
+		}, userOpts, opts)
 		stop()
 		if err != nil && !errors.Is(err, context.Canceled) {
 			return err
