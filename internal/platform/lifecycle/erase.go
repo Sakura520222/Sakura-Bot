@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
@@ -105,6 +106,11 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 	var rels []relation
 	var order []string
 	if j.phase == "sql" {
+		// An older worker may have moved this job past cooling without
+		// discarding the credentials. Clear them before external cache I/O.
+		if current, err := s.retireBotsBeforeSQL(ctx, cat, j); err != nil || !current {
+			return err
+		}
 		if s.eraseTelegramCache != nil {
 			// Private Bot ownership is still present here. Purge its buckets
 			// before SQL erasure makes the account available for rebinding.
@@ -162,6 +168,9 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 			if _, err = tx.ExecContext(ctx, `DELETE FROM tenant_api_keys WHERE tenant_id=?`, j.tid); err != nil {
 				return err
 			}
+		}
+		if err = retireTenantBots(ctx, tx, cat, j.tid); err != nil {
+			return err
 		}
 		if cat["shared_knowledge_grants"]["tenant_id"] {
 			if _, err = tx.ExecContext(ctx, `UPDATE shared_knowledge_grants SET active_marker=NULL,state='revoked' WHERE tenant_id=?`, j.tid); err != nil {
@@ -474,6 +483,66 @@ func (s *Service) clearCachedRouting(ctx context.Context, c catalogue, j eraseJo
 	}
 	if err := s.eraseTelegramCache(ctx, j.tid, ids); err != nil {
 		return errors.Join(ErrUnavailable, err)
+	}
+	return nil
+}
+
+func (s *Service) retireBotsBeforeSQL(ctx context.Context, c catalogue, j eraseJob) (bool, error) {
+	tx, err := s.beginWork(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	current, err := s.currentErasure(ctx, tx, j, s.lock())
+	if err != nil || !current {
+		return current, err
+	}
+	if err := retireTenantBots(ctx, tx, c, j.tid); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+func retireTenantBots(ctx context.Context, tx *sql.Tx, c catalogue, tid string) error {
+	if columns := c["tenant_userbots"]; columns["tenant_id"] {
+		var onlineFields, onlinePending string
+		if columns["online_fence"] {
+			onlineFields += ",online_fence=''"
+			onlinePending += " OR online_fence<>''"
+		}
+		if columns["online_until"] {
+			onlineFields += ",online_until=0"
+			onlinePending += " OR online_until<>0"
+		}
+		query := fmt.Sprintf(`UPDATE tenant_userbots SET state='disabled',generation=generation+1,
+			session_box=NULL,prompt_box=NULL,proof_box=NULL,prompt_nonce='',prompt_kind='',prompt_until=0,
+			fence='',lease_until=0,deadline_ms=0,next_ms=0,last_error=''%s
+			WHERE tenant_id=? AND (state<>'disabled' OR session_box IS NOT NULL OR prompt_box IS NOT NULL
+			OR proof_box IS NOT NULL OR prompt_nonce<>'' OR prompt_kind<>'' OR prompt_until<>0
+			OR fence<>'' OR lease_until<>0 OR deadline_ms<>0 OR next_ms<>0%s)`, onlineFields, onlinePending)
+		if _, err := tx.ExecContext(ctx, query, tid); err != nil {
+			return err
+		}
+	}
+	if c["userbot_peer_cache"]["tenant_id"] {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM userbot_peer_cache WHERE tenant_id=?`, tid); err != nil {
+			return err
+		}
+	}
+	if c["userbot_history_jobs"]["invite_box"] {
+		if _, err := tx.ExecContext(ctx, `UPDATE userbot_history_jobs
+			SET state=CASE WHEN state='queued' THEN 'cancelled' ELSE state END,invite_box=NULL
+			WHERE tenant_id=? AND (state='queued' OR invite_box IS NOT NULL)`, tid); err != nil {
+			return err
+		}
+	}
+	if c["tenant_custom_bots"]["credential"] {
+		// Keep the Bot ID reserved for this tenant until Redis routing cleanup.
+		if _, err := tx.ExecContext(ctx, `UPDATE tenant_custom_bots SET status='disabled',
+			generation=generation+1,credential=NULL,registered_url='',next_retry=0,last_error=''
+			WHERE tenant_id=? AND (status<>'disabled' OR credential IS NOT NULL OR registered_url<>'')`, tid); err != nil {
+			return err
+		}
 	}
 	return nil
 }

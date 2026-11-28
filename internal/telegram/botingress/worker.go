@@ -268,7 +268,8 @@ func (r *Runtime) sendInteractiveReply(ctx context.Context, e entry, chatID int6
 	query := `UPDATE telegram_webhook_inbox SET status='sending',available_at=? WHERE account_id=? AND bot_id=? AND update_id=? AND status='working' AND lease_id=?`
 	args := []any{r.now().Add(time.Minute).UnixMilli(), r.account, r.botID, e.id, e.lease}
 	if r.customOwner != "" {
-		query += ` AND EXISTS(SELECT 1 FROM tenant_custom_bots c WHERE c.tenant_id=? AND c.bot_id=? AND c.generation=? AND c.status='active')`
+		query += ` AND EXISTS(SELECT 1 FROM tenant_custom_bots c JOIN tenants t ON t.id=c.tenant_id AND t.status='active'
+			WHERE c.tenant_id=? AND c.bot_id=? AND c.generation=? AND c.status='active')`
 		args = append(args, r.customOwner, r.botID, r.customGeneration)
 	}
 	res, err := r.db.Raw().ExecContext(ctx, query, args...)

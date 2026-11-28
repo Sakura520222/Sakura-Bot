@@ -185,6 +185,26 @@ func TestMySQLCustomBotTenantLifecycle(t *testing.T) {
 	if _, err := manager.Configure(b, acc.ID, token, acc.Generation); !errors.Is(err, ErrCustomInactive) {
 		t.Fatalf("foreign rotation %v", err)
 	}
+	tid, err := tenant.RequireTenantID(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setTenantStatus := func(status string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, "UPDATE tenants SET status=? WHERE id=?", status, tid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, status := range []string{"cooling", "deleting"} {
+		setTenantStatus(status)
+		if worked, err := manager.cycle(ctx); err != nil || worked {
+			t.Fatalf("scheduled Custom Bot registration for %s tenant: %v %v", status, worked, err)
+		}
+		if err := manager.reconcile(ctx, acc.ID); err != nil || endpoint != "" {
+			t.Fatalf("stale registration reached Telegram for %s tenant: %v", status, err)
+		}
+	}
+	setTenantStatus("active")
 	if err := manager.reconcile(ctx, acc.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -254,6 +274,11 @@ func TestMySQLCustomBotTenantLifecycle(t *testing.T) {
 	if push(endpoint, secret, selection) != 200 {
 		t.Fatal("selection hook")
 	}
+	setTenantStatus("cooling")
+	if worked, err := manager.cycle(ctx); err != nil || worked {
+		t.Fatalf("scheduled an inbox item for a cooling tenant: %v %v", worked, err)
+	}
+	setTenantStatus("active")
 	if _, err := manager.cycle(ctx); err != nil {
 		t.Fatal(err)
 	}

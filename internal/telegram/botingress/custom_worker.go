@@ -5,6 +5,7 @@ package botingress
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"time"
@@ -42,6 +43,19 @@ func (m *CustomAccounts) reconcile(ctx context.Context, id string) error {
 	}
 	if err != nil {
 		return err
+	}
+	var tenantStatus string
+	// The account lock serializes registration with credential removal. Read
+	// the committed tenant state before starting the Telegram operation.
+	err = tx.QueryRowContext(ctx, `SELECT status FROM tenants WHERE id=?`, record.tenantID).Scan(&tenantStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if tenantStatus != "active" {
+		return nil
 	}
 	v, workErr := m.decrypt(record)
 	endpoint := m.origin + "/webhooks/telegram/bot/" + record.route()
@@ -140,11 +154,13 @@ func (m *CustomAccounts) dueIDs(ctx context.Context, q string) ([]string, error)
 
 func (m *CustomAccounts) cycle(ctx context.Context) (bool, error) {
 	//nolint:tenantsql // Platform scheduler discovers due account IDs; reconciliation locks the concrete account and scopes each write to its tenant.
-	operations, err := m.dueIDs(ctx, `SELECT id FROM tenant_custom_bots WHERE status IN ('pending','disabling') AND next_retry<=? ORDER BY next_retry,id LIMIT 32`)
+	operations, err := m.dueIDs(ctx, `SELECT c.id FROM tenant_custom_bots c JOIN tenants t ON t.id=c.tenant_id AND t.status='active'
+		WHERE c.status IN ('pending','disabling') AND c.next_retry<=? ORDER BY c.next_retry,c.id LIMIT 32`)
 	if err != nil {
 		return false, err
 	}
 	due, err := m.dueIDs(ctx, `SELECT c.id FROM telegram_webhook_inbox i JOIN tenant_custom_bots c ON c.id=SUBSTR(i.account_id,8) AND c.bot_id=i.bot_id AND c.tenant_id=i.tenant_id
+		JOIN tenants t ON t.id=c.tenant_id AND t.status='active'
 		WHERE i.account_id LIKE 'custom-%' AND c.status='active' AND i.status IN ('pending','working','sending') AND i.available_at<=?
 		GROUP BY c.id ORDER BY MIN(i.available_at),c.id LIMIT 64`)
 	if err != nil {
