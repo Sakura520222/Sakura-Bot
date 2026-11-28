@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
@@ -21,6 +22,8 @@ import (
 
 const Cooling = 7 * 24 * time.Hour
 const exportTTL = 24 * time.Hour
+const jobTimeout = 5 * time.Minute
+const jobLease = 6 * time.Minute
 
 var ErrDenied = errors.New("tenant owner session required")
 var ErrState = errors.New("tenant lifecycle state changed")
@@ -48,6 +51,13 @@ func (s *Service) lock() string {
 		return " FOR UPDATE"
 	}
 	return ""
+}
+
+func (s *Service) beginWork(ctx context.Context) (*sql.Tx, error) {
+	if s.dialect == database.DialectMySQL {
+		return s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	}
+	return s.db.BeginTx(ctx, nil)
 }
 
 type State struct {
@@ -233,34 +243,61 @@ func (s *Service) Ticket(ctx context.Context, id string) (string, error) {
 	return token, err
 }
 func (s *Service) Run(ctx context.Context, logger *slog.Logger) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	var workers sync.WaitGroup
+	if s.dialect == database.DialectMySQL {
+		for range 2 {
+			workers.Go(func() { s.workLoop(ctx, logger, s.stepErase) })
+		}
+		workers.Go(func() { s.workLoop(ctx, logger, s.stepExport) })
+	} else {
+		workers.Go(func() { s.workLoop(ctx, logger, s.Step) })
+	}
+	s.pruneFinances(ctx, logger)
+	workers.Wait()
+	return nil
+}
+
+func (s *Service) workLoop(ctx context.Context, logger *slog.Logger, step func(context.Context) (bool, error)) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
-	var lastPrune time.Time
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-timer.C:
 		}
-		if !s.now().Before(lastPrune.Add(time.Hour)) {
-			q := "DELETE FROM erased_financial_records WHERE purge_after>0 AND purge_after<=?"
-			if s.dialect == database.DialectMySQL {
-				q += " LIMIT 5000"
-			}
-			if _, err := s.db.ExecContext(ctx, q, s.now().Unix()); err != nil && ctx.Err() == nil {
-				logger.Warn("脱敏财务记录到期清理稍后重试")
-			}
-			lastPrune = s.now()
-		}
-		worked, err := s.Step(ctx)
+		worked, err := step(ctx)
 		if err != nil && ctx.Err() == nil {
-			logger.Warn("租户生命周期任务延后重试", "error_type", errorCode(err))
+			logger.WarnContext(ctx, "租户生命周期任务延后重试", "error_type", errorCode(err))
 		}
 		wait := 3 * time.Second
 		if worked && err == nil {
 			wait = 100 * time.Millisecond
 		}
 		timer.Reset(wait)
+	}
+}
+
+func (s *Service) pruneFinances(ctx context.Context, logger *slog.Logger) {
+	q := "DELETE FROM erased_financial_records WHERE purge_after>0 AND purge_after<=?"
+	if s.dialect == database.DialectMySQL {
+		q += " LIMIT 5000"
+	}
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		if _, err := s.db.ExecContext(ctx, q, s.now().Unix()); err != nil && ctx.Err() == nil {
+			logger.WarnContext(ctx, "脱敏财务记录到期清理稍后重试")
+		}
+		timer.Reset(time.Hour)
 	}
 }
 func errorCode(err error) string {

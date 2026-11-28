@@ -59,6 +59,11 @@ func TestTenantExportAndErasure(t *testing.T) {
 	exerciseLifecycle(t, db, database.DialectSQLite)
 }
 func TestMySQLTenantLifecycle(t *testing.T) {
+	exerciseLifecycle(t, openLifecycleMySQL(t), database.DialectMySQL)
+}
+
+func openLifecycleMySQL(t *testing.T) *sql.DB {
+	t.Helper()
 	dsn := os.Getenv("MYSQL_TEST_DSN")
 	if dsn == "" {
 		t.Skip("MYSQL_TEST_DSN not configured")
@@ -72,22 +77,22 @@ func TestMySQLTenantLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Close()
+	t.Cleanup(func() { _ = admin.Close() })
 	name := "sakura_lifecycle_test_" + database.NewUUIDv7Hex()
 	if _, err = admin.Exec("CREATE DATABASE " + name + " CHARACTER SET utf8mb4"); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		if _, err := admin.Exec("DROP DATABASE " + name); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 	cfg.DBName = name
 	db, err := sql.Open("mysql", cfg.FormatDSN())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 	runner, err := database.NewMigrationRunner(tenantstore.P0Migrations()...)
 	if err != nil {
 		t.Fatal(err)
@@ -96,29 +101,33 @@ func TestMySQLTenantLifecycle(t *testing.T) {
 	if _, err = runner.Apply(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
-	exerciseLifecycle(t, db, database.DialectMySQL)
+	return db
 }
+
+func lifecycleTenant(t *testing.T, db *sql.DB, name string) (context.Context, string, string) {
+	t.Helper()
+	repo := tenantstore.NewRepository(database.NewPlatformDB(db))
+	ten, community, err := repo.CreateTenant(t.Context(), name, name, "en-US", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := database.NewUUIDv7Hex()
+	at := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
+	if _, err = db.Exec(`INSERT INTO platform_users(id,username,display_name,status,locale,timezone,is_platform_owner,created_at,updated_at) VALUES(?,?,?,'active','en-US','UTC',FALSE,?,?)`, actor, name, name, at, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO tenant_members(tenant_id,user_id,role,status,created_at,updated_at) VALUES(?,?,'tenant_owner','active',?,?)`, ten.ID, actor, at, at); err != nil {
+		t.Fatal(err)
+	}
+	return tenant.WithContext(t.Context(), tenant.Context{TenantID: ten.ID, ActorID: actor}), ten.ID, community.ID
+}
+
 func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	t.Helper()
 	base := database.NewPlatformDB(db)
 	repo := tenantstore.NewRepository(base)
-	mk := func(name string) (context.Context, string, string) {
-		ten, community, err := repo.CreateTenant(t.Context(), name, name, "en-US", "UTC")
-		if err != nil {
-			t.Fatal(err)
-		}
-		actor := database.NewUUIDv7Hex()
-		at := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
-		if _, err = db.Exec(`INSERT INTO platform_users(id,username,display_name,status,locale,timezone,is_platform_owner,created_at,updated_at) VALUES(?,?,?,'active','en-US','UTC',FALSE,?,?)`, actor, name, name, at, at); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = db.Exec(`INSERT INTO tenant_members(tenant_id,user_id,role,status,created_at,updated_at) VALUES(?,?,'tenant_owner','active',?,?)`, ten.ID, actor, at, at); err != nil {
-			t.Fatal(err)
-		}
-		return tenant.WithContext(t.Context(), tenant.Context{TenantID: ten.ID, ActorID: actor}), ten.ID, community.ID
-	}
-	a, tid, cid := mk("export-a")
-	b, bid, bcommunity := mk("export-b")
+	a, tid, cid := lifecycleTenant(t, db, "export-a")
+	b, bid, bcommunity := lifecycleTenant(t, db, "export-b")
 	if dialect == database.DialectSQLite {
 		if _, err := db.Exec(`CREATE TABLE workflow_runs (id TEXT PRIMARY KEY, tenant_id TEXT,workflow_id TEXT,version INT,state TEXT,created_at INT,updated_at INT);
 			CREATE TABLE workflow_event_archive (id TEXT PRIMARY KEY, tenant_id TEXT,workflow_id TEXT,version INT,state TEXT,created_at INT,updated_at INT)`); err != nil {

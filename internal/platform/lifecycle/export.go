@@ -309,10 +309,12 @@ func (s *Service) build(ctx context.Context, tid, id, gen string) (parts int, si
 	return w.count, w.size, nil
 }
 func (s *Service) stepExport(ctx context.Context) (bool, error) {
+	work, cancel := context.WithTimeout(ctx, jobTimeout)
+	defer cancel()
 	now := s.now().Unix()
 	var tid, id, state, backend string
 	var expires int64
-	err := s.db.QueryRowContext(ctx, `SELECT e.tenant_id,e.id,e.state,e.backend,e.expires_at FROM tenant_exports e JOIN tenants t ON t.id=e.tenant_id AND t.status IN ('active','cooling')
+	err := s.db.QueryRowContext(work, `SELECT e.tenant_id,e.id,e.state,e.backend,e.expires_at FROM tenant_exports e JOIN tenants t ON t.id=e.tenant_id AND t.status IN ('active','cooling')
  WHERE e.due_at<=? AND (e.state IN ('queued','building','expiring') OR e.expires_at<=?) ORDER BY e.due_at,e.created_at LIMIT 1`, now, now).Scan(&tid, &id, &state, &backend, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -325,7 +327,25 @@ func (s *Service) stepExport(ctx context.Context) (bool, error) {
 	if expires <= now || state == "expiring" {
 		next = "expiring"
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE tenant_exports SET state=?,generation=?,due_at=? WHERE tenant_id=? AND id=? AND state=? AND due_at<=?`, next, gen, now+360, tid, id, state, now)
+	tx, err := s.beginWork(work)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	// The cooling transition locks the same tenant before looking for building
+	// exports. A stale candidate cannot start writing after erasure begins.
+	var status string
+	err = tx.QueryRowContext(work, "SELECT status FROM tenants WHERE id=?"+s.lock(), tid).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if status != "active" && status != "cooling" {
+		return false, nil
+	}
+	res, err := tx.ExecContext(work, `UPDATE tenant_exports SET state=?,generation=?,due_at=? WHERE tenant_id=? AND id=? AND state=? AND due_at<=?`, next, gen, now+int64(jobLease/time.Second), tid, id, state, now)
 	if err != nil {
 		return false, err
 	}
@@ -333,8 +353,10 @@ func (s *Service) stepExport(ctx context.Context) (bool, error) {
 	if n != 1 || err != nil {
 		return false, err
 	}
-	work, cancel := context.WithTimeout(tenant.WithContext(ctx, tenant.Context{TenantID: tid}), 5*time.Minute)
-	defer cancel()
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	work = tenant.WithContext(work, tenant.Context{TenantID: tid})
 	var count int
 	var size int64
 	if backend != s.objectID || s.objects == nil {

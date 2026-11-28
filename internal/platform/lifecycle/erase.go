@@ -6,10 +6,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
+
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/storage"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
-	"time"
 )
 
 type eraseJob struct{ tid, receipt, phase, lease, objects, vectors string }
@@ -22,37 +23,81 @@ func (s *Service) Step(ctx context.Context) (bool, error) {
 	return s.stepExport(ctx)
 }
 func (s *Service) stepErase(ctx context.Context) (bool, error) {
-	var j eraseJob
-	now := s.now().Unix()
-	err := s.db.QueryRowContext(ctx, `SELECT tenant_id,receipt,phase,object_backend,vector_backend FROM tenant_erasure_jobs WHERE due_at<=? ORDER BY due_at LIMIT 1`, now).Scan(&j.tid, &j.receipt, &j.phase, &j.objects, &j.vectors)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if j.tid == tenant.DefaultTenantID {
-		return true, ErrDenied
-	}
-	j.lease = database.NewUUIDv7Hex()
-	res, err := s.db.ExecContext(ctx, `UPDATE tenant_erasure_jobs SET lease_id=?,due_at=? WHERE tenant_id=? AND receipt=? AND phase=? AND due_at<=?`, j.lease, now+360, j.tid, j.receipt, j.phase, now)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	if n != 1 || err != nil {
-		return false, err
-	}
-	work, cancel := context.WithTimeout(tenant.WithContext(ctx, tenant.Context{TenantID: j.tid}), 5*time.Minute)
+	work, cancel := context.WithTimeout(ctx, jobTimeout)
 	defer cancel()
-	err = s.erasePhase(work, j)
+	j, ok, err := s.claimErase(work)
+	if err != nil || !ok {
+		return false, err
+	}
+	err = s.erasePhase(tenant.WithContext(work, tenant.Context{TenantID: j.tid}), j)
 	if err != nil {
 		_, saveErr := s.db.ExecContext(ctx, `UPDATE tenant_erasure_jobs SET reason_code=?,lease_id='',due_at=? WHERE tenant_id=? AND receipt=? AND lease_id=?`, errorCode(err), s.now().Add(time.Minute).Unix(), j.tid, j.receipt, j.lease)
 		return true, errors.Join(err, saveErr)
 	}
 	return true, nil
 }
+
+func (s *Service) claimErase(ctx context.Context) (eraseJob, bool, error) {
+	var j eraseJob
+	tx, err := s.beginWork(ctx)
+	if err != nil {
+		return j, false, err
+	}
+	defer tx.Rollback()
+	now := s.now().Unix()
+	query := `SELECT tenant_id,receipt,phase,object_backend,vector_backend FROM tenant_erasure_jobs
+		WHERE due_at<=? AND tenant_id<>? ORDER BY due_at,tenant_id LIMIT 1`
+	if s.dialect == database.DialectMySQL {
+		query += " FOR UPDATE SKIP LOCKED"
+	}
+	// The discovery transaction releases the row lock as soon as the lease is durable.
+	err = tx.QueryRowContext(ctx, query, now, tenant.DefaultTenantID).Scan(&j.tid, &j.receipt, &j.phase, &j.objects, &j.vectors)
+	if errors.Is(err, sql.ErrNoRows) {
+		return j, false, nil
+	}
+	if err != nil {
+		return j, false, err
+	}
+	j.lease = database.NewUUIDv7Hex()
+	res, err := tx.ExecContext(ctx, `UPDATE tenant_erasure_jobs SET lease_id=?,due_at=? WHERE tenant_id=? AND receipt=? AND phase=? AND due_at<=?`, j.lease, now+int64(jobLease/time.Second), j.tid, j.receipt, j.phase, now)
+	if err != nil {
+		return j, false, err
+	}
+	n, err := res.RowsAffected()
+	if n != 1 || err != nil {
+		return j, false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return j, false, err
+	}
+	return j, true, nil
+}
+
+func (s *Service) lockErasure(ctx context.Context, tx *sql.Tx, j eraseJob) (bool, error) {
+	var status, phase string
+	if err := tx.QueryRowContext(ctx, "SELECT status FROM tenants WHERE id=?"+s.lock(), j.tid).Scan(&status); err != nil {
+		return false, err
+	}
+	now := s.now().Unix()
+	err := tx.QueryRowContext(ctx, `SELECT phase FROM tenant_erasure_jobs
+		WHERE tenant_id=? AND receipt=? AND lease_id=? AND deadline<=? AND due_at>?`+s.lock(),
+		j.tid, j.receipt, j.lease, now, now).Scan(&phase)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if phase != j.phase || (phase == "cooling" && status != "cooling") || (phase != "cooling" && status != "deleting") {
+		return false, ErrState
+	}
+	return true, nil
+}
+
 func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
+	if j.phase == "vectors" || j.phase == "objects" {
+		return s.eraseStorage(ctx, j)
+	}
 	cat, err := s.catalog(ctx)
 	if err != nil {
 		return err
@@ -69,28 +114,17 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 			return err
 		}
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginWork(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var status string
-	if err = tx.QueryRowContext(ctx, "SELECT status FROM tenants WHERE id=?"+s.lock(), j.tid).Scan(&status); err != nil {
+	current, err := s.lockErasure(ctx, tx, j)
+	if err != nil || !current {
 		return err
-	}
-	var phase string
-	err = tx.QueryRowContext(ctx, `SELECT phase FROM tenant_erasure_jobs WHERE tenant_id=? AND receipt=? AND lease_id=? AND deadline<=?`+s.lock(), j.tid, j.receipt, j.lease, s.now().Unix()).Scan(&phase)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if phase != j.phase || (phase == "cooling" && status != "cooling") || (phase != "cooling" && status != "deleting") {
-		return ErrState
 	}
 	next := ""
-	switch phase {
+	switch j.phase {
 	case "cooling":
 		// A running export holds a generation lease; let its bounded upload finish before sweeping objects.
 		var active int
@@ -152,19 +186,6 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 				break
 			}
 		}
-	case "vectors", "objects":
-		done, err := s.sweepBackend(ctx, tx, j.tid, phase)
-		if err != nil {
-			return err
-		}
-		next = phase
-		if done {
-			if phase == "vectors" {
-				next = "objects"
-			} else {
-				next = "finish"
-			}
-		}
 	case "finish":
 		var outstanding int
 		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tenant_storage_locations WHERE tenant_id=? AND swept=FALSE`, j.tid).Scan(&outstanding); err != nil {
@@ -222,7 +243,11 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 	default:
 		return ErrState
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE tenant_erasure_jobs SET phase=?,lease_id='',reason_code='',due_at=? WHERE tenant_id=? AND receipt=? AND lease_id=?`, next, s.now().Unix(), j.tid, j.receipt, j.lease)
+	return s.advanceErasure(ctx, tx, j, next)
+}
+
+func (s *Service) advanceErasure(ctx context.Context, tx *sql.Tx, j eraseJob, next string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE tenant_erasure_jobs SET phase=?,lease_id='',reason_code='',due_at=? WHERE tenant_id=? AND receipt=? AND lease_id=?`, next, s.now().Unix(), j.tid, j.receipt, j.lease)
 	if err != nil {
 		return err
 	}
@@ -327,53 +352,91 @@ func (s *Service) checkBackends(ctx context.Context, tx *sql.Tx, c catalogue, j 
 	}
 	return nil
 }
-func (s *Service) sweepBackend(ctx context.Context, tx *sql.Tx, tid, kind string) (bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT backend FROM tenant_storage_locations WHERE tenant_id=? AND kind=? AND swept=FALSE`, tid, kind)
+func (s *Service) eraseStorage(ctx context.Context, j eraseJob) error {
+	now := s.now().Unix()
+	var current bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tenant_erasure_jobs e
+		JOIN tenants t ON t.id=e.tenant_id AND t.status='deleting'
+		WHERE e.tenant_id=? AND e.receipt=? AND e.phase=? AND e.lease_id=? AND e.deadline<=? AND e.due_at>?)`,
+		j.tid, j.receipt, j.phase, j.lease, now, now).Scan(&current)
+	if err != nil || !current {
+		return err
+	}
+	// Deleting is irreversible. The I/O is idempotent and the claim outlives the
+	// work context, so a slow backend can run without occupying a SQL connection.
+	backend, err := s.purgeBackend(ctx, j)
 	if err != nil {
-		return false, err
+		return err
 	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			break
-		}
-		ids = append(ids, id)
-	}
-	rows.Close()
+	tx, err := s.beginWork(ctx)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if err = rows.Err(); err != nil {
-		return false, err
+	defer tx.Rollback()
+	current, err = s.lockErasure(ctx, tx, j)
+	if err != nil || !current {
+		return err
 	}
-	if len(ids) == 0 {
-		return true, nil
-	}
-	for _, id := range ids {
-		if kind == "vectors" && id == s.vectorID && s.vectors != nil {
-			if err := s.vectors.PurgeTenant(ctx); err != nil {
-				return false, errors.Join(ErrUnavailable, err)
-			}
-		} else if kind == "objects" && id == s.objectID && s.objects != nil {
-			eraser, ok := s.objects.(storage.TenantEraser)
-			if !ok {
-				return false, ErrUnavailable
-			}
-			done, err := eraser.PurgeTenant(ctx)
-			if err != nil {
-				return false, errors.Join(ErrUnavailable, err)
-			}
-			if !done {
-				return false, nil
-			}
-		} else {
-			continue
+	if backend != "" {
+		if _, err = tx.ExecContext(ctx, `UPDATE tenant_storage_locations SET swept=TRUE WHERE tenant_id=? AND kind=? AND backend=?`,
+			j.tid, j.phase, backend); err != nil {
+			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE tenant_storage_locations SET swept=TRUE WHERE tenant_id=? AND kind=? AND backend=?`, tid, kind, id)
-		return len(ids) == 1, err
 	}
-	return false, ErrUnavailable
+	var pending bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tenant_storage_locations
+		WHERE tenant_id=? AND kind=? AND swept=FALSE)`, j.tid, j.phase).Scan(&pending); err != nil {
+		return err
+	}
+	next := j.phase
+	if !pending {
+		next = "finish"
+		if j.phase == "vectors" {
+			next = "objects"
+		}
+	}
+	return s.advanceErasure(ctx, tx, j, next)
+}
+
+func (s *Service) purgeBackend(ctx context.Context, j eraseJob) (string, error) {
+	configured := s.objectID
+	if j.phase == "vectors" {
+		configured = s.vectorID
+	}
+	var backend string
+	err := s.db.QueryRowContext(ctx, `SELECT backend FROM tenant_storage_locations
+		WHERE tenant_id=? AND kind=? AND swept=FALSE ORDER BY (backend=?) DESC,backend LIMIT 1`,
+		j.tid, j.phase, configured).Scan(&backend)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if configured == "" || backend != configured {
+		return "", ErrUnavailable
+	}
+	if j.phase == "vectors" {
+		if s.vectors == nil {
+			return "", ErrUnavailable
+		}
+		if err = s.vectors.PurgeTenant(ctx); err != nil {
+			return "", errors.Join(ErrUnavailable, err)
+		}
+		return backend, nil
+	}
+	eraser, ok := s.objects.(storage.TenantEraser)
+	if !ok {
+		return "", ErrUnavailable
+	}
+	done, err := eraser.PurgeTenant(ctx)
+	if err != nil {
+		return "", errors.Join(ErrUnavailable, err)
+	}
+	if !done {
+		return "", nil
+	}
+	return backend, nil
 }
 
 func (s *Service) clearRouting(ctx context.Context, tx *sql.Tx, c catalogue, tid string) error {
