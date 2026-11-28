@@ -6,7 +6,7 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `f43b64c`（V61）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。助手使用 Webhook。主 Bot 使用 MTProto，含四路并发的累计候选 `e08c5ed`（V64）已完成镜像验证。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `f43b64c`（V61）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。助手使用 Webhook。主 Bot 使用 MTProto，含四路并发的累计候选 `9a6510c`（V65）已完成镜像验证。[原登录入口](https://pd.firefly520.top/login)
 
 ---
 
@@ -878,6 +878,8 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - V65 增加按 Bot 保存的 Stars 账单游标，复用现有账务周期任务。只有存在已经许可付款的本地订单时才读取 `getStarTransactions`。分页使用重叠记录校验位置，并在成功处理后保存游标。接口失败保留原进度，进程重启后可以接续。[Telegram Stars 账单接口](https://core.telegram.org/bots/api#getstartransactions)
 - 付款与退款沿用本地订单核销。缺少发票编号的退款以付款编号、付款人和金额的组合指纹暂存，在核对原付款时关联。金额或归属异常进入现有支付复核，运营可触发重新读取账单。通过核对后清除复核项。待核对事项继续参与租户擦除前的财务判断。
 - 两轮隔离 MySQL 8.4.13 使用模拟 Bot API 验证了跨页退款、分页偏移移动、接口失败后恢复、进程接管、金额不符及重新补核。两轮均通过 Paddle 下单与退款回归。Go 检查、租户 SQL 检查、四语种一致性和 WebUI 生产构建通过。真实 Stars 商户验收仍需线上配置。
+- 累计候选 `9a6510c` 已在 `server` 核对三个程序、运行字段和 123 个 WebUI 文件。镜像 `sakura-bot:saas-inplace-9a6510c` 的 ID 为 `sha256:c5e8bbc5268d08ae6d2d1d4f8493d4fe3c62b9f65d78faca2feb956c6103e2a1`。旧 V64 候选镜像已从服务器清理，本机 V64 复原包仍在。V65 发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-9a6510c\release.txt`。
+- 原 8081 就绪检查返回 200，助手 Webhook 消费活跃。最近交接预检有 1,323 条上游待处理更新、11,304 秒连续回执和 4,877 毫秒心跳延迟。线上未配置 Stars 报价及付款支持说明。预检放行后使用本候选在原实例完成切换。
 
 ## 6. 验证命令速查（供接手者复核）
 
