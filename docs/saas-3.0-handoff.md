@@ -827,6 +827,15 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 候选 `8059820` 已在 `server` 构建为 `sakura-bot:saas-inplace-8059820`，镜像 ID 为 `sha256:91a92fe04163cac72275b15d9205cf00c875f7f807f9cfaa48b82e11cee87738`。三个程序、现有 WebUI 的 123 个文件和原镜像启动字段已核对。使用 V61 数据库结构，发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-8059820\release.txt`。
 - 原 8081 运行 `e2e70cd`（V58），就绪检查返回 HTTP 200，助手消费活跃。最新预检有 1,222 条上游待处理更新、16,727 秒连续回执和 744 毫秒心跳延迟，尚未达到 §5.37 的切换条件。隔离资源与临时构建产物已移除。
 
+## 5.51 原 8081 上线 V61 与租户导出重试
+
+- 2026-11-28 17:00（北京时间），`server` 原 Compose 服务 `sakura-bot-go/sakura-summary-bot` 原地更新到 `f43b64c`。现行镜像为 `sakura-bot:saas-inplace-f43b64c`，ID 为 `sha256:952da1ec451f8c20425afbb9917a14cfc0623c7a1bc24b34982cb81b6eea8797`。原端口、挂载和 `data/.env` 通过比对，MySQL、Redis、Qdrant 与对象存储的容器启动时间保持一致。
+- 生产 MySQL 由 V58 迁移到 V61。迁移前后均有 2 个平台账号、2 个租户、2 个受管会话和 31,285 条 Wiki 页面。原 8081 和公网健康接口均报告 `f43b64c`。公网登录与 Wiki 返回 200，三个 WebUI 入口资源与原实例文件逐一匹配。
+- 导出中断后，重试分批回收同一导出的残留分片，再重新生成 ZIP。SQLite、本地存储结合 MySQL 8.4.13、开启版本控制的 MinIO 结合 MySQL 均已验证写入中断、过期租约恢复、完整下载和对象范围隔离。全量 Go 测试、Go vet 和租户 SQL 检查通过。
+- 已启用工作流归档，启用时归档记录为零。需要回切 V58 时先按 §5.40 恢复已归档记录。此次回滚点位于 `/root/Sakura-Bot/backups/original-v61-image-update-8l8nzbpb/`，包含已通过压缩校验的 318,442,029 字节 MySQL 备份、配置和原 WebUI。已清理 9 个本任务早期的候选镜像，服务器保留现行镜像与 `e2e70cd` 回滚镜像。发布清单在 `D:\Sakura-Bot-releases\saas-inplace-f43b64c\release.txt`。
+- 助手 Webhook 消费连接活跃，原主 Bot 继续通过 MTProto 接收。只读抽查 Telegram 队列发现消息、入群申请和投票更新，部分消息身份键没有可匹配的原生检查点。最后一次预检有 1,203 条待处理更新，连续回执 567 秒，心跳延迟 1,413 毫秒。主 Bot Webhook 继续使用 §5.37 的无丢弃交接流程，当前准备脚本是 `/root/Sakura-Bot/deploy/original-main-webhook-ef59694.py`。
+- 生产库当前有零个托管 UserBot。真实 Telegram 账号的扫码及多副本接管验收仍需实际账号授权。
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash
