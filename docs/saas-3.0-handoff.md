@@ -2,11 +2,11 @@
 
 > **权威架构总纲：** [Sakura-Bot 3.0 Architecture RFC.md](./Sakura-Bot%203.0%20Architecture%20RFC.md)（Draft 2.2）  
 > **实施分支：** `feat/saas-3.0`（基于 `main` v2.6.4 `8610ce0` 切出）  
-> **最后更新：** 2026-11-27
+> **最后更新：** 2026-11-28
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `linux-server:/root/Sakura-Bot` 原地运行 `e2e70cd`（V58）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。助手使用 Webhook。主 Bot 使用 MTProto 并重新累积交接回执。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `e2e70cd`（V58）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。助手使用 Webhook。主 Bot 使用 MTProto 并在迁机后重新累积交接回执。[原登录入口](https://pd.firefly520.top/login)
 
 ---
 
@@ -762,6 +762,14 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 累计候选 `ef59694` 已在新生产主机 `server` 构建，镜像为 `sakura-bot:saas-inplace-ef59694`，ID 为 `sha256:0eb0c82c06256ca01136c1099203c14daf601a31ab3e1ea9f7ba8daede0f1946`。以当前生产镜像为底层并复用 §5.38 经验收的 WebUI。已逐一校验三份程序、123 个 WebUI 文件及原镜像的启动配置。构建上下文及源代码包位于本机 `D:\Sakura-Bot-releases\saas-inplace-ef59694`。
 - 新机上的切换脚本为 `/root/Sakura-Bot/deploy/original-main-webhook-ef59694.py`。设置 `SAKURA_CUTOVER_MYSQL_CONTAINER=db-mysql` 后，脚本通过 MySQL 容器的本机套接字执行查询和备份，并核对正在运行的服务的数据库网络。调用时从容器的 Compose 标签设置 `COMPOSE_PROJECT_NAME` 和 `COMPOSE_FILE`，按原顺序提供 §5.41 的四份文件。真实的新机 MySQL 连接、只读结构备份、候选镜像和原 8081 WebUI 均通过预检。
 - 本轮最后一次预检读取到 1,094 条上游待处理更新和 3,335 秒连续回执，交接条件尚未满足。生产保持 `e2e70cd` 和 V58。下一次切换仍使用原 8081，按 §5.37 的交接条件重新确认积压、心跳和连续回执。V59 的归档开关及回退流程见 §5.40。
+
+## 5.43 Telegram 限流、向量检索与 UserBot 在线指标（V61 候选）
+
+- V61 将主 Bot、助手和工作进程的 Telegram 限流次数及向量检索耗时汇总到同一部署库。限流次数按协议和账号类型聚合，覆盖助手投稿的文件请求。检索直方图按 SQLite 和 Qdrant 分桶。托管 UserBot 只有在身份已核验、连接就绪、观测期限及租约均有效时才计入在线。
+- 全量 Go 测试、Go vet 和租户 SQL 检查均通过。隔离 MySQL 8.4.13 连续两轮验证 V60→V61、重复迁移、跨进程累加、实际 SDK 的投稿文件限流处理、检索分桶、指标鉴权，以及授予租约、连接失效和授权变更时对在线人数的影响。
+- 累计候选 `a97c403` 已在 `server` 构建，镜像为 `sakura-bot:saas-inplace-a97c403`，ID 为 `sha256:276176993cbd09d38b52833eba8f643f2b14d6827133287e64b700e0a4b924de`。镜像内三个程序、123 个现有 WebUI 文件和原服务启动配置逐一校验通过。构建上下文、源码包和校验清单位于 `D:\Sakura-Bot-releases\saas-inplace-a97c403`。
+- 在新机从生产 V58 一致性快照演练升级到 V61 和重复迁移。原 `e2e70cd` 程序也能使用升级后的库。七张核心表的校验和一致，UserBot 连接观测字段保持默认值，工作流归档仍为关闭。临时库、容器及构建目录已清理。
+- 最后一次交接预检读取到 1,122 条上游待处理更新、6,103 秒连续回执和 3,853 毫秒心跳延迟，交接条件尚未满足。原 8081 仍运行 V58，就绪检查返回 HTTP 200，助手消费活跃。已用 §5.42 所列的切换脚本核对 V61 镜像 ID。正式切换按 §5.37 的条件执行。
 
 ## 6. 验证命令速查（供接手者复核）
 
