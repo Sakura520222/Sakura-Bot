@@ -6,7 +6,7 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `f43b64c`（V61）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。助手使用 Webhook。主 Bot 使用 MTProto，含四路并发的累计候选 `1ed4e61`（V62）等待原地交接预检。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `f43b64c`（V61）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。助手使用 Webhook。主 Bot 使用 MTProto，含四路并发的累计候选 `9e8c70f`（V63）已完成镜像验证。[原登录入口](https://pd.firefly520.top/login)
 
 ---
 
@@ -862,6 +862,8 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - V63 增加 `billing_paddle_adjustments`。验签后的 `adjustment.created` 和 `adjustment.updated` 按本地交易合并排队。核对作业读取 Paddle 的交易及调整记录，在查到已通知的版本后计算已批准退款和拒付净额。退款审批中保留原账，拒付撤销按相应金额冲回，金额或币种不匹配进入复核。[读取交易及调整](https://developer.paddle.com/api-reference/transactions/get-transaction)
 - 账单与平台对账继续使用现有支付流水。受影响的预付套餐进入「支付核对队列」，暂缓后续月度权益和自动付款，运营可凭审核依据保留或终止套餐。未核对的 Paddle 财务事项继续参与租户擦除前的结算判断。
 - 两轮隔离 MySQL 8.4.13 验证过时快照重试、退款批准、通知重放与乱序、拒付和撤销、复核重试及终止套餐。原有 Stripe 和 Paddle 下单回归、Go 检查、租户 SQL 检查和 WebUI 生产构建通过。支付渠道使用模拟网关，真实商户验收仍需正式配置。
+- 累计候选 `9e8c70f` 已在 `server` 核对三个程序、运行字段和 123 个 WebUI 文件。镜像 `sakura-bot:saas-inplace-9e8c70f` 的 ID 为 `sha256:d0c005d88ed48ecc1a34bc554d697a0aec06a50fca7478168ddef2bfb9c4ae0f`。已清理 V62 服务器候选镜像，本机 V62 复原包仍在。V63 发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-9e8c70f\release.txt`。
+- 原 8081 就绪检查返回 200，助手 Webhook 消费活跃。最新交接预检有 1,316 条上游待处理更新、8,318 秒连续回执以及 4,294 毫秒心跳延迟。线上未配置 Paddle 商户参数。主 Bot 交接放行后使用本候选完成一次原地切换。
 
 ## 6. 验证命令速查（供接手者复核）
 
