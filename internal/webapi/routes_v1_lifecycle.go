@@ -3,21 +3,25 @@
 package webapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"net/http"
+	"strconv"
+
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/sharedcache"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/storage"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/lifecycle"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
-	"net/http"
-	"strconv"
+	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 )
 
-func OpenTenantLifecycle(cfg *config.Config, db *database.PlatformDB, index *privateKnowledge) (*lifecycle.Service, error) {
+func OpenTenantLifecycle(cfg *config.Config, db *database.PlatformDB, index *privateKnowledge, cache *sharedcache.Store) (*lifecycle.Service, error) {
 	objects, id, err := storage.OpenConfigured(cfg)
 	if err != nil {
 		return nil, err
@@ -38,6 +42,17 @@ func OpenTenantLifecycle(cfg *config.Config, db *database.PlatformDB, index *pri
 		vid = index.backend + "-" + hex.EncodeToString(hash[:12])
 	}
 	service := lifecycle.New(db, database.DialectMySQL, objects, id, eraser, vid)
+	if cache != nil {
+		var sharedBots []int64
+		for _, token := range []string{cfg.TelegramBotToken(), cfg.QABotToken()} {
+			if botID, ok := tg.BotIDFromToken(token); ok {
+				sharedBots = append(sharedBots, botID)
+			}
+		}
+		service.UseTelegramCacheEraser(func(ctx context.Context, tid string, customBots []int64) error {
+			return sharedcache.EraseTelegramRouting(ctx, cache.Client(), tid, sharedBots, customBots)
+		})
+	}
 	if days := cfg.Env.Get("TENANT_FINANCIAL_RETENTION_DAYS"); days != "" {
 		n, err := strconv.Atoi(days)
 		if err != nil || n < 0 || n > 36500 {

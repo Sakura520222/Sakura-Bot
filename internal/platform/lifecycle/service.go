@@ -40,12 +40,18 @@ type Service struct {
 	objectID               string
 	vectors                vectorstore.TenantEraser
 	vectorID               string
+	eraseTelegramCache     func(context.Context, string, []int64) error
 	now                    func() time.Time
 }
 
 func New(db *database.PlatformDB, dialect database.Dialect, obj storage.ObjectStorage, objectID string, vectors vectorstore.TenantEraser, vectorID string) *Service {
 	return &Service{db: db.Raw(), dialect: dialect, objects: obj, objectID: objectID, vectors: vectors, vectorID: vectorID, now: time.Now}
 }
+
+func (s *Service) UseTelegramCacheEraser(erase func(context.Context, string, []int64) error) {
+	s.eraseTelegramCache = erase
+}
+
 func (s *Service) lock() string {
 	if s.dialect == database.DialectMySQL {
 		return " FOR UPDATE"

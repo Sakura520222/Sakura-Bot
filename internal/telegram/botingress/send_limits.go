@@ -44,7 +44,7 @@ func (r *Runtime) reserveSend(ctx context.Context, tenantID string, chatID int64
 	}
 	units = max(1, min(10, units))
 	if r.redisClient != nil {
-		return r.redisReserve(ctx, buckets, units)
+		return r.redisReserve(ctx, tenantID, buckets, units)
 	}
 	tx, err := r.db.Raw().BeginTx(ctx, &sql.TxOptions{})
 	if err != nil {

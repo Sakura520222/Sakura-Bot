@@ -73,14 +73,14 @@ func (s *Service) claimErase(ctx context.Context) (eraseJob, bool, error) {
 	return j, true, nil
 }
 
-func (s *Service) lockErasure(ctx context.Context, tx *sql.Tx, j eraseJob) (bool, error) {
+func (s *Service) currentErasure(ctx context.Context, q queryer, j eraseJob, lock string) (bool, error) {
 	var status, phase string
-	if err := tx.QueryRowContext(ctx, "SELECT status FROM tenants WHERE id=?"+s.lock(), j.tid).Scan(&status); err != nil {
+	if err := q.QueryRowContext(ctx, "SELECT status FROM tenants WHERE id=?"+lock, j.tid).Scan(&status); err != nil {
 		return false, err
 	}
 	now := s.now().Unix()
-	err := tx.QueryRowContext(ctx, `SELECT phase FROM tenant_erasure_jobs
-		WHERE tenant_id=? AND receipt=? AND lease_id=? AND deadline<=? AND due_at>?`+s.lock(),
+	err := q.QueryRowContext(ctx, `SELECT phase FROM tenant_erasure_jobs
+		WHERE tenant_id=? AND receipt=? AND lease_id=? AND deadline<=? AND due_at>?`+lock,
 		j.tid, j.receipt, j.lease, now, now).Scan(&phase)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -105,6 +105,13 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 	var rels []relation
 	var order []string
 	if j.phase == "sql" {
+		if s.eraseTelegramCache != nil {
+			// Private Bot ownership is still present here. Purge its buckets
+			// before SQL erasure makes the account available for rebinding.
+			if err := s.clearCachedRouting(ctx, cat, j); err != nil {
+				return err
+			}
+		}
 		rels, err = s.relations(ctx, cat)
 		if err != nil {
 			return err
@@ -119,7 +126,7 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 		return err
 	}
 	defer tx.Rollback()
-	current, err := s.lockErasure(ctx, tx, j)
+	current, err := s.currentErasure(ctx, tx, j, s.lock())
 	if err != nil || !current {
 		return err
 	}
@@ -353,12 +360,7 @@ func (s *Service) checkBackends(ctx context.Context, tx *sql.Tx, c catalogue, j 
 	return nil
 }
 func (s *Service) eraseStorage(ctx context.Context, j eraseJob) error {
-	now := s.now().Unix()
-	var current bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tenant_erasure_jobs e
-		JOIN tenants t ON t.id=e.tenant_id AND t.status='deleting'
-		WHERE e.tenant_id=? AND e.receipt=? AND e.phase=? AND e.lease_id=? AND e.deadline<=? AND e.due_at>?)`,
-		j.tid, j.receipt, j.phase, j.lease, now, now).Scan(&current)
+	current, err := s.currentErasure(ctx, s.db, j, "")
 	if err != nil || !current {
 		return err
 	}
@@ -373,7 +375,7 @@ func (s *Service) eraseStorage(ctx context.Context, j eraseJob) error {
 		return err
 	}
 	defer tx.Rollback()
-	current, err = s.lockErasure(ctx, tx, j)
+	current, err = s.currentErasure(ctx, tx, j, s.lock())
 	if err != nil || !current {
 		return err
 	}
@@ -437,6 +439,38 @@ func (s *Service) purgeBackend(ctx context.Context, j eraseJob) (string, error) 
 		return "", nil
 	}
 	return backend, nil
+}
+
+func (s *Service) clearCachedRouting(ctx context.Context, c catalogue, j eraseJob) error {
+	current, err := s.currentErasure(ctx, s.db, j, "")
+	if err != nil || !current {
+		return err
+	}
+	var ids []int64
+	if c["tenant_custom_bots"]["tenant_id"] && c["tenant_custom_bots"]["bot_id"] {
+		rows, err := s.db.QueryContext(ctx, `SELECT bot_id FROM tenant_custom_bots WHERE tenant_id=?`, j.tid)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			if err = rows.Scan(&id); err != nil {
+				break
+			}
+			ids = append(ids, id)
+		}
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if err = rows.Err(); err != nil {
+			return err
+		}
+	}
+	if err := s.eraseTelegramCache(ctx, j.tid, ids); err != nil {
+		return errors.Join(ErrUnavailable, err)
+	}
+	return nil
 }
 
 func (s *Service) clearRouting(ctx context.Context, tx *sql.Tx, c catalogue, tid string) error {

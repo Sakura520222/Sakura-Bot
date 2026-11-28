@@ -63,7 +63,7 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 		}
 		accounts.userbotTransport = transport
 	}
-	life, err := webapi.OpenTenantLifecycle(cfg, db, deps.PrivateKnowledge)
+	life, err := webapi.OpenTenantLifecycle(cfg, db, deps.PrivateKnowledge, deps.Cache)
 	if err != nil {
 		return accounts, err
 	}

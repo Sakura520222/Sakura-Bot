@@ -6,6 +6,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/sharedcache"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/ratelimit"
 	"github.com/redis/go-redis/v9"
 )
@@ -44,6 +47,88 @@ func redisSendRuntimes(t *testing.T) (*Runtime, *Runtime) {
 	a.UseRedis(one)
 	b.UseRedis(two)
 	return a, b
+}
+
+func TestRedisTenantErasureFencesLateSends(t *testing.T) {
+	shared, replica := redisSendRuntimes(t)
+	ctx := t.Context()
+	c := shared.redisClient
+	const retired, active = "retired", "active"
+	custom := &Runtime{customOwner: retired, botID: shared.botID + 1<<32, redisClient: c, now: time.Now}
+	sharedGlobal := shared.redisBucket("account")
+	sharedActive := shared.redisBucket("tenant:" + active)
+	sharedRetired := shared.redisBucket("tenant:" + retired)
+	sharedChat := shared.redisBucket("chat:-9")
+	activeChat := shared.redisBucket("chat:-10")
+	sharedFence := sharedcache.TelegramErasureFence(shared.botID, retired)
+	customFence := sharedcache.TelegramErasureFence(custom.botID, retired)
+	previousFence := sharedcache.TelegramErasureFence(custom.botID, "previous-owner")
+	private := []string{custom.redisBucket("account"), custom.redisBucket("tenant:" + retired),
+		custom.redisBucket("flood-observation"), custom.redisBucket("chat:-11")}
+	for i := range 280 {
+		private = append(private, custom.redisBucket("chat:"+formatID(-1000-int64(i))))
+	}
+	t.Cleanup(func() {
+		keys := append(slices.Clone(private), sharedGlobal, sharedActive, sharedRetired, sharedChat, activeChat,
+			sharedFence, customFence, previousFence, custom.redisBucket("tenant:"+active))
+		_ = c.Unlink(context.Background(), keys...).Err()
+	})
+	for _, route := range []struct {
+		runtime *Runtime
+		tenant  string
+		chat    int64
+	}{{shared, retired, -9}, {shared, active, -10}, {custom, retired, -11}} {
+		if wait, err := route.runtime.reserveSend(ctx, route.tenant, route.chat, ratelimit.PrioritySafety, 1); err != nil || wait != 0 {
+			t.Fatalf("initial reserve = %v, %v", wait, err)
+		}
+	}
+	for _, key := range private[4:] {
+		if err := c.HSet(ctx, key, "n", 1).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Set(ctx, previousFence, "cleared", time.Hour).Err(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := c.HGetAll(ctx, sharedGlobal).Result()
+	if err != nil || len(before) == 0 {
+		t.Fatalf("shared global state = %v, %v", before, err)
+	}
+	erase := func() {
+		t.Helper()
+		if err := sharedcache.EraseTelegramRouting(ctx, c, retired, []int64{shared.botID}, []int64{custom.botID, shared.botID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	erase()
+	if n, err := c.Exists(ctx, append(slices.Clone(private), sharedRetired)...).Result(); err != nil || n != 0 {
+		t.Fatalf("retired buckets = %d, %v", n, err)
+	}
+	if n, err := c.Exists(ctx, sharedActive, sharedChat, previousFence).Result(); err != nil || n != 3 {
+		t.Fatalf("unrelated Redis state lost: %d, %v", n, err)
+	}
+	if after, err := c.HGetAll(ctx, sharedGlobal).Result(); err != nil || !maps.Equal(before, after) {
+		t.Fatalf("shared global state changed: %v, %v", after, err)
+	}
+	for _, r := range []*Runtime{replica, custom} {
+		if _, err := r.reserveSend(ctx, retired, -11, ratelimit.PrioritySafety, 1); !errors.Is(err, sharedcache.ErrTenantRoutingCleared) {
+			t.Fatalf("late reserve did not honor erasure: %v", err)
+		}
+	}
+	if err := custom.floodWait(ctx, -11, 30*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.Exists(ctx, private...).Result(); err != nil || n != 0 {
+		t.Fatalf("late FloodWait restored private state: %d, %v", n, err)
+	}
+	rebound := &Runtime{customOwner: active, botID: custom.botID, redisClient: c, now: time.Now}
+	if wait, err := rebound.reserveSend(ctx, active, -11, ratelimit.PrioritySafety, 1); err != nil || wait != 0 {
+		t.Fatalf("another tenant could not use the rebound bot: %v, %v", wait, err)
+	}
+	erase()
+	if n, err := c.Exists(ctx, rebound.redisBucket("tenant:"+active)).Result(); err != nil || n != 1 {
+		t.Fatalf("erasure retry cleared a rebound account: %d, %v", n, err)
+	}
 }
 
 func TestRedisTelegramFairLimits(t *testing.T) {

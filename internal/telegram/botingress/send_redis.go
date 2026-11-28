@@ -4,11 +4,11 @@ package botingress
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"github.com/redis/go-redis/v9"
 	"math"
 	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/sharedcache"
+	"github.com/redis/go-redis/v9"
 )
 
 // Keys for one Telegram bot share a Redis Cluster hash tag. Raw tenant and chat
@@ -16,16 +16,17 @@ import (
 func (r *Runtime) UseRedis(c *redis.Client)        { r.redisClient = c }
 func (m *CustomAccounts) UseRedis(c *redis.Client) { m.redisClient = c }
 func (r *Runtime) redisBucket(key string) string {
-	digest := sha256.Sum256([]byte(key))
-	return "sakura:telegram:{" + formatID(r.botID) + "}:" + hex.EncodeToString(digest[:16])
+	return sharedcache.TelegramRateKey(r.botID, key)
 }
 
 var reserveScript = redis.NewScript(`
+if redis.call("EXISTS",KEYS[#KEYS])==1 then return -1 end
 local stamp=redis.call("TIME")
 local now=tonumber(stamp[1])*1000+math.floor(tonumber(stamp[2])/1000)
 local units=tonumber(ARGV[1])
 local nexts={}
-for i,key in ipairs(KEYS) do
+for i=1,#KEYS-1 do
+ local key=KEYS[i]
  local old=redis.call("HMGET",key,"n","c")
  local next=tonumber(old[1]) or 0
  local cooldown=tonumber(old[2]) or 0
@@ -35,13 +36,15 @@ for i,key in ipairs(KEYS) do
  if allowed>now then return allowed-now end
  nexts[i]=math.max(now,next)+step*units
 end
-for i,key in ipairs(KEYS) do
+for i=1,#KEYS-1 do
+ local key=KEYS[i]
  redis.call("HSET",key,"n",nexts[i])
  redis.call("PEXPIRE",key,nexts[i]-now+60000)
 end
 return 0
 `)
 var cooldownScript = redis.NewScript(`
+if #KEYS>3 and redis.call("EXISTS",KEYS[4])==1 then return 0 end
 local stamp=redis.call("TIME")
 local now=tonumber(stamp[1])*1000+math.floor(tonumber(stamp[2])/1000)
 local wanted=now+tonumber(ARGV[1])
@@ -62,16 +65,24 @@ redis.call("PEXPIRE",KEYS[1],math.max(wanted,old,next)-now+60000)
 return 1
 `)
 
-func (r *Runtime) redisReserve(ctx context.Context, b []sendBucket, units int) (time.Duration, error) {
-	keys := make([]string, 0, len(b))
+func (r *Runtime) redisReserve(ctx context.Context, tenantID string, b []sendBucket, units int) (time.Duration, error) {
+	keys := make([]string, 0, len(b)+1)
 	args := []any{units}
 	for _, v := range b {
 		keys = append(keys, r.redisBucket(v.key))
 		args = append(args, int64(math.Ceil(1000/v.rate)), int64(v.burst))
 	}
+	keys = append(keys, sharedcache.TelegramErasureFence(r.botID, tenantID))
 	ms, err := reserveScript.Run(ctx, r.redisClient, keys, args...).Int64()
+	if err == nil && ms < 0 {
+		return 0, sharedcache.ErrTenantRoutingCleared
+	}
 	return time.Duration(ms) * time.Millisecond, err
 }
 func (r *Runtime) redisCooldown(ctx context.Context, key string, d time.Duration) error {
-	return cooldownScript.Run(ctx, r.redisClient, []string{r.redisBucket(key), r.redisBucket("flood-observation"), r.redisBucket("account")}, d.Milliseconds()).Err()
+	keys := []string{r.redisBucket(key), r.redisBucket("flood-observation"), r.redisBucket("account")}
+	if r.customOwner != "" {
+		keys = append(keys, sharedcache.TelegramErasureFence(r.botID, r.customOwner))
+	}
+	return cooldownScript.Run(ctx, r.redisClient, keys, d.Milliseconds()).Err()
 }
