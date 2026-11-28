@@ -34,6 +34,12 @@ func (s *Server) registerWikiResearchRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/wiki/admin/research", s.wikiAdmin(s.withConfig(s.wikiSaveResearchSettings)))
 }
 
+// InternalWikiResearchHandler exposes the same authenticated research handler
+// to the in-process assistant.
+func (s *Server) InternalWikiResearchHandler() http.Handler {
+	return http.HandlerFunc(s.wikiResearch)
+}
+
 func (s *Server) wikiResearch(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Config == nil || !wiki.VerifyInternalBearer(r.Header.Get("Authorization"), s.internalServiceSecret()) {
 		writeHTTPError(w, http.StatusUnauthorized, "Unauthorized")

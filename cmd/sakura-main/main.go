@@ -48,6 +48,7 @@ func run() int {
 	workflowArchive := flag.String("workflow-archive", "", "管理工作流归档：status、enable、disable 或 restore")
 	prepareMainWebhook := flag.Bool("prepare-main-webhook", false, "使用候选配置核对并记录原主 Bot 的 Webhook 切换条件")
 	webOnly := flag.Bool("web-only", false, "仅启动 WebUI，不连接 Telegram 或 MySQL")
+	allInOne := flag.Bool("all-in-one", false, "自部署时在主进程运行助手、控制台和工作任务")
 	loginUserBot := flag.Bool("login-userbot", false, "交互登录 UserBot 并保存会话")
 	migrateVectors := flag.Bool("migrate-vectors", false, "停机时从旧 ChromaDB 创建 SQLite 向量库")
 	verifyVectors := flag.Bool("verify-vectors", false, "校验旧 ChromaDB 与 SQLite 向量库的一致性")
@@ -57,7 +58,7 @@ func run() int {
 		return 0
 	}
 	modes := 0
-	for _, enabled := range []bool{*guardBackfill, *backfill, *adoptMedia, *restoreConfig != 0, *exportState != "", *importConfig, *exportConfig != "", *controlPlane, *setupOwner != "", *migratePlatform, *workflowArchive != "", *prepareMainWebhook, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors} {
+	for _, enabled := range []bool{*guardBackfill, *backfill, *adoptMedia, *restoreConfig != 0, *exportState != "", *importConfig, *exportConfig != "", *controlPlane, *setupOwner != "", *migratePlatform, *workflowArchive != "", *prepareMainWebhook, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors, *allInOne} {
 		if enabled {
 			modes++
 		}
@@ -201,7 +202,7 @@ func run() int {
 		}
 		return 0
 	}
-	if err := mainbot.Run(ctx, mainbot.Options{WebOnly: *webOnly, LoginUserBot: *loginUserBot}); err != nil {
+	if err := mainbot.Run(ctx, mainbot.Options{WebOnly: *webOnly, LoginUserBot: *loginUserBot, AllInOne: *allInOne}); err != nil {
 		slog.Error("主 Bot 已退出", "error", err)
 		return 1
 	}

@@ -50,6 +50,18 @@ docker compose build
 docker compose up -d --no-build
 ```
 
+### 单进程自部署
+
+自部署可以让主 Bot、轮询助手、控制台和内置工作任务共用一个进程。在原实例的 `docker-compose.override.yml` 合并以下 `command`，重建该服务时会启用此模式。
+
+```yaml
+services:
+  sakura-summary-bot:
+    command: ["sakura-main", "--all-in-one"]
+```
+
+此模式使用现有 MySQL 和本地密码登录。`QA_BOT_TRANSPORT` 留空或设为 `polling`，工作任务交给主进程。Wiki 助手与联网检索直接调用同进程的接口。容器内存限制适用于整个进程。
+
 ### UserBot 首次授权
 
 已有 Telethon 会话可通过原来的会话路径直接复用。gotd/td 读取原 `.session` 文件并在同目录生成 `.gotd.json`。启用 UserBot 且缺少有效授权时，停止容器后登录并按提示输入手机号、验证码及两步验证密码。
@@ -94,4 +106,4 @@ docker compose up -d --no-build
 
 ## 本地源码运行
 
-安装 Go 1.27.4 或更高版本，以及 Node.js 22 或更高版本。编辑 `data/.env`，在 Linux 或 macOS 执行 `bash start.sh`，在 Windows 执行 `start.bat`。构建后可在仓库根目录直接执行 `bin/sakura-main` 或 `bin\sakura-main.exe`，添加 `--login-userbot` 可首次授权。启用助手后，主进程管理同目录的 `sakura-qa` 子进程。
+安装 Go 1.27.4 或更高版本，以及 Node.js 22 或更高版本。编辑 `data/.env`，在 Linux 或 macOS 执行 `bash start.sh`，在 Windows 执行 `start.bat`。构建后可在仓库根目录直接执行 `bin/sakura-main` 或 `bin\sakura-main.exe`，添加 `--login-userbot` 可首次授权。普通启动由主进程管理同目录的 `sakura-qa`，直接执行 `sakura-main --all-in-one` 可启用单进程模式。

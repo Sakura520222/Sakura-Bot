@@ -89,6 +89,7 @@ type Deps struct {
 	HistoryClient            func() mtproto.Messenger
 	Guard                    *guard.Service
 	QAManager                QAProcess
+	LocalWikiAssistant       func() http.Handler
 	TriggerRestart           func(reason string)
 	StartedAt                time.Time
 	Wiki                     *wiki.Runtime

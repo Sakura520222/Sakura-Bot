@@ -42,6 +42,7 @@ import (
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
 	"github.com/Sakura520222/Sakura-Bot/internal/process"
+	"github.com/Sakura520222/Sakura-Bot/internal/qaruntime"
 	"github.com/Sakura520222/Sakura-Bot/internal/rag"
 	"github.com/Sakura520222/Sakura-Bot/internal/scheduler"
 	"github.com/Sakura520222/Sakura-Bot/internal/submission"
@@ -59,7 +60,7 @@ import (
 func runBot(
 	ctx context.Context, stop context.CancelFunc, restart func(string), releaseRestart func(string, string, string),
 	cfg *config.Config, logger *slog.Logger,
-	botOpts mtproto.BotOptions, userOpts mtproto.UserBotOptions, originalWorker bool,
+	botOpts mtproto.BotOptions, userOpts mtproto.UserBotOptions, originalWorker, allInOne bool,
 ) error {
 	startedAt := time.Now()
 	manager := db.NewMain(cfg)
@@ -310,6 +311,13 @@ func runBot(
 	}
 	tasks := scheduler.New(loc, logger)
 	assistant := process.NewQAManager(cfg, ".", logger)
+	var wikiLinks *qaruntime.WikiLinks
+	if allInOne {
+		wikiLinks = &qaruntime.WikiLinks{}
+		assistant = process.NewEmbeddedQAManager(ctx, cfg, logger, func(ctx context.Context) error {
+			return qaruntime.RunEmbedded(ctx, cfg, logger, wikiLinks)
+		})
+	}
 	defer assistant.Stop(5 * time.Second)
 	defer func() {
 		grace, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -449,7 +457,7 @@ func runBot(
 		}
 	}
 	var onboardingSvc *tenantstore.OnboardingService
-	if cfg.WebUIEnabled() || originalWorker {
+	if cfg.WebUIEnabled() || originalWorker || allInOne {
 		if botID, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
 			onboardingSvc = tenantstore.NewOnboardingService(tenantRepo).WithChatBinding(workflows.ChatBound).WithChatBinding(external.ChatBound)
 			if !cfg.MainWebhookTransport() && (cfg.InPlaceSaaS() || cfg.Env.Get("TELEGRAM_BINDING_TRANSPORT") != "webhook") {
@@ -503,6 +511,9 @@ func runBot(
 		deps.Scheduler, deps.SummaryService, deps.TimeManager, deps.PollRegenerations = tasks, summaries, timeManager, polls.RegenStore()
 		deps.Vector, deps.Embedding, deps.Images, deps.HistoryClient = retrieval, embedding, images, legacyHistory
 		deps.Guard, deps.QAManager, deps.TriggerRestart, deps.Wiki = guardService, assistant, restart, wikiRuntime
+		if wikiLinks != nil {
+			deps.LocalWikiAssistant = wikiLinks.Assistant
+		}
 		deps.Onboarding, deps.SharedKnowledge, deps.PrivateKnowledge = onboardingSvc, sharedKnowledge, privateIndex
 		var accounts hostedAccounts
 		if cfg.InPlaceSaaS() {
@@ -520,11 +531,14 @@ func runBot(
 			}
 		}
 		server := webapi.New(deps)
+		if wikiLinks != nil {
+			wikiLinks.Research = server.InternalWikiResearchHandler()
+		}
 		if cfg.InPlaceSaaS() && embeddedTasks {
 			accounts.start(runCtx, group, deps, server)
 		}
 		defer server.StopSummaryJobs()
-		if !originalWorker {
+		if !originalWorker && cfg.WebUIEnabled() {
 			group.Go(func() error { return serveWeb(runCtx, cfg, logger, server) })
 		}
 		if originalWorker {

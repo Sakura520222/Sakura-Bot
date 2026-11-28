@@ -11,7 +11,7 @@
 // assemble_test.go：装配层纯逻辑的单测——GOMEMLIMIT 解析、配额管理器的
 // 整体拒绝分支（评审 #10）与行转换辅助函数。
 
-package main
+package qaruntime
 
 import (
 	"context"

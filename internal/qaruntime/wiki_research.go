@@ -1,4 +1,4 @@
-package main
+package qaruntime
 
 import (
 	"bytes"
@@ -15,8 +15,11 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/engine"
 )
 
-func withResearch(secretOrToken, target string, stream func(context.Context, string, int64, string) <-chan engine.Chunk) func(context.Context, string, int64, string) <-chan engine.Chunk {
+func withResearch(secretOrToken, target string, transport http.RoundTripper, stream func(context.Context, string, int64, string) <-chan engine.Chunk) func(context.Context, string, int64, string) <-chan engine.Chunk {
 	baseURL := strings.TrimRight(strings.TrimSpace(target), "/")
+	if transport != nil {
+		baseURL = "http://internal"
+	}
 	if baseURL == "" {
 		return stream
 	}
@@ -28,7 +31,7 @@ func withResearch(secretOrToken, target string, stream func(context.Context, str
 		baseURL = "http://127.0.0.1:" + baseURL
 	}
 	secret := sha256.Sum256([]byte("sakura-wiki-research:v1:" + secretOrToken))
-	client := &http.Client{Timeout: 35 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Transport: transport, Timeout: 35 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return func(ctx context.Context, text string, user int64, hint string) <-chan engine.Chunk {
 		ctx = engine.WithWebResearch(ctx, func(ctx context.Context, tool, value string) string {
 			const unavailable = `{"error":"联网检索暂不可用"}`

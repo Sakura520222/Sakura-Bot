@@ -13,6 +13,7 @@
 package process
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
@@ -56,7 +57,7 @@ type QAStatus struct {
 	ConfiguredRuntime string   `json:"configured_runtime"`
 }
 
-// QAManager 线程安全地管理独立 sakura-qa 子进程生命周期。
+// QAManager 线程安全地管理独立与进程内助手的生命周期。
 type QAManager struct {
 	mu      sync.Mutex
 	cfg     QAConfigSource
@@ -68,6 +69,9 @@ type QAManager struct {
 	exitErr   error
 	exited    bool
 	startedAt time.Time
+	parent    context.Context
+	embedded  func(context.Context) error
+	active    *embeddedQARun
 }
 
 // NewQAManager 创建 QA 子进程管理器。
@@ -134,8 +138,7 @@ func (m *QAManager) Start() QAActionResult {
 	defer m.mu.Unlock()
 
 	m.reapLocked()
-	if m.cmd != nil && m.cmd.Process != nil {
-		pid := m.cmd.Process.Pid
+	if pid, active := m.pidLocked(); active {
 		return QAActionResult{
 			Success: false,
 			Message: i18n.T("qabot.already_running", map[string]string{"pid": strconv.Itoa(pid)}),
@@ -153,6 +156,9 @@ func (m *QAManager) Start() QAActionResult {
 			Success: false,
 			Message: i18n.T("qabot.token_not_configured", nil),
 		}
+	}
+	if m.embedded != nil {
+		return m.startEmbeddedLocked()
 	}
 
 	bin := m.ResolveBinary()
@@ -216,6 +222,9 @@ func (m *QAManager) Start() QAActionResult {
 func (m *QAManager) Stop(timeout time.Duration) QAActionResult {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
+	}
+	if m.embedded != nil {
+		return m.stopEmbedded(timeout)
 	}
 	m.mu.Lock()
 	m.reapLocked()
@@ -337,8 +346,7 @@ func (m *QAManager) Status() QAStatus {
 		Runtime:           "go",
 		ConfiguredRuntime: m.EffectiveRuntime(),
 	}
-	if m.cmd != nil && m.cmd.Process != nil {
-		pid := m.cmd.Process.Pid
+	if pid, active := m.pidLocked(); active {
 		startSec := float64(m.startedAt.UnixNano()) / 1e9
 		upSec := time.Since(m.startedAt).Seconds()
 		st.Running = true
@@ -347,6 +355,16 @@ func (m *QAManager) Status() QAStatus {
 		st.UptimeSeconds = &upSec
 	}
 	return st
+}
+
+func (m *QAManager) pidLocked() (int, bool) {
+	if m.active != nil {
+		return os.Getpid(), true
+	}
+	if m.cmd != nil && m.cmd.Process != nil {
+		return m.cmd.Process.Pid, true
+	}
+	return 0, false
 }
 
 // CheckHealth 返回 (healthy, shouldRestart, message)。

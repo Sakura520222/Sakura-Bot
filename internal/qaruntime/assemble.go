@@ -12,7 +12,7 @@
 // memory/vectors/embedder/reranker/tools）拼装成各消费者包定义的窄接口。
 // 本文件不含业务分支逻辑的重新设计，仅做行为对齐的形态转换与
 // core/ai/quota_manager.py、submission_repo.py 的逐行移植。
-package main
+package qaruntime
 
 import (
 	"context"

@@ -1,5 +1,5 @@
 // Copyright 2026 Sakura-Bot. AGPL-3.0.
-package main
+package qaruntime
 
 import (
 	"context"
@@ -123,26 +123,11 @@ func startWikiWeb(ctx context.Context, address, secretOrToken string, hasIndepen
 	if err != nil {
 		return nil, err
 	}
-	secret := sha256.Sum256([]byte("sakura-wiki-assistant:v1:" + secretOrToken))
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /status", service.status)
-	mux.HandleFunc("POST /checkin", service.checkin)
-	mux.HandleFunc("POST /chat", service.chat)
-	mux.HandleFunc("GET /chat/{id}", func(w http.ResponseWriter, r *http.Request) { service.resume(w, r, r.PathValue("id")) })
-	mux.HandleFunc("DELETE /chat/{id}", service.cancel)
 	srv := &http.Server{
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
 		MaxHeaderBytes: 8192,
 		BaseContext:    func(net.Listener) context.Context { return ctx },
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Cache-Control", "no-store")
-			provided, err := hex.DecodeString(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-			if err != nil || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") || !hmac.Equal(provided, secret[:]) {
-				webError(w, http.StatusUnauthorized, "内部助手认证失败")
-				return
-			}
-			mux.ServeHTTP(w, r)
-		}),
+		Handler:        wikiWebHandler(secretOrToken, service),
 	}
 	go func() {
 		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -150,6 +135,25 @@ func startWikiWeb(ctx context.Context, address, secretOrToken string, hasIndepen
 		}
 	}()
 	return func() { _ = srv.Close() }, nil
+}
+
+func wikiWebHandler(secretOrToken string, service *wikiWeb) http.Handler {
+	secret := sha256.Sum256([]byte("sakura-wiki-assistant:v1:" + secretOrToken))
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /status", service.status)
+	mux.HandleFunc("POST /checkin", service.checkin)
+	mux.HandleFunc("POST /chat", service.chat)
+	mux.HandleFunc("GET /chat/{id}", func(w http.ResponseWriter, r *http.Request) { service.resume(w, r, r.PathValue("id")) })
+	mux.HandleFunc("DELETE /chat/{id}", service.cancel)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		provided, err := hex.DecodeString(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		if err != nil || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") || !hmac.Equal(provided, secret[:]) {
+			webError(w, http.StatusUnauthorized, "内部助手认证失败")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // validateWikiWebBind 校验内部助手桥接的监听地址是否处于允许边界内，返回解析后的主机与端口。

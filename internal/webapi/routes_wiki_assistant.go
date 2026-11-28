@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/httpbridge"
 	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
 )
 
@@ -118,6 +119,9 @@ func (s *Server) wikiAssistant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	upstreamURL := s.deps.Config.WikiAssistantURL() + path
+	if s.deps.LocalWikiAssistant != nil {
+		upstreamURL = "http://internal" + path
+	}
 	req, err := http.NewRequestWithContext(ctx, r.Method, upstreamURL, body)
 	if err != nil {
 		writeHTTPError(w, http.StatusServiceUnavailable, "Go 助手暂不可用，请稍后重试")
@@ -129,7 +133,12 @@ func (s *Server) wikiAssistant(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("X-Wiki-User", strconv.FormatInt(user.TelegramID, 10))
 	req.Header.Set("X-Wiki-Session", session)
-	response, err := wikiAssistantHTTP.Do(req)
+	var response *http.Response
+	if s.deps.LocalWikiAssistant != nil {
+		response, err = (httpbridge.Transport{Handler: s.deps.LocalWikiAssistant}).RoundTrip(req)
+	} else {
+		response, err = wikiAssistantHTTP.Do(req)
+	}
 	if err != nil {
 		writeHTTPError(w, http.StatusServiceUnavailable, "Go 助手暂不可用，请稍后重试")
 		return

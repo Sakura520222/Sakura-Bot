@@ -22,6 +22,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/Sakura520222/Sakura-Bot/internal/webapi"
 )
 
@@ -29,6 +30,7 @@ type Options struct {
 	OriginalWorker bool
 	WebOnly        bool
 	LoginUserBot   bool
+	AllInOne       bool
 }
 
 func Run(ctx context.Context, opts Options) error {
@@ -43,6 +45,15 @@ func Run(ctx context.Context, opts Options) error {
 	if err := initialize(); err != nil {
 		return err
 	}
+	if opts.AllInOne {
+		externalWorkers, err := cfg.ExternalPlatformWorkers()
+		if err != nil {
+			return err
+		}
+		if opts.OriginalWorker || opts.WebOnly || opts.LoginUserBot || cfg.IsSaaSMode() || cfg.QABotExternal() || cfg.QAUsesWebhook() || externalWorkers {
+			return errors.New("--all-in-one requires self-hosted deployment, local workers and polling QA")
+		}
+	}
 	if opts.OriginalWorker && (!cfg.InPlaceSaaS() || !cfg.MainWebhookTransport() || cfg.QABotEnabled() && !cfg.QABotExternal()) {
 		return errors.New("original worker requires in-place SaaS, the main webhook transport, and an external QA process when QA is enabled")
 	}
@@ -52,6 +63,9 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	slog.SetDefault(logger)
 	i18n.SetLanguage(cfg.Language())
+	if opts.AllInOne {
+		tg.MenuAppeal = i18n.T("appeal.menu", nil)
+	}
 	if level, ok := cfg.RawSnapshot()["log_level"].(string); ok {
 		logging.SetDefaultLevel(level)
 	}
@@ -102,7 +116,7 @@ func Run(ctx context.Context, opts Options) error {
 			APIID: apiID, APIHash: hash, BotToken: token,
 			SessionPath: filepath.Join(cfg.DataDirectory(), "sessions", "bot_session"),
 			Logger:      logger,
-		}, userOpts, opts.OriginalWorker)
+		}, userOpts, opts.OriginalWorker, opts.AllInOne)
 		stop()
 		if err != nil && !errors.Is(err, context.Canceled) {
 			return err

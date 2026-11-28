@@ -8,7 +8,7 @@
 // 本项目源代码：https://github.com/Sakura520222/Sakura-Bot
 // 许可证全文：参见 LICENSE 文件
 
-package main
+package qaruntime
 
 import (
 	"context"
