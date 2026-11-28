@@ -86,10 +86,11 @@ func (s *Service) ReconcilePlatform(ctx context.Context, fromDate, toDate string
 			FROM usage_ledger l JOIN tenants t ON t.id=l.tenant_id
 			WHERE l.created_at>=? AND l.created_at<? AND t.status<>'deleting'
 			GROUP BY l.entry_type ORDER BY l.entry_type`, "live", []any{low, high}},
-		{`SELECT 'payment_adjustment','stripe','USD',m.kind,COUNT(*),SUM(m.amount_micros),SUM(m.wallet_change)
-			FROM billing_payment_movements m JOIN tenants t ON t.id=m.tenant_id
+		{`SELECT 'payment_adjustment',o.provider,o.currency,m.kind,COUNT(*),SUM(m.amount_micros),SUM(m.wallet_change)
+			FROM billing_payment_movements m JOIN payment_orders o ON o.tenant_id=m.tenant_id AND o.id=m.order_id
+			JOIN tenants t ON t.id=m.tenant_id
 			WHERE m.created_at>=? AND m.created_at<? AND t.status<>'deleting'
-			GROUP BY m.kind ORDER BY m.kind`, "live", []any{from.Unix(), end.Unix()}},
+			GROUP BY o.provider,o.currency,m.kind ORDER BY o.provider,o.currency,m.kind`, "live", []any{from.Unix(), end.Unix()}},
 		{`SELECT category,provider,currency,event_type,COUNT(*),SUM(amount_micros),
 			SUM(CASE WHEN category='ledger' THEN NULL ELSE balance_micros END)
 			FROM erased_financial_records

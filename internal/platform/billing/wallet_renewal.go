@@ -46,7 +46,8 @@ func (s *Service) renewal(ctx context.Context, tx *database.TenantTx) (Renewal, 
 func (s *Service) lastPurchased(ctx context.Context, tx *database.TenantTx) (string, int64, error) {
 	row, err := tx.QueryRowContext(ctx, `SELECT p.plan_code,p.ends_at FROM billing_plan_purchases p LEFT JOIN billing_stripe_links l ON l.order_id=p.order_id AND l.tenant_id=p.tenant_id
 	 LEFT JOIN billing_paddle_adjustments a ON a.tenant_id=p.tenant_id AND a.order_id=p.order_id
-	 WHERE p.tenant_id=? AND p.ends_at>0 AND COALESCE(NULLIF(l.term_state,''),a.term_state,'') NOT IN ('review','ended') ORDER BY p.ends_at DESC,p.order_id DESC LIMIT 1`, tx.TenantID())
+	 LEFT JOIN billing_stars_checkouts x ON x.tenant_id=p.tenant_id AND x.order_id=p.order_id
+	 WHERE p.tenant_id=? AND p.ends_at>0 AND COALESCE(NULLIF(l.term_state,''),NULLIF(a.term_state,''),x.term_state,'') NOT IN ('review','ended') ORDER BY p.ends_at DESC,p.order_id DESC LIMIT 1`, tx.TenantID())
 	var code string
 	var end int64
 	if err == nil {
@@ -238,17 +239,22 @@ func (r *PaymentRouter) DecideTermReversal(ctx context.Context, order, decision,
 	}
 	s := r.billing
 	var tid, provider string
-	err := s.platform.Raw().QueryRowContext(ctx, `SELECT tenant_id,provider FROM payment_orders WHERE id=? AND provider IN ('stripe','paddle')`, order).Scan(&tid, &provider)
+	err := s.platform.Raw().QueryRowContext(ctx, `SELECT tenant_id,provider FROM payment_orders WHERE id=? AND provider IN ('stripe','paddle','telegram_stars')`, order).Scan(&tid, &provider)
 	if err != nil {
 		return err
 	}
 	read := `SELECT l.term_state,l.revision,p.plan_code,p.starts_at,p.ends_at FROM billing_stripe_links l
 		JOIN billing_plan_purchases p ON p.order_id=l.order_id AND p.tenant_id=l.tenant_id WHERE l.tenant_id=? AND l.order_id=?`
 	write := `UPDATE billing_stripe_links SET term_state=?,reviewer=?,evidence=?,revision=revision+1 WHERE tenant_id=? AND order_id=?`
-	if provider == PaymentProviderPaddle {
+	switch provider {
+	case PaymentProviderPaddle:
 		read = `SELECT a.term_state,a.revision,p.plan_code,p.starts_at,p.ends_at FROM billing_paddle_adjustments a
 			JOIN billing_plan_purchases p ON p.order_id=a.order_id AND p.tenant_id=a.tenant_id WHERE a.tenant_id=? AND a.order_id=?`
 		write = `UPDATE billing_paddle_adjustments SET term_state=?,reviewer=?,evidence=?,revision=revision+1 WHERE tenant_id=? AND order_id=?`
+	case PaymentProviderTelegramStars:
+		read = `SELECT x.term_state,x.revision,p.plan_code,p.starts_at,p.ends_at FROM billing_stars_checkouts x
+			JOIN billing_plan_purchases p ON p.order_id=x.order_id AND p.tenant_id=x.tenant_id WHERE x.tenant_id=? AND x.order_id=?`
+		write = `UPDATE billing_stars_checkouts SET term_state=?,reviewer=?,evidence=?,revision=revision+1 WHERE tenant_id=? AND order_id=?`
 	}
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid})
 	return s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {

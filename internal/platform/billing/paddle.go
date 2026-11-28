@@ -368,7 +368,7 @@ func (r *PaymentRouter) finishPaddleCheckout(ctx context.Context, p *PaddleCheck
 	if !paddleTransactionID.MatchString(external) || !p.validCheckoutURL(checkout, external) {
 		return nil, ErrPaymentOrderMismatch
 	}
-	id, err := r.recordQuoteInTx(ctx, tx, tid, p.Name(), external, amount, &plan)
+	id, err := r.recordQuoteInTx(ctx, tx, tid, p.Name(), external, "USD", amount, &plan)
 	if err != nil {
 		return nil, err
 	}

@@ -30,7 +30,7 @@
               </template>
               <n-text v-else depth="3"
                 >{{ date(n.created_at) }} ·
-                {{ formatMicrosUSD(n.amount_micros) }} · {{ n.ref }}</n-text
+                {{ formatPaymentMicros(n.amount_micros, n.currency) }} · {{ n.ref }}</n-text
               >
             </n-space>
           </n-list-item>
@@ -207,14 +207,14 @@
             <n-space vertical :size="3"
               ><strong
                 >{{ order.provider }} ·
-                {{ formatMicrosUSD(order.amount_micros) }} ·
+                {{ formatPaymentMicros(order.amount_micros, order.currency) }} ·
                 {{ stateText(order.state) }}</strong
               >
               <n-text depth="3"
                 >{{ order.created_at }} UTC · {{ order.id }}</n-text
               >
               <n-text v-if="order.loss_micros || order.term_state"
-                >{{ t("pay.loss", { a: formatMicrosUSD(order.loss_micros) }) }}
+                >{{ t("pay.loss", { a: formatPaymentMicros(order.loss_micros, order.currency) }) }}
                 {{
                   order.term_state ? stateText(order.term_state) : ""
                 }}</n-text
@@ -276,7 +276,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useI18n } from "@/i18n";
 import { getChannelName } from "@/utils/formatters";
 import {
-  formatMicrosUSD,
+  formatPaymentMicros,
   type PlanInfo,
   type PurchasedTerm,
 } from "@/api/billing";

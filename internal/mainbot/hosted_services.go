@@ -120,6 +120,7 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 		deps.ResolveDistributionSource = main.ResolveDistributionSource
 		deps.WebhookQueue = main
 		if !inPlace || cfg.MainWebhookTransport() {
+			main.UseStarsPayments(deps.Payments)
 			deps.WebhookHandler = main.Handler
 			deps.BindingBotIdentity = main.Identity
 		}

@@ -54,6 +54,7 @@ type Runtime struct {
 	guard                             *managedguard.Store
 	customOwner                       string
 	customGeneration                  int64
+	stars                             *billing.PaymentRouter
 	Handler                           *botapi.WebhookHandler
 	account, token, secret, publicURL string
 	botID                             int64
@@ -148,10 +149,12 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 }
 
 type message struct {
-	NewMembers []signalUser `json:"new_chat_members"`
-	Protected  bool         `json:"has_protected_content"`
-	Thread     int          `json:"message_thread_id"`
-	ReplyTo    *struct {
+	SuccessfulPayment *billing.StarsReceipt `json:"successful_payment"`
+	RefundedPayment   *billing.StarsReceipt `json:"refunded_payment"`
+	NewMembers        []signalUser          `json:"new_chat_members"`
+	Protected         bool                  `json:"has_protected_content"`
+	Thread            int                   `json:"message_thread_id"`
+	ReplyTo           *struct {
 		ID   int64 `json:"message_id"`
 		Chat struct {
 			ID int64 `json:"id"`
@@ -185,6 +188,7 @@ type message struct {
 }
 
 type update struct {
+	PreCheckout   *billing.StarsPreCheckout `json:"pre_checkout_query"`
 	pin           *originalwebhook.Pin
 	ChatMember    *memberTransition `json:"chat_member"`
 	Callback      *agentCallback    `json:"callback_query"`
@@ -380,6 +384,9 @@ func (r *Runtime) acceptUpdate(ctx context.Context, account string, updateID int
 		return botapi.ErrInvalidUpdate
 	}
 	u.raw = raw
+	if handled, err := r.acceptStars(ctx, account, updateID, u); handled {
+		return err
+	}
 	var pin originalwebhook.Pin
 	if r.original != nil {
 		var e error
@@ -485,6 +492,9 @@ func (r *Runtime) register(ctx context.Context) error {
 	}
 	if r.original != nil {
 		allowed = []string{"message", "edited_message", "channel_post", "edited_channel_post", "callback_query", "chat_member", "my_chat_member", "chat_join_request"}
+	}
+	if r.stars != nil {
+		allowed = append(allowed, "pre_checkout_query")
 	}
 	send := func(ctx context.Context) error {
 		err := r.api.CallMethod(ctx, r.token, "setWebhook", map[string]any{"url": r.publicURL, "secret_token": r.secret,

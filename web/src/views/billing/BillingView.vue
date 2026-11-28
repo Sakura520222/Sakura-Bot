@@ -109,7 +109,7 @@
               </n-tag>
             </n-space>
 
-            <template v-if="overview.stripe_checkout || overview.paddle_checkout">
+            <template v-if="overview.stripe_checkout || overview.paddle_checkout || overview.stars_prices">
               <n-divider />
               <n-form inline label-placement="top" @submit.prevent="handleCheckout">
                 <n-form-item :label="t('billing.term.purchase')">
@@ -119,7 +119,7 @@
                   <n-select v-model:value="termMonths" :options="termOptions" style="min-width: 110px" />
                 </n-form-item>
                 <n-form-item v-if="selectedPlan" :label="t('billing.term.total')">
-                  <n-text>{{ formatMicrosUSD(selectedPlan.monthly_price_micros * termMonths) }}</n-text>
+                  <n-text>{{ activeCheckoutProvider === "telegram_stars" ? formatPaymentMicros(starsQuote * 1_000_000, "XTR") : formatMicrosUSD(selectedPlan.monthly_price_micros * termMonths) }}</n-text>
                 </n-form-item>
                 <n-form-item v-else-if="overview.stripe_checkout" :label="t('billing.checkout.amount')">
                   <n-input-number v-model:value="checkoutUSD" :min="1" :max="10000" :precision="2" :step="5" />
@@ -128,7 +128,7 @@
                   <n-select v-model:value="checkoutProvider" :options="checkoutProviders" style="min-width: 120px" />
                 </n-form-item>
                 <n-form-item label=" ">
-                  <n-button type="primary" attr-type="submit" :loading="checkingOut" :disabled="!activeCheckoutProvider">{{ t("billing.checkout.pay", { provider: activeCheckoutProvider === "paddle" ? "Paddle" : "Stripe" }) }}</n-button>
+                  <n-button type="primary" attr-type="submit" :loading="checkingOut" :disabled="!activeCheckoutProvider">{{ t("billing.checkout.pay", { provider: checkoutLabels[activeCheckoutProvider ?? "stripe"] }) }}</n-button>
                 </n-form-item>
               </n-form>
             </template>
@@ -188,6 +188,7 @@ import TenantCompletionPanel from "./TenantCompletionPanel.vue";
 import RecurringPaymentsPanel from "./RecurringPaymentsPanel.vue";
 import {
   formatMicrosUSD,
+  formatPaymentMicros,
   getBillingLedger,
   getBillingOverview,
   getBillingUsage,
@@ -220,27 +221,35 @@ const checkoutProvider = ref<CheckoutProvider>("stripe");
 const termMonths = ref(1);
 const terms = ref<PurchasedTerm[]>([]);
 const selectedPlan = computed(() => plans.value.find(plan => plan.code === checkoutProduct.value));
+const checkoutLabels: Record<CheckoutProvider, string> = { stripe: "Stripe", paddle: "Paddle", telegram_stars: "Telegram Stars" };
+const usdCheckout = computed(() => overview.value?.stripe_checkout || overview.value?.paddle_checkout);
+const starsQuote = computed(() => overview.value?.stars_prices?.[checkoutProduct.value]?.[String(termMonths.value)] ?? 0);
 const checkoutProducts = computed(() => [
   ...(overview.value?.stripe_checkout ? [{ label: t("billing.term.wallet"), value: "" }] : []),
-  ...plans.value.filter(plan => plan.active && plan.monthly_price_micros > 0).map(plan => ({ label: plan.name, value: plan.code })),
+  ...plans.value.filter(plan => plan.active && plan.monthly_price_micros > 0 && (usdCheckout.value || overview.value?.stars_prices?.[plan.code]))
+    .map(plan => ({ label: plan.name, value: plan.code })),
 ]);
 const checkoutProviders = computed(() => {
   const choices: { label: string; value: CheckoutProvider }[] = [];
-  if (overview.value?.stripe_checkout) choices.push({ label: "Stripe", value: "stripe" });
-  if (overview.value?.paddle_checkout && selectedPlan.value) choices.push({ label: "Paddle", value: "paddle" });
+  if (overview.value?.stripe_checkout) choices.push({ label: checkoutLabels.stripe, value: "stripe" });
+  if (overview.value?.paddle_checkout && selectedPlan.value) choices.push({ label: checkoutLabels.paddle, value: "paddle" });
+  if (selectedPlan.value && starsQuote.value > 0) choices.push({ label: checkoutLabels.telegram_stars, value: "telegram_stars" });
   return choices;
 });
 const activeCheckoutProvider = computed(() => checkoutProviders.value.find(option => option.value === checkoutProvider.value)?.value ?? checkoutProviders.value[0]?.value);
 const termOptions = computed(() => [
   { label: t("billing.term.month"), value: 1 },
   { label: t("billing.term.year"), value: 12 },
-]);
+].filter(term => usdCheckout.value || overview.value?.stars_prices?.[checkoutProduct.value]?.[String(term.value)]));
 let checkoutAttempt: { cents: number; selection: string; key: string } | undefined;
 
 const overview = ref<BillingOverview | null>(null);
 const plans = ref<PlanInfo[]>([]);
 watch(checkoutProducts, choices => {
   if (!choices.some(choice => choice.value === checkoutProduct.value)) checkoutProduct.value = choices[0]?.value ?? "";
+});
+watch(termOptions, choices => {
+  if (choices.length && !choices.some(choice => choice.value === termMonths.value)) termMonths.value = choices[0].value;
 });
 const usageRecords = ref<UsageRecordItem[]>([]);
 const ledgerEntries = ref<LedgerEntryItem[]>([]);
@@ -343,7 +352,8 @@ async function handleCheckout() {
   const provider = activeCheckoutProvider.value;
   const plan = selectedPlan.value;
   const term = plan ? { plan_code: plan.code, months: termMonths.value } : undefined;
-  const selection = provider + (term ? "/" + term.plan_code + "/" + term.months : "/wallet");
+  const amountStars = provider === "telegram_stars" ? starsQuote.value : undefined;
+  const selection = provider + (term ? "/" + term.plan_code + "/" + term.months : "/wallet") + (amountStars ? "/" + amountStars : "");
   const cents = plan ? (plan.monthly_price_micros / 10_000) * termMonths.value : Math.round((checkoutUSD.value ?? 0) * 100);
   if (!provider || checkingOut.value || cents < 100 || cents > 1_000_000) return;
   checkingOut.value = true;
@@ -352,7 +362,7 @@ async function handleCheckout() {
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       checkoutAttempt = { cents, selection, key: Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("") };
     }
-    const url = await startBillingCheckout(provider, cents, checkoutAttempt.key, term);
+    const url = await startBillingCheckout(provider, cents, checkoutAttempt.key, term, amountStars);
     checkoutAttempt = undefined;
     window.location.assign(url);
   } catch (problem) {

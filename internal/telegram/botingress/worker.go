@@ -196,6 +196,9 @@ func (r *Runtime) processOne(ctx context.Context, kindFilter string, filterArgs 
 	if e.kind == "picker" {
 		return true, r.sendPicker(work, e)
 	}
+	if e.kind == "payment_support" {
+		return true, r.sendStarsSupport(work, e)
+	}
 	if r.account == "assistant" && e.kind == "assistant" {
 		return true, r.runAssistant(ctx, e)
 	}

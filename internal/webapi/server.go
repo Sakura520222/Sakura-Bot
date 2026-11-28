@@ -307,6 +307,16 @@ func OpenPaymentRouter(cfg *config.Config, billingSvc *billing.Service) *billing
 				paymentRouter.Register(native)
 			}
 		}
+		if prices := strings.TrimSpace(env.Get("TELEGRAM_STARS_PLAN_PRICES")); prices != "" && cfg.IsSaaSMode() &&
+			(!cfg.InPlaceSaaS() || cfg.MainWebhookTransport()) && env.Get("TELEGRAM_WEBHOOK_SECRET") != "" {
+			stars, err := billing.NewStarsCheckout(cfg.TelegramBotToken(), prices, env.Get("TELEGRAM_STARS_SUPPORT_TEXT"),
+				env.Get("PAYMENT_WEBHOOK_SECRET_STARS"), nil)
+			if err != nil {
+				slog.Warn("Telegram Stars 配置不完整", "error", err)
+			} else {
+				paymentRouter.Register(stars)
+			}
+		}
 
 	}
 	return paymentRouter

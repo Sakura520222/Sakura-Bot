@@ -17,14 +17,16 @@ type PaymentReview struct {
 	State    string `json:"state"`
 	Amount   int64  `json:"amount_micros"`
 	Revision int    `json:"revision"`
+	Currency string `json:"currency"`
 }
 
 func (r *PaymentRouter) Reviews(ctx context.Context) ([]PaymentReview, error) {
-	rows, err := r.billing.platform.Raw().QueryContext(ctx, `SELECT object_id,COALESCE(tenant_id,''),kind,state,principal_micros,serial FROM billing_stripe_adjustments WHERE state='review'
-	 UNION ALL SELECT order_id,tenant_id,'subscription',term_state,loss_micros,revision FROM billing_stripe_links WHERE term_state='review'
-	 UNION ALL SELECT transaction_id,tenant_id,'paddle_adjustment',state,refund_micros+dispute_micros,serial FROM billing_paddle_adjustments WHERE state='review'
-	 UNION ALL SELECT order_id,tenant_id,'subscription',term_state,refund_micros+dispute_micros,revision FROM billing_paddle_adjustments WHERE term_state='review'
-	 UNION ALL SELECT order_id,tenant_id,'auto_charge',state,amount_cents*10000,0 FROM billing_auto_charges WHERE state='review' ORDER BY 1 LIMIT 100`)
+	rows, err := r.billing.platform.Raw().QueryContext(ctx, `SELECT object_id,COALESCE(tenant_id,''),kind,state,principal_micros,serial,'USD' FROM billing_stripe_adjustments WHERE state='review'
+	 UNION ALL SELECT order_id,tenant_id,'subscription',term_state,loss_micros,revision,'USD' FROM billing_stripe_links WHERE term_state='review'
+	 UNION ALL SELECT transaction_id,tenant_id,'paddle_adjustment',state,refund_micros+dispute_micros,serial,'USD' FROM billing_paddle_adjustments WHERE state='review'
+	 UNION ALL SELECT order_id,tenant_id,'subscription',term_state,refund_micros+dispute_micros,revision,'USD' FROM billing_paddle_adjustments WHERE term_state='review'
+	 UNION ALL SELECT order_id,tenant_id,'subscription',term_state,refund_micros,revision,'XTR' FROM billing_stars_checkouts WHERE term_state='review'
+	 UNION ALL SELECT order_id,tenant_id,'auto_charge',state,amount_cents*10000,0,'USD' FROM billing_auto_charges WHERE state='review' ORDER BY 1 LIMIT 100`)
 	if err != nil {
 		return nil, err
 	}
@@ -32,7 +34,7 @@ func (r *PaymentRouter) Reviews(ctx context.Context) ([]PaymentReview, error) {
 	out := []PaymentReview{}
 	for rows.Next() {
 		var v PaymentReview
-		if err := rows.Scan(&v.ID, &v.Tenant, &v.Kind, &v.State, &v.Amount, &v.Revision); err != nil {
+		if err := rows.Scan(&v.ID, &v.Tenant, &v.Kind, &v.State, &v.Amount, &v.Revision, &v.Currency); err != nil {
 			return nil, err
 		}
 		out = append(out, v)

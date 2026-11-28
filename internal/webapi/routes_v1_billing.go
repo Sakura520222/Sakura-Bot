@@ -82,10 +82,16 @@ func (s *Server) handleV1BillingOverview(w http.ResponseWriter, r *http.Request)
 		writeV1Error(w, http.StatusInternalServerError, "SUBSCRIPTION_FAILED", "读取订阅信息失败", nil)
 		return
 	}
+	canCheckout := rbac.Authorize(s.rbacSubject(r), rbac.PermBillingManage, rbac.Resource{TenantID: tc.TenantID}) == nil
+	var starsPrices map[string]map[string]int64
+	if canCheckout {
+		starsPrices = s.paymentRouter.StarsPrices()
+	}
 	writeV1OK(w, http.StatusOK, map[string]any{
 		"account":          acc,
-		"stripe_checkout":  s.paymentRouter.StripeCheckoutEnabled() && rbac.Authorize(s.rbacSubject(r), rbac.PermBillingManage, rbac.Resource{TenantID: tc.TenantID}) == nil,
-		"paddle_checkout":  s.paymentRouter.PaddleCheckoutEnabled() && rbac.Authorize(s.rbacSubject(r), rbac.PermBillingManage, rbac.Resource{TenantID: tc.TenantID}) == nil,
+		"stripe_checkout":  s.paymentRouter.StripeCheckoutEnabled() && canCheckout,
+		"paddle_checkout":  s.paymentRouter.PaddleCheckoutEnabled() && canCheckout,
+		"stars_prices":     starsPrices,
 		"spendable_micros": acc.SpendableMicros(),
 		"subscription":     sub,
 		"deploy_mode":      s.deployMode(),
@@ -215,13 +221,20 @@ func (s *Server) handleV1BillingCheckout(w http.ResponseWriter, r *http.Request)
 		Months   int    `json:"months"`
 		Provider string `json:"provider"`
 		Cents    int64  `json:"amount_cents"`
+		Stars    int64  `json:"amount_stars"`
 	}
 	if err := readJSONBody(r, &body, 4096); err != nil {
 		writeV1Error(w, 400, "INVALID_JSON", "无效的订单", nil)
 		return
 	}
 	var order *billing.CheckoutOrder
-	if body.Plan != "" || body.Months != 0 {
+	if body.Stars != 0 {
+		if body.Provider != billing.PaymentProviderTelegramStars {
+			err = billing.ErrPlanQuote
+		} else {
+			order, err = s.paymentRouter.CreateStarsPlanCheckout(r.Context(), r.Header.Get("Idempotency-Key"), body.Plan, body.Months, body.Cents, body.Stars)
+		}
+	} else if body.Plan != "" || body.Months != 0 {
 		order, err = s.paymentRouter.CreatePlanCheckout(r.Context(), body.Provider, r.Header.Get("Idempotency-Key"), body.Plan, body.Months, body.Cents)
 	} else {
 		order, err = s.paymentRouter.CreateCheckout(r.Context(), body.Provider, r.Header.Get("Idempotency-Key"), body.Cents)

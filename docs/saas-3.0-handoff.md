@@ -865,6 +865,12 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 累计候选 `9e8c70f` 已在 `server` 核对三个程序、运行字段和 123 个 WebUI 文件。镜像 `sakura-bot:saas-inplace-9e8c70f` 的 ID 为 `sha256:d0c005d88ed48ecc1a34bc554d697a0aec06a50fca7478168ddef2bfb9c4ae0f`。已清理 V62 服务器候选镜像，本机 V62 复原包仍在。V63 发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-9e8c70f\release.txt`。
 - 原 8081 就绪检查返回 200，助手 Webhook 消费活跃。最新交接预检有 1,316 条上游待处理更新、8,318 秒连续回执以及 4,294 毫秒心跳延迟。线上未配置 Paddle 商户参数。主 Bot 交接放行后使用本候选完成一次原地切换。
 
+## 5.56 Telegram Stars 原生预付与币种对账
+
+- V64 增加 `billing_stars_checkouts`。账单页按运营者的 XTR 报价购买现有月付或年付套餐。主 Bot 创建 Telegram 发票链接，通过受验签的 Webhook 核对 `pre_checkout_query` 的付款人、订单和金额。一个订单只接受一个付款许可，且 `/paysupport` 复用现有派发通道。[Telegram Stars 支付流程](https://core.telegram.org/bots/payments-stars)
+- `successful_payment` 与 `refunded_payment` 按本地订单、Bot 和付款回执幂等处理。已知退款先于付款通知时记录两笔对应流水，套餐权益停止发放。已生效套餐的退款进入现有运营复核。账单、CSV、平台对账及注销后的匿名留存按原订单渠道和币种记录调整，XTR 与 USD 分列。[Bot API 支付对象](https://core.telegram.org/bots/api#successfulpayment)
+- 两轮隔离 MySQL 8.4.13 通过实际 Webhook 入口和模拟 Bot API 验证签名校验、并发付款许可、金额和付款人检查、重放、退款乱序及 XTR 对账。Go 回归、租户 SQL 检查、四语种一致性与生产 WebUI 构建通过。真实 Stars 商户和付款验收仍待完成。
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash

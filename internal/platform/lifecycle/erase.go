@@ -596,6 +596,7 @@ func (s *Service) recordFinances(ctx context.Context, tx *sql.Tx, c catalogue, j
 		{"billing_auto_charges", "state IN ('new','creating','prepared','confirming','pending','review')"},
 		{"billing_stripe_adjustments", "state IN ('pending','review')"}, {"billing_stripe_links", "term_state='review'"},
 		{"billing_paddle_adjustments", "(state IN ('pending','review') OR term_state='review')"},
+		{"billing_stars_checkouts", "(term_state='review' OR (refunded_charge_id IS NOT NULL AND charge_id IS NULL))"},
 	} {
 		if c[pending.table]["tenant_id"] {
 			var n int
@@ -647,19 +648,17 @@ func (s *Service) recordFinances(ctx context.Context, tx *sql.Tx, c catalogue, j
 		}
 	}
 	// Preserve amounts and dated reconciliation references, never prompts, idempotency keys, free-text notes, identities or original tenant IDs.
-	for _, spec := range []struct{ table, category, query string }{
-		{"payment_orders", "payment", `SELECT external_order_id,CAST(created_at AS CHAR),status,provider,currency,amount_micros,credits_micros FROM payment_orders WHERE tenant_id=?`},
-		{"usage_ledger", "ledger", `SELECT public_id,CAST(created_at AS CHAR),entry_type,'','USD',amount_micros,balance_after_micros FROM usage_ledger WHERE tenant_id=?`},
-		{"billing_payment_movements", "payment_adjustment", `SELECT id,CAST(created_at AS CHAR),kind,'stripe','USD',amount_micros,wallet_change FROM billing_payment_movements WHERE tenant_id=?`},
+	for _, spec := range []struct{ table, category, key, query string }{
+		{"payment_orders", "payment", "id", `SELECT external_order_id,CAST(created_at AS CHAR),status,provider,currency,amount_micros,credits_micros FROM payment_orders WHERE tenant_id=?`},
+		{"usage_ledger", "ledger", "public_id", `SELECT public_id,CAST(created_at AS CHAR),entry_type,'','USD',amount_micros,balance_after_micros FROM usage_ledger WHERE tenant_id=?`},
+		{"billing_payment_movements", "payment_adjustment", "m.id", `SELECT m.id,CAST(m.created_at AS CHAR),m.kind,o.provider,o.currency,m.amount_micros,m.wallet_change
+			FROM billing_payment_movements m JOIN payment_orders o ON o.tenant_id=m.tenant_id AND o.id=m.order_id WHERE m.tenant_id=?`},
 	} {
 		if !c[spec.table]["tenant_id"] {
 			continue
 		}
 		// Keyset by primary public reference so retention is bounded in process memory.
-		key := "public_id"
-		if spec.table == "payment_orders" || spec.table == "billing_payment_movements" {
-			key = "id"
-		}
+		key := spec.key
 		last := ""
 		for {
 			base := "SELECT " + key + "," + spec.query[len("SELECT "):] + " AND " + key + ">? ORDER BY " + key + " LIMIT 256"

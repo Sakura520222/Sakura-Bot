@@ -125,6 +125,7 @@ type Notice struct {
 	Kind         string                 `json:"kind"`
 	Ref          string                 `json:"ref"`
 	Amount       int64                  `json:"amount_micros"`
+	Currency     string                 `json:"currency"`
 	Created      int64                  `json:"created_at"`
 	Read         bool                   `json:"read"`
 	ForwardUsage *ForwardingUsageNotice `json:"forward_usage,omitempty"`
@@ -134,6 +135,7 @@ type PaymentLine struct {
 	Provider  string `json:"provider"`
 	State     string `json:"state"`
 	Amount    int64  `json:"amount_micros"`
+	Currency  string `json:"currency"`
 	Loss      int64  `json:"loss_micros"`
 	TermState string `json:"term_state,omitempty"`
 	Created   string `json:"created_at"`
@@ -164,18 +166,20 @@ func (r *PaymentRouter) Summary(ctx context.Context) (RecurringSummary, error) {
 		if err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT o.id,o.provider,COALESCE(c.state,o.status),o.amount_micros,
-		 COALESCE(l.loss_micros,a.refund_micros+a.dispute_micros,0),COALESCE(NULLIF(l.term_state,''),a.term_state,''),CAST(o.created_at AS CHAR)
+		rows, err := tx.QueryContext(ctx, `SELECT o.id,o.provider,COALESCE(c.state,o.status),o.amount_micros,o.currency,
+		 COALESCE(l.loss_micros,a.refund_micros+a.dispute_micros,x.refund_micros,0),
+		 COALESCE(NULLIF(l.term_state,''),NULLIF(a.term_state,''),x.term_state,''),CAST(o.created_at AS CHAR)
 		 FROM payment_orders o LEFT JOIN billing_auto_charges c ON c.order_id=o.id AND c.tenant_id=o.tenant_id
 		 LEFT JOIN billing_stripe_links l ON l.order_id=o.id AND l.tenant_id=o.tenant_id
 		 LEFT JOIN billing_paddle_adjustments a ON a.order_id=o.id AND a.tenant_id=o.tenant_id
+		 LEFT JOIN billing_stars_checkouts x ON x.order_id=o.id AND x.tenant_id=o.tenant_id
 		 WHERE o.tenant_id=? ORDER BY o.created_at DESC,o.id DESC LIMIT 50`, tid)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
 			var v PaymentLine
-			if err := rows.Scan(&v.ID, &v.Provider, &v.State, &v.Amount, &v.Loss, &v.TermState, &v.Created); err != nil {
+			if err := rows.Scan(&v.ID, &v.Provider, &v.State, &v.Amount, &v.Currency, &v.Loss, &v.TermState, &v.Created); err != nil {
 				rows.Close()
 				return err
 			}
@@ -186,14 +190,16 @@ func (r *PaymentRouter) Summary(ctx context.Context) (RecurringSummary, error) {
 		if err != nil {
 			return err
 		}
-		rows, err = tx.QueryContext(ctx, `SELECT id,kind,reference_id,amount_micros,created_at,(read_at>0),forward_usage_json FROM billing_notices WHERE tenant_id=? ORDER BY (read_at=0) DESC,created_at DESC,id DESC LIMIT 50`, tid)
+		rows, err = tx.QueryContext(ctx, `SELECT n.id,n.kind,n.reference_id,n.amount_micros,n.created_at,(n.read_at>0),n.forward_usage_json,COALESCE(o.currency,'USD')
+			FROM billing_notices n LEFT JOIN payment_orders o ON o.tenant_id=n.tenant_id AND o.id=n.reference_id
+			WHERE n.tenant_id=? ORDER BY (n.read_at=0) DESC,n.created_at DESC,n.id DESC LIMIT 50`, tid)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
 			var v Notice
 			var forwardUsage sql.NullString
-			if err = rows.Scan(&v.ID, &v.Kind, &v.Ref, &v.Amount, &v.Created, &v.Read, &forwardUsage); err != nil {
+			if err = rows.Scan(&v.ID, &v.Kind, &v.Ref, &v.Amount, &v.Created, &v.Read, &forwardUsage, &v.Currency); err != nil {
 				rows.Close()
 				return err
 			}
@@ -279,13 +285,21 @@ func (s *Service) Export(ctx context.Context, dst io.Writer, from, to time.Time,
 		signed = map[int]bool{8: true, 9: true, 10: true}
 		q = `SELECT public_id,CAST(created_at AS CHAR),feature_code,community_id,managed_chat_id,billing_mode,model,usage_source,input_tokens,output_tokens,total_cost_micros FROM ai_usage_records WHERE tenant_id=? AND created_at>=? AND created_at<? ORDER BY id`
 	case "payments":
-		header = []string{"order_id", "utc", "provider", "status", "quoted_micros", "net_reversed_micros", "wallet_reversal_micros"}
+		header = []string{"order_id", "utc", "provider", "status", "quoted_micros", "net_reversed_micros", "wallet_reversal_micros", "currency"}
 		signed = map[int]bool{4: true, 5: true, 6: true}
-		q = `SELECT o.id,CAST(o.created_at AS CHAR),o.provider,COALESCE(c.state,o.status),o.amount_micros,COALESCE(l.loss_micros,0),COALESCE(l.wallet_debit,0) FROM payment_orders o LEFT JOIN billing_stripe_links l ON l.tenant_id=o.tenant_id AND l.order_id=o.id LEFT JOIN billing_auto_charges c ON c.tenant_id=o.tenant_id AND c.order_id=o.id WHERE o.tenant_id=? AND o.created_at>=? AND o.created_at<? ORDER BY o.created_at,o.id`
+		q = `SELECT o.id,CAST(o.created_at AS CHAR),o.provider,COALESCE(c.state,o.status),o.amount_micros,
+			COALESCE(l.loss_micros,a.refund_micros+a.dispute_micros,x.refund_micros,0),COALESCE(l.wallet_debit,0),o.currency
+			FROM payment_orders o LEFT JOIN billing_stripe_links l ON l.tenant_id=o.tenant_id AND l.order_id=o.id
+			LEFT JOIN billing_auto_charges c ON c.tenant_id=o.tenant_id AND c.order_id=o.id
+			LEFT JOIN billing_paddle_adjustments a ON a.tenant_id=o.tenant_id AND a.order_id=o.id
+			LEFT JOIN billing_stars_checkouts x ON x.tenant_id=o.tenant_id AND x.order_id=o.id
+			WHERE o.tenant_id=? AND o.created_at>=? AND o.created_at<? ORDER BY o.created_at,o.id`
 	case "adjustments":
-		header = []string{"record_id", "unix_utc", "order_id", "revision", "type", "payment_change_micros", "wallet_change_micros", "reference"}
+		header = []string{"record_id", "unix_utc", "order_id", "revision", "type", "payment_change_micros", "wallet_change_micros", "reference", "provider", "currency"}
 		signed = map[int]bool{1: true, 3: true, 5: true, 6: true}
-		q = `SELECT id,created_at,order_id,revision,kind,amount_micros,wallet_change,object_id FROM billing_payment_movements WHERE tenant_id=? AND created_at>=? AND created_at<? ORDER BY created_at,id`
+		q = `SELECT m.id,m.created_at,m.order_id,m.revision,m.kind,m.amount_micros,m.wallet_change,m.object_id,o.provider,o.currency
+			FROM billing_payment_movements m JOIN payment_orders o ON o.tenant_id=m.tenant_id AND o.id=m.order_id
+			WHERE m.tenant_id=? AND m.created_at>=? AND m.created_at<? ORDER BY m.created_at,m.id`
 	default:
 		return ErrInvalidQuote
 	}

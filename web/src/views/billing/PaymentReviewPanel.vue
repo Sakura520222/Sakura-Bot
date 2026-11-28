@@ -14,7 +14,7 @@
       ><n-list-item v-for="row in items" :key="row.id">
         <n-space vertical :size="4"
           ><strong
-            >{{ row.kind === "paddle_adjustment" ? "Paddle" : row.kind }} · {{ formatMicrosUSD(row.amount_micros) }}</strong
+            >{{ row.kind === "paddle_adjustment" ? "Paddle" : row.kind }} · {{ formatPaymentMicros(row.amount_micros, row.currency) }}</strong
           ><n-text depth="3">{{ row.tenant_id }} · {{ row.id }}</n-text>
           <n-button size="small" secondary @click="open(row)">{{
             t("ai.review.process")
@@ -65,7 +65,7 @@ import {
   resolveFinancialReview,
   type FinancialReview,
 } from "@/api/payments";
-import { formatMicrosUSD } from "@/api/billing";
+import { formatPaymentMicros } from "@/api/billing";
 import { useI18n } from "@/i18n";
 import { saveError } from "@/composables/autosave";
 const { t } = useI18n(),

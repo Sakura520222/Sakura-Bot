@@ -635,6 +635,7 @@ func P0Migrations() []database.Migration {
 		runtimeObservabilityMigration(),
 		paddleCheckoutMigration(),
 		paddleAdjustmentMigration(),
+		starsCheckoutMigration(),
 	}
 }
 

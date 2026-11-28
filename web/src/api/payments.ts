@@ -24,6 +24,7 @@ export interface PaymentLine {
   provider: string;
   state: string;
   amount_micros: number;
+  currency?: string;
   loss_micros: number;
   term_state?: string;
   created_at: string;
@@ -33,6 +34,7 @@ export interface PaymentNotice {
   kind: string;
   ref: string;
   amount_micros: number;
+  currency?: string;
   created_at: number;
   read: boolean;
   forward_usage?: {
@@ -62,6 +64,7 @@ export interface FinancialReview {
   kind: string;
   state: string;
   amount_micros: number;
+  currency?: string;
   revision: number;
 }
 export const unreadPayments = ref(0);

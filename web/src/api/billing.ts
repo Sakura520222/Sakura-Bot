@@ -59,6 +59,7 @@ export interface SubscriptionInfo {
 export interface BillingOverview {
   stripe_checkout?: boolean;
   paddle_checkout?: boolean;
+  stars_prices?: Record<string, Record<string, number>> | null;
   account: BillingAccount;
   spendable_micros: number;
   subscription: SubscriptionInfo;
@@ -163,19 +164,26 @@ export async function getPurchasedTerms(): Promise<PurchasedTerm[]> {
   return res.data.data?.items ?? [];
 }
 
-export type CheckoutProvider = "stripe" | "paddle";
+export function formatPaymentMicros(micros: number, currency = "USD"): string {
+  if (currency === "XTR") return new Intl.NumberFormat().format(micros / 1_000_000) + " XTR";
+  return formatMicrosUSD(micros);
+}
 
-export async function startBillingCheckout(provider: CheckoutProvider, amountCents: number, requestKey: string, term?: { plan_code: string; months: number }): Promise<string> {
+export type CheckoutProvider = "stripe" | "paddle" | "telegram_stars";
+
+export async function startBillingCheckout(provider: CheckoutProvider, amountCents: number, requestKey: string, term?: { plan_code: string; months: number }, amountStars?: number): Promise<string> {
   const res = await apiClient.post<V1Envelope<{ checkout_url: string; external_order_id: string }>>(
     "/v1/billing/checkout",
-    { provider, amount_cents: amountCents, ...term },
+    { provider, amount_cents: amountCents, amount_stars: amountStars, ...term },
     { headers: { "Idempotency-Key": requestKey } },
   );
   const data = res.data.data;
   if (!data?.checkout_url) throw new Error("Missing checkout URL");
   const url = new URL(data.checkout_url);
-  const valid = provider === "stripe" ? url.origin === "https://checkout.stripe.com"
-    : /^txn_[a-z0-9]{26}$/.test(data.external_order_id) && url.searchParams.get("_ptxn") === data.external_order_id;
+  let valid: boolean;
+  if (provider === "stripe") valid = url.origin === "https://checkout.stripe.com";
+  else if (provider === "paddle") valid = /^txn_[a-z0-9]{26}$/.test(data.external_order_id) && url.searchParams.get("_ptxn") === data.external_order_id;
+  else valid = url.origin === "https://t.me" && !url.search && !url.hash && /^\/(?:\$|invoice\/)[^/]+$/.test(url.pathname);
   if (!valid || url.protocol !== "https:" || url.username || url.password) throw new Error("Invalid checkout URL");
   return url.toString();
 }
