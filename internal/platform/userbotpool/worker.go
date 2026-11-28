@@ -28,10 +28,11 @@ type Dialog struct {
 	Accept func(context.Context, []byte) error
 }
 type Access struct {
-	Session  []byte
-	Expected int64
-	Guard    func(context.Context) error
-	online   func(context.Context, bool)
+	Session        []byte
+	Expected       int64
+	Guard          func(context.Context) error
+	online         func(context.Context, bool)
+	persistSession func(context.Context, []byte) error
 }
 type Transport interface {
 	Login(context.Context, int64, Dialog) error
@@ -284,6 +285,13 @@ func (s *Store) work(ctx context.Context, l lease, api Transport) error {
 		return s.update(ctx, l, "state='disabled',session_box=NULL,last_error='',deadline_ms=0")
 	}
 	acc.online = func(c context.Context, online bool) { s.recordConnection(c, l, online) }
+	acc.persistSession = func(c context.Context, data []byte) error {
+		box, err := s.seal(l, "session", data)
+		if err != nil {
+			return err
+		}
+		return s.update(c, l, "session_box=?", box)
+	}
 	if live, ok := api.(liveForwardingTransport); ok && s.distribution != nil {
 		if handled, err := s.workLiveForwarding(ctx, l, acc, live); handled || err != nil {
 			return err

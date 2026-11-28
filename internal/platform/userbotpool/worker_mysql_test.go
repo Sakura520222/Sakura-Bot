@@ -36,7 +36,8 @@ func (m mockTransport) Read(c context.Context, a Access, ch tenant.ManagedChat, 
 }
 func (m mockTransport) Logout(c context.Context, a Access) error { return m.logout(c, a) }
 
-func TestMySQLHostedUserBotLifecycle(t *testing.T) {
+func openUserBotMySQLFixture(t *testing.T) (*sql.DB, *mysql.Config) {
+	t.Helper()
 	dsn := os.Getenv("MYSQL_TEST_DSN")
 	if dsn == "" {
 		t.Skip("MYSQL_TEST_DSN is not configured")
@@ -50,22 +51,28 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer admin.Close()
+	t.Cleanup(func() { _ = admin.Close() })
 	name := "sakura_userbot_test_" + database.NewUUIDv7Hex()
 	if _, e = admin.Exec("CREATE DATABASE " + name + " CHARACTER SET utf8mb4"); e != nil {
 		t.Fatal(e)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		if _, e := admin.Exec("DROP DATABASE " + name); e != nil {
 			t.Error(e)
 		}
-	}()
+	})
 	dc.DBName = name
 	db, e := sql.Open("mysql", dc.FormatDSN())
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
+	return db, dc
+}
+
+func TestMySQLHostedUserBotLifecycle(t *testing.T) {
+	db, fixture := openUserBotMySQLFixture(t)
+	name := fixture.DBName
 	ctx := t.Context()
 	all := tenantstore.P0Migrations()
 	through := func(version int) {

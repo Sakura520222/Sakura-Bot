@@ -7,14 +7,13 @@ import (
 	"sync/atomic"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
-	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tg"
 )
 
 type telegramLiveSession struct {
 	client    *telegram.Client
-	storage   *session.StorageMemory
+	session   *sessionCheckpoint
 	expected  int64
 	shortPoll map[string]bool
 }
@@ -22,8 +21,8 @@ type telegramLiveSession struct {
 type telegramOperationGuard struct{}
 
 func (t Telegram) RunForwardingUpdates(ctx context.Context, access Access, shortPoll []string, wake func(map[int64]int64), run func(context.Context, Transport) error) ([]byte, error) {
-	var mem session.StorageMemory
-	if err := mem.StoreSession(ctx, access.Session); err != nil {
+	storage, err := newSessionCheckpoint(ctx, access)
+	if err != nil {
 		return nil, err
 	}
 	var verified, ready atomic.Bool
@@ -35,7 +34,7 @@ func (t Telegram) RunForwardingUpdates(ctx context.Context, access Access, short
 		}
 		return nil
 	})
-	client := t.client(&mem, handler, func(c context.Context) error {
+	client := t.client(&storage.memory, handler, func(c context.Context) error {
 		if guard, ok := c.Value(telegramOperationGuard{}).(func(context.Context) error); ok {
 			return guard(c)
 		}
@@ -43,12 +42,12 @@ func (t Telegram) RunForwardingUpdates(ctx context.Context, access Access, short
 	}, func(state telegram.ConnectionState) {
 		ready.Store(state == telegram.ConnectionStateReady)
 	})
-	t.live = &telegramLiveSession{client: client, storage: &mem, expected: access.Expected, shortPoll: make(map[string]bool, len(shortPoll))}
+	t.live = &telegramLiveSession{client: client, session: storage, expected: access.Expected, shortPoll: make(map[string]bool, len(shortPoll))}
 	for _, rule := range shortPoll {
 		t.live.shortPoll[rule] = true
 	}
-	err := client.Run(ctx, func(c context.Context) error {
-		if err := verifySelf(c, client, access.Expected); err != nil {
+	err = client.Run(ctx, func(c context.Context) error {
+		if err := storage.verify(c, client, access.Expected, true); err != nil {
 			return err
 		}
 		// Request the socket's update state. Channel positions remain in the
@@ -56,16 +55,29 @@ func (t Telegram) RunForwardingUpdates(ctx context.Context, access Access, short
 		if _, err := client.API().UpdatesGetState(c); err != nil {
 			return err
 		}
+		if err := t.checkpointLiveSession(c); err != nil {
+			return err
+		}
 		verified.Store(true)
 		defer verified.Store(false)
 		stop := access.observeConnection(c, ready.Load)
 		defer stop()
-		return run(c, t)
+		if err := run(c, t); err != nil {
+			return err
+		}
+		return t.checkpointLiveSession(c)
 	})
 	if err != nil {
 		return nil, classify(err)
 	}
-	return mem.Bytes(nil)
+	return storage.bytes()
+}
+
+func (t Telegram) checkpointLiveSession(ctx context.Context) error {
+	if t.live == nil {
+		return nil
+	}
+	return t.live.session.verify(ctx, t.live.client, t.live.expected, false)
 }
 
 // channelUpdateHints extracts ordering metadata only. Out-of-order or missing

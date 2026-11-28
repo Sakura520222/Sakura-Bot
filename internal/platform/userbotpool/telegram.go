@@ -144,31 +144,38 @@ func (t Telegram) runClient(ctx context.Context, a Access, fn func(context.Conte
 		if err := a.Guard(ctx); err != nil {
 			return nil, err
 		}
-		if err := fn(context.WithValue(ctx, telegramOperationGuard{}, a.Guard), live.client); err != nil {
+		work := context.WithValue(ctx, telegramOperationGuard{}, a.Guard)
+		if err := fn(work, live.client); err != nil {
 			return nil, classify(err)
 		}
-		return live.storage.Bytes(nil)
+		if err := live.session.verify(work, live.client, a.Expected, false); err != nil {
+			return nil, classify(err)
+		}
+		return live.session.bytes()
 	}
-	var mem session.StorageMemory
-	if e := mem.StoreSession(ctx, a.Session); e != nil {
+	storage, e := newSessionCheckpoint(ctx, a)
+	if e != nil {
 		return nil, e
 	}
 	var ready atomic.Bool
-	c := t.client(&mem, nil, a.Guard, func(state telegram.ConnectionState) {
+	c := t.client(&storage.memory, nil, a.Guard, func(state telegram.ConnectionState) {
 		ready.Store(state == telegram.ConnectionStateReady)
 	})
-	e := c.Run(ctx, func(ctx context.Context) error {
-		if e := verifySelf(ctx, c, a.Expected); e != nil {
+	e = c.Run(ctx, func(ctx context.Context) error {
+		if e := storage.verify(ctx, c, a.Expected, true); e != nil {
 			return e
 		}
 		stop := a.observeConnection(ctx, ready.Load)
 		defer stop()
-		return fn(ctx, c)
+		if err := fn(ctx, c); err != nil {
+			return err
+		}
+		return storage.verify(ctx, c, a.Expected, false)
 	})
 	if e != nil {
 		return nil, classify(e)
 	}
-	return mem.Bytes(nil)
+	return storage.bytes()
 }
 func (t Telegram) Logout(ctx context.Context, a Access) error {
 	_, e := t.run(ctx, a, func(ctx context.Context, api *tg.Client) error { _, e := api.AuthLogOut(ctx); return e })

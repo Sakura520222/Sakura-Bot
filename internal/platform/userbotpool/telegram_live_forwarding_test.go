@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
-	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tg"
 )
@@ -18,12 +17,12 @@ import (
 func TestLiveOperationsReuseTheVerifiedClient(t *testing.T) {
 	ctx := t.Context()
 	native := &telegram.Client{}
-	var storage session.StorageMemory
 	data := []byte("synthetic session")
-	if err := storage.StoreSession(ctx, data); err != nil {
+	storage, err := newSessionCheckpoint(ctx, Access{Session: data})
+	if err != nil {
 		t.Fatal(err)
 	}
-	transport := Telegram{live: &telegramLiveSession{client: native, storage: &storage, expected: 19}}
+	transport := Telegram{live: &telegramLiveSession{client: native, session: storage, expected: 19}}
 	guards := 0
 	access := Access{Expected: 19, Guard: func(context.Context) error {
 		guards++

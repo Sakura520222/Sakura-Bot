@@ -113,7 +113,13 @@ func (s *Store) workLiveForwarding(ctx context.Context, l lease, access Access, 
 func (s *Store) runLiveForwardingWork(ctx context.Context, l lease, access Access, api Transport, sources []liveSource, wake <-chan struct{}, flush func(context.Context) error) error {
 	maintenance := time.Now().Add(liveMaintenanceInterval)
 	start := 0
+	checkpoint, _ := api.(interface{ checkpointLiveSession(context.Context) error })
 	for ctx.Err() == nil {
+		if checkpoint != nil {
+			if err := checkpoint.checkpointLiveSession(ctx); err != nil {
+				return err
+			}
+		}
 		if err := flush(ctx); err != nil {
 			return err
 		}
