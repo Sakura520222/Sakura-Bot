@@ -127,7 +127,8 @@ func TestMySQLSystemQAStatusUsesLiveWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{logger: slog.Default(), deps: Deps{Config: cfg, HostedAssistant: qa}}
+	// The SaaS main process still wires in the legacy subprocess manager.
+	s := &Server{logger: slog.Default(), deps: Deps{Config: cfg, HostedAssistant: qa, QAManager: &systemQAProbe{}}}
 	mux := http.NewServeMux()
 	s.registerSystemRoutes(mux)
 	check := func(state, transport string) {
@@ -150,12 +151,14 @@ func TestMySQLSystemQAStatusUsesLiveWorker(t *testing.T) {
 		mux.ServeHTTP(post, httptest.NewRequest(http.MethodPost, "/api/system/qa-bot/health", nil))
 		var health struct {
 			Data struct {
-				Healthy bool   `json:"healthy"`
-				State   string `json:"state"`
+				Healthy       bool   `json:"healthy"`
+				State         string `json:"state"`
+				ShouldRestart *bool  `json:"should_restart"`
 			}
 		}
 		if err := json.Unmarshal(post.Body.Bytes(), &health); err != nil || post.Code != 200 ||
-			health.Data.Healthy != running || health.Data.State != state {
+			health.Data.Healthy != running || health.Data.State != state ||
+			health.Data.ShouldRestart == nil || *health.Data.ShouldRestart {
 			t.Fatalf("%s QA health: HTTP %d %+v, %v", state, post.Code, health.Data, err)
 		}
 	}

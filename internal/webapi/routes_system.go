@@ -256,9 +256,9 @@ func (s *Server) systemQAStatus(ctx context.Context) systemQAStatus {
 		State:    "unknown",
 		Managed:  s.managedQA(),
 	}
-	if manager := s.deps.QAManager; manager != nil {
+	if manager := s.deps.QAManager; manager != nil && !status.Managed {
 		status.QAStatus = manager.Status()
-		status.CanControl = !status.Managed
+		status.CanControl = true
 		status.State = "stopped"
 		if status.Running {
 			status.State = "running"
@@ -315,17 +315,17 @@ func (s *Server) handleQARuntime(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleQAHealth(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	if s.managedQA() {
+		status := s.systemQAStatus(r.Context())
+		messages := map[string]string{"running": "助手 Bot 工作进程可用", "stopped": "没有活跃的助手 Bot 工作进程",
+			"unknown": "暂时无法核对助手 Bot 状态", "disabled": "助手 Bot 尚未启用"}
+		message := messages[status.State]
+		s.recordAudit(r, "qa_bot.health", "", "", status.Running, message, int(time.Since(start).Milliseconds()))
+		writeEnvelopeOK(w, map[string]any{"healthy": status.Running, "should_restart": false,
+			"message": message, "state": status.State}, "")
+		return
+	}
 	if s.deps.QAManager == nil {
-		if s.managedQA() {
-			status := s.systemQAStatus(r.Context())
-			messages := map[string]string{"running": "助手 Bot 工作进程可用", "stopped": "没有活跃的助手 Bot 工作进程",
-				"unknown": "暂时无法核对助手 Bot 状态", "disabled": "助手 Bot 尚未启用"}
-			message := messages[status.State]
-			s.recordAudit(r, "qa_bot.health", "", "", status.Running, message, int(time.Since(start).Milliseconds()))
-			writeEnvelopeOK(w, map[string]any{"healthy": status.Running, "should_restart": false,
-				"message": message, "state": status.State}, "")
-			return
-		}
 		writeHTTPError(w, http.StatusServiceUnavailable, "QA 管理器不可用")
 		return
 	}
