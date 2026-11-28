@@ -317,7 +317,7 @@
         <n-form-item label="频道" path="channel">
           <n-auto-complete
             v-model:value="summaryTimeForm.channel"
-            :options="summaryTimeChannelOptions"
+            :options="channelOptions"
             :disabled="summaryTimeEditing"
             placeholder="输入频道 URL、@username 或频道 ID"
           />
@@ -608,10 +608,6 @@ const summaryRules: FormRules = {
   channel: { required: true, message: "请输入频道", trigger: ["blur", "change"], type: "string" },
   timestamp: { required: true, message: "请选择时间", trigger: ["blur", "change"], type: "number" },
 };
-
-const summaryTimeChannelOptions = computed(() =>
-  allChannels.value.map((ch) => ({ label: ch, value: ch }))
-);
 
 function addSummaryTime() {
   summaryTimeEditing.value = false;

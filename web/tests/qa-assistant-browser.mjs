@@ -6,7 +6,9 @@ import { chromium } from "playwright-core";
 
 const web = fileURLToPath(new URL("../", import.meta.url));
 const first = "https://t.me/first";
-const second = "https://t.me/second";
+const second = "https://t.me/c/9876543210";
+const firstLabel = "@first · First Channel";
+const secondLabel = "@second · Private Channel";
 let config = {
   assistant: {
     timezone: "UTC",
@@ -67,6 +69,14 @@ try {
   });
   const page = await browser.newPage({ viewport: { width: 1280, height: 1000 } });
   page.on("pageerror", (error) => browserErrors.push(error.message));
+  await page.route("**/api/channels", (route) => route.fulfill({ json: {
+    success: true, data: { channels: [{ url: first, chat_id: -1001234567890, username: "first", title: "First Channel" }] },
+  } }));
+  await page.route("**/api/guard/chats?*", (route) => route.fulfill({ json: {
+    chats: [], discovering: false, metadata: {
+      "-1009876543210": { chat_id: -1009876543210, username: "second", title: "Private Channel" },
+    },
+  } }));
   await page.route("**/api/ai/assistant**", async (route) => {
     const request = route.request();
     if (request.url().endsWith("/diagnostics")) {
@@ -85,7 +95,7 @@ try {
   });
   await page.goto(`http://127.0.0.1:${port}/assistant-test`);
   const anonymous = page.getByRole("switch", {
-    name: `允许 ${first} 关联讨论群匿名管理员使用助手`, exact: true,
+    name: `允许 ${firstLabel} 关联讨论群匿名管理员使用助手`, exact: true,
   });
   const quota = page.locator(".n-form-item", { hasText: "匿名管理员群组每日共享额度" }).getByRole("textbox");
   const save = page.getByRole("button", { name: "保存助手配置", exact: true });
@@ -96,6 +106,13 @@ try {
   assert.match(await page.locator("body").innerText(), /频道实际关联的讨论群直接使用/);
   assert.match(await page.locator("body").innerText(), /无法验证个人订阅。开启即授权本群身份/);
 
+  const required = page.locator(".n-form-item", { hasText: "必订阅频道" });
+  await required.getByText(firstLabel, { exact: true }).waitFor();
+  await required.locator(".n-base-selection").click();
+  await required.locator("input").fill("9876543210");
+  await page.locator(".n-base-select-option").getByText(secondLabel, { exact: true }).click({ timeout: 10_000 });
+  await required.getByText(secondLabel, { exact: true }).waitFor();
+
   await anonymous.click();
   await quota.waitFor();
   assert.equal(await quota.inputValue(), "20");
@@ -103,6 +120,7 @@ try {
   await quota.blur();
   await save.click();
   await page.getByText("请先修复助手权限问题", { exact: true }).waitFor();
+  await page.getByText(`${firstLabel}：群隐私模式限制普通群消息读取`, { exact: true }).waitFor();
   assert.equal(writes.length, 0);
   assert.equal(diagnosticDrafts[0].assistant.comments[0].anonymous_daily_limit, 37);
   assert.equal(diagnosticDrafts[0].assistant.comments[0].anonymous_enabled, true);
@@ -113,6 +131,7 @@ try {
   await saved;
   assert.equal(writes.length, 1);
   assert.equal(writes[0].assistant.require_subscription, true);
+  assert.deepEqual(writes[0].assistant.required_channels, [first, second]);
   assert.deepEqual(writes[0].assistant.comments, [
     { channel: first, enabled: true, wake_word: "小妲", anonymous_enabled: true, anonymous_daily_limit: 37 },
     { channel: second, enabled: false, wake_word: "小妲", anonymous_enabled: false, anonymous_daily_limit: 20 },
@@ -124,9 +143,9 @@ try {
   assert.equal(await quota.inputValue(), "37");
   await anonymous.click();
   assert.equal(await quota.count(), 0);
-  await page.getByRole("switch", { name: `启用 ${second} 评论助手`, exact: true }).click();
+  await page.getByRole("switch", { name: `启用 ${secondLabel} 评论助手`, exact: true }).click();
   const otherAnonymous = page.getByRole("switch", {
-    name: `允许 ${second} 关联讨论群匿名管理员使用助手`, exact: true,
+    name: `允许 ${secondLabel} 关联讨论群匿名管理员使用助手`, exact: true,
   });
   assert.equal(await otherAnonymous.getAttribute("aria-checked"), "false");
   assert.deepEqual(browserErrors, []);

@@ -67,6 +67,8 @@
             filterable
             v-model:value="form.assistant.required_channels"
             :options="options"
+            :fallback-option="channelOption"
+            :filter="filterChannel"
             placeholder="从已配置频道中选择"
           />
         </n-form-item>
@@ -88,10 +90,10 @@
           class="channel-row"
         >
           <div class="setting-row">
-            <n-text class="channel-name">{{ rule.channel }}</n-text>
+            <n-text class="channel-name">{{ channelName(rule.channel) }}</n-text>
             <n-switch
               v-model:value="rule.enabled"
-              :aria-label="'启用 ' + rule.channel + ' 评论助手'"
+              :aria-label="'启用 ' + channelName(rule.channel) + ' 评论助手'"
             />
           </div>
           <n-form-item v-if="rule.enabled" label="唤醒词" class="wake-input">
@@ -109,7 +111,7 @@
               </div>
               <n-switch
                 v-model:value="rule.anonymous_enabled"
-                :aria-label="'允许 ' + rule.channel + ' 关联讨论群匿名管理员使用助手'"
+                :aria-label="'允许 ' + channelName(rule.channel) + ' 关联讨论群匿名管理员使用助手'"
               />
             </div>
             <div class="helper-note">
@@ -140,7 +142,7 @@
           :key="d.channel"
           :type="d.ok ? 'success' : 'error'"
           class="gap"
-          >{{ d.channel }}：{{ d.message }}</n-alert
+          >{{ channelName(d.channel) }}：{{ d.message }}</n-alert
         >
       </section>
 
@@ -201,6 +203,7 @@
             ><n-select
               v-model:value="backfillChannel"
               :options="options"
+              :fallback-option="channelOption"
               placeholder="选择已启用评论助手的频道"
           /></n-form-item>
           <n-form-item label="原频道帖子 ID"
@@ -234,7 +237,7 @@
 </template>
 <script setup lang="ts">
 import { ref, computed, onMounted } from "vue";
-import { useMessage } from "naive-ui";
+import { useMessage, type SelectOption } from "naive-ui";
 import {
   backfillQAComments,
   getAssistantConfig,
@@ -243,6 +246,7 @@ import {
   type AssistantConfig,
 } from "@/api/modules";
 import { saveError } from "@/composables/autosave";
+import { useChannelLabels } from "@/composables/useChannelLabels";
 const backfillChannel = ref<string | null>(null),
   backfillPost = ref<number | null>(null);
 const form = ref<AssistantConfig>();
@@ -256,9 +260,15 @@ const dirty = computed(() => !!form.value && draftJSON() !== saved.value);
 const diagnostics = ref<{ channel: string; ok: boolean; message: string }[]>(
   [],
 );
-const options = computed(() =>
-  (form.value?.channels ?? []).map((ch) => ({ label: ch, value: ch })),
-);
+const { channelName, loadChannelLabels } = useChannelLabels();
+const channelOption = (value: string | number) => ({ label: channelName(value), value });
+const options = computed(() => (form.value?.channels ?? []).map(channelOption));
+
+function filterChannel(pattern: string, option: SelectOption) {
+  const query = pattern.trim().toLowerCase();
+  return String(option.label ?? "").toLowerCase().includes(query) ||
+    String(option.value ?? "").toLowerCase().includes(query);
+}
 async function load() {
   try {
     error.value = "";
@@ -325,7 +335,10 @@ async function backfill() {
     busy.value = false;
   }
 }
-onMounted(load);
+onMounted(() => {
+  void load();
+  void loadChannelLabels();
+});
 </script>
 <style scoped>
 .settings-section {
