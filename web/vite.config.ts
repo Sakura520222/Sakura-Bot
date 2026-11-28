@@ -27,6 +27,7 @@ export default defineConfig({
     chunkSizeWarningLimit: 600,
     rollupOptions: {
       output: {
+        experimentalMinChunkSize: 60_000,
         manualChunks: {
           vendor: ["vue", "vue-router", "axios"],
         },
