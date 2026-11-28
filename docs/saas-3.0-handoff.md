@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `ee8a670`（V65，含 §5.63 的 WebUI 响应热修）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `894c8f3`（V65，含 §5.63 控制台响应热修和 §5.64 智能助手频道标签修复）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 生产升级和回滚点见 §5.58、§5.59、§5.63。下一次 Webhook 交接候选从含 §5.62 和 §5.63 的实现分支构建，按 §5.37 的条件在原实例切换。
+> 生产升级和回滚点见 §5.58、§5.59、§5.63、§5.64。下一次 Webhook 交接候选从含 §5.62 至 §5.64 的实现分支构建，按 §5.37 的条件在原实例切换。
 
 ---
 
@@ -923,6 +923,17 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 首屏提前发出会话请求和资源加载。首页取得授权后预取仪表板主数据；会话失效或租户变化时丢弃已预取的内容。首次登录缺少刷新 Cookie 时省去额外的续期请求。语言目录按需加载，定时与运行状态接口独立更新，导航预取使用 Vue Router 实际路由加载器。
 - 50 毫秒延迟、4 MiB/s 的同一限速对照中，登录表单从 1.15 秒降至 0.63 秒，仪表板主数据约 1.09 秒，定时任务切页从 351 毫秒降至 119 毫秒。模拟定时接口延迟 1.75 秒时，仪表板主数据从 2.63 秒降至 1.08 秒。首屏压缩脚本从约 286 KB 降至 226 KB。
 - 实现分支为 `c37ef1a`，由现网基线单独回移得到 `ee8a670`，已更新原 8081。原端口和公网入口、启动资源、无缓存会话元数据及助手消费均已复核。镜像 ID 为 `sha256:960b6bf00a5084f6844b45e546473347fe9ac46a555334e9edc67d54ad59bc28`，回滚镜像为 `7c7da4a`，回滚点为 `/root/Sakura-Bot/backups/original-v65-response-63mc99k8/`。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-ee8a670\release.txt`。
+
+## 5.64 智能助手及总结进度频道标签
+
+- 智能助手的必订阅频道选项、已选标签、评论助手、诊断和补录复用统一频道标签。可按名称、用户名、链接或原 ID 筛选必订阅频道，保存继续使用原频道引用。定时任务中的总结进度选项复用同一规则。
+- 生产频道缓存确认截图中私有链接对应 `@FireflyMC · FireflyMC`。隔离浏览器检查了频道选项、已选标签、诊断及保存值，59 项 WebUI 单测和生产构建通过。
+- 实现提交 `3391e74` 回移到 `894c8f3`，原 8081 和公网已提供新版本。就绪、登录、Wiki、主 Bot 心跳及助手消费已复核。镜像 ID 为 `sha256:b4812a244d3bd9eaed2e17dc685db6250f9dca643279fa43433a34e237b918c1`，回滚镜像为 `ee8a670`，回滚点位于 `/root/Sakura-Bot/backups/original-v65-assistant-labels-gqkmwn0i/`。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-894c8f3\release.txt`。
+
+## 5.65 累计候选与 Windows Edge Relay
+
+- `b1835d4` 已编译含单进程启动、收件隔离和控制台响应改进的 V65 累计候选。全量 Go 单测及租户 SQL 门禁通过，服务器核验了三个程序、240 个 WebUI 文件、启动字段以及 Linux 主程序和 Edge Relay 入口。下一次生产交接构建须纳入 §5.64。
+- Windows AMD64 便携包位于 `D:\Sakura-Bot-releases\saas-inplace-b1835d4\sakura-edge-relay-windows-amd64.zip`。解包运行通过，离线命令验证了加密状态更新及其余频道状态保留。真实设备授权与内容投递仍待验收。
 
 ## 6. 验证命令速查（供接手者复核）
 
