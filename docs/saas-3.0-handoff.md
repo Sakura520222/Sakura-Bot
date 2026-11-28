@@ -936,6 +936,7 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - Windows AMD64 便携包位于 `D:\Sakura-Bot-releases\saas-inplace-b1835d4\sakura-edge-relay-windows-amd64.zip`。解包运行通过，离线命令验证了加密状态更新及其余频道状态保留。真实设备授权与内容投递仍待验收。
 - 最新累计候选 `8e62eba` 已带上 §5.64 的频道标签修复及上一版页面资源。服务器核验了三个程序、236 个 WebUI 文件和容器启动字段。镜像为 `sakura-bot:saas-inplace-8e62eba`，ID 为 `sha256:03431950d3cb906a4ab6b8e89259125b0817a234deb6a6e97cdd81c760725693`。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-8e62eba\release.txt`。
 - 只读交接预检确认候选镜像和原 Compose 匹配。Telegram 待投递 1,007 条，原 MTProto 连续回执 717 秒，心跳延迟 2,358 毫秒，预检返回 2。原 8081 返回就绪 HTTP 200，继续积累交接回执。
+- 已在隔离 MySQL 8.4.13 的 V65 库通过 Edge Relay 的 HTTPS 签名配对和设备指纹确认。验收入口为 `TestMySQLEdgeRelayLivePublicSource`，由测试账号本人扫码后读取 `@BotNews` 的公开内容，并核对签名投递进入对应租户的转发队列。本轮停在扫码，二维码和隔离资源已清理。
 
 ## 6. 验证命令速查（供接手者复核）
 
