@@ -44,6 +44,8 @@ var (
 type PaymentWebhookEvent struct {
 	nativeKind      string
 	intentID        string
+	checkoutClaim   string
+	checkoutURL     string
 	Provider        string `json:"provider"`
 	ExternalOrderID string `json:"external_order_id"`
 	ExternalEventID string `json:"external_event_id"`
@@ -174,6 +176,14 @@ func (r *PaymentRouter) createCheckout(ctx context.Context, provider, requestKey
 	}
 	sum := sha256.Sum256([]byte(tc.TenantID + "\\x00" + provider + "\\x00" + requestKey))
 	key := hex.EncodeToString(sum[:])
+	if paddle, ok := p.(*PaddleCheckout); ok {
+		if plan != nil {
+			return r.createPaddleCheckout(ctx, paddle, key, cents, plan)
+		}
+		if paddle.relay == nil {
+			return nil, ErrUnknownPaymentProvider
+		}
+	}
 	externalID := key
 	var checkoutURL string
 	if stripe, ok := p.(*StripeCheckout); ok {
@@ -218,6 +228,9 @@ func (r *PaymentRouter) HandleWebhook(ctx context.Context, providerName string, 
 	if stripe, ok := prov.(*StripeCheckout); ok && ev.nativeKind != "" {
 		return r.nativeEvent(ctx, stripe, ev)
 	}
+	if paddle, ok := prov.(*PaddleCheckout); ok && ev.nativeKind != "" {
+		return r.handlePaddleEvent(ctx, paddle, ev)
+	}
 	result, err := r.settleOrder(ctx, prov.Name(), ev.ExternalOrderID, ev.ExternalEventID, ev.AmountMicros, ev.Currency, "")
 	if err == nil && ev.intentID != "" {
 		err = r.linkStripePayment(ctx, result.OrderID, ev.intentID)
@@ -250,6 +263,14 @@ func (r *PaymentRouter) recordQuote(ctx context.Context, provider, externalID st
 		return "", err
 	}
 	defer tx.Rollback()
+	id, err := r.recordQuoteInTx(ctx, tx, tc.TenantID, provider, externalID, amount, plan)
+	if err != nil {
+		return "", err
+	}
+	return id, tx.Commit()
+}
+
+func (r *PaymentRouter) recordQuoteInTx(ctx context.Context, tx *database.TenantTx, tid, provider, externalID string, amount int64, plan *planQuote) (string, error) {
 	id := database.NewUUIDv7Hex()
 	credits := amount
 	if plan != nil {
@@ -264,11 +285,11 @@ func (r *PaymentRouter) recordQuote(ctx context.Context, provider, externalID st
 	} else {
 		insert += " ON CONFLICT(provider,external_order_id) DO NOTHING"
 	}
-	if _, err = tx.ExecContext(ctx, insert, id, tc.TenantID, provider, externalID, amount, credits, now, now); err != nil {
+	if _, err := tx.ExecContext(ctx, insert, id, tid, provider, externalID, amount, credits, now, now); err != nil {
 		return "", err
 	}
 	row, err := tx.QueryRowContext(ctx, `SELECT id, amount_micros, credits_micros FROM payment_orders
-		WHERE tenant_id=? AND provider=? AND external_order_id=?`+r.billing.forUpdateSuffix(), tc.TenantID, provider, externalID)
+		WHERE tenant_id=? AND provider=? AND external_order_id=?`+r.billing.forUpdateSuffix(), tid, provider, externalID)
 	if err != nil {
 		return "", err
 	}
@@ -285,11 +306,11 @@ func (r *PaymentRouter) recordQuote(ctx context.Context, provider, externalID st
 	if plan != nil {
 		if id == storedID {
 			if _, err = tx.ExecContext(ctx, `INSERT INTO billing_plan_purchases (order_id,tenant_id,plan_code,months,monthly_grant_micros,grace_days,operator_id)
-				VALUES(?,?,?,?,?,?,?)`, id, tc.TenantID, plan.Code, plan.Months, plan.Grant, plan.Grace, plan.Operator); err != nil {
+				VALUES(?,?,?,?,?,?,?)`, id, tid, plan.Code, plan.Months, plan.Grant, plan.Grace, plan.Operator); err != nil {
 				return "", err
 			}
 		} else {
-			row, err := tx.QueryRowContext(ctx, `SELECT plan_code,months FROM billing_plan_purchases WHERE tenant_id=? AND order_id=?`, tc.TenantID, storedID)
+			row, err := tx.QueryRowContext(ctx, `SELECT plan_code,months FROM billing_plan_purchases WHERE tenant_id=? AND order_id=?`, tid, storedID)
 			if err != nil {
 				return "", err
 			}
@@ -303,7 +324,7 @@ func (r *PaymentRouter) recordQuote(ctx context.Context, provider, externalID st
 			}
 		}
 	}
-	return storedID, tx.Commit()
+	return storedID, nil
 }
 
 // ApplyPaidEvent handles authenticated operator credits. Public callbacks can only settle existing orders.

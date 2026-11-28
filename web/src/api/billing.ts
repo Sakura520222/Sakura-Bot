@@ -58,6 +58,7 @@ export interface SubscriptionInfo {
 
 export interface BillingOverview {
   stripe_checkout?: boolean;
+  paddle_checkout?: boolean;
   account: BillingAccount;
   spendable_micros: number;
   subscription: SubscriptionInfo;
@@ -162,15 +163,21 @@ export async function getPurchasedTerms(): Promise<PurchasedTerm[]> {
   return res.data.data?.items ?? [];
 }
 
-export async function startStripeCheckout(amountCents: number, requestKey: string, term?: { plan_code: string; months: number }): Promise<string> {
-  const res = await apiClient.post<V1Envelope<{ checkout_url: string }>>(
+export type CheckoutProvider = "stripe" | "paddle";
+
+export async function startBillingCheckout(provider: CheckoutProvider, amountCents: number, requestKey: string, term?: { plan_code: string; months: number }): Promise<string> {
+  const res = await apiClient.post<V1Envelope<{ checkout_url: string; external_order_id: string }>>(
     "/v1/billing/checkout",
-    { provider: "stripe", amount_cents: amountCents, ...term },
+    { provider, amount_cents: amountCents, ...term },
     { headers: { "Idempotency-Key": requestKey } },
   );
-  const url = res.data.data?.checkout_url;
-  if (!url || new URL(url).origin !== "https://checkout.stripe.com") throw new Error("无法打开 Stripe 支付页面");
-  return url;
+  const data = res.data.data;
+  if (!data?.checkout_url) throw new Error("Missing checkout URL");
+  const url = new URL(data.checkout_url);
+  const valid = provider === "stripe" ? url.origin === "https://checkout.stripe.com"
+    : /^txn_[a-z0-9]{26}$/.test(data.external_order_id) && url.searchParams.get("_ptxn") === data.external_order_id;
+  if (!valid || url.protocol !== "https:" || url.username || url.password) throw new Error("Invalid checkout URL");
+  return url.toString();
 }
 
 export async function redeemCredits(payload: {

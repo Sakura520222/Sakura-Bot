@@ -295,6 +295,18 @@ func OpenPaymentRouter(cfg *config.Config, billingSvc *billing.Service) *billing
 				paymentRouter.Register(native)
 			}
 		}
+		if env.Get("PADDLE_API_KEY") != "" || env.Get("PADDLE_WEBHOOK_SECRET") != "" {
+			native, err := billing.NewPaddleCheckout(billing.PaddleConfig{
+				APIKey: env.Get("PADDLE_API_KEY"), WebhookSecret: env.Get("PADDLE_WEBHOOK_SECRET"),
+				ProductID: env.Get("PADDLE_PRODUCT_ID"), CheckoutURL: env.Get("PADDLE_CHECKOUT_URL"),
+				Environment: env.Get("PADDLE_ENVIRONMENT"), RelaySecret: env.Get("PAYMENT_WEBHOOK_SECRET_PADDLE"),
+			})
+			if err != nil {
+				slog.Warn("Paddle Checkout 配置不完整", "error", err)
+			} else {
+				paymentRouter.Register(native)
+			}
+		}
 
 	}
 	return paymentRouter

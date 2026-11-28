@@ -58,6 +58,9 @@ docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d --no-deps
 | 租户 BYOK | 用稳定的 32 字节 `SAKURA_MASTER_KEK` 加密保存。保留密钥及其版本用于恢复备份 |
 | 平台 AI | 在「模型与提示词」保存厂商、模型和用途绑定。平台所有者在已添加模型旁选择「定价」，修改每百万 Token 单价后保存。请求自动沿用受理时的价格 |
 | Stripe 钱包充值 | `STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET` 和 `STRIPE_RETURN_URL=https://<域名>/billing`。在 Stripe 配置 `/api/v1/payments/webhook/stripe`，订阅 `checkout.session.completed` 和 `checkout.session.async_payment_succeeded` |
+| Paddle 预付套餐 | `PADDLE_API_KEY`、`PADDLE_WEBHOOK_SECRET`、`PADDLE_PRODUCT_ID`、`PADDLE_CHECKOUT_URL` 和 `PADDLE_ENVIRONMENT`。在 Paddle 配置 `/api/v1/payments/webhook/paddle`，订阅 `transaction.created` 和 `transaction.completed`。在账单页购买现有月付或年付套餐 |
+
+`PADDLE_CHECKOUT_URL` 填写在 Paddle 获批的 HTTPS 默认付款链接，页面需已初始化 Paddle.js。`PADDLE_ENVIRONMENT` 使用 `sandbox` 或 `live`，省略时连接正式环境。套餐的 USD 报价和权益来自 Sakura-Bot 的现有套餐配置。[默认付款链接](https://developer.paddle.com/build/transactions/default-payment-link)
 
 升级前备份 MySQL、Qdrant 数据和部署密钥，记录正在运行的镜像。使用候选镜像的 `sakura-main --migrate-platform` 在恢复副本上执行迁移。回切应用时使用已记录的旧镜像，保留兼容的新增表。功能交付范围与真实环境验收记录见 [3.0 交接文档](../docs/saas-3.0-handoff.md)。
 

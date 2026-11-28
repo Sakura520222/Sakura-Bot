@@ -633,6 +633,7 @@ func P0Migrations() []database.Migration {
 		workflowArchiveMigration(),
 		operationsScrapeMigration(),
 		runtimeObservabilityMigration(),
+		paddleCheckoutMigration(),
 	}
 }
 

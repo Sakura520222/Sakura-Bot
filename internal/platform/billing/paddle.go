@@ -1,0 +1,382 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package billing
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+)
+
+type PaddleConfig struct {
+	APIKey, WebhookSecret, ProductID, CheckoutURL, Environment, RelaySecret string
+}
+
+type PaddleCheckout struct {
+	apiKey, webhookSecret, productID, apiOrigin string
+	checkoutURL                                 *url.URL
+	client                                      *http.Client
+	now                                         func() time.Time
+	relay                                       *HMACPaymentProvider
+}
+
+var (
+	paddleProductID     = regexp.MustCompile(`^pro_[a-z0-9]{26}$`)
+	paddleTransactionID = regexp.MustCompile(`^txn_[a-z0-9]{26}$`)
+	paddleEventID       = regexp.MustCompile(`^evt_[a-z0-9]{26}$`)
+	paddleCheckoutClaim = regexp.MustCompile(`^[a-f0-9]{32}$`)
+	errPaddleRejected   = errors.New("Paddle 未创建交易")
+	ErrCheckoutPending  = errors.New("支付渠道正在确认此订单，请稍后重试")
+)
+
+func NewPaddleCheckout(c PaddleConfig) (*PaddleCheckout, error) {
+	apiOrigin := "https://api.paddle.com"
+	switch c.Environment {
+	case "", "live":
+	case "sandbox":
+		apiOrigin = "https://sandbox-api.paddle.com"
+	default:
+		return nil, errors.New("PADDLE_ENVIRONMENT 须为 live 或 sandbox")
+	}
+	link, err := url.Parse(c.CheckoutURL)
+	if err != nil || link.Scheme != "https" || link.Hostname() == "" || link.User != nil || link.Fragment != "" || link.RawQuery != "" {
+		return nil, errors.New("PADDLE_CHECKOUT_URL 须为已批准的 HTTPS 结账链接")
+	}
+	if strings.TrimSpace(c.APIKey) == "" || strings.TrimSpace(c.WebhookSecret) == "" || !paddleProductID.MatchString(c.ProductID) {
+		return nil, errors.New("Paddle API 密钥、回调密钥或产品 ID 未配置")
+	}
+	p := &PaddleCheckout{
+		apiKey: c.APIKey, webhookSecret: c.WebhookSecret, productID: c.ProductID, apiOrigin: apiOrigin, checkoutURL: link,
+		now: time.Now, client: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}
+	if c.RelaySecret != "" {
+		p.relay = NewHMACPaymentProvider(PaymentProviderPaddle, c.RelaySecret)
+	}
+	return p, nil
+}
+
+func (*PaddleCheckout) Name() string { return PaymentProviderPaddle }
+
+func (p *PaddleCheckout) validCheckoutURL(raw, transaction string) bool {
+	if len(raw) > 1024 {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, p.checkoutURL.Host) ||
+		u.EscapedPath() != p.checkoutURL.EscapedPath() || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	query, err := url.ParseQuery(u.RawQuery)
+	return err == nil && len(query["_ptxn"]) == 1 && query.Get("_ptxn") == transaction
+}
+
+func (p *PaddleCheckout) create(ctx context.Context, cents int64, claim string, plan *planQuote) (string, string, error) {
+	label := fmt.Sprintf("Sakura-Bot %s (%d months)", plan.Code, plan.Months)
+	item := map[string]any{
+		"quantity": 1,
+		"price": map[string]any{
+			"name": label, "description": label, "product_id": p.productID,
+			"billing_cycle": nil, "trial_period": nil, "tax_mode": "internal",
+			"unit_price": map[string]string{"amount": strconv.FormatInt(cents, 10), "currency_code": "USD"},
+			"quantity":   map[string]int{"minimum": 1, "maximum": 1},
+		},
+	}
+	body, err := json.Marshal(map[string]any{
+		"items": []any{item}, "currency_code": "USD", "collection_mode": "automatic",
+		"checkout":    map[string]string{"url": p.checkoutURL.String()},
+		"custom_data": map[string]string{"sakura_checkout": claim},
+	})
+	if err != nil {
+		return "", "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.apiOrigin+"/transactions", bytes.NewReader(body))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	req.Header.Set("Paddle-Version", "1")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	response, err := p.client.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("Paddle 交易确认失败: %w", err)
+	}
+	defer response.Body.Close() //nolint:errcheck
+	if code := response.StatusCode; code < 200 || code >= 300 {
+		switch code {
+		case 400, 401, 403, 404, 422, 429:
+			return "", "", fmt.Errorf("%w: HTTP %d", errPaddleRejected, code)
+		default:
+			return "", "", fmt.Errorf("Paddle 交易状态待确认: HTTP %d", code)
+		}
+	}
+	var output struct {
+		Data struct {
+			ID, Status   string
+			CurrencyCode string `json:"currency_code"`
+			Checkout     struct{ URL string }
+		}
+	}
+	err = json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&output)
+	t := output.Data
+	if err != nil || !paddleTransactionID.MatchString(t.ID) || t.CurrencyCode != "USD" ||
+		(t.Status != "draft" && t.Status != "ready") || !p.validCheckoutURL(t.Checkout.URL, t.ID) {
+		return "", "", errors.New("Paddle 返回的交易资料不完整")
+	}
+	return t.ID, t.Checkout.URL, nil
+}
+
+func (p *PaddleCheckout) signed(payload []byte, signature string) bool {
+	var ts string
+	var signatures []string
+	for _, part := range strings.Split(signature, ";") {
+		key, val, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			return false
+		}
+		switch key {
+		case "ts":
+			if ts != "" {
+				return false
+			}
+			ts = val
+		case "h1":
+			signatures = append(signatures, val)
+		}
+	}
+	parsed, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		return false
+	}
+	age := p.now().Sub(time.Unix(parsed, 0))
+	if age > 5*time.Second || age < -5*time.Second {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(p.webhookSecret))
+	_, _ = io.WriteString(mac, ts+":")
+	_, _ = mac.Write(payload)
+	expected := mac.Sum(nil)
+	for _, s := range signatures {
+		bytes, err := hex.DecodeString(s)
+		if err == nil && hmac.Equal(bytes, expected) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *PaddleCheckout) VerifyWebhook(payload []byte, signature string) (*PaymentWebhookEvent, error) {
+	if !strings.Contains(signature, "ts=") && !strings.Contains(signature, "h1=") && p.relay != nil {
+		event, err := p.relay.VerifyWebhook(payload, signature)
+		if err == nil && paddleTransactionID.MatchString(event.ExternalOrderID) {
+			return nil, ErrInvalidPaymentSignature
+		}
+		return event, err
+	}
+	if !p.signed(payload, signature) {
+		return nil, ErrInvalidPaymentSignature
+	}
+	var output struct {
+		ID   string `json:"event_id"`
+		Kind string `json:"event_type"`
+		Data struct {
+			ID, Status   string
+			CurrencyCode string `json:"currency_code"`
+			Checkout     struct{ URL string }
+			CustomData   struct {
+				Claim string `json:"sakura_checkout"`
+			} `json:"custom_data"`
+			Details struct {
+				Totals struct {
+					GrandTotal string `json:"grand_total"`
+					Balance    string
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal(payload, &output); err != nil {
+		return nil, err
+	}
+	if output.Kind != "transaction.created" && output.Kind != "transaction.completed" {
+		return nil, nil
+	}
+	t := output.Data
+	event := &PaymentWebhookEvent{
+		Provider: p.Name(), ExternalOrderID: t.ID, ExternalEventID: output.ID, Currency: "USD",
+		nativeKind: output.Kind, checkoutClaim: t.CustomData.Claim, checkoutURL: t.Checkout.URL,
+	}
+	if !paddleCheckoutClaim.MatchString(event.checkoutClaim) {
+		event.checkoutClaim = ""
+	}
+	if output.Kind == "transaction.created" {
+		if event.checkoutClaim == "" {
+			return nil, nil
+		}
+		if !paddleTransactionID.MatchString(t.ID) || t.CurrencyCode != "USD" ||
+			(t.Status != "draft" && t.Status != "ready") || !p.validCheckoutURL(t.Checkout.URL, t.ID) {
+			return nil, ErrPaymentOrderMismatch
+		}
+		return event, nil
+	}
+	cents, err := strconv.ParseInt(t.Details.Totals.GrandTotal, 10, 64)
+	if err != nil || cents < 100 || cents > 1_000_000 || t.CurrencyCode != "USD" ||
+		t.Status != "completed" || t.Details.Totals.Balance != "0" || !paddleTransactionID.MatchString(t.ID) || !paddleEventID.MatchString(output.ID) {
+		return nil, ErrPaymentOrderMismatch
+	}
+	event.AmountMicros = cents * 10_000
+	return event, nil
+}
+
+func (r *PaymentRouter) PaddleCheckoutEnabled() bool {
+	p, _ := r.hasProvider(PaymentProviderPaddle)
+	_, ok := p.(*PaddleCheckout)
+	return ok
+}
+
+// The persisted claim precedes the single external POST. An ambiguous response
+// retains its claim, since Paddle has no API idempotency header for creates.
+func (r *PaymentRouter) createPaddleCheckout(ctx context.Context, p *PaddleCheckout, key string, cents int64, plan *planQuote) (*CheckoutOrder, error) {
+	tc, err := tenant.RequireContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Complete the durable handoff even if the browser goes away.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 23*time.Second)
+	defer cancel()
+	amount := cents * 10_000
+	claim := database.NewUUIDv7Hex()
+	insert := `INSERT INTO billing_paddle_checkouts(tenant_id,request_key,claim,amount_micros,plan_code,months,monthly_grant_micros,grace_days,order_id,transaction_id,checkout_url,created_at)
+		VALUES(?,?,?,?,?,?,?,?,'','','',?)`
+	if r.billing.dialect == database.DialectMySQL {
+		insert += " ON DUPLICATE KEY UPDATE request_key=request_key"
+	} else {
+		insert += " ON CONFLICT(tenant_id,request_key) DO NOTHING"
+	}
+	_, err = r.billing.scoped.ExecContext(ctx, insert, tc.TenantID, key, claim, amount, plan.Code, plan.Months, plan.Grant, plan.Grace, r.billing.nowFn().Format(callTimeLayout))
+	if err != nil {
+		return nil, err
+	}
+	var existing CheckoutOrder
+	var storedClaim, code string
+	var storedAmount int64
+	var months int
+	row, err := r.billing.scoped.QueryRowContext(ctx, `SELECT claim,amount_micros,plan_code,months,order_id,transaction_id,checkout_url
+		FROM billing_paddle_checkouts WHERE tenant_id=? AND request_key=?`, tc.TenantID, key)
+	if err != nil {
+		return nil, err
+	}
+	if err = row.Scan(&storedClaim, &storedAmount, &code, &months, &existing.ID, &existing.ExternalID, &existing.URL); err != nil {
+		return nil, err
+	}
+	if storedAmount != amount || code != plan.Code || months != plan.Months {
+		return nil, ErrPaymentOrderMismatch
+	}
+	if existing.ID != "" {
+		if !paddleTransactionID.MatchString(existing.ExternalID) || !p.validCheckoutURL(existing.URL, existing.ExternalID) {
+			return nil, ErrPaymentOrderMismatch
+		}
+		return &existing, nil
+	}
+	if storedClaim != claim {
+		return nil, ErrCheckoutPending
+	}
+
+	external, checkout, err := p.create(ctx, cents, claim, plan)
+	if err != nil {
+		if errors.Is(err, errPaddleRejected) {
+			_, cleanup := r.billing.scoped.ExecContext(ctx, `DELETE FROM billing_paddle_checkouts WHERE tenant_id=? AND request_key=? AND claim=? AND order_id=''`, tc.TenantID, key, claim)
+			return nil, errors.Join(err, cleanup)
+		}
+		return nil, errors.Join(ErrCheckoutPending, err)
+	}
+	return r.finishPaddleCheckout(ctx, p, tc.TenantID, claim, external, checkout, amount)
+}
+
+func (r *PaymentRouter) finishPaddleCheckout(ctx context.Context, p *PaddleCheckout, tid, claim, external, checkout string, observedAmount int64) (*CheckoutOrder, error) {
+	unlock := r.billing.lockIfSQLite()
+	defer unlock()
+	tx, err := r.billing.scoped.BeginTenantTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	row, err := tx.QueryRowContext(ctx, `SELECT amount_micros,plan_code,months,monthly_grant_micros,grace_days,order_id,transaction_id,checkout_url
+		FROM billing_paddle_checkouts WHERE tenant_id=? AND claim=?`+r.billing.forUpdateSuffix(), tid, claim)
+	if err != nil {
+		return nil, err
+	}
+	var amount int64
+	var plan planQuote
+	var order CheckoutOrder
+	if err = row.Scan(&amount, &plan.Code, &plan.Months, &plan.Grant, &plan.Grace, &order.ID, &order.ExternalID, &order.URL); err != nil {
+		return nil, err
+	}
+	if observedAmount != 0 && observedAmount != amount {
+		return nil, ErrPaymentOrderMismatch
+	}
+	if order.ID != "" {
+		if order.ExternalID != external {
+			return nil, ErrPaymentOrderMismatch
+		}
+		return &order, tx.Commit()
+	}
+	if !paddleTransactionID.MatchString(external) || !p.validCheckoutURL(checkout, external) {
+		return nil, ErrPaymentOrderMismatch
+	}
+	id, err := r.recordQuoteInTx(ctx, tx, tid, p.Name(), external, amount, &plan)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE billing_paddle_checkouts SET order_id=?,transaction_id=?,checkout_url=? WHERE tenant_id=? AND claim=?`,
+		id, external, checkout, tid, claim); err != nil {
+		return nil, err
+	}
+	return &CheckoutOrder{ID: id, ExternalID: external, URL: checkout}, tx.Commit()
+}
+
+func (r *PaymentRouter) handlePaddleEvent(ctx context.Context, p *PaddleCheckout, ev *PaymentWebhookEvent) (*PaymentProcessResult, error) {
+	if ev.checkoutClaim != "" {
+		var tid string
+		// A signed event supplies a server-created opaque claim. Only the
+		// existing local reservation can identify the tenant and plan.
+		//nolint:tenantsql // Resolve a unique provider checkout claim before establishing tenant scope.
+		err := r.billing.platform.Raw().QueryRowContext(ctx, `SELECT tenant_id FROM billing_paddle_checkouts WHERE claim=?`, ev.checkoutClaim).Scan(&tid)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if err == nil {
+			scoped := tenant.WithContext(ctx, tenant.Context{TenantID: tid})
+			if _, err = r.finishPaddleCheckout(scoped, p, tid, ev.checkoutClaim, ev.ExternalOrderID, ev.checkoutURL, ev.AmountMicros); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if ev.nativeKind == "transaction.created" {
+		return nil, nil
+	}
+	result, err := r.settleOrder(ctx, p.Name(), ev.ExternalOrderID, ev.ExternalEventID, ev.AmountMicros, ev.Currency, "")
+	if errors.Is(err, ErrPaymentOrderNotFound) {
+		return nil, nil // Transaction for another product on the same Paddle account.
+	}
+	return result, err
+}

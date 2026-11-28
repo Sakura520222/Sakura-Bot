@@ -85,6 +85,7 @@ func (s *Server) handleV1BillingOverview(w http.ResponseWriter, r *http.Request)
 	writeV1OK(w, http.StatusOK, map[string]any{
 		"account":          acc,
 		"stripe_checkout":  s.paymentRouter.StripeCheckoutEnabled() && rbac.Authorize(s.rbacSubject(r), rbac.PermBillingManage, rbac.Resource{TenantID: tc.TenantID}) == nil,
+		"paddle_checkout":  s.paymentRouter.PaddleCheckoutEnabled() && rbac.Authorize(s.rbacSubject(r), rbac.PermBillingManage, rbac.Resource{TenantID: tc.TenantID}) == nil,
 		"spendable_micros": acc.SpendableMicros(),
 		"subscription":     sub,
 		"deploy_mode":      s.deployMode(),
@@ -228,6 +229,8 @@ func (s *Server) handleV1BillingCheckout(w http.ResponseWriter, r *http.Request)
 	switch {
 	case errors.Is(err, billing.ErrPlanQuote), errors.Is(err, billing.ErrInvalidQuote), errors.Is(err, billing.ErrUnknownPaymentProvider), errors.Is(err, billing.ErrPaymentOrderMismatch):
 		writeV1Error(w, 400, "INVALID_CHECKOUT", err.Error(), nil)
+	case errors.Is(err, billing.ErrCheckoutPending):
+		writeV1Error(w, 409, "CHECKOUT_PENDING", err.Error(), nil)
 	case err != nil:
 		writeV1Error(w, 503, "CHECKOUT_UNAVAILABLE", "暂时无法创建支付订单，请重试", nil)
 	default:
@@ -378,7 +381,7 @@ func (s *Server) handleV1PaymentWebhook(w http.ResponseWriter, r *http.Request) 
 		writeV1Error(w, http.StatusServiceUnavailable, "PAYMENT_UNAVAILABLE", "支付回调服务尚未就绪", nil)
 		return
 	}
-	provider := strings.TrimSpace(r.PathValue("provider"))
+	provider := strings.ToLower(strings.TrimSpace(r.PathValue("provider")))
 	defer r.Body.Close() //nolint:errcheck
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil || len(raw) == 0 {
@@ -391,6 +394,11 @@ func (s *Server) handleV1PaymentWebhook(w http.ResponseWriter, r *http.Request) 
 	}
 	if provider == billing.PaymentProviderStripe && s.paymentRouter.StripeCheckoutEnabled() {
 		sig = r.Header.Get("Stripe-Signature")
+	}
+	if provider == billing.PaymentProviderPaddle && s.paymentRouter.PaddleCheckoutEnabled() {
+		if paddle := r.Header.Get("Paddle-Signature"); paddle != "" {
+			sig = paddle
+		}
 	}
 	res, err := s.paymentRouter.HandleWebhook(r.Context(), provider, raw, sig)
 	if err != nil {

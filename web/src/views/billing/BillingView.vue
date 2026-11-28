@@ -109,7 +109,7 @@
               </n-tag>
             </n-space>
 
-            <template v-if="overview.stripe_checkout">
+            <template v-if="overview.stripe_checkout || overview.paddle_checkout">
               <n-divider />
               <n-form inline label-placement="top" @submit.prevent="handleCheckout">
                 <n-form-item :label="t('billing.term.purchase')">
@@ -121,11 +121,14 @@
                 <n-form-item v-if="selectedPlan" :label="t('billing.term.total')">
                   <n-text>{{ formatMicrosUSD(selectedPlan.monthly_price_micros * termMonths) }}</n-text>
                 </n-form-item>
-                <n-form-item v-else :label="t('billing.checkout.amount')">
+                <n-form-item v-else-if="overview.stripe_checkout" :label="t('billing.checkout.amount')">
                   <n-input-number v-model:value="checkoutUSD" :min="1" :max="10000" :precision="2" :step="5" />
                 </n-form-item>
+                <n-form-item v-if="checkoutProviders.length > 1" :label="t('billing.checkout.provider')">
+                  <n-select v-model:value="checkoutProvider" :options="checkoutProviders" style="min-width: 120px" />
+                </n-form-item>
                 <n-form-item label=" ">
-                  <n-button type="primary" attr-type="submit" :loading="checkingOut">{{ t("billing.checkout.pay") }}</n-button>
+                  <n-button type="primary" attr-type="submit" :loading="checkingOut" :disabled="!activeCheckoutProvider">{{ t("billing.checkout.pay", { provider: activeCheckoutProvider === "paddle" ? "Paddle" : "Stripe" }) }}</n-button>
                 </n-form-item>
               </n-form>
             </template>
@@ -177,7 +180,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref } from "vue";
+import { computed, h, onMounted, reactive, ref, watch } from "vue";
 import { NTag, useMessage, type DataTableColumns } from "naive-ui";
 import { useAuthSession } from "@/api/auth";
 import { useI18n } from "@/i18n";
@@ -190,11 +193,12 @@ import {
   getBillingUsage,
   getPlans,
   redeemCredits,
-  startStripeCheckout,
+  startBillingCheckout,
   getPurchasedTerms,
   type PurchasedTerm,
   updateBillingSettings,
   type BillingOverview,
+  type CheckoutProvider,
   type LedgerEntryItem,
   type PlanInfo,
   type UsageRecordItem,
@@ -212,13 +216,21 @@ const redeeming = ref(false);
 const checkingOut = ref(false);
 const checkoutUSD = ref<number | null>(5);
 const checkoutProduct = ref("");
+const checkoutProvider = ref<CheckoutProvider>("stripe");
 const termMonths = ref(1);
 const terms = ref<PurchasedTerm[]>([]);
 const selectedPlan = computed(() => plans.value.find(plan => plan.code === checkoutProduct.value));
 const checkoutProducts = computed(() => [
-  { label: t("billing.term.wallet"), value: "" },
+  ...(overview.value?.stripe_checkout ? [{ label: t("billing.term.wallet"), value: "" }] : []),
   ...plans.value.filter(plan => plan.active && plan.monthly_price_micros > 0).map(plan => ({ label: plan.name, value: plan.code })),
 ]);
+const checkoutProviders = computed(() => {
+  const choices: { label: string; value: CheckoutProvider }[] = [];
+  if (overview.value?.stripe_checkout) choices.push({ label: "Stripe", value: "stripe" });
+  if (overview.value?.paddle_checkout && selectedPlan.value) choices.push({ label: "Paddle", value: "paddle" });
+  return choices;
+});
+const activeCheckoutProvider = computed(() => checkoutProviders.value.find(option => option.value === checkoutProvider.value)?.value ?? checkoutProviders.value[0]?.value);
 const termOptions = computed(() => [
   { label: t("billing.term.month"), value: 1 },
   { label: t("billing.term.year"), value: 12 },
@@ -227,6 +239,9 @@ let checkoutAttempt: { cents: number; selection: string; key: string } | undefin
 
 const overview = ref<BillingOverview | null>(null);
 const plans = ref<PlanInfo[]>([]);
+watch(checkoutProducts, choices => {
+  if (!choices.some(choice => choice.value === checkoutProduct.value)) checkoutProduct.value = choices[0]?.value ?? "";
+});
 const usageRecords = ref<UsageRecordItem[]>([]);
 const ledgerEntries = ref<LedgerEntryItem[]>([]);
 
@@ -325,18 +340,19 @@ async function saveAlertSettings() {
 }
 
 async function handleCheckout() {
+  const provider = activeCheckoutProvider.value;
   const plan = selectedPlan.value;
   const term = plan ? { plan_code: plan.code, months: termMonths.value } : undefined;
-  const selection = term ? term.plan_code + "/" + term.months : "wallet";
+  const selection = provider + (term ? "/" + term.plan_code + "/" + term.months : "/wallet");
   const cents = plan ? (plan.monthly_price_micros / 10_000) * termMonths.value : Math.round((checkoutUSD.value ?? 0) * 100);
-  if (checkingOut.value || cents < 100 || cents > 1_000_000) return;
+  if (!provider || checkingOut.value || cents < 100 || cents > 1_000_000) return;
   checkingOut.value = true;
   try {
     if (!checkoutAttempt || checkoutAttempt.cents !== cents || checkoutAttempt.selection !== selection) {
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       checkoutAttempt = { cents, selection, key: Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("") };
     }
-    const url = await startStripeCheckout(cents, checkoutAttempt.key, term);
+    const url = await startBillingCheckout(provider, cents, checkoutAttempt.key, term);
     checkoutAttempt = undefined;
     window.location.assign(url);
   } catch (problem) {
