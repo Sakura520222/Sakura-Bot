@@ -73,7 +73,11 @@ func TestWebUIHealthStaticAndAuth(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "assets"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for path, contents := range map[string]string{"index.html": "<main>Sakura WebUI</main>", "assets/index.js": "console.log('Sakura')"} {
+	for path, contents := range map[string]string{
+		"index.html":               "<main>Sakura WebUI</main>",
+		"assets/index.js":          "console.log('Sakura')",
+		"assets/index-ns-zUUtS.js": "console.log('Sakura build')",
+	} {
 		if err := os.WriteFile(filepath.Join(dir, path), []byte(contents), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -90,6 +94,16 @@ func TestWebUIHealthStaticAndAuth(t *testing.T) {
 	webTestResponse(t, server, "GET", "/assets/missing.js", "", "", 404)
 	if w := webTestResponse(t, server, "GET", "/assets/index.js", "", "", 200); !strings.Contains(w.Body.String(), "console.log") {
 		t.Fatal(w.Body.String())
+	}
+	for path, cache := range map[string]string{
+		"/login":                    "no-cache",
+		"/assets/index.js":          "",
+		"/assets/index-ns-zUUtS.js": "public, max-age=31536000, immutable",
+	} {
+		w := webTestResponse(t, server, "GET", path, "", "", 200)
+		if got := w.Header().Get("Cache-Control"); got != cache {
+			t.Errorf("Cache-Control for %s = %q, want %q", path, got, cache)
+		}
 	}
 	webTestResponse(t, server, "GET", "/api/dashboard", "", "", 401)
 	admin := webTestAdmin(t, server)

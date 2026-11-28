@@ -14,6 +14,10 @@ const router = createRouter({
 // P1 路由守卫：以服务端 HttpOnly Cookie 会话（/api/v1/auth/session）为权威真相源，
 // 并对 /admin/* 强制校验 platform_owner 权限。
 router.beforeEach(async (to) => {
+  if (!to.matched.some((record) => record.name === "PublicWiki")) {
+    // Start the shared providers while the router checks the session and resolves the view.
+    void import("../components/AdminProviders.vue").catch(() => undefined);
+  }
   if (to.meta.public) {
     return true;
   }

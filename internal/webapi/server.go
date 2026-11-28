@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -406,6 +407,8 @@ func (s *Server) devMode() bool {
 	return !s.deps.ControlPlane && s.deps.Config != nil && s.deps.Config.Env != nil && s.deps.Config.WebUIDevMode()
 }
 
+var viteAssetName = regexp.MustCompile(`^assets/[^/]+-[A-Za-z0-9_-]{8}\.(?:css|js)$`)
+
 func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
 		writeHTTPError(w, http.StatusNotFound, "Not Found")
@@ -426,6 +429,9 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 		if file, err := root.Open(name); err == nil {
 			defer file.Close()
 			if info, err := file.Stat(); err == nil && info.Mode().IsRegular() {
+				if viteAssetName.MatchString(name) {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				}
 				http.ServeContent(w, r, info.Name(), info.ModTime(), file)
 				return
 			}

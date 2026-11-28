@@ -16,12 +16,6 @@ updateTheme();
 systemTheme.addEventListener("change", updateTheme);
 window.addEventListener("sakura-theme-preference", updateTheme);
 
-let adminUI: Promise<void> | undefined;
-router.beforeEach((to) => {
-  if (!to.matched.some((record) => record.name === "PublicWiki")) {
-    return adminUI ??= import("naive-ui").then(({ default: naive }) => { app.use(naive); });
-  }
-});
 app.use(router);
 
 app.mount("#app");
