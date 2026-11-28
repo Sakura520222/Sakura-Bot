@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `527ecb2`（基于 `f43b64c` 的 V61 助手状态热修）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。原地更新后确认主 Bot 的 MTProto 心跳、助手 Webhook 消费者和原 WebUI 均可用。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `e9e68f6`（V65，含助手状态修复）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 实施分支的 `322f0aa` 已包含相同修复。下一次原地更新先从含该修复的提交重新构建累计镜像。此前验证的 `9a6510c`（V65）包含四路并发。
+> 生产升级与回滚点见 §5.58。主 Bot 达到 §5.37 的交接条件后，可用当前镜像切换到 Webhook 并启用四路收件。
 
 ---
 
@@ -881,7 +881,14 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 付款与退款沿用本地订单核销。缺少发票编号的退款以付款编号、付款人和金额的组合指纹暂存，在核对原付款时关联。金额或归属异常进入现有支付复核，运营可触发重新读取账单。通过核对后清除复核项。待核对事项继续参与租户擦除前的财务判断。
 - 两轮隔离 MySQL 8.4.13 使用模拟 Bot API 验证了跨页退款、分页偏移移动、接口失败后恢复、进程接管、金额不符及重新补核。两轮均通过 Paddle 下单与退款回归。Go 检查、租户 SQL 检查、四语种一致性和 WebUI 生产构建通过。真实 Stars 商户验收仍需线上配置。
 - 累计候选 `9a6510c` 已在 `server` 核对三个程序、运行字段和 123 个 WebUI 文件。镜像 `sakura-bot:saas-inplace-9a6510c` 的 ID 为 `sha256:c5e8bbc5268d08ae6d2d1d4f8493d4fe3c62b9f65d78faca2feb956c6103e2a1`。旧 V64 候选镜像已从服务器清理，本机 V64 复原包仍在。V65 发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-9a6510c\release.txt`。
-- 原 8081 就绪检查返回 200，助手 Webhook 消费活跃。最近交接预检有 1,323 条上游待处理更新、11,304 秒连续回执和 4,877 毫秒心跳延迟。线上未配置 Stars 报价及付款支持说明。预检放行后使用本候选在原实例完成切换。
+- 原 8081 就绪检查返回 200，助手 Webhook 消费活跃。此时交接预检有 1,323 条上游待处理更新、11,304 秒连续回执和 4,877 毫秒心跳延迟。线上未配置 Stars 报价及付款支持说明。累计版本的后续部署见 §5.58。
+
+## 5.58 V65 含助手状态热修原地上线
+
+- `e9e68f6` 合入 `322f0aa` 助手状态修复，复用 `9a6510c` 的 123 个 WebUI 文件。服务器镜像 `sakura-bot:saas-inplace-e9e68f6` 的 ID 为 `sha256:cfab46a8fb8693b21d0122b8c773c4c42b7114fee13d350ce1cfa4a033db8c39`。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-e9e68f6\release.txt`。
+- 在断开外部网络的 MySQL 8.4.13 上还原生产 V61 一致性快照，验证 V65 升级、重复迁移及 V61 程序对 V65 库的兼容。六张核心表的校验和一致，六张新增账务表齐全。Paddle 调整、Stars Webhook 与账单补核、助手状态及同会话保序回归通过。四路收件回归通过，隔离 Redis 压测中 P0/P1 限流等待 P95 为 1.17 毫秒。
+- 2026-11-28 20:45（北京时间），原 8081 和公网返回 `e9e68f6`，就绪、登录与 Wiki 均返回 200。上线复核了原配置、挂载、依赖容器和助手消费连接。主 Bot 的 MTProto 心跳正常，交接预检有 1,376 条上游待处理更新和 35 秒连续回执。
+- 已校验的回滚快照与原 Compose 镜像配置位于 `/root/Sakura-Bot/backups/original-v65-image-update.Ca4Eu2AD/`。回滚镜像为 `527ecb2`，其程序已通过 V65 数据库兼容检查。真实商户付款与主 Bot 线上 Webhook 交接仍待验收。
 
 ## 6. 验证命令速查（供接手者复核）
 
