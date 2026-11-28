@@ -66,13 +66,18 @@ func (r *Runtime) RunAssistant(ctx context.Context) error {
 	if r.qaWebhookKeys != nil {
 		return ErrQATransport
 	}
+	return r.runConcurrentInbox(ctx)
+}
+
+func (r *Runtime) runConcurrentInbox(ctx context.Context) error {
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan struct{}, 3)
 	for range 3 {
 		go func() { _ = r.runAdditionalConsumer(child); done <- struct{}{} }()
 	}
-	err := r.Run(child)
+	// Only the primary consumer registers the receiver and prunes the inbox.
+	err := r.consumeInbox(child, true)
 	cancel()
 	for range 3 {
 		<-done

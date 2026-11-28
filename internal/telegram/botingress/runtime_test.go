@@ -60,6 +60,140 @@ func TestMySQLWebhookIngress(t *testing.T) {
 	withMySQLIngress(t, exercise)
 }
 
+func TestMySQLMainInboxConcurrentChats(t *testing.T) {
+	withMySQLIngress(t, func(t *testing.T, db *sql.DB, dialect database.Dialect) {
+		entered := make(chan int64, 6)
+		releaseAll := make(chan struct{})
+		release := make(map[int64]chan struct{}, 5)
+		for chat := int64(101); chat <= 105; chat++ {
+			release[chat] = make(chan struct{})
+		}
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/bot123:test/getMe" {
+				fmt.Fprint(w, `{"ok":true,"result":{"id":123,"is_bot":true,"username":"FixtureBot"}}`)
+				return
+			}
+			var payload struct {
+				ChatID int64 `json:"chat_id"`
+			}
+			if req.URL.Path != "/bot123:test/sendMessage" || json.NewDecoder(req.Body).Decode(&payload) != nil {
+				t.Errorf("unexpected Telegram request: %s", req.URL.Path)
+				http.Error(w, "unexpected request", http.StatusBadRequest)
+				return
+			}
+			select {
+			case entered <- payload.ChatID:
+			case <-req.Context().Done():
+				return
+			}
+			select {
+			case <-release[payload.ChatID]:
+			case <-releaseAll:
+			case <-req.Context().Done():
+				return
+			}
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":9}}`)
+		}))
+		defer upstream.Close()
+		dir := t.TempDir()
+		env := filepath.Join(dir, ".env")
+		if err := os.WriteFile(env, []byte("TELEGRAM_BOT_TOKEN=123:test\nTELEGRAM_WEBHOOK_SECRET=test-secret\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.New(env, filepath.Join(dir, "config.json"))
+		r, err := NewMain(cfg, database.NewPlatformDB(db), dialect, tg.NewDirectBotAPI(tg.WithDirectBaseURL(upstream.URL)), nil)
+		if err != nil || r == nil {
+			t.Fatalf("initialize main runtime: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+		defer cancel()
+		ten, community, err := r.repo.CreateTenant(ctx, "concurrent-main", "Concurrent main", "en-US", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mux := http.NewServeMux()
+		mux.Handle("POST /webhooks/telegram/bot/{account_id}", r.Handler)
+		enqueue := func(id int, chat int64) {
+			t.Helper()
+			scope := tenant.WithContext(ctx, tenant.Context{TenantID: ten.ID, CommunityID: community.ID, ActorID: database.NewUUIDv7Hex()})
+			challenge, err := r.onboarding.CreateBindChallenge(scope, community.ID, r.botID, "FixtureBot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := fmt.Sprintf(`{"update_id":%d,"message":{"message_id":%d,"chat":{"type":"private","id":%d},"from":{"id":%d},"text":"/start bind_%s"}}`, id, id, chat, chat, challenge.Token)
+			req := httptest.NewRequest("POST", "/webhooks/telegram/bot/main", strings.NewReader(body)).WithContext(ctx)
+			req.Header.Set(botapi.HeaderSecretToken, "test-secret")
+			response := httptest.NewRecorder()
+			mux.ServeHTTP(response, req)
+			if response.Code != http.StatusOK {
+				t.Fatalf("enqueue %d: HTTP %d", id, response.Code)
+			}
+		}
+		enqueue(1, 101)
+		done := make(chan error, 1)
+		go func() { done <- r.Run(ctx) }()
+		defer func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+		next := func() int64 {
+			t.Helper()
+			select {
+			case chat := <-entered:
+				return chat
+			case <-ctx.Done():
+				t.Fatalf("waiting for concurrent delivery: %v", ctx.Err())
+				return 0
+			}
+		}
+		if chat := next(); chat != 101 {
+			t.Fatalf("expected first conversation, got %d", chat)
+		}
+		for i, chat := range []int64{101, 102, 103, 104, 105} {
+			enqueue(i+2, chat)
+		}
+		initial := map[int64]bool{101: true}
+		var other int64
+		for range 3 {
+			other = next()
+			initial[other] = true
+		}
+		if len(initial) != 4 {
+			t.Fatalf("expected four different conversations in flight: %v", initial)
+		}
+		close(release[other])
+		if chat := next(); initial[chat] {
+			t.Fatalf("conversation %d was dispatched twice before the first delivery completed", chat)
+		}
+		var status string
+		if err := db.QueryRowContext(ctx, `SELECT status FROM telegram_webhook_inbox WHERE account_id='main' AND bot_id=123 AND update_id=2`).Scan(&status); err != nil || status != "pending" {
+			t.Fatalf("later update in the blocked conversation: %s %v", status, err)
+		}
+		close(releaseAll)
+		if chat := next(); chat != 101 {
+			t.Fatalf("expected the remaining update from the first conversation, got %d", chat)
+		}
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			var delivered int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM telegram_webhook_inbox WHERE account_id='main' AND bot_id=123 AND status='done'`).Scan(&delivered); err != nil {
+				t.Fatal(err)
+			}
+			if delivered == 6 {
+				break
+			}
+			select {
+			case <-ticker.C:
+			case <-ctx.Done():
+				t.Fatalf("completed %d of 6 deliveries", delivered)
+			}
+		}
+	})
+}
+
 func withMySQLIngress(t *testing.T, exercise func(*testing.T, *sql.DB, database.Dialect)) {
 	dsn := os.Getenv("MYSQL_TEST_DSN")
 	if dsn == "" {

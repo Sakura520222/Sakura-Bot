@@ -37,6 +37,9 @@ func (r *Runtime) Run(ctx context.Context) error {
 	if r.qaWebhookKeys != nil {
 		return ErrQATransport
 	}
+	if r.account == "main" {
+		return r.runConcurrentInbox(ctx)
+	}
 	return r.consumeInbox(ctx, true)
 }
 func (r *Runtime) consumeInbox(ctx context.Context, allowRegistration bool) error {
