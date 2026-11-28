@@ -6,7 +6,7 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `f43b64c`（V61）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。助手使用 Webhook。主 Bot 使用 MTProto，含四路并发的累计候选 `9e8c70f`（V63）已完成镜像验证。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `f43b64c`（V61）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。助手使用 Webhook。主 Bot 使用 MTProto，含四路并发的累计候选 `e08c5ed`（V64）已完成镜像验证。[原登录入口](https://pd.firefly520.top/login)
 
 ---
 
@@ -870,6 +870,8 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - V64 增加 `billing_stars_checkouts`。账单页按运营者的 XTR 报价购买现有月付或年付套餐。主 Bot 创建 Telegram 发票链接，通过受验签的 Webhook 核对 `pre_checkout_query` 的付款人、订单和金额。一个订单只接受一个付款许可，且 `/paysupport` 复用现有派发通道。[Telegram Stars 支付流程](https://core.telegram.org/bots/payments-stars)
 - `successful_payment` 与 `refunded_payment` 按本地订单、Bot 和付款回执幂等处理。已知退款先于付款通知时记录两笔对应流水，套餐权益停止发放。已生效套餐的退款进入现有运营复核。账单、CSV、平台对账及注销后的匿名留存按原订单渠道和币种记录调整，XTR 与 USD 分列。[Bot API 支付对象](https://core.telegram.org/bots/api#successfulpayment)
 - 两轮隔离 MySQL 8.4.13 通过实际 Webhook 入口和模拟 Bot API 验证签名校验、并发付款许可、金额和付款人检查、重放、退款乱序及 XTR 对账。Go 回归、租户 SQL 检查、四语种一致性与生产 WebUI 构建通过。真实 Stars 商户和付款验收仍待完成。
+- 累计候选 `e08c5ed` 已在 `server` 核对三个程序、运行字段和 123 个 WebUI 文件。镜像 `sakura-bot:saas-inplace-e08c5ed` 的 ID 为 `sha256:494796bc7c43d9d10b306af74077a5ec3a0018c38ce6ff66d15eee7ffdc3bfee`。已清理 V63 服务器候选镜像，本机 V63 复原包仍在。V64 发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-e08c5ed\release.txt`。
+- 原 8081 就绪检查返回 200，助手 Webhook 消费活跃。最近交接预检有 1,321 条上游待处理更新、10,045 秒连续回执和 347 毫秒心跳延迟。线上未配置 Stars 报价及付款支持说明。预检放行后使用本候选完成一次原地切换。
 
 ## 6. 验证命令速查（供接手者复核）
 
