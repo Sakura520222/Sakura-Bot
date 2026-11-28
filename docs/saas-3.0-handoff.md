@@ -6,7 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `f43b64c`（V61）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。助手使用 Webhook。主 Bot 使用 MTProto，含四路并发的累计候选 `9a6510c`（V65）已完成镜像验证。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `527ecb2`（基于 `f43b64c` 的 V61 助手状态热修）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。原地更新后确认主 Bot 的 MTProto 心跳、助手 Webhook 消费者和原 WebUI 均可用。[原登录入口](https://pd.firefly520.top/login)
+>
+> 实施分支的 `322f0aa` 已包含相同修复。下一次原地更新先从含该修复的提交重新构建累计镜像。此前验证的 `9a6510c`（V65）包含四路并发。
 
 ---
 
