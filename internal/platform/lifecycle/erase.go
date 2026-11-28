@@ -158,6 +158,11 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 				return err
 			}
 		}
+		if cat["tenant_api_keys"]["tenant_id"] {
+			if _, err = tx.ExecContext(ctx, `DELETE FROM tenant_api_keys WHERE tenant_id=?`, j.tid); err != nil {
+				return err
+			}
+		}
 		if cat["shared_knowledge_grants"]["tenant_id"] {
 			if _, err = tx.ExecContext(ctx, `UPDATE shared_knowledge_grants SET active_marker=NULL,state='revoked' WHERE tenant_id=?`, j.tid); err != nil {
 				return err

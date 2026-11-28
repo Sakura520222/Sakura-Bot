@@ -165,13 +165,7 @@ func (s *Service) tenantStatusTx(ctx context.Context, tid string, allowCooling b
 		return err
 	}
 	defer tx.Rollback()
-	var id string
-	//nolint:tenantsql // tenant control-plane writes lock their explicit tenant before quota/role checks.
-	q := "SELECT id FROM tenants WHERE id=? AND status='active'"
-	if allowCooling {
-		q = "SELECT id FROM tenants WHERE id=? AND status IN ('active','cooling')"
-	}
-	err = tx.QueryRowContext(ctx, s.locked(q), tid).Scan(&id)
+	err = s.lockTenantStatus(ctx, tx, tid, allowCooling)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrTeamNotFound
 	}
@@ -182,6 +176,16 @@ func (s *Service) tenantStatusTx(ctx context.Context, tid string, allowCooling b
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *Service) lockTenantStatus(ctx context.Context, tx *sql.Tx, tid string, allowCooling bool) error {
+	var id string
+	//nolint:tenantsql // tenant writes and session transitions lock the explicit tenant before authorization.
+	q := "SELECT id FROM tenants WHERE id=? AND status='active'"
+	if allowCooling {
+		q = "SELECT id FROM tenants WHERE id=? AND status IN ('active','cooling')"
+	}
+	return tx.QueryRowContext(ctx, s.locked(q), tid).Scan(&id)
 }
 
 func memberRole(ctx context.Context, tx *sql.Tx, tid, uid string) (string, error) {
@@ -579,36 +583,65 @@ func (s *Service) SwitchTenant(ctx context.Context, access, target, ip, agent st
 	if !teamIDRE.MatchString(target) || access == "" {
 		return nil, ErrTeamInput
 	}
-	var tokens *SessionTokens
-	err := s.tenantStatusTx(ctx, target, true, func(tx *sql.Tx) error {
-		var sid, role string
-		var p Principal
-		err := tx.QueryRowContext(ctx, s.locked(`SELECT s.id,u.id,u.username,u.display_name,u.locale,u.is_platform_owner,m.role FROM auth_sessions s
-			JOIN platform_users u ON u.id=s.user_id JOIN tenant_members source ON source.tenant_id=s.tenant_id AND source.user_id=s.user_id
-			JOIN tenant_members m ON m.user_id=s.user_id AND m.tenant_id=?
-			WHERE s.access_hash=? AND s.revoked_at IS NULL AND s.access_until>? AND u.status='active' AND source.status='active' AND m.status='active'`),
-			target, sha256Hex(access), teamNow()).Scan(&sid, &p.UserID, &p.Username, &p.DisplayName, &p.Locale, &p.IsPlatformOwner, &role)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrTeamDenied
-		}
-		if err != nil {
-			return err
-		}
-		p.TenantID = target
-		p.Roles = buildRoles(role, p.IsPlatformOwner)
-		res, err := tx.ExecContext(ctx, `UPDATE auth_sessions SET revoked_at=? WHERE id=? AND revoked_at IS NULL`, teamNow(), sid)
-		if err != nil {
-			return err
-		}
-		if n, err := res.RowsAffected(); err != nil {
-			return err
-		} else if n != 1 {
-			return ErrSessionInvalid
-		}
-		tokens, err = issueSessionWith(ctx, tx, p, ip, agent)
-		return err
-	})
+	hash := sha256Hex(access)
+	source, err := s.tenantOfAccess(ctx, hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrTeamDenied
+	}
 	if err != nil {
+		return nil, err
+	}
+	tx, err := s.platform.Raw().BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	// Lock both tenants before reading the session. Opposite switches use the
+	// same order and a concurrent erasure cannot revoke membership mid-switch.
+	tenants := []string{source, target}
+	slices.Sort(tenants)
+	for _, tid := range slices.Compact(tenants) {
+		err := s.lockTenantStatus(ctx, tx, tid, true)
+		if errors.Is(err, sql.ErrNoRows) {
+			if tid == target {
+				return nil, ErrTeamNotFound
+			}
+			return nil, ErrTeamDenied
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	var sid, role string
+	var p Principal
+	err = tx.QueryRowContext(ctx, s.locked(`SELECT s.id,u.id,u.username,u.display_name,u.locale,u.is_platform_owner,m.role FROM auth_sessions s
+		JOIN platform_users u ON u.id=s.user_id JOIN tenant_members source ON source.tenant_id=s.tenant_id AND source.user_id=s.user_id
+		JOIN tenant_members m ON m.user_id=s.user_id AND m.tenant_id=?
+		WHERE s.access_hash=? AND s.tenant_id=? AND s.revoked_at IS NULL AND s.access_until>?
+		AND u.status='active' AND source.status='active' AND m.status='active'`),
+		target, hash, source, teamNow()).Scan(&sid, &p.UserID, &p.Username, &p.DisplayName, &p.Locale, &p.IsPlatformOwner, &role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrTeamDenied
+	}
+	if err != nil {
+		return nil, err
+	}
+	p.TenantID = target
+	p.Roles = buildRoles(role, p.IsPlatformOwner)
+	res, err := tx.ExecContext(ctx, `UPDATE auth_sessions SET revoked_at=? WHERE id=? AND revoked_at IS NULL`, teamNow(), sid)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n != 1 {
+		return nil, ErrSessionInvalid
+	}
+	tokens, err := issueSessionWith(ctx, tx, p, ip, agent)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return tokens, nil

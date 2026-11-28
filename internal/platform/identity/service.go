@@ -244,23 +244,18 @@ func (s *Service) VerifyAccessSession(ctx context.Context, rawAccessToken string
 	}
 	hash := sha256Hex(tok)
 	var sessID, userID, tenantID, csrfToken, accessUntilRaw string
-	var revoked sql.NullString
-	var username, displayName, status, locale string
+	var username, displayName, locale, role string
 	var isOwner bool
 	err := s.platform.Raw().QueryRowContext(ctx, `
-		SELECT s.id, s.user_id, s.tenant_id, s.csrf_token, CAST(s.access_until AS CHAR), CAST(s.revoked_at AS CHAR),
-		       u.username, u.display_name, u.status, u.locale, u.is_platform_owner
+		SELECT s.id,s.user_id,s.tenant_id,s.csrf_token,CAST(s.access_until AS CHAR),
+		       u.username,u.display_name,u.locale,u.is_platform_owner,m.role
 		FROM auth_sessions s
-		JOIN platform_users u ON u.id = s.user_id
-		WHERE s.access_hash = ?
-	`, hash).Scan(&sessID, &userID, &tenantID, &csrfToken, &accessUntilRaw, &revoked, &username, &displayName, &status, &locale, &isOwner)
+		JOIN platform_users u ON u.id=s.user_id AND u.status='active'
+		JOIN tenant_members m ON m.tenant_id=s.tenant_id AND m.user_id=s.user_id AND m.status='active'
+		JOIN tenants t ON t.id=s.tenant_id AND t.status IN ('active','cooling')
+		WHERE s.access_hash=? AND s.revoked_at IS NULL
+	`, hash).Scan(&sessID, &userID, &tenantID, &csrfToken, &accessUntilRaw, &username, &displayName, &locale, &isOwner, &role)
 	if err != nil {
-		return nil, ErrSessionInvalid
-	}
-	if revoked.Valid && strings.TrimSpace(revoked.String) != "" {
-		return nil, ErrSessionInvalid
-	}
-	if status != "active" {
 		return nil, ErrSessionInvalid
 	}
 	until, ok := parseDBTime(accessUntilRaw)
@@ -268,12 +263,6 @@ func (s *Service) VerifyAccessSession(ctx context.Context, rawAccessToken string
 		return nil, ErrSessionInvalid
 	}
 
-	// 角色必须取自会话所绑定租户内的有效成员关系：成员关系被移除即会话失效，
-	// 且绝不借用该账号在其他租户的角色（防止跨租户角色错配提权）。
-	_, role, membershipErr := s.resolveMembership(ctx, userID, tenantID)
-	if membershipErr != nil {
-		return nil, ErrSessionInvalid
-	}
 	return &Principal{
 		UserID:          userID,
 		Username:        username,
@@ -317,16 +306,15 @@ func (s *Service) issueSession(ctx context.Context, principal Principal, clientI
 		return nil, err
 	}
 	defer tx.Rollback()
-	var role string
-	err = tx.QueryRowContext(ctx, s.locked(`SELECT m.role,u.is_platform_owner FROM tenant_members m JOIN platform_users u ON u.id=m.user_id
-		WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' AND u.status='active'`), principal.TenantID, principal.UserID).Scan(&role, &principal.IsPlatformOwner)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNoTenantMembership
-	}
-	if err != nil {
+	if err := s.lockTenantStatus(ctx, tx, principal.TenantID, true); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNoTenantMembership
+		}
 		return nil, err
 	}
-	principal.Roles = buildRoles(role, principal.IsPlatformOwner)
+	if err := s.readSessionRoles(ctx, tx, &principal); err != nil {
+		return nil, err
+	}
 	tokens, err := issueSessionWith(ctx, tx, principal, clientIP, userAgent)
 	if err != nil {
 		return nil, err
@@ -337,11 +325,22 @@ func (s *Service) issueSession(ctx context.Context, principal Principal, clientI
 	return tokens, nil
 }
 
-type sessionWriter interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
+func (s *Service) readSessionRoles(ctx context.Context, tx *sql.Tx, principal *Principal) error {
+	var role string
+	err := tx.QueryRowContext(ctx, s.locked(`SELECT m.role,u.is_platform_owner FROM tenant_members m JOIN platform_users u ON u.id=m.user_id
+		WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' AND u.status='active'`), principal.TenantID, principal.UserID).Scan(&role, &principal.IsPlatformOwner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNoTenantMembership
+	}
+	if err != nil {
+		return err
+	}
+	principal.Roles = buildRoles(role, principal.IsPlatformOwner)
+	return nil
 }
 
-func issueSessionWith(ctx context.Context, db sessionWriter, principal Principal, clientIP, userAgent string) (*SessionTokens, error) {
+// The caller holds the target tenant's row lock, or created it in this transaction.
+func issueSessionWith(ctx context.Context, tx *sql.Tx, principal Principal, clientIP, userAgent string) (*SessionTokens, error) {
 	accessTok, err := randomURLToken(32)
 	if err != nil {
 		return nil, err
@@ -363,7 +362,7 @@ func issueSessionWith(ctx context.Context, db sessionWriter, principal Principal
 		userAgent = userAgent[:255]
 	}
 
-	_, err = db.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO auth_sessions
 			(id, user_id, tenant_id, access_hash, refresh_hash, csrf_token, client_ip, user_agent, access_until, refresh_until, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -394,9 +393,8 @@ func issueSessionWith(ctx context.Context, db sessionWriter, principal Principal
 
 // resolveMembership 解析平台账号的有效租户成员关系（RFC §4.2.1 Fail-Closed）：
 //
-//   - tenantID 非空（会话校验 / Refresh）：必须在该租户内持有 active 成员关系，
-//     保证角色始终与会话绑定的租户一致；
-//   - tenantID 为空（登录入口）：取最早加入的有效成员关系作为会话主租户。
+//   - tenantID 非空：必须在可访问租户内持有 active 成员关系；
+//   - tenantID 为空：取最早加入的可访问租户作为会话主租户。
 //
 // 没有任何有效成员关系时返回 ErrNoTenantMembership，数据库错误原样上抛；
 // 任何情况下都不会回退为默认租户的 tenant_owner。
@@ -404,25 +402,23 @@ func (s *Service) resolveMembership(ctx context.Context, userID, tenantID string
 	if s == nil || s.platform == nil || s.platform.Raw() == nil {
 		return "", "", ErrNoTenantMembership
 	}
-	userID = strings.TrimSpace(userID)
-	if tenantID = strings.TrimSpace(tenantID); tenantID != "" {
-		err = s.platform.Raw().QueryRowContext(ctx,
-			`SELECT role FROM tenant_members WHERE user_id = ? AND tenant_id = ? AND status = 'active'`,
-			userID, tenantID,
-		).Scan(&role)
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", "", ErrNoTenantMembership
-		}
-		if err != nil {
-			return "", "", err
-		}
-		return tenantID, role, nil
-	}
+	return readSessionMembership(ctx, s.platform.Raw(), userID, tenantID)
+}
 
-	err = s.platform.Raw().QueryRowContext(ctx,
-		`SELECT tenant_id, role FROM tenant_members WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC, tenant_id ASC LIMIT 1`,
-		userID,
-	).Scan(&resolvedTenantID, &role)
+type membershipReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func readSessionMembership(ctx context.Context, q membershipReader, userID, tenantID string) (resolvedTenantID, role string, err error) {
+	query := `SELECT m.tenant_id,m.role FROM tenant_members m
+		JOIN tenants t ON t.id=m.tenant_id AND t.status IN ('active','cooling')
+		WHERE m.user_id=? AND m.status='active'`
+	args := []any{strings.TrimSpace(userID)}
+	if tenantID = strings.TrimSpace(tenantID); tenantID != "" {
+		query += " AND m.tenant_id=?"
+		args = append(args, tenantID)
+	}
+	err = q.QueryRowContext(ctx, query+" ORDER BY m.created_at,m.tenant_id LIMIT 1", args...).Scan(&resolvedTenantID, &role)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", ErrNoTenantMembership
 	}
@@ -430,6 +426,14 @@ func (s *Service) resolveMembership(ctx context.Context, userID, tenantID string
 		return "", "", err
 	}
 	return resolvedTenantID, role, nil
+}
+
+func (s *Service) tenantOfAccess(ctx context.Context, accessHash string) (string, error) {
+	var tenantID string
+	err := s.platform.Raw().QueryRowContext(ctx,
+		`SELECT tenant_id FROM auth_sessions WHERE access_hash=? AND revoked_at IS NULL AND access_until>?`,
+		accessHash, teamNow()).Scan(&tenantID)
+	return tenantID, err
 }
 
 func buildRoles(tenantRole string, isPlatformOwner bool) []string {

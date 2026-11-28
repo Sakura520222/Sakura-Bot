@@ -49,16 +49,32 @@ func (s *Service) RefreshSession(ctx context.Context, rawRefreshToken, clientIP,
 	if tok == "" || s == nil || s.platform == nil || s.platform.Raw() == nil {
 		return nil, ErrSessionInvalid
 	}
+	hash := sha256Hex(tok)
+	var tenantID string
+	err := s.platform.Raw().QueryRowContext(ctx,
+		`SELECT tenant_id FROM auth_sessions WHERE refresh_hash=? AND revoked_at IS NULL`, hash).Scan(&tenantID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrSessionInvalid
+	}
+	if err != nil {
+		return nil, err
+	}
 	tx, err := s.platform.Raw().BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	if err := s.lockTenantStatus(ctx, tx, tenantID, true); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrSessionInvalid
+		}
+		return nil, err
+	}
 	var sessID, role, untilRaw string
 	var p Principal
 	err = tx.QueryRowContext(ctx, s.locked(`SELECT s.id, s.tenant_id, CAST(s.refresh_until AS CHAR),u.id,u.username,u.display_name,u.locale,u.is_platform_owner,m.role
 		FROM auth_sessions s JOIN platform_users u ON u.id=s.user_id JOIN tenant_members m ON m.tenant_id=s.tenant_id AND m.user_id=s.user_id
-		WHERE s.refresh_hash=? AND s.revoked_at IS NULL AND u.status='active' AND m.status='active'`), sha256Hex(tok)).
+		WHERE s.refresh_hash=? AND s.tenant_id=? AND s.revoked_at IS NULL AND u.status='active' AND m.status='active'`), hash, tenantID).
 		Scan(&sessID, &p.TenantID, &untilRaw, &p.UserID, &p.Username, &p.DisplayName, &p.Locale, &p.IsPlatformOwner, &role)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrSessionInvalid

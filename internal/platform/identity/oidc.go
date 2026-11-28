@@ -126,6 +126,15 @@ func (s *Service) telegramConsoleSession(ctx context.Context, profile TelegramOI
 	if err != nil {
 		return nil, err
 	}
+	if err := s.lockTenantStatus(ctx, tx, p.TenantID, true); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNoTenantMembership
+		}
+		return nil, err
+	}
+	if err := s.readSessionRoles(ctx, tx, p); err != nil {
+		return nil, err
+	}
 	tokens, err := issueSessionWith(ctx, tx, *p, clientIP, agent)
 	if err != nil {
 		return nil, err
@@ -170,10 +179,7 @@ func (s *Service) resolveTelegramLogin(ctx context.Context, tx *sql.Tx, profile 
 		}
 	} else {
 		var role string
-		err = tx.QueryRowContext(ctx, `SELECT tenant_id, role FROM tenant_members WHERE user_id=? AND status='active' ORDER BY created_at, tenant_id LIMIT 1`, a.UserID).Scan(&a.TenantID, &role)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNoTenantMembership
-		}
+		a.TenantID, role, err = readSessionMembership(ctx, tx, a.UserID, "")
 		if err != nil {
 			return nil, err
 		}
@@ -229,18 +235,33 @@ func (s *Service) LinkTelegram(ctx context.Context, sessionID, accessToken strin
 	if profile.TelegramID <= 0 || profile.Subject == "" || sessionID == "" || accessToken == "" {
 		return ErrInvalidCredentials
 	}
+	hash := sha256Hex(accessToken)
+	tenantID, err := s.tenantOfAccess(ctx, hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrSessionInvalid
+	}
+	if err != nil {
+		return err
+	}
 	tx, err := s.platform.Raw().BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := s.lockTenantStatus(ctx, tx, tenantID, true); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrSessionInvalid
+		}
+		return err
+	}
 	var userID string
 	var owner bool
 	now := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
 	err = tx.QueryRowContext(ctx, s.locked(`SELECT u.id, u.is_platform_owner FROM platform_users u
 		JOIN auth_sessions s ON s.user_id=u.id JOIN tenant_members m ON m.user_id=u.id AND m.tenant_id=s.tenant_id
-		WHERE s.id=? AND s.access_hash=? AND s.revoked_at IS NULL AND s.access_until>? AND u.status='active' AND m.status='active'
-		AND EXISTS (SELECT 1 FROM user_identities pw WHERE pw.user_id=u.id AND pw.provider=?)`), sessionID, sha256Hex(accessToken), now, ProviderLocalPassword).Scan(&userID, &owner)
+		WHERE s.id=? AND s.access_hash=? AND s.tenant_id=? AND s.revoked_at IS NULL AND s.access_until>?
+		AND u.status='active' AND m.status='active'
+		AND EXISTS (SELECT 1 FROM user_identities pw WHERE pw.user_id=u.id AND pw.provider=?)`), sessionID, hash, tenantID, now, ProviderLocalPassword).Scan(&userID, &owner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSessionInvalid
 	}

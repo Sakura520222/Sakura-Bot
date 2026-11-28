@@ -20,6 +20,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 func setupIdentityTestDB(t *testing.T) *Service {
@@ -32,6 +33,7 @@ func setupIdentityTestDB(t *testing.T) *Service {
 	t.Cleanup(func() { _ = db.Close() })
 
 	for _, ddl := range []string{
+		`CREATE TABLE tenants (id TEXT PRIMARY KEY, status TEXT NOT NULL)`,
 		`CREATE TABLE platform_users (
 			id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
 			status TEXT NOT NULL, locale TEXT NOT NULL, timezone TEXT NOT NULL,
@@ -59,6 +61,9 @@ func setupIdentityTestDB(t *testing.T) *Service {
 		if _, err := db.Exec(ddl); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := db.Exec("INSERT INTO tenants(id,status) VALUES(?,'active')", tenant.DefaultTenantID); err != nil {
+		t.Fatal(err)
 	}
 	return NewService(database.NewPlatformDB(db), database.DialectSQLite)
 }

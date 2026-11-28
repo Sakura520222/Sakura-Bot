@@ -22,6 +22,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 func setupTestIdentityService(t *testing.T) *identity.Service {
@@ -33,6 +34,7 @@ func setupTestIdentityService(t *testing.T) *identity.Service {
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
 	for _, ddl := range []string{
+		`CREATE TABLE tenants (id TEXT PRIMARY KEY, status TEXT NOT NULL)`,
 		`CREATE TABLE platform_users (
 			id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
 			status TEXT NOT NULL, locale TEXT NOT NULL, timezone TEXT NOT NULL,
@@ -60,6 +62,9 @@ func setupTestIdentityService(t *testing.T) *identity.Service {
 		if _, err := db.Exec(ddl); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := db.Exec("INSERT INTO tenants(id,status) VALUES(?,'active')", tenant.DefaultTenantID); err != nil {
+		t.Fatal(err)
 	}
 	return identity.NewService(database.NewPlatformDB(db), database.DialectSQLite)
 }
