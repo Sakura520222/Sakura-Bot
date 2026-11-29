@@ -88,6 +88,10 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 	code := 200
 	externalReady := s.deps.HostedUserBots != nil && s.deps.ResolveDistributionSource != nil && s.deps.CheckDistributionTarget != nil
 	edgeReady := s.deps.EdgeRelay != nil && s.deps.ResolveDistributionSource != nil && s.deps.CheckDistributionTarget != nil
+	user, _ := UserFromContext(r.Context())
+	originalAllowed := tc.TenantID == tenant.DefaultTenantID && c == tenant.DefaultCommunityID && s.canAccessLegacyAdminAPI(user, tc)
+	originalReady := originalAllowed && s.deps.OriginalUserBot != nil && s.deps.OriginalUserBot() &&
+		s.deps.ResolveDistributionSource != nil && s.deps.CheckDistributionTarget != nil
 	switch {
 	case r.Method == "GET" && id == "":
 		var items []distribution.Rule
@@ -97,9 +101,13 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 				items[i].Smart = nil
 			}
 		}
-		data = map[string]any{"items": items, "sender_ready": s.deps.CheckDistribution != nil,
-			"external_source_ready": externalReady, "external_edge_ready": edgeReady, "external_media_ready": (externalReady || edgeReady) && s.deps.MediaAssets != nil,
+		result := map[string]any{"items": items, "sender_ready": s.deps.CheckDistribution != nil,
+			"external_source_ready": externalReady, "external_edge_ready": edgeReady, "external_media_ready": (externalReady || edgeReady || originalReady) && s.deps.MediaAssets != nil,
 			"external_native_ready": externalReady && s.deps.CheckNativeCollectorTarget != nil}
+		if originalReady {
+			result["original_userbot_id"] = distribution.OriginalUserBotID
+		}
+		data = result
 	case r.Method == "GET":
 		var items []distribution.Mapping
 		items, err = svc.Mappings(r.Context(), c, id)
@@ -142,9 +150,14 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 		rule.Smart, rule.Consent = input.Smart, input.Consent
 		rule.Filters = input.Filters
 		if input.External != nil {
+			original := input.External.UserBot == distribution.OriginalUserBotID
 			if rule.Source != "" || (input.External.UserBot == "") == (input.External.Edge == "") ||
-				input.External.Edge != "" && rule.Mode == "native" {
+				(input.External.Edge != "" || original) && rule.Mode == "native" {
 				err = distribution.ErrRule
+				break
+			}
+			if original && !originalAllowed {
+				err = distribution.ErrMissing
 				break
 			}
 			if id == "" || rule.Enabled {
@@ -152,7 +165,11 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 					writeV1Error(w, 409, "DISTRIBUTION_EDGE_REQUIRED", "请先启用并配对 Edge Relay", nil)
 					return
 				}
-				if input.External.UserBot != "" && !externalReady {
+				if original && !originalReady {
+					writeV1Error(w, 409, "DISTRIBUTION_ORIGINAL_USERBOT_OFFLINE", "原实例 UserBot 暂未连接", nil)
+					return
+				}
+				if input.External.UserBot != "" && !original && !externalReady {
 					writeV1Error(w, 409, "DISTRIBUTION_USERBOT_REQUIRED", "公开来源需要已启用的云端 UserBot", nil)
 					return
 				}

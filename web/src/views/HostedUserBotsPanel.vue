@@ -79,6 +79,7 @@ import { getHostedUserBotSettings, saveHostedUserBotSettings, type HostedUserBot
 import { telegramSRP } from "@/api/telegram-srp";
 
 const { t }=useI18n(),{session}=useAuthSession();
+const props = defineProps<{ manageAccounts: boolean }>();
 const bots=ref<HostedBot[]>([]),enabled=ref(false),eligible=ref(false),busy=ref(false),error=ref("");
 const deployment = ref<HostedUserBotSettings>();
 const deploymentDraft = ref(false);
@@ -126,6 +127,7 @@ async function applyDeployment() {
   finally { deploymentBusy.value = false; }
 }
 async function load(){
+  if (!props.manageAccounts) return;
   const v=++version;clearTimeout(timer);
   try{
     const data=await hostedBots();if(disposed||v!==version)return;
@@ -161,9 +163,20 @@ function submitHistory(){if(!historyConsent.value||!days.value||!max.value)retur
   await startHistory(history.value,community.value,asset.value,days.value!,max.value!,invite.value);invite.value="";historyConsent.value=false;
 });}
 onMounted(() => {
-  void load();
   if (session.value?.is_platform_owner) void loadDeployment();
 });
+watch(() => props.manageAccounts, (allowed) => {
+  if (allowed) void load();
+  else {
+    version++;
+    clearTimeout(timer);
+    bots.value = [];
+    enabled.value = false;
+    eligible.value = false;
+    error.value = "";
+    closePrompt();
+  }
+}, { immediate: true });
 onUnmounted(()=>{disposed=true;version++;clearTimeout(timer);closePrompt();});
 </script>
 <style scoped>

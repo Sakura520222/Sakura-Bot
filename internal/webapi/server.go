@@ -65,6 +65,7 @@ type Deps struct {
 	RateGate                 sharedcache.Gate
 	EdgeRelay                *edgerelay.Store
 	HostedUserBots           *userbotpool.Store
+	OriginalUserBot          func() bool
 	TenantLifecycle          *lifecycle.Service
 	Integrations             *integrations.Service
 	WikiMediaStatus          func(context.Context) (wiki.MediaProgress, error)

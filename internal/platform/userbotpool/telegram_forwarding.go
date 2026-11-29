@@ -21,23 +21,10 @@ func (t Telegram) ReadForwarding(ctx context.Context, access Access, work distri
 	call, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	var page forwardPage
-	origin := work.Rule.External
 	next, err := t.run(call, access, func(c context.Context, api *tg.Client) error {
-		channel, name, peer, err := verifiedPublicChannel(c, api, *origin, cached)
-		if err != nil {
-			return err
-		}
-		page.peer, page.name = peer, name
-		if work.PTS == 0 && work.Backfill.PTS == 0 {
-			page.result, err = initialForwardingRange(c, api, peer, work.Rule.Since)
-		} else {
-			client := mtproto.NewClientFromTG(api, mtproto.WithSelf(access.Expected, ""))
-			client.Peers().ApplyUsersChats(nil, []tg.ChatClass{channel})
-			page.result, err = read(c, client, name)
-		}
-		if err == nil {
-			_, page.name, page.peer, err = verifiedPublicChannel(c, api, *origin, peer)
-		}
+		var err error
+		client := mtproto.NewClientFromTG(api, mtproto.WithSelf(access.Expected, ""))
+		page, err = readForwardingPage(c, client, work, cached, read)
 		if err == nil && t.live != nil {
 			switch page.result.State {
 			case distribution.ReconciliationCurrent:
@@ -52,6 +39,26 @@ func (t Telegram) ReadForwarding(ctx context.Context, access Access, work distri
 		return err
 	})
 	page.next = next
+	return page, err
+}
+
+func readForwardingPage(ctx context.Context, client *mtproto.Client, work distribution.ReconciliationWork, cached Peer, read replayForwarding) (forwardPage, error) {
+	var page forwardPage
+	api, origin := client.API(), work.Rule.External
+	channel, name, peer, err := verifiedPublicChannel(ctx, api, *origin, cached)
+	if err != nil {
+		return page, err
+	}
+	page.peer, page.name = peer, name
+	if work.PTS == 0 && work.Backfill.PTS == 0 {
+		page.result, err = initialForwardingRange(ctx, api, peer, work.Rule.Since)
+	} else {
+		client.Peers().ApplyUsersChats(nil, []tg.ChatClass{channel})
+		page.result, err = read(ctx, client, name)
+	}
+	if err == nil {
+		_, page.name, page.peer, err = verifiedPublicChannel(ctx, api, *origin, peer)
+	}
 	return page, err
 }
 

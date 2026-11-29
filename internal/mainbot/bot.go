@@ -40,6 +40,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/sessions"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
 	"github.com/Sakura520222/Sakura-Bot/internal/poll"
 	"github.com/Sakura520222/Sakura-Bot/internal/process"
 	"github.com/Sakura520222/Sakura-Bot/internal/qaruntime"
@@ -532,6 +533,20 @@ func runBot(
 			if accounts.main != nil {
 				accounts.main.UseDistributionTargetReader(bot)
 				group.Go(func() error { return accounts.main.RunDistributionReconciliation(runCtx, bot) })
+				if userOpts.Enabled && userOpts.Dispatcher != nil {
+					current := func() bool {
+						client := user.Client()
+						return client != nil && client.IsConnected() && client.SelfID() > 0
+					}
+					deps.OriginalUserBot = current
+					accounts.main.Distribution().UseOriginalUserBot(current)
+					if id, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
+						group.Go(func() error {
+							return userbotpool.RunOriginalForwarding(runCtx, accounts.main.Distribution(), mediaStore, id,
+								user.Client, userOpts.Dispatcher, logger)
+						})
+					}
+				}
 			}
 		}
 		server := webapi.New(deps)

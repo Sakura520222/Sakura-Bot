@@ -169,7 +169,8 @@ const roles = ref<Record<string, string>>({});
 const channels = ref<ManagedChat[]>([]);
 const hostedReady = ref(false);
 const edgeReady = ref(false);
-const externalReady = computed(() => hostedReady.value || edgeReady.value);
+const originalUserBot = ref("");
+const externalReady = computed(() => hostedReady.value || edgeReady.value || !!originalUserBot.value);
 const externalMediaReady = ref(false);
 const externalNativeReady = ref(false);
 const hostedCollectors = ref<HostedBot[]>([]);
@@ -248,6 +249,7 @@ const collectorValue = computed(() => {
 });
 const collectorOptions = computed(() => {
   const options = [
+    ...(originalUserBot.value ? [{ label: t("dist.original_userbot"), value: "userbot:" + originalUserBot.value }] : []),
     ...hostedCollectors.value.map(c => ({ label: c.telegram_id ? "UserBot · " + c.telegram_id : "UserBot", value: "userbot:" + c.id })),
     ...edgeCollectors.value.map(c => ({ label: c.name ? "Edge Relay · " + c.name : "Edge Relay", value: "edge:" + c.id })),
   ];
@@ -260,7 +262,8 @@ const collectorOptions = computed(() => {
 const collectorHint = computed(() => hostedReady.value && edgeReady.value
   ? "dist.external_collector_bind" : edgeReady.value ? "dist.external_edge_bind" : "dist.external_bind");
 const nativeAvailable = computed(() => !draft.value.external_source
-  || (externalNativeReady.value && !!draft.value.external_source.userbot_id));
+  || (externalNativeReady.value && !!draft.value.external_source.userbot_id
+    && draft.value.external_source.userbot_id !== originalUserBot.value));
 const modeOptions = computed(() => {
   const modes = nativeAvailable.value || (draft.value.id && draft.value.mode === "native") ? ["copy", "native"] : ["copy"];
   if (mayPay.value || draft.value.mode === "smart") modes.push("smart");
@@ -299,9 +302,9 @@ function selectCollector(value: string) {
 }
 
 function selectDefaultCollector() {
-  if (!draft.value.id && !collectorValue.value && collectorOptions.value.length === 1) {
-    selectCollector(collectorOptions.value[0].value);
-  }
+  if (draft.value.id || collectorValue.value) return;
+  if (originalUserBot.value) selectCollector("userbot:" + originalUserBot.value);
+  else if (collectorOptions.value.length === 1) selectCollector(collectorOptions.value[0].value);
 }
 
 function problem(e: unknown) {
@@ -314,6 +317,7 @@ function problem(e: unknown) {
     DISTRIBUTION_NATIVE_RIGHTS: "dist.native_target_hint",
     DISTRIBUTION_QUOTA: "dist.quota",
     DISTRIBUTION_USERBOT_REQUIRED: "dist.external_bind",
+    DISTRIBUTION_ORIGINAL_USERBOT_OFFLINE: "dist.original_offline",
     DISTRIBUTION_EDGE_REQUIRED: "dist.external_edge_bind",
     INVALID_DISTRIBUTION_FILTERS: "dist.filter.invalid",
     MAIN_WEBHOOK_REQUIRED: "dist.sender_offline",
@@ -336,8 +340,10 @@ async function reload() {
     if (key !== sequence) return;
     channels.value = assets.filter(c => c.chat_type === "channel" && c.enabled !== false);
     rules.value = res.data.data.items;
-    hostedReady.value = res.data.data.external_source_ready === true;
-    edgeReady.value = res.data.data.external_edge_ready === true;
+    const manageCollectors = !!session.value?.csrf_token && mayManageAccounts.value === true;
+    hostedReady.value = manageCollectors && res.data.data.external_source_ready === true;
+    edgeReady.value = manageCollectors && res.data.data.external_edge_ready === true;
+    originalUserBot.value = res.data.data.original_userbot_id ?? "";
     externalMediaReady.value = res.data.data.external_media_ready === true;
     externalNativeReady.value = res.data.data.external_native_ready === true;
   } catch (e) {
@@ -365,6 +371,7 @@ watch(community, () => {
   channels.value = [];
   hostedReady.value = false;
   edgeReady.value = false;
+  originalUserBot.value = "";
   externalMediaReady.value = false;
   externalNativeReady.value = false;
   rules.value = [];

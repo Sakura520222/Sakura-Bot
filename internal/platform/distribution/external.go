@@ -16,6 +16,10 @@ import (
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 )
 
+// OriginalUserBotID identifies the in-place service's connected account in the
+// existing rule collector column. Hosted account IDs are generated UUIDv7.
+const OriginalUserBotID = "00000000000000000000000000000010"
+
 type ExternalSource struct {
 	ID       string `json:"id"`
 	ChatID   int64  `json:"telegram_chat_id"`
@@ -85,6 +89,9 @@ func (s *Store) CheckCollectorDevice(ctx context.Context, device string) error {
 }
 
 func (s *Store) externalAccount(ctx context.Context, tx *database.TenantTx, tenantID, accountID, owner string) (bool, error) {
+	if accountID == OriginalUserBotID {
+		return tenantID == tenant.DefaultTenantID && s.originalUserBot != nil && s.originalUserBot(), nil
+	}
 	id, err := s.externalAccountIdentity(ctx, tx, tenantID, accountID, owner)
 	return id > 0, err
 }
@@ -105,6 +112,13 @@ func (s *Store) externalAccountIdentity(ctx context.Context, tx *database.Tenant
 }
 
 func (s *Store) CheckCollectorAccount(ctx context.Context, accountID string) error {
+	if accountID == OriginalUserBotID {
+		tc, err := tenant.RequireContext(ctx)
+		if err != nil || tc.TenantID != tenant.DefaultTenantID || s.originalUserBot == nil || !s.originalUserBot() {
+			return ErrMissing
+		}
+		return nil
+	}
 	_, err := s.CollectorTelegramID(ctx, accountID)
 	return err
 }

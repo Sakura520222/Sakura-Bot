@@ -722,6 +722,8 @@
   "dist.rule": "Channel distribution rule",
   "dist.source": "Source channel",
   "dist.external_option": "Third-party public channel",
+  "dist.original_userbot": "Existing UserBot",
+  "dist.original_offline": "The existing UserBot is offline. Check its connection in Telegram Accounts.",
   "dist.external_channel": "Public channel username or link",
   "dist.external_collector": "Collector account or device",
   "dist.external_bind": "Authorize a hosted UserBot in Telegram Accounts.",

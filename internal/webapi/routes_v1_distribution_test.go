@@ -243,4 +243,51 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 		state != "approved" || actor != "u" || preview != "" {
 		t.Fatalf("expected one recorded decision and cleared preview: %q %q %q %v", state, actor, preview, err)
 	}
+
+	if _, err = raw.Exec(`INSERT INTO tenants VALUES(?,'active')`, tenant.DefaultTenantID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = raw.Exec(`INSERT INTO communities(id,tenant_id,locale) VALUES(?,?,'en-US')`, tenant.DefaultCommunityID, tenant.DefaultTenantID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = raw.Exec(`INSERT INTO managed_chats VALUES('original-dst',?,?,-1001234567899,'channel','Original destination','original_target',TRUE)`,
+		tenant.DefaultTenantID, tenant.DefaultCommunityID); err != nil {
+		t.Fatal(err)
+	}
+	connected := true
+	s.deps.HostedUserBots = nil
+	s.deps.OriginalUserBot = func() bool { return connected }
+	s.deps.Distribution.UseOriginalUserBot(s.deps.OriginalUserBot)
+	s.deps.CheckDistributionTarget = func(_ context.Context, target int64) error {
+		if target != -1001234567899 {
+			t.Fatalf("unexpected original target %d", target)
+		}
+		return nil
+	}
+	originalRule := `{"external_source":{"username":"https://t.me/PublicFixture","userbot_id":"` + distribution.OriginalUserBotID + `"},"target_asset":"original-dst","mode":"copy","sync_edits":true,"delete_policy":"mark","enabled":true}`
+	url = "/api/v1/communities/c/forwarding/rules"
+	req("c", tenant.RoleOperator, "POST", originalRule, 404)
+
+	callOriginal := func(method, body string, status int) string {
+		t.Helper()
+		endpoint := "/api/v1/communities/" + tenant.DefaultCommunityID + "/forwarding/rules"
+		r := httptest.NewRequest(method, endpoint, strings.NewReader(body))
+		r = r.WithContext(ContextWithUser(tenant.WithContext(r.Context(), tenant.DefaultSelfHostedContext("admin", "en-US")), WebUIUser{UserID: "admin", IsPlatformOwner: true}))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("original route %s returned %d: %s", method, w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	if out := callOriginal("GET", "", 200); !strings.Contains(out, `"original_userbot_id":"`+distribution.OriginalUserBotID+`"`) {
+		t.Fatal("original administrator did not see the existing connected UserBot")
+	}
+	callOriginal("POST", strings.Replace(originalRule, `"copy"`, `"native"`, 1), 400)
+	connected = false
+	callOriginal("POST", originalRule, 409)
+	connected = true
+	if out := callOriginal("POST", originalRule, 201); !strings.Contains(out, `"userbot_id":"`+distribution.OriginalUserBotID+`"`) {
+		t.Fatal("rule did not reuse the original collector")
+	}
 }

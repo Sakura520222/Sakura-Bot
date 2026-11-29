@@ -722,6 +722,8 @@
   "dist.rule": "チャンネル配信ルール",
   "dist.source": "配信元",
   "dist.external_option": "外部の公開チャンネル",
+  "dist.original_userbot": "元のインスタンスの UserBot",
+  "dist.original_offline": "既存の UserBot は接続されていません。Telegram アカウントで状態を確認してください。",
   "dist.external_channel": "公開チャンネルのユーザー名またはリンク",
   "dist.external_collector": "収集用アカウントまたは端末",
   "dist.external_bind": "「Telegram アカウント」でホスト型 UserBot を認証してください。",

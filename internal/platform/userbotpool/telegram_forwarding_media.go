@@ -20,36 +20,42 @@ func (t Telegram) ReadForwardingMedia(ctx context.Context, access Access, w dist
 	work, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	var page forwardingMediaPage
-	origin := *w.Rule.External
 	next, err := t.runClient(work, access, func(c context.Context, native *telegram.Client) error {
-		api := native.API()
-		channel, name, peer, err := verifiedPublicChannel(c, api, origin, cached)
-		if err != nil {
-			return err
-		}
+		var err error
 		client := mtproto.NewClientFromTelegram(native, mtproto.WithSelf(access.Expected, ""))
-		client.Peers().ApplyUsersChats(nil, []tg.ChatClass{channel})
-		attachment, err := forwardingAttachment(c, client, w, name)
-		if err != nil {
-			return err
-		}
-		data, err := client.DownloadMediaBytes(c, attachment, limit)
-		if err != nil {
-			return err
-		}
-		_, name, peer, err = verifiedPublicChannel(c, api, origin, peer)
-		if err != nil {
-			return err
-		}
-		if _, err = forwardingAttachment(c, client, w, name); err != nil {
-			return err
-		}
-		page.account.peer, page.account.name = peer, name
-		page.data, page.filename = data, forwardingFilename(attachment, w.Mapping.Desired.Kind)
-		return nil
+		page, err = readForwardingMediaPage(c, client, w, cached, limit)
+		return err
 	})
 	page.account.next = next
 	return page, err
+}
+
+func readForwardingMediaPage(ctx context.Context, client *mtproto.Client, w distribution.ExternalMediaWork, cached Peer, limit int64) (forwardingMediaPage, error) {
+	var page forwardingMediaPage
+	api, origin := client.API(), *w.Rule.External
+	channel, name, peer, err := verifiedPublicChannel(ctx, api, origin, cached)
+	if err != nil {
+		return page, err
+	}
+	client.Peers().ApplyUsersChats(nil, []tg.ChatClass{channel})
+	attachment, err := forwardingAttachment(ctx, client, w, name)
+	if err != nil {
+		return page, err
+	}
+	data, err := client.DownloadMediaBytes(ctx, attachment, limit)
+	if err != nil {
+		return page, err
+	}
+	_, name, peer, err = verifiedPublicChannel(ctx, api, origin, peer)
+	if err != nil {
+		return page, err
+	}
+	if _, err = forwardingAttachment(ctx, client, w, name); err != nil {
+		return page, err
+	}
+	page.account.peer, page.account.name = peer, name
+	page.data, page.filename = data, forwardingFilename(attachment, w.Mapping.Desired.Kind)
+	return page, nil
 }
 
 func forwardingAttachment(ctx context.Context, client *mtproto.Client, w distribution.ExternalMediaWork, username string) (*mtproto.MediaAttachment, error) {

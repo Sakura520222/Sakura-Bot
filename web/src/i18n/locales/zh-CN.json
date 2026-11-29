@@ -722,6 +722,8 @@
   "dist.rule": "频道分发规则",
   "dist.source": "来源频道",
   "dist.external_option": "第三方公开频道",
+  "dist.original_userbot": "原实例 UserBot",
+  "dist.original_offline": "原实例 UserBot 暂未连接，请在 Telegram 账号页查看状态。",
   "dist.external_channel": "公开频道用户名或链接",
   "dist.external_collector": "采集账号或设备",
   "dist.external_bind": "请先在「Telegram 账号」授权一个云端 UserBot。",

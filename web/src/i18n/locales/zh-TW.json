@@ -722,6 +722,8 @@
   "dist.rule": "頻道分發規則",
   "dist.source": "來源頻道",
   "dist.external_option": "第三方公開頻道",
+  "dist.original_userbot": "原實例 UserBot",
+  "dist.original_offline": "原實例 UserBot 尚未連線，請在 Telegram 帳號頁查看狀態。",
   "dist.external_channel": "公開頻道使用者名稱或連結",
   "dist.external_collector": "採集帳號或裝置",
   "dist.external_bind": "請先在「Telegram 帳號」授權一個雲端 UserBot。",

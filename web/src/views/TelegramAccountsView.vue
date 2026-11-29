@@ -41,9 +41,9 @@
         </n-space>
       </n-card>
     </section>
-    <HostedUserBotsPanel v-if="hostedAdmin || (session?.deploy_mode === 'saas' && session?.is_platform_owner)" />
-    <EdgeRelayPanel v-if="hostedAdmin" />
     <UserBotView v-if="session?.legacy_admin_access" />
+    <HostedUserBotsPanel v-if="hostedAdmin || (session?.deploy_mode === 'saas' && session?.is_platform_owner)" :manage-accounts="!!hostedAdmin" />
+    <EdgeRelayPanel v-if="hostedAdmin" />
     <n-empty v-if="!hostedAdmin && !session?.legacy_admin_access" :description="t('custom.denied')" />
     <n-modal v-model:show="modal" preset="card" class="bot-dialog"
       :title="editing ? '@' + editing.username : t('custom.add')" @after-leave="token = ''">

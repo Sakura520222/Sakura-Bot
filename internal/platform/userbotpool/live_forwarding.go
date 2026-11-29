@@ -218,7 +218,7 @@ func (h *SourceHints) Add(changes map[int64]int64) {
 		}
 	}
 	for chat, pts := range changes {
-		if !h.sources[chat] || pts < 0 {
+		if (h.sources != nil && !h.sources[chat]) || chat == 0 || pts < 0 {
 			continue
 		}
 		previous, exists := h.pending[chat]

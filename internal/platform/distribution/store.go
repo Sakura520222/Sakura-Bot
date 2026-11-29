@@ -18,16 +18,20 @@ var ErrConflict = errors.New("distribution state changed")
 var ErrMissing = errors.New("distribution resource unavailable")
 
 type Store struct {
-	db      *database.PlatformDB
-	scoped  *database.ScopedDB
-	dialect database.Dialect
-	admit   func(context.Context, *database.TenantTx) error
-	now     func() time.Time
+	db              *database.PlatformDB
+	scoped          *database.ScopedDB
+	dialect         database.Dialect
+	admit           func(context.Context, *database.TenantTx) error
+	now             func() time.Time
+	originalUserBot func() bool
 }
 
 func New(db *database.PlatformDB, d database.Dialect, admit func(context.Context, *database.TenantTx) error) *Store {
 	return &Store{db: db, scoped: db.Scoped(), dialect: d, admit: admit, now: time.Now}
 }
+
+// UseOriginalUserBot supplies the established account of the in-place service.
+func (s *Store) UseOriginalUserBot(connected func() bool) { s.originalUserBot = connected }
 func (s *Store) lockSuffix() string {
 	if s.dialect == database.DialectMySQL {
 		return " FOR UPDATE"
@@ -151,7 +155,7 @@ func valid(r Rule) bool {
 		return false
 	}
 	if r.External != nil {
-		return r.Source == "" && validExternal(*r.External) && (r.Mode != "native" || r.External.UserBot != "")
+		return r.Source == "" && validExternal(*r.External) && (r.Mode != "native" || r.External.UserBot != "" && r.External.UserBot != OriginalUserBotID)
 	}
 	return r.Source != "" && r.Source != r.Target
 }
@@ -162,6 +166,10 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 	}
 	if !valid(r) || r.Revision < 0 || c == "" {
 		return Rule{}, ErrRule
+	}
+	if r.External != nil && r.External.UserBot == OriginalUserBotID &&
+		(tc.TenantID != tenant.DefaultTenantID || c != tenant.DefaultCommunityID) {
+		return Rule{}, ErrMissing
 	}
 	var filters string
 	if r.Filters != nil {
