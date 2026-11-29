@@ -39,7 +39,7 @@ func TestOriginalPlatformOwnerForwardingAdmission(t *testing.T) {
 	pdb, svc := openBillingTestDB(t)
 	raw := pdb.Raw()
 	if _, err := raw.Exec(`CREATE TABLE tenants (id TEXT PRIMARY KEY,status TEXT NOT NULL);
-		CREATE TABLE forwarding_rules (tenant_id TEXT NOT NULL)`); err != nil {
+		CREATE TABLE forwarding_rules (tenant_id TEXT NOT NULL, replaced_by TEXT NOT NULL DEFAULT '')`); err != nil {
 		t.Fatal(err)
 	}
 	const other = "00000000000070008000000000000003"
@@ -47,7 +47,7 @@ func TestOriginalPlatformOwnerForwardingAdmission(t *testing.T) {
 		if _, err := raw.Exec(`INSERT INTO tenants VALUES(?,'active')`, id); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := raw.Exec(`INSERT INTO forwarding_rules VALUES(?),(?),(?)`, id, id, id); err != nil {
+		if _, err := raw.Exec(`INSERT INTO forwarding_rules(tenant_id) VALUES(?),(?),(?)`, id, id, id); err != nil {
 			t.Fatal(err)
 		}
 	}

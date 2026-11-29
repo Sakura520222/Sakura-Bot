@@ -25,7 +25,8 @@
               :title="new Date(r.target_reconciliation.checked_at).toLocaleString()">
               {{ t('dist.reconcile.target.' + r.target_reconciliation.state) }}
             </n-tag>
-            <n-button size="small" quaternary @click="open(r)">{{ t("dist.edit") }}</n-button>
+            <n-button size="small" quaternary :disabled="busy" @click="toggleRule(r)">{{ t(r.enabled ? "dist.pause_action" : "dist.enable") }}</n-button>
+            <n-button size="small" quaternary :disabled="busy" @click="open(r)">{{ t("dist.edit") }}</n-button>
             <n-button size="small" quaternary @click="history(r)">{{ t("dist.deliveries") }}</n-button>
             <n-button v-if="r.enabled && (r.reconciliation || r.target_reconciliation)" size="small" quaternary :disabled="busy" @click="scheduleReconciliation(r)">
               {{ t("dist.reconcile.schedule") }}
@@ -35,19 +36,21 @@
         </n-list-item>
       </n-list>
     </n-card>
-    <n-modal v-model:show="editing" preset="card" class="modal-responsive" :title="t('dist.rule')" :closable="!busy" :mask-closable="!busy" :close-on-esc="!busy">
+    <n-modal v-model:show="editing" preset="card" class="modal-responsive" :title="t(draft.id ? 'dist.edit_rule' : 'dist.new')"
+      :content-style="{ maxHeight: '66dvh', overflowY: 'auto' }" :closable="!busy" :mask-closable="!busy" :close-on-esc="!busy">
       <n-form label-placement="top" :disabled="busy">
         <n-form-item :label="t('dist.source')">
-          <n-select :value="draft.external_source ? externalValue : draft.source_asset || null" :options="sourceOptions" :disabled="!!draft.id" @update:value="selectSource" />
+          <n-select :value="sourceValue" :options="sourceOptions" :loading="loadingJoined" :placeholder="t('dist.select_source')" filterable :filter="filterSource" @update:value="selectSource" />
+          <template v-if="joinedError" #feedback><n-button text @click="loadJoined()">{{ t("dist.source_retry") }}</n-button></template>
         </n-form-item>
         <template v-if="draft.external_source">
-          <n-form-item :label="t('dist.external_channel')">
-            <n-input :value="draft.external_source?.username" placeholder="https://t.me/channel" maxlength="75" :disabled="!!draft.id" @update:value="setExternalUsername" />
+          <n-form-item v-if="manualExternal" :label="t('dist.external_channel')">
+            <n-input :value="draft.external_source?.username" placeholder="https://t.me/channel" maxlength="75" @update:value="setExternalUsername" />
           </n-form-item>
           <n-form-item :label="t('dist.external_collector')">
-            <n-select :value="collectorValue" :options="collectorOptions" :loading="loadingCollectors" :disabled="!!draft.id || !externalReady" :placeholder="t('dist.external_collector')" @update:value="selectCollector" />
+            <n-select :value="collectorValue" :options="collectorOptions" :loading="loadingCollectors" :placeholder="t('dist.external_collector')" @update:value="selectCollector" />
           </n-form-item>
-          <n-space v-if="!draft.id && !loadingCollectors && !collectorOptions.length" align="center" size="small">
+          <n-space v-if="!loadingCollectors && !collectorOptions.length" align="center" size="small">
             <n-text depth="2">{{ t(externalReady ? collectorHint : 'dist.external_disabled') }}</n-text>
             <router-link v-if="externalReady && mayManageAccounts" :to="{ name: 'UserBot' }">{{ t('platform.nav.telegram_accounts') }}</router-link>
           </n-space>
@@ -60,8 +63,9 @@
           <n-text v-if="draft.mode === 'native'" depth="2">{{ t('dist.native_target_hint') }}</n-text>
           <n-text v-else-if="!externalMediaReady" depth="2">{{ t('dist.external_media_storage') }}</n-text>
         </template>
-        <n-form-item :label="t('dist.target')"><n-select v-model:value="draft.target_asset" :options="channelOptions.filter(o=>o.value!==draft.source_asset)" :disabled="!!draft.id"/></n-form-item>
-        <n-form-item :label="t('dist.mode')"><n-select v-model:value="draft.mode" :options="modeOptions" :disabled="!!draft.id"/></n-form-item>
+        <n-form-item :label="t('dist.target')"><n-select v-model:value="draft.target_asset" :options="channelOptions.filter(o=>o.value!==draft.source_asset)" filterable :placeholder="t('dist.select_target')"/></n-form-item>
+        <n-form-item :label="t('dist.mode')"><n-select v-model:value="draft.mode" :options="modeOptions"/></n-form-item>
+        <n-form-item><n-checkbox v-model:checked="draft.enabled">{{ t("dist.enable") }}</n-checkbox></n-form-item>
         <template v-if="draft.mode==='smart' && mayPay && draft.enabled">
           <n-form-item :label="t('dist.instruction')"><n-input v-model:value="smart.instruction" type="textarea" maxlength="512" show-count /></n-form-item>
           <n-form-item :label="t('dist.daily_limit')"><n-input-number v-model:value="smart.daily_limit" :min="1" :max="1000" :precision="0"/></n-form-item>
@@ -92,10 +96,10 @@
           </n-space>
         </n-form-item>
         <n-form-item :label="t('dist.on_delete')"><n-select v-model:value="draft.delete_policy" :options="choices(['mark','delete','keep'])"/></n-form-item>
-        <n-space><n-checkbox v-model:checked="draft.sync_edits">{{ t("dist.sync_edits") }}</n-checkbox><n-checkbox v-model:checked="draft.enabled">{{ t("dist.enable") }}</n-checkbox></n-space>
+        <n-form-item><n-checkbox v-model:checked="draft.sync_edits">{{ t("dist.sync_edits") }}</n-checkbox></n-form-item>
       </n-form>
       <n-alert v-if="error" class="mt-md" type="error">{{ t(error) }}</n-alert>
-      <template #footer><n-space justify="end"><n-button :disabled="busy" @click="editing=false">{{ t("onboarding.close") }}</n-button><n-button type="primary" :loading="busy" :disabled="!valid" @click="save">{{ t("mguard.save") }}</n-button></n-space></template>
+      <template #footer><n-space justify="end"><n-button :disabled="busy" @click="editing=false">{{ t("onboarding.close") }}</n-button><n-button type="primary" :loading="busy" :disabled="!valid" @click="save">{{ t("dist.save_rule") }}</n-button></n-space></template>
     </n-modal>
     <ForwardingReviewQueue v-if="reviewing" :key="community" :community="community" :route-label="reviewRoute"
       @close="reviewing = false" />
@@ -107,7 +111,7 @@
       <n-list v-else><n-list-item v-for="m in items" :key="m.id">
         <n-space align="center"><strong>#{{ m.source_message_id }} → {{ m.target_message_id ? '#'+m.target_message_id : '—' }}</strong><n-tag size="small">{{ t('dist.state.'+m.status) }}</n-tag></n-space>
         <n-text v-if="m.reason" depth="3">{{ t('dist.reason.'+m.reason) }}</n-text>
-        <n-button v-if="['blocked','failed'].includes(m.status) && !['protected_content','external_media_unsupported','external_media_too_large','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid','native_edit_unsupported'].includes(m.reason) && selected?.enabled" size="tiny" secondary :disabled="busy" @click="retry(m)">{{ t("webhook.retry") }}</n-button>
+        <n-button v-if="m.rule_id === selected?.id && ['blocked','failed'].includes(m.status) && !['protected_content','external_media_unsupported','external_media_too_large','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid','native_edit_unsupported'].includes(m.reason) && selected?.enabled" size="tiny" secondary :disabled="busy" @click="retry(m)">{{ t("webhook.retry") }}</n-button>
       </n-list-item></n-list>
     </n-modal>
   </div>
@@ -124,6 +128,7 @@ import { useI18n } from "@/i18n";
 import {getPlatformModelPrice, listBYOKCredentials,formatMicrosUSD,type PlatformModelPrice,type BYOKCredentialItem} from "@/api/billing";
 import { hostedBots, type HostedBot } from "@/api/hosted-userbots";
 import { edgeDevices, type EdgeDevice } from "@/api/edge-relay";
+import { userBotListChannels, type UserBotChannel } from "@/api/modules";
 import { filtersForMode, type DeliveryReview, type DistributionFilters } from "@/api/distribution";
 import ForwardingFiltersForm from "./ForwardingFiltersForm.vue";
 import ForwardingReviewQueue from "./ForwardingReviewQueue.vue";
@@ -154,6 +159,7 @@ interface Rule {
 
 interface Mapping {
   id: string;
+  rule_id: string;
   source_message_id: number;
   target_message_id: number;
   status: string;
@@ -178,6 +184,10 @@ const edgeCollectors = ref<EdgeDevice[]>([]);
 const loadingCollectors = ref(false);
 const rules = ref<Rule[]>([]);
 const editing = ref(false);
+const joinedChannels = ref<UserBotChannel[]>([]);
+const loadingJoined = ref(false);
+const joinedError = ref(false);
+const manualExternal = ref(false);
 const viewing = ref(false);
 const busy = ref(false);
 const loading = ref(false);
@@ -237,10 +247,34 @@ function reviewRoute(review: DeliveryReview) {
   return rule ? ruleRoute(rule) : channelName(review.target_asset);
 }
 const externalValue = "external-public-channel";
+const joinedPrefix = "userbot-channel:";
+const usernameKey = (value: string) => value.trim().replace(/^(?:https?:\/\/t\.me\/|@)/i, "").replace(/\/$/, "").toLowerCase();
+const sourceValue = computed(() => {
+  const source = draft.value.external_source;
+  return source ? (manualExternal.value ? externalValue : joinedPrefix + usernameKey(source.username)) : draft.value.source_asset || null;
+});
 const canCreate = computed(() => channels.value.length > 0);
-const sourceOptions = computed(() => [
-  { label: t("dist.external_option"), value: externalValue }, ...channelOptions.value,
-]);
+const sourceOptions = computed(() => {
+  const options = new Map<string, { label: string; value: string }>();
+  for (const channel of joinedChannels.value) {
+    if (!channel.username) continue;
+    const value = joinedPrefix + usernameKey(channel.username);
+    options.set(value, { value, label: getChannelName(channel.id, channel.username, channel.title) });
+  }
+  const source = draft.value.external_source;
+  if (source?.username && !manualExternal.value) {
+    const value = joinedPrefix + usernameKey(source.username);
+    if (!options.has(value)) options.set(value, { value, label: getChannelName(source.telegram_chat_id, source.username, source.title) });
+  }
+  return [
+    ...options.values(), ...channelOptions.value,
+    ...(externalReady.value ? [{ label: t("dist.enter_link"), value: externalValue }] : []),
+  ];
+});
+function filterSource(pattern: string, option: { label?: string | number }) {
+  const name = usernameKey(pattern);
+  return String(option.label ?? "").toLowerCase().includes(name);
+}
 const collectorValue = computed(() => {
   const source = draft.value.external_source;
   if (source?.edge_device_id) return "edge:" + source.edge_device_id;
@@ -277,12 +311,20 @@ const valid = computed(() => !!draft.value.target_asset
 const choices = (keys: string[]) => keys.map(value => ({ label: t("dist." + value), value }));
 
 function selectSource(value: string) {
-  draft.value.source_asset = value === externalValue ? "" : value;
+  manualExternal.value = value === externalValue;
   if (value === externalValue) {
+    draft.value.source_asset = "";
     draft.value.external_source ??= { username: "" };
     selectDefaultCollector();
     if (draft.value.mode === "native" && !nativeAvailable.value) draft.value.mode = "copy";
+  } else if (value.startsWith(joinedPrefix)) {
+    const channel = joinedChannels.value.find(item => item.username && joinedPrefix + usernameKey(item.username) === value);
+    if (!channel?.username) return;
+    draft.value.source_asset = "";
+    draft.value.external_source = { username: channel.username, title: channel.title, userbot_id: originalUserBot.value };
+    if (draft.value.mode === "native" && !nativeAvailable.value) draft.value.mode = "copy";
   } else {
+    draft.value.source_asset = value;
     draft.value.external_source = undefined;
     if (value === draft.value.target_asset) draft.value.target_asset = "";
   }
@@ -302,7 +344,7 @@ function selectCollector(value: string) {
 }
 
 function selectDefaultCollector() {
-  if (draft.value.id || collectorValue.value) return;
+  if (collectorValue.value) return;
   if (originalUserBot.value) selectCollector("userbot:" + originalUserBot.value);
   else if (collectorOptions.value.length === 1) selectCollector(collectorOptions.value[0].value);
 }
@@ -371,6 +413,8 @@ watch(community, () => {
   channels.value = [];
   hostedReady.value = false;
   edgeReady.value = false;
+  joinedChannels.value = [];
+  joinedError.value = false;
   originalUserBot.value = "";
   externalMediaReady.value = false;
   externalNativeReady.value = false;
@@ -383,17 +427,16 @@ async function open(rule?: Rule) {
   const opened = draft.value;
   filters.value = { ...rule?.filters };
   editorRevision.value++;
+  manualExternal.value = false;
   hostedCollectors.value = [];
   edgeCollectors.value = [];
   loadingCollectors.value = externalReady.value;
-  if (!rule) {
-    selectSource(externalValue);
-    if (channels.value.length === 1) draft.value.target_asset = channels.value[0].id;
-  }
+  if (!rule && channels.value.length === 1) draft.value.target_asset = channels.value[0].id;
   smart.value={...smartDefaults(),...rule?.smart};
   consent.value=false;
   error.value = "";
   editing.value = true;
+  if (originalUserBot.value) void loadJoined();
   const key=sequence;
   const isOpen = () => key === sequence && editing.value && draft.value === opened;
   const loadCollectors = Promise.allSettled([
@@ -420,21 +463,62 @@ async function open(rule?: Rule) {
   await loadCollectors;
 }
 
+async function loadJoined() {
+  if (!originalUserBot.value || loadingJoined.value) return;
+  const key = community.value;
+  loadingJoined.value = true;
+  joinedError.value = false;
+  try {
+    const result = await userBotListChannels();
+    if (community.value !== key) return;
+    if (!result.success) throw new Error();
+    joinedChannels.value = result.channels ?? [];
+  } catch {
+    if (community.value === key) joinedError.value = true;
+  } finally {
+    loadingJoined.value = false;
+  }
+}
+
+function saveInput(rule: Rule, draftFilters?: DistributionFilters, policy?: SmartPolicy, permit = false) {
+  const { revision, source_asset, external_source, target_asset, mode, delete_policy, sync_edits, enabled } = rule;
+  const source = external_source && {
+    username: external_source.username, userbot_id: external_source.userbot_id, edge_device_id: external_source.edge_device_id,
+  };
+  return { revision, source_asset, external_source: source, target_asset, mode, delete_policy, sync_edits, enabled,
+    filters: draftFilters && filtersForMode(draftFilters, mode), smart: policy, consent: !!policy && permit };
+}
+
+async function toggleRule(rule: Rule) {
+  if (busy.value) return;
+  if (!rule.enabled && rule.mode === "smart") {
+    void open({ ...rule, enabled: true });
+    return;
+  }
+  busy.value = true;
+  error.value = "";
+  try {
+    await api.put(base.value + "/" + rule.id, saveInput({ ...rule, enabled: !rule.enabled }));
+    await reload();
+  } catch (e) {
+    problem(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
 async function save() {
   if (!valid.value || busy.value) return;
   busy.value = true;
   error.value = "";
-  const { id, revision, source_asset, external_source, target_asset, mode, delete_policy, sync_edits, enabled } = draft.value;
-  const source = external_source && {
-    username: external_source.username, userbot_id: external_source.userbot_id, edge_device_id: external_source.edge_device_id,
-  };
+  const { id, mode, enabled } = draft.value;
   const policy = mode === "smart" && enabled ? {
     ...smart.value,
     daily_token_alert: smart.value.daily_token_alert ?? 0,
-    model: smart.value.credential_id ? smart.value.model : price.value?.model,
-    price_version: smart.value.credential_id ? "" : price.value?.price_version,
+    model: smart.value.credential_id ? smart.value.model : price.value?.model ?? "",
+    price_version: smart.value.credential_id ? "" : price.value?.price_version ?? "",
   } : undefined;
-  const body = { revision, source_asset, external_source: source, target_asset, mode, delete_policy, sync_edits, enabled, filters: filtersForMode(filters.value, mode), smart:policy,consent:!!policy && consent.value };
+  const body = saveInput(draft.value, filters.value, policy, consent.value);
   try {
     if (id) await api.put(base.value + "/" + id, body);
     else await api.post(base.value, body);

@@ -1,95 +1,90 @@
 <template>
-  <n-collapse class="mb-md">
-    <n-collapse-item name="filters" :title="t('dist.filter.settings')">
-      <n-form-item>
-        <n-checkbox :checked="!!filters.forward_original_only" @update:checked="setOriginalOnly">
-          {{ t("dist.filter.original") }}
-        </n-checkbox>
-      </n-form-item>
-      <n-form-item v-for="field in listFields" :key="field" :label="t('dist.filter.' + field)">
-        <n-input
-          :value="lines[field]"
-          type="textarea"
-          :autosize="{ minRows: 2, maxRows: 5 }"
-          :placeholder="t('dist.filter.one_per_line')"
-          @update:value="(text: string) => setLines(field, text)"
-        />
-      </n-form-item>
-      <n-form-item :label="t('dist.filter.media_kinds')">
-        <n-select
-          :value="filters.media_kinds ?? []"
-          :options="attachmentOptions"
-          multiple
-          clearable
-          @update:value="setMediaKinds"
-        />
-      </n-form-item>
-      <n-form-item :label="t('dist.filter.media_limit')">
-        <n-input-number v-model:value="maxMediaMiB" :min="0.01" :precision="2" clearable />
-      </n-form-item>
-      <template v-if="mode !== 'native'">
-        <n-form-item :label="t('dist.filter.replacements')">
-          <n-dynamic-input v-model:value="replacements" :on-create="newReplacement" :max="12">
-            <template #default="{ value, index }">
-              <n-space vertical size="small" style="width: 100%">
-                <n-input
-                  :value="value.pattern"
-                  :input-props="{ 'aria-label': t('dist.filter.replacement_pattern') }"
-                  :placeholder="t('dist.filter.replacement_pattern')"
-                  maxlength="240"
-                  @update:value="(text: string) => setReplacement(index, 'pattern', text)"
-                />
-                <n-input
-                  :value="value.replacement"
-                  :input-props="{ 'aria-label': t('dist.filter.replacement_value') }"
-                  :placeholder="t('dist.filter.replacement_value')"
-                  maxlength="1024"
-                  @update:value="(text: string) => setReplacement(index, 'replacement', text)"
-                />
-              </n-space>
-            </template>
-          </n-dynamic-input>
-        </n-form-item>
-        <n-form-item :label="t('dist.filter.footer')">
-          <n-input v-model:value="footer" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" maxlength="1024" />
-          <template #feedback>{{ t('dist.filter.footer_hint', { example: footerExample }) }}</template>
-        </n-form-item>
-        <n-form-item>
-          <n-checkbox v-model:checked="includeSourceLink">{{ t("dist.filter.source_link") }}</n-checkbox>
-        </n-form-item>
-      </template>
-      <n-divider />
-      <n-form-item :label="t('dist.filter.sample_text')">
-        <n-input v-model:value="sampleText" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" maxlength="4096" />
-      </n-form-item>
-      <n-form-item :label="t('dist.filter.sample_kind')">
-        <n-select v-model:value="sampleKind" :options="sampleOptions" />
-      </n-form-item>
-      <n-form-item v-if="sampleKind !== 'text' && sampleKind !== 'poll'" :label="t('dist.filter.sample_size')">
-        <n-input-number v-model:value="sampleSize" :min="1" :precision="0" clearable />
-      </n-form-item>
-      <n-form-item v-if="expectsOutput" :label="t('dist.filter.sample_output')">
-        <n-input v-model:value="sampleOutput" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" maxlength="4096" />
-      </n-form-item>
-      <n-form-item v-if="mode !== 'native' && (includeSourceLink || footer.includes('{source_link}'))" :label="t('dist.filter.sample_message_id')">
-        <n-input-number v-model:value="sampleMessageID" :min="1" :max="2147483647" :precision="0" clearable placeholder="1" />
-      </n-form-item>
-      <n-space align="center" justify="space-between">
-        <n-checkbox v-model:checked="sampleForwarded">{{ t("dist.filter.sample_forwarded") }}</n-checkbox>
-        <n-button secondary :loading="previewing" :disabled="sampleKind === 'text' && !sampleText.trim()" @click="preview">
-          {{ t("dist.filter.preview") }}
-        </n-button>
-      </n-space>
-      <n-alert v-if="previewError" class="mt-md" type="error">{{ t(previewError) }}</n-alert>
-      <n-alert v-else-if="result" class="mt-md" :type="previewTone">
-        {{ result.reason ? t("dist.reason." + result.reason) : t(result.review_required ? "dist.review.preview_held" : "dist.filter." + result.result) }}
-      </n-alert>
-      <n-form-item v-if="previewBody" class="mt-md" :label="t('dist.filter.preview_body')">
-        <n-card v-if="richPreview" class="forwarding-preview" size="small"><component :is="richPreview" /></n-card>
-        <n-input v-else :value="previewBody" type="textarea" readonly :autosize="{ minRows: 2, maxRows: 8 }" />
-      </n-form-item>
-    </n-collapse-item>
-  </n-collapse>
+  <n-divider title-placement="left">{{ t("dist.filter.settings") }}</n-divider>
+  <n-form-item>
+    <n-checkbox :checked="!!filters.forward_original_only" @update:checked="setOriginalOnly">
+      {{ t("dist.filter.original") }}
+    </n-checkbox>
+  </n-form-item>
+  <n-form-item v-for="field in listFields" :key="field" :label="t('dist.filter.' + field)">
+    <n-input
+      :value="lines[field]"
+      type="textarea"
+      :autosize="{ minRows: 2, maxRows: 5 }"
+      :placeholder="t('dist.filter.one_per_line')"
+      @update:value="(text: string) => setLines(field, text)"
+    />
+  </n-form-item>
+  <n-form-item :label="t('dist.filter.media_kinds')">
+    <n-select
+      :value="filters.media_kinds ?? []"
+      :options="attachmentOptions"
+      :placeholder="t('dist.filter.unlimited')"
+      multiple
+      clearable
+      @update:value="setMediaKinds"
+    />
+  </n-form-item>
+  <n-form-item :label="t('dist.filter.media_limit')">
+    <n-input-number v-model:value="maxMediaMiB" :min="0.01" :precision="2" :placeholder="t('dist.filter.unlimited')" clearable />
+  </n-form-item>
+  <template v-if="mode !== 'native'">
+    <n-form-item :label="t('dist.filter.replacements')">
+      <n-dynamic-input v-model:value="replacements" :on-create="newReplacement" :max="12">
+        <template #default="{ value, index }">
+          <n-space vertical size="small" style="width: 100%">
+            <n-input
+              :value="value.pattern"
+              :input-props="{ 'aria-label': t('dist.filter.replacement_pattern') }"
+              :placeholder="t('dist.filter.replacement_pattern')"
+              maxlength="240"
+              @update:value="(text: string) => setReplacement(index, 'pattern', text)"
+            />
+            <n-input
+              :value="value.replacement"
+              :input-props="{ 'aria-label': t('dist.filter.replacement_value') }"
+              :placeholder="t('dist.filter.replacement_value')"
+              maxlength="1024"
+              @update:value="(text: string) => setReplacement(index, 'replacement', text)"
+            />
+          </n-space>
+        </template>
+      </n-dynamic-input>
+    </n-form-item>
+    <ForwardingFooterEditor v-model="footer" :maxlength="1024" />
+    <n-form-item>
+      <n-checkbox v-model:checked="includeSourceLink">{{ t("dist.filter.source_link") }}</n-checkbox>
+    </n-form-item>
+  </template>
+  <n-divider title-placement="left">{{ t("dist.filter.preview_section") }}</n-divider>
+  <n-form-item :label="t('dist.filter.sample_text')">
+    <n-input v-model:value="sampleText" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" maxlength="4096" />
+  </n-form-item>
+  <n-form-item :label="t('dist.filter.sample_kind')">
+    <n-select v-model:value="sampleKind" :options="sampleOptions" />
+  </n-form-item>
+  <n-form-item v-if="sampleKind !== 'text' && sampleKind !== 'poll'" :label="t('dist.filter.sample_size')">
+    <n-input-number v-model:value="sampleSize" :min="1" :precision="0" clearable />
+  </n-form-item>
+  <n-form-item v-if="expectsOutput" :label="t('dist.filter.sample_output')">
+    <n-input v-model:value="sampleOutput" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" maxlength="4096" />
+  </n-form-item>
+  <n-form-item v-if="mode !== 'native' && (includeSourceLink || footer.includes('{source_link}'))" :label="t('dist.filter.sample_message_id')">
+    <n-input-number v-model:value="sampleMessageID" :min="1" :max="2147483647" :precision="0" clearable placeholder="1" />
+  </n-form-item>
+  <n-space align="center" justify="space-between">
+    <n-checkbox v-model:checked="sampleForwarded">{{ t("dist.filter.sample_forwarded") }}</n-checkbox>
+    <n-button secondary :loading="previewing" :disabled="sampleKind === 'text' && !sampleText.trim()" @click="preview">
+      {{ t("dist.filter.preview") }}
+    </n-button>
+  </n-space>
+  <n-alert v-if="previewError" class="mt-md" type="error">{{ t(previewError) }}</n-alert>
+  <n-alert v-else-if="result" class="mt-md" :type="previewTone">
+    {{ result.reason ? t("dist.reason." + result.reason) : t(result.review_required ? "dist.review.preview_held" : "dist.filter." + result.result) }}
+  </n-alert>
+  <n-form-item v-if="previewBody" class="mt-md" :label="t('dist.filter.preview_body')">
+    <n-card v-if="richPreview" class="forwarding-preview" size="small"><component :is="richPreview" /></n-card>
+    <n-input v-else :value="previewBody" type="textarea" readonly :autosize="{ minRows: 2, maxRows: 8 }" />
+  </n-form-item>
 </template>
 
 <script setup lang="ts">
@@ -98,11 +93,11 @@ import { isAxiosError } from "axios";
 import { previewDistributionFilters, type DistributionFilters, type FilterPreview, type TextReplacement } from "@/api/distribution";
 import { useI18n } from "@/i18n";
 import { renderTelegramText } from "@/utils/telegramText";
+import ForwardingFooterEditor from "@/components/ForwardingFooterEditor.vue";
 
 const filters = defineModel<DistributionFilters>({ required: true });
 const props = defineProps<{ community: string; mode: string; sourceAsset?: string; externalUsername?: string; targetAsset?: string }>();
 const { t } = useI18n();
-const footerExample = "[Source]({source_link}) @{target_channel}";
 const listFields = ["keywords", "blacklist", "patterns", "blacklist_patterns", "output_blacklist_patterns"] as const;
 type ListField = typeof listFields[number];
 const lines = reactive({
@@ -120,7 +115,7 @@ const bytesPerMiB = 1 << 20;
 const maxMediaMiB = computed({
   get: () => filters.value.max_media_bytes ? filters.value.max_media_bytes / bytesPerMiB : null,
   set: value => {
-    filters.value = { ...filters.value, max_media_bytes: value == null ? undefined : Math.round(value * bytesPerMiB) };
+    filters.value = { ...filters.value, max_media_bytes: value == null || value <= 0 ? undefined : Math.round(value * bytesPerMiB) };
   },
 });
 const replacements = computed({
@@ -166,7 +161,7 @@ function setOriginalOnly(value: boolean) {
 }
 
 function setMediaKinds(value: string[]) {
-  filters.value = { ...filters.value, media_kinds: value };
+  filters.value = { ...filters.value, media_kinds: value.length ? value : undefined };
 }
 
 function newReplacement(): TextReplacement {

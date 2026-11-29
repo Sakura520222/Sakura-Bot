@@ -3,6 +3,7 @@
 package distribution
 
 import (
+	"fmt"
 	"net/url"
 	"regexp"
 	"slices"
@@ -17,14 +18,18 @@ import (
 const sourceLinkVariable = "{source_link}"
 const targetChannelVariable = "{target_channel}"
 
-var footerVariablePattern = regexp.MustCompile(regexp.QuoteMeta(sourceLinkVariable) + "|@?" + regexp.QuoteMeta(targetChannelVariable))
+var footerVariablePattern = regexp.MustCompile(`\{(?:source_link|source_title|source_channel|target_title|message_id)\}|@?\{target_channel\}`)
 
 func (f *RuleFilters) NeedsSourceLink() bool {
 	return f != nil && (f.SourceLink || strings.Contains(f.Footer, sourceLinkVariable))
 }
 
 func (f *RuleFilters) NeedsTargetChannel() bool {
-	return f != nil && strings.Contains(f.Footer, targetChannelVariable)
+	return f != nil && (strings.Contains(f.Footer, targetChannelVariable) || strings.Contains(f.Footer, "{target_title}"))
+}
+
+func (f *RuleFilters) NeedsSourceMetadata() bool {
+	return f.NeedsSourceLink() || f != nil && (strings.Contains(f.Footer, "{source_title}") || strings.Contains(f.Footer, "{source_channel}"))
 }
 
 func compileFooter(template string) (Content, error) {
@@ -46,6 +51,19 @@ func validFooterURL(raw string) bool {
 
 func renderFooter(footer Content, rule Rule, messageID int64) (Content, string) {
 	f := rule.Filters
+	if strings.Contains(f.Footer, "{assistant_bot}") || strings.Contains(f.Footer, "{submission}") {
+		var assistant, submission string
+		if user := PublicChannelUsername(rule.FooterBotUsername); user != "" {
+			assistant = fmt.Sprintf("[助手BOT](https://t.me/%s)", user)
+			submission = fmt.Sprintf("[投稿](https://t.me/%s?start=submit)", user)
+		}
+		expanded := strings.NewReplacer("{assistant_bot}", assistant, "{submission}", submission).Replace(f.Footer)
+		var err error
+		footer, err = compileFooter(expanded)
+		if err != nil {
+			return Content{}, "filter_invalid"
+		}
+	}
 	var source, username, name, mention string
 	if f.NeedsSourceLink() {
 		source = sourcePostLink(rule, messageID)
@@ -70,7 +88,27 @@ func renderFooter(footer Content, rule Rule, messageID int64) (Content, string) 
 		}
 	}
 	// Substitute into the rendered text so metadata cannot introduce Markdown.
-	labels := strings.NewReplacer(sourceLinkVariable, source, "@"+targetChannelVariable, mention, targetChannelVariable, name)
+	sourceTitle, sourceUsername := rule.SourceTitle, rule.SourceUsername
+	if rule.External != nil {
+		sourceTitle, sourceUsername = rule.External.Title, rule.External.Username
+	}
+	sourceID := ""
+	if rule.SourceChat != 0 {
+		sourceID = strconv.FormatInt(rule.SourceChat, 10)
+	}
+	if sourceTitle == "" {
+		sourceTitle = sourceUsername
+		if sourceTitle == "" {
+			sourceTitle = sourceID
+		}
+	}
+	targetTitle := rule.TargetTitle
+	if targetTitle == "" {
+		targetTitle = name
+	}
+	labels := strings.NewReplacer(sourceLinkVariable, source, "@"+targetChannelVariable, mention, targetChannelVariable, name,
+		"{source_title}", sourceTitle, "{source_channel}", sourceID, "{target_title}", targetTitle,
+		"{message_id}", strconv.FormatInt(messageID, 10))
 	footer, fits := replaceStyledText(footer, footerVariablePattern, func(dst []byte, src string, match []int) []byte {
 		return append(dst, labels.Replace(src[match[0]:match[1]])...)
 	}, true)

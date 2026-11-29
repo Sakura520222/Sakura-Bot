@@ -65,7 +65,12 @@ func (s *Store) Mappings(ctx context.Context, c, rule string) ([]Mapping, error)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.scoped.QueryContext(ctx, "SELECT "+mapFields+" FROM forward_message_mappings WHERE tenant_id=? AND community_id=? AND rule_id=? ORDER BY updated_at DESC,id DESC LIMIT 50", tid, c, rule)
+	rows, err := s.scoped.QueryContext(ctx, `WITH RECURSIVE rule_history AS (
+ SELECT id FROM forwarding_rules WHERE tenant_id=? AND community_id=? AND id=?
+ UNION ALL
+ SELECT r.id FROM forwarding_rules r JOIN rule_history h ON r.replaced_by=h.id WHERE r.tenant_id=? AND r.community_id=?
+) SELECT `+mapFields+` FROM forward_message_mappings WHERE tenant_id=? AND community_id=?
+ AND rule_id IN (SELECT id FROM rule_history) ORDER BY updated_at DESC,id DESC LIMIT 50`, tid, c, rule, tid, c, tid, c)
 	if err != nil {
 		return nil, err
 	}

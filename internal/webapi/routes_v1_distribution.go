@@ -174,16 +174,9 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			if id == "" {
-				target, targetErr := s.tenantRepo.GetManagedChat(r.Context(), rule.Target)
-				if targetErr != nil {
-					err = targetErr
-					break
-				}
-				if !target.Enabled || target.CommunityID != c || target.ChatType != tenant.ChatTypeChannel {
-					err = distribution.ErrMissing
-					break
-				}
+			if _, targetErr := s.previewForwardingChannel(r.Context(), c, rule.Target); targetErr != nil {
+				err = targetErr
+				break
 			}
 			rule.External, err = s.distributionExternalSource(r, c, id, *input.External)
 			if err != nil {
@@ -318,7 +311,10 @@ func (s *Server) previewDistributionFilters(w http.ResponseWriter, r *http.Reque
 	for _, item := range items {
 		if item.ID == community {
 			rule := distribution.Rule{Mode: input.Mode, Filters: input.Filters}
-			if input.Filters.NeedsSourceLink() {
+			if s.deps.Config != nil {
+				rule.FooterBotUsername = s.deps.Config.QABotUsername()
+			}
+			if input.Filters.NeedsSourceMetadata() {
 				switch {
 				case input.SourceAsset != "" && input.ExternalUsername != "":
 					s.distributionError(w, distribution.ErrRuleFilters)
@@ -331,8 +327,14 @@ func (s *Server) previewDistributionFilters(w http.ResponseWriter, r *http.Reque
 					}
 					rule.SourceChat = source.TelegramChatID
 					rule.SourceUsername = source.Username
+					rule.SourceTitle = source.Title
 				case input.ExternalUsername != "":
 					rule.External = &distribution.ExternalSource{Username: input.ExternalUsername}
+					if s.deps.ResolveDistributionSource != nil {
+						if source, err := s.deps.ResolveDistributionSource(r.Context(), distribution.PublicChannelUsername(input.ExternalUsername)); err == nil {
+							rule.SourceChat, rule.External = source.ChatID, &source
+						}
+					}
 				}
 			}
 			if input.Filters.NeedsTargetChannel() && input.TargetAsset != "" {
@@ -374,19 +376,21 @@ type externalDistributionInput struct {
 }
 
 func (s *Server) distributionExternalSource(r *http.Request, community, ruleID string, input externalDistributionInput) (*distribution.ExternalSource, error) {
+	name := distribution.PublicChannelUsername(input.Username)
+	if name == "" {
+		return nil, distribution.ErrRule
+	}
 	if ruleID != "" {
 		current, err := s.deps.Distribution.Get(r.Context(), community, ruleID)
 		if err != nil {
 			return nil, err
 		}
-		if current.External == nil || input.UserBot != current.External.UserBot || input.Edge != current.External.Edge {
-			return nil, distribution.ErrRule
+		if current.External != nil && name == current.External.Username && input.UserBot == current.External.UserBot && input.Edge == current.External.Edge {
+			return current.External, nil
 		}
-		return current.External, nil
 	}
-	name := distribution.PublicChannelUsername(input.Username)
-	if name == "" {
-		return nil, distribution.ErrRule
+	if s.deps.ResolveDistributionSource == nil {
+		return nil, distribution.ErrMissing
 	}
 	if input.Edge != "" {
 		if err := s.deps.Distribution.CheckCollectorDevice(r.Context(), input.Edge); err != nil {

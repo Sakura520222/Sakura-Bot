@@ -519,7 +519,7 @@ func (s *Service) admitResource(ctx context.Context, queryRow func(context.Conte
 	case "managed_chats":
 		countSQL, limit = `SELECT COUNT(*) FROM managed_chats WHERE tenant_id=?`, ent.MaxManagedChats
 	case "forwarding_rules":
-		countSQL, limit = `SELECT COUNT(*) FROM forwarding_rules WHERE tenant_id=?`, ent.MaxForwardingRules
+		countSQL, limit = `SELECT COUNT(*) FROM forwarding_rules WHERE tenant_id=? AND replaced_by=''`, ent.MaxForwardingRules
 	case "communities":
 		countSQL, limit = `SELECT COUNT(*) FROM communities WHERE tenant_id=?`, ent.MaxCommunities
 	case "members":

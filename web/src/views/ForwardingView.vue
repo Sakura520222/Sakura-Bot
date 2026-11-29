@@ -157,39 +157,7 @@
 
         <n-divider title-placement="left" class="fw-divider">消息页脚</n-divider>
 
-        <n-form-item label="页脚模板" path="footer_template">
-          <n-select
-            :value="pickedTemplate"
-            :options="footerTemplateOptions"
-            clearable
-            placeholder="选择模板并填入自定义页脚"
-            @update:value="applyFooterTemplate"
-          />
-          <template #feedback>套用后可继续手动编辑；页脚留空将使用全局默认底栏。</template>
-        </n-form-item>
-        <n-form-item label="自定义页脚" path="custom_footer">
-          <n-input
-            v-model:value="ruleForm.custom_footer"
-            type="textarea"
-            :rows="3"
-            :placeholder="defaultFooterTemplate"
-          />
-        </n-form-item>
-        <n-form-item label="占位符" path="placeholders">
-          <n-space size="small" vertical>
-            <n-space size="small">
-              <n-tooltip v-for="placeholder in footerPlaceholders" :key="placeholder.value">
-                <template #trigger>
-                  <n-tag size="small" class="cursor-pointer" @click="insertFooterPlaceholder(placeholder.value)">
-                    {{ placeholder.value }}
-                  </n-tag>
-                </template>
-                {{ placeholder.description }}
-              </n-tooltip>
-            </n-space>
-            <n-text depth="3" class="fw-help">点击标签可追加到自定义页脚，悬停查看说明。</n-text>
-          </n-space>
-        </n-form-item>
+        <ForwardingFooterEditor v-model="ruleForm.custom_footer" />
       </n-form>
 
       <template #footer>
@@ -220,6 +188,7 @@ import {
 import { getChannelName as formatChannelName } from "@/utils/formatters";
 import { channelReferenceKey } from "@/utils/monitoring-channels";
 import { useChannelLabels } from "@/composables/useChannelLabels";
+import ForwardingFooterEditor from "@/components/ForwardingFooterEditor.vue";
 
 const { channelName: getChannelName, setConfiguredChannels, loadJoinedChannels } = useChannelLabels();
 
@@ -239,7 +208,6 @@ const showModal = ref(false);
 const saving = ref(false);
 const editingIndex = ref(-1);
 const formRef = ref<FormInst | null>(null);
-const pickedTemplate = ref<string | null>(null);
 const sourceChannelsLoading = ref(false);
 const targetChannelsLoading = ref(false);
 const userbotChannels = ref<UserBotChannel[]>([]);
@@ -263,51 +231,6 @@ const modeFilterOptions = [
   { label: "全部模式", value: "all" },
   { label: "复制模式", value: "copy" },
   { label: "转发模式", value: "forward" },
-];
-
-const footerTemplates = [
-  {
-    label: "全局默认",
-    value: "[Source]({source_link}) {target_channel}\n🌸[助推](https://t.me/boost/{target_channel}) | {assistant_bot} | {submission}",
-  },
-  {
-    label: "简洁来源",
-    value: "📢 来源: {source_title}\n🔗 {source_link}",
-  },
-  {
-    label: "频道署名",
-    value: "Source: {source_title} | {source_link}",
-  },
-  {
-    label: "完整信息",
-    value: "📌 来源频道: {source_title}\n🎯 目标频道: {target_title}\n🆔 消息 ID: {message_id}\n🔗 原文: {source_link}",
-  },
-  {
-    label: "仅原文链接",
-    value: "🔗 {source_link}",
-  },
-  {
-    label: "清空自定义页脚",
-    value: "",
-  },
-];
-
-const defaultFooterTemplate = footerTemplates[0].value;
-
-const footerTemplateOptions = footerTemplates.map((template) => ({
-  label: template.label,
-  value: template.value,
-}));
-
-const footerPlaceholders = [
-  { value: "{source_link}", description: "源消息链接" },
-  { value: "{source_title}", description: "源频道名称" },
-  { value: "{target_title}", description: "目标频道名称" },
-  { value: "{source_channel}", description: "源频道 ID" },
-  { value: "{target_channel}", description: "目标频道用户名或 ID" },
-  { value: "{message_id}", description: "消息 ID" },
-  { value: "{assistant_bot}", description: "助手 BOT 链接" },
-  { value: "{submission}", description: "投稿链接" },
 ];
 
 const sourceChannelOptions = computed<SelectOption[]>(() => {
@@ -385,18 +308,6 @@ function dedupeOptions(options: SelectOption[]) {
     seen.add(value);
     return true;
   });
-}
-
-function applyFooterTemplate(value: string | null) {
-  pickedTemplate.value = value;
-  if (value === null) return;
-  ruleForm.custom_footer = value;
-}
-
-function insertFooterPlaceholder(placeholder: string) {
-  ruleForm.custom_footer = ruleForm.custom_footer
-    ? `${ruleForm.custom_footer}${ruleForm.custom_footer.endsWith(" ") ? "" : " "}${placeholder}`
-    : placeholder;
 }
 
 /** 过滤条件单元格：最多展示 2 个标签 + 溢出计数，悬停 tooltip 看全量 */
@@ -485,7 +396,6 @@ const columns: DataTableColumns<RuleRow> = [
 
 function openAddRule() {
   editingIndex.value = -1;
-  pickedTemplate.value = null;
   Object.assign(ruleForm, { source_channel: "", target_channel: "", copy_mode: false, keywords: [], blacklist: [], custom_footer: "" });
   formRef.value?.restoreValidation();
   showModal.value = true;
@@ -494,7 +404,6 @@ function openAddRule() {
 function openEditRule(index: number) {
   const rule = rules.value[index] ?? {};
   editingIndex.value = index;
-  pickedTemplate.value = null;
   Object.assign(ruleForm, {
     source_channel: (rule.source_channel as string) || "",
     target_channel: (rule.target_channel as string) || "",

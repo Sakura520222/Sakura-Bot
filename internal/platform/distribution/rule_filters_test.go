@@ -50,3 +50,44 @@ func TestFilterHandlesOlderMappingsAndExemptsDeletion(t *testing.T) {
 		t.Fatalf("content policy blocked an authorized deletion: %+v %+v", input, output)
 	}
 }
+
+func TestUnsetAttachmentFiltersAllowAllTypesAndSizes(t *testing.T) {
+	samples := []FilterSample{{Kind: "document", Size: 350 << 20}, {Kind: "photo", Size: 0}}
+	for _, filters := range []*RuleFilters{nil, {}, {MediaKinds: []string{}, MaxMediaBytes: 0}} {
+		rule := Rule{Mode: "copy", Filters: filters}
+		preview, err := PreviewFilters(rule, samples)
+		if err != nil || preview.Result != "allowed" {
+			t.Fatalf("unset attachment filters blocked a sample: %+v %v", preview, err)
+		}
+		batch := Batch{Rule: rule, Items: []Mapping{
+			{Desired: Content{Kind: "document", Media: Media{Size: samples[0].Size}}},
+			{Desired: Content{Kind: "photo"}},
+		}}
+		if result := batch.FilterSource(); result.Status != "" {
+			t.Fatalf("unset attachment filters blocked delivery: %+v", result)
+		}
+	}
+}
+
+func TestFooterTemplateVariablesRenderThroughPreview(t *testing.T) {
+	rule := Rule{
+		Mode: "copy", SourceChat: -1001234567890, SourceUsername: "source", SourceTitle: "Source *title*",
+		TargetChat: -1009876543210, TargetUsername: "target", TargetTitle: "Target title", FooterBotUsername: "assistant_bot",
+		Filters: &RuleFilters{Footer: "{source_title} | {target_title} | {source_channel} | {message_id} | [Source]({source_link}) {target_channel}\n🌸[助推](https://t.me/boost/{target_channel}) | {assistant_bot} | {submission}"},
+	}
+	result, err := PreviewFilters(rule, []FilterSample{{Text: "原帖", Kind: "text", MessageID: 15}})
+	if err != nil || result.Result != "allowed" || result.Output[0] != "原帖\n\nSource *title* | Target title | -1001234567890 | 15 | Source target\n🌸助推 | 助手BOT | 投稿" {
+		t.Fatalf("template variables did not render: %+v %v", result, err)
+	}
+	links := map[string]bool{}
+	for _, entity := range result.OutputEntities[0] {
+		if entity.Type == "text_link" {
+			links[entity.URL] = true
+		}
+	}
+	for _, link := range []string{"https://t.me/source/15", "https://t.me/boost/target", "https://t.me/assistant_bot", "https://t.me/assistant_bot?start=submit"} {
+		if !links[link] {
+			t.Fatalf("template link %s missing: %+v", link, result.OutputEntities[0])
+		}
+	}
+}

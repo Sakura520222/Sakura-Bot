@@ -202,12 +202,14 @@ func TestMySQLSubmissionReviewMigrationPreservesLegacyReview(t *testing.T) {
 	if _, err := raw.ExecContext(ctx, `INSERT INTO submissions VALUES (42,?,?,'approved',819,UTC_TIMESTAMP())`, tenant.DefaultTenantID, tenant.DefaultCommunityID); err != nil {
 		t.Fatal(err)
 	}
-	migrations := tenantstore.P0Migrations()
-	last := migrations[len(migrations)-1]
-	if last.Version != 68 {
-		t.Fatalf("expected review migration V68, got %d", last.Version)
+	var reviewMigration database.Migration
+	for _, migration := range tenantstore.P0Migrations() {
+		if migration.Version == 68 {
+			reviewMigration = migration
+			break
+		}
 	}
-	runner, err := database.NewMigrationRunner(last)
+	runner, err := database.NewMigrationRunner(reviewMigration)
 	if err != nil {
 		t.Fatal(err)
 	}

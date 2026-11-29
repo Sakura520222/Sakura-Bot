@@ -159,6 +159,7 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 	if secret != "" {
 		r.Handler = botapi.NewWebhookHandler(func(_ context.Context, id string) (string, bool, error) { return secret, id == r.account, nil }, r.enqueue)
 	}
+	r.distribution.UseFooterBotUsername(cfg.QABotUsername)
 	return r, nil
 }
 

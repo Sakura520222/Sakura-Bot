@@ -640,6 +640,7 @@ func P0Migrations() []database.Migration {
 		activityReportMigration(),
 		scheduledPublicationMigration(),
 		submissionReviewMigration(),
+		distributionRuleEditMigration(),
 	}
 }
 
