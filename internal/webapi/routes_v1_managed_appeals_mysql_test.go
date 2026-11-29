@@ -86,7 +86,7 @@ func TestMySQLManagedMemberAppeals(t *testing.T) {
 		Roles: []string{tenant.RoleTenantOwner}, Locale: "en-US"}
 	groups := func(scope tenant.Context, seniorChat int64) *tenant.ManagedChat {
 		t.Helper()
-		chat, err := repo.BindManagedChat(tenant.WithContext(ctx, scope), scope.CommunityID, seniorChat, tenant.ChatTypeGroup, "Fixture group", "")
+		chat, err := repo.BindManagedChat(tenant.WithContext(ctx, scope), scope.CommunityID, seniorChat, tenant.ChatTypeSupergroup, "Fixture group", "")
 		if err != nil {
 			t.Fatal(err)
 		}

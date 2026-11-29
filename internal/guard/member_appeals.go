@@ -162,8 +162,8 @@ JOIN platform_users u ON u.id=m.user_id AND u.status='active'
 JOIN user_identities i ON i.user_id=u.id AND i.provider=?
 JOIN managed_chats b ON b.tenant_id=m.tenant_id AND b.community_id=? AND b.telegram_chat_id=? AND b.enabled=TRUE
 LEFT JOIN team_community_grants g ON g.tenant_id=m.tenant_id AND g.community_id=b.community_id AND g.user_id=m.user_id
-WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' AND b.chat_type=?`,
-		identity.ProviderTelegramOIDC, scope.Community, chatID, scope.Tenant, actorID, tenant.ChatTypeGroup)
+WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' AND b.chat_type IN (?,?)`,
+		identity.ProviderTelegramOIDC, scope.Community, chatID, scope.Tenant, actorID, tenant.ChatTypeGroup, tenant.ChatTypeSupergroup)
 	if err != nil || row == nil {
 		return 0, err
 	}

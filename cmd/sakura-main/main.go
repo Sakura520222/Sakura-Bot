@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -24,6 +26,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
+	"github.com/Sakura520222/Sakura-Bot/internal/webapi"
 )
 
 func main() {
@@ -36,6 +39,7 @@ func run() int {
 	adoptMedia := flag.Bool("adopt-local-media", false, "验证并迁移原租户本地媒体到已配置的 S3 桶")
 	backfill := flag.Bool("backfill-channel-ids", false, "分批补齐原租户历史记录的 Telegram 频道标识")
 	guardBackfill := flag.Bool("backfill-guard-state", false, "分批复制原 Guard 名单、申诉草稿和助手心跳至租户表")
+	adoptGuardGroups := flag.String("adopt-original-guard-groups", "", "迁移旧 Guard 的已启用群组。用 check 核对，或提供核对结果中的 plan_sha256 以执行")
 	controlPlane := flag.Bool("control-plane", false, "启动托管控制台/API 服务")
 	setupOwner := flag.String("bootstrap-owner", "", "从服务器初始化本地平台所有者，值为用户名")
 	ownerPasswordFile := flag.String("owner-password-file", "", "本地所有者密码文件，仅用于 --bootstrap-owner")
@@ -58,7 +62,7 @@ func run() int {
 		return 0
 	}
 	modes := 0
-	for _, enabled := range []bool{*guardBackfill, *backfill, *adoptMedia, *restoreConfig != 0, *exportState != "", *importConfig, *exportConfig != "", *controlPlane, *setupOwner != "", *migratePlatform, *workflowArchive != "", *prepareMainWebhook, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors, *allInOne} {
+	for _, enabled := range []bool{*guardBackfill, *adoptGuardGroups != "", *backfill, *adoptMedia, *restoreConfig != 0, *exportState != "", *importConfig, *exportConfig != "", *controlPlane, *setupOwner != "", *migratePlatform, *workflowArchive != "", *prepareMainWebhook, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors, *allInOne} {
 		if enabled {
 			modes++
 		}
@@ -70,6 +74,32 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *adoptGuardGroups != "" {
+		expected := *adoptGuardGroups
+		if expected == "check" {
+			expected = ""
+		} else if _, err := hex.DecodeString(expected); len(expected) != 64 || err != nil {
+			flag.Usage()
+			return 2
+		}
+		cfg := config.Default()
+		manager := db.NewMain(cfg)
+		if err := manager.OpenMain(ctx); err != nil {
+			slog.Error("打开群组迁移数据库失败", "error", err)
+			return 1
+		}
+		defer manager.Close()
+		report, err := webapi.AdoptOriginalGuardGroups(ctx, cfg, manager.PlatformDB(), expected)
+		if err != nil {
+			slog.Error("原 Guard 群组迁移失败", "error", err)
+			return 1
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
+			slog.Error("写入群组迁移结果失败", "error", err)
+			return 1
+		}
+		return 0
+	}
 	if *guardBackfill {
 		manager := db.NewMain(config.Default())
 		if err := manager.OpenMain(ctx); err != nil {

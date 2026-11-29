@@ -16,6 +16,17 @@
 
 首次平台所有者由部署者在服务器用 `sakura-main --bootstrap-owner` 建立。自部署如需在 WebUI 创建首个管理员，先在服务端配置至少 32 字符的随机 `WEBUI_SETUP_TOKEN`。已有管理员仍使用原密码登录。
 
+### 接入原 Guard 群组
+
+在原容器中核对已启用的旧 Guard 群组。主 Bot 权限和 `REPORT_ADMIN_IDS` 中的管理员归属沿用社区绑定的 Telegram 校验。已归属其他社区或租户的群组计入冲突。
+
+```bash
+docker exec sakura-bot sakura-main --adopt-original-guard-groups=check
+docker exec sakura-bot sakura-main --adopt-original-guard-groups="$plan_sha256"
+```
+
+第二条命令的 `plan_sha256` 取自第一条命令的 JSON 结果。执行时重新核对权限和启用群组，并在同一事务接入默认社区。结果中的 `new_assets` 是本次写入的资产 ID，可供部署核对。
+
 ### 使用原 Bot 账号接收 Webhook
 
 原项目可以通过 `SAKURA_ORIGINAL_PROCESS_GROUP=true`、`SAKURA_WORKER_MODE=external` 启动原 WebUI、平台工作器和 QA。三者由原服务统一启动和停止，外部继续通过原 WebUI 端口访问。
