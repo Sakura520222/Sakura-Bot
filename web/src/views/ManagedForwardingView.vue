@@ -42,7 +42,7 @@
         </n-form-item>
         <template v-if="draft.external_source">
           <n-form-item :label="t('dist.external_channel')">
-            <n-input v-model:value="draft.external_source.username" placeholder="https://t.me/channel" maxlength="75" :disabled="!!draft.id" />
+            <n-input :value="draft.external_source?.username" placeholder="https://t.me/channel" maxlength="75" :disabled="!!draft.id" @update:value="setExternalUsername" />
           </n-form-item>
           <n-form-item :label="t('dist.external_collector')">
             <n-select :value="collectorValue" :options="collectorOptions" :loading="loadingCollectors" :disabled="!!draft.id || !externalReady" :placeholder="t('dist.external_collector')" @update:value="selectCollector" />
@@ -51,9 +51,9 @@
             <n-text depth="2">{{ t(externalReady ? collectorHint : 'dist.external_disabled') }}</n-text>
             <router-link v-if="externalReady && mayManageAccounts" :to="{ name: 'UserBot' }">{{ t('platform.nav.telegram_accounts') }}</router-link>
           </n-space>
-          <template v-if="draft.external_source.edge_device_id">
-            <n-form-item v-if="draft.external_source.telegram_chat_id" :label="t('dist.external_edge_authorize')">
-              <n-input :value="'sakura-worker edge allow --channel=' + draft.external_source.telegram_chat_id" readonly />
+          <template v-if="draft.external_source?.edge_device_id">
+            <n-form-item v-if="draft.external_source?.telegram_chat_id" :label="t('dist.external_edge_authorize')">
+              <n-input :value="'sakura-worker edge allow --channel=' + draft.external_source?.telegram_chat_id" readonly />
             </n-form-item>
             <n-text v-else depth="2">{{ t('dist.external_edge_after_save') }}</n-text>
           </template>
@@ -283,6 +283,10 @@ function selectSource(value: string) {
     draft.value.external_source = undefined;
     if (value === draft.value.target_asset) draft.value.target_asset = "";
   }
+}
+
+function setExternalUsername(value: string) {
+  if (draft.value.external_source) draft.value.external_source.username = value;
 }
 
 function selectCollector(value: string) {
