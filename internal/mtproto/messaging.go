@@ -49,6 +49,20 @@ func cryptoRandInt64() int64 {
 
 // BuildInlineMarkup 将 [][]InlineButton 转换为 gotd/td 的 *tg.ReplyInlineMarkup。
 func BuildInlineMarkup(rows [][]InlineButton) *tg.ReplyInlineMarkup {
+	return buildInlineMarkup(rows, nil)
+}
+
+func (c *Client) inlineMarkup(ctx context.Context, rows [][]InlineButton) *tg.ReplyInlineMarkup {
+	return buildInlineMarkup(c.cleanButtons(rows), func(id int64) tg.InputUserClass {
+		resolved, err := c.Peers().ResolveInputUser(ctx, nil, id)
+		if user, ok := resolved.(*tg.InputUser); err == nil && ok && user.UserID == id && user.AccessHash != 0 {
+			return user
+		}
+		return nil
+	})
+}
+
+func buildInlineMarkup(rows [][]InlineButton, resolveProfile func(int64) tg.InputUserClass) *tg.ReplyInlineMarkup {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -59,6 +73,12 @@ func BuildInlineMarkup(rows [][]InlineButton) *tg.ReplyInlineMarkup {
 		}
 		btns := make([]tg.KeyboardInlineButton, 0, len(row))
 		for _, b := range row {
+			if b.ProfileID > 0 && resolveProfile != nil {
+				if user := resolveProfile(b.ProfileID); user != nil {
+					btns = append(btns, tg.KeyboardInlineButton{Text: b.Text, Type: &tg.InputInlineButtonTypeUserProfile{UserID: user}})
+					continue
+				}
+			}
 			switch {
 			case b.URL != "":
 				btns = append(btns, markup.URL(b.Text, b.URL))
@@ -128,7 +148,7 @@ func (c *Client) sendMessageWithID(ctx context.Context, target any, text string,
 	if opts.ReplyToMsgID > 0 {
 		req.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: opts.ReplyToMsgID})
 	}
-	if markup := BuildInlineMarkup(c.cleanButtons(opts.Buttons)); markup != nil {
+	if markup := c.inlineMarkup(ctx, opts.Buttons); markup != nil {
 		req.SetReplyMarkup(markup)
 	}
 	if c.richMessages || opts.SourceRich != nil {
@@ -283,7 +303,7 @@ func (c *Client) EditMessage(ctx context.Context, target any, messageID int, tex
 			}
 		}
 	}
-	if markup := BuildInlineMarkup(c.cleanButtons(opts.Buttons)); markup != nil {
+	if markup := c.inlineMarkup(ctx, opts.Buttons); markup != nil {
 		req.SetReplyMarkup(markup)
 	} else if opts.Buttons != nil && !c.richMessages {
 		req.SetReplyMarkup(&tg.ReplyInlineMarkup{})
@@ -468,7 +488,7 @@ func (c *Client) SendPoll(ctx context.Context, target any, opts PollSendOptions)
 	if opts.ReplyToMsgID > 0 {
 		req.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: opts.ReplyToMsgID})
 	}
-	if markup := BuildInlineMarkup(c.cleanButtons(opts.Buttons)); markup != nil {
+	if markup := c.inlineMarkup(ctx, opts.Buttons); markup != nil {
 		req.SetReplyMarkup(markup)
 	}
 

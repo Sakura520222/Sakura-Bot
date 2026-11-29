@@ -271,7 +271,7 @@ func (c *Client) SendMedia(ctx context.Context, target any, item MediaUpload, op
 	if opts.ReplyToMsgID > 0 {
 		req.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: opts.ReplyToMsgID})
 	}
-	if markup := BuildInlineMarkup(c.cleanButtons(opts.Buttons)); markup != nil {
+	if markup := c.inlineMarkup(ctx, opts.Buttons); markup != nil {
 		req.SetReplyMarkup(markup)
 	}
 	if len(entities) > 0 {

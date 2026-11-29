@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
@@ -43,7 +44,7 @@ func (vm *VerificationManager) handleNoticeAction(ctx context.Context, cb *mtpro
 }
 
 func (vm *VerificationManager) handleAdminOrigin(ctx context.Context, cb *mtproto.CallbackEvent, sessionID, action, noticeID string) error {
-	if !guardHexID.MatchString(sessionID) || verificationAdminResults[action] == "" || cb.QueryID <= 0 ||
+	if !guardHexID.MatchString(sessionID) || (verificationAdminResults[action] == "" && action != "profile") || cb.QueryID <= 0 ||
 		cb.SenderID <= 0 || cb.MessageID <= 0 || vm.svc.repo == nil || vm.svc.repo.DB == nil {
 		return vm.answer(ctx, cb.QueryID, i18n.T("guard.invalid_callback", nil), true)
 	}
@@ -56,6 +57,7 @@ func (vm *VerificationManager) handleAdminOrigin(ctx context.Context, cb *mtprot
 	}
 	user := rowInt64(initial, "user_id")
 	state := ""
+	var profile string
 	err = vm.svc.repo.WithLock(ctx, user, func(st *guarddb.Store) error {
 		session, err := st.VerificationSessionByID(ctx, sessionID)
 		if err != nil || session == nil {
@@ -65,6 +67,18 @@ func (vm *VerificationManager) handleAdminOrigin(ctx context.Context, cb *mtprot
 			return GuardError("guard.invalid_callback")
 		}
 		chat := rowInt64(session, "chat_id")
+		if action == "profile" {
+			if cb.SenderID != user && !vm.canManageVerification(ctx, chat, cb.SenderID) {
+				return GuardError("error.permission_denied")
+			}
+			name := strings.Join(strings.Fields(rowStr(rowPayload(session), "name")), " ")
+			if name == "" {
+				name = i18n.T("guard.unnamed_user", nil)
+			}
+			label := []rune(name)
+			profile = string(label[:min(150, len(label))]) + "\nID " + strconv.FormatInt(user, 10)
+			return nil
+		}
 		if !vm.canManageVerification(ctx, chat, cb.SenderID) {
 			return GuardError("error.permission_denied")
 		}
@@ -140,6 +154,9 @@ func (vm *VerificationManager) handleAdminOrigin(ctx context.Context, cb *mtprot
 			return vm.answer(ctx, cb.QueryID, i18n.T("guard.admin_operation_pending", map[string]string{"reason": i18n.T(detail, nil)}), true)
 		}
 		return vm.answer(ctx, cb.QueryID, i18n.T(detail, nil), true)
+	}
+	if profile != "" {
+		return vm.answer(ctx, cb.QueryID, profile, true)
 	}
 	if state == verificationAdminResults[action] {
 		return vm.answer(ctx, cb.QueryID, i18n.T("guard."+state, nil), true)

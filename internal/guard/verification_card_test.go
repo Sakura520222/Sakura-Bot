@@ -45,7 +45,7 @@ func TestAssistantVerificationCardMatchesPreviousLayout(t *testing.T) {
 			{Text: "仅踢出", Data: prefix + "j"},
 		},
 		{{Text: "跳过验证", Data: prefix + "s"}},
-		{{Text: "打开用户资料", URL: "tg://user?id=12345"}},
+		{{Text: "打开用户资料", ProfileID: 12345, Data: prefix + "p"}},
 	}
 	if !reflect.DeepEqual(rows, wantRows) {
 		t.Fatalf("verification rows = %+v", rows)
@@ -54,6 +54,12 @@ func TestAssistantVerificationCardMatchesPreviousLayout(t *testing.T) {
 	text, rows = verificationCard(id, 12345, "waiting", p, now.Add(299*time.Second), now, grp)
 	if !strings.Contains(text, "助手暂不可用，验证禁言仍然生效") || !reflect.DeepEqual(rows, wantRows[1:]) {
 		t.Fatalf("unexpected unavailable assistant card: %q %+v", text, rows)
+	}
+	p["username"] = "@known_member"
+	_, rows = verificationCard(id, 12345, "waiting", p, now.Add(299*time.Second), now, grp)
+	public := rows[len(rows)-1][0]
+	if public.URL != "https://t.me/known_member" || public.ProfileID != 0 || public.Data != "" {
+		t.Fatalf("public username did not use its profile link: %+v", public)
 	}
 }
 

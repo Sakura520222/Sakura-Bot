@@ -6,6 +6,7 @@ package guard
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,7 +17,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 )
 
-const verificationCardVersion = 2
+const verificationCardVersion = 3
 
 func verificationCard(id string, userID int64, status string, payload map[string]any, expiresAt, now time.Time, grp GuardGroup) (string, [][]mtproto.InlineButton) {
 	prefix := "sg:v:" + id + ":"
@@ -82,10 +83,15 @@ func verificationCard(id string, userID int64, status string, payload map[string
 	if skip {
 		rows = append(rows, []mtproto.InlineButton{{Text: i18n.T("guard.verify_skip_button", nil), Data: prefix + "s"}})
 	}
-	rows = append(rows, []mtproto.InlineButton{{
-		Text: i18n.T("guard.open_profile_button", nil),
-		URL:  fmt.Sprintf("tg://user?id=%d", userID),
-	}})
+	profile := mtproto.InlineButton{Text: i18n.T("guard.open_profile_button", nil)}
+	publicName := strings.TrimPrefix(strings.TrimSpace(rowStr(payload, "username")), "@")
+	if publicName != "" {
+		profile.URL = "https://t.me/" + url.PathEscape(publicName)
+	} else {
+		profile.ProfileID = userID
+		profile.Data = prefix + "p"
+	}
+	rows = append(rows, []mtproto.InlineButton{profile})
 	hint := ""
 	if len(management) > 0 || skip {
 		hint = "\n" + i18n.T("guard.admin_verification_hint", nil)
@@ -95,8 +101,8 @@ func verificationCard(id string, userID int64, status string, payload map[string
 		name = i18n.T("guard.unnamed_user", nil)
 	}
 	username := i18n.T("guard.no_username", nil)
-	if value := strings.TrimPrefix(strings.TrimSpace(rowStr(payload, "username")), "@"); value != "" {
-		username = "@" + value
+	if publicName != "" {
+		username = "@" + publicName
 	}
 	text := i18n.T(key, map[string]string{
 		"name":           name,

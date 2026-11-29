@@ -18,11 +18,12 @@ import (
 	"github.com/gotd/td/tg"
 )
 
-// InlineButton 表示 Telegram 内联键盘按钮（Data 与 URL 二选一）。
+// InlineButton uses Data as a fallback when the profile peer is unavailable.
 type InlineButton struct {
-	Text string `json:"text"`
-	Data string `json:"data,omitempty"`
-	URL  string `json:"url,omitempty"`
+	Text      string `json:"text"`
+	Data      string `json:"data,omitempty"`
+	URL       string `json:"url,omitempty"`
+	ProfileID int64  `json:"profile_id,omitempty"`
 }
 
 // BotCommandDef 表示注册到 Telegram 客户端菜单的斜杠命令。

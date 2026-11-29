@@ -374,6 +374,8 @@ func (vm *VerificationManager) HandleCallback(ctx context.Context, cb *mtproto.C
 		return vm.handleAdminAction(ctx, cb, sessionID, "kick")
 	case "s":
 		return vm.handleAdminAction(ctx, cb, sessionID, "skip")
+	case "p":
+		return vm.handleAdminAction(ctx, cb, sessionID, "profile")
 	}
 	if len(token) == 25 && strings.HasPrefix(token, "a") {
 		token = token[1:]
