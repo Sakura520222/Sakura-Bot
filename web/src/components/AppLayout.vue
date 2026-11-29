@@ -280,6 +280,7 @@ const workspaceGroups = computed<MenuGroupDef[]>(() => [
     label: t("platform.nav.communities"),
     items: [
       { key: "/communities", label: t("platform.nav.communities_chats"), icon: ChannelOutlined },
+      { key: "/members", label: t("members.title"), icon: UserOutlined },
     ],
   },
   {

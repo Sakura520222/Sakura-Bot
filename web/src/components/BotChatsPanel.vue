@@ -53,8 +53,8 @@
         >
           预览退出非管理员会话
         </n-button>
-        <n-button type="warning" secondary @click="openDeletedCleanup">
-          已销号成员清理（{{ managedGroups.length }}）
+        <n-button type="warning" secondary @click="openDeletedCleanup()">
+          {{ t("members.cleanup") }}
         </n-button>
       </div>
     </div>
@@ -186,14 +186,6 @@
       />
     </section>
 
-    <!-- 已销号成员清理：模态化流程，入口在工具栏，行内按钮直接发起单群清理 -->
-    <deleted-users-cleanup-panel
-      ref="deletedCleanupPanel"
-      :groups="managedGroups"
-      :blocked="panelBlocked"
-      @busy="deletedBusy = $event"
-      @changed="loadChats()"
-    />
 
     <!-- 预览弹窗：先看名单再确认，预览令牌 5 分钟有效 -->
     <n-modal
@@ -248,17 +240,19 @@
 
 <script setup lang="ts">
 import { computed, h, onMounted, onUnmounted, ref } from "vue";
+import { useRouter } from "vue-router";
 import { NButton, useMessage, type DataTableColumns } from "naive-ui";
 import { getChannelName } from "@/utils/formatters";
 import { cleanBotChatHistory, getGuardBotChats, leaveBotChats, previewCleanBotChatHistory, previewLeaveBotChats, type BotChat, type BotChatCleanup, type BotChatPreview, type BotHistoryCleanup } from "@/api/guard";
 import { saveError } from "@/composables/autosave";
-import DeletedUsersCleanupPanel from "@/components/DeletedUsersCleanupPanel.vue";
+import { useI18n } from "@/i18n";
 
 const emit = defineEmits<{ changed: [] }>();
+const router = useRouter();
+const { t } = useI18n();
 const message = useMessage();
 const chats = ref<BotChat[]>([]), history = ref<BotChat[]>([]), job = ref<BotChatCleanup | null>(null);
 const historyJob = ref<BotHistoryCleanup | null>(null), historyCleanableCount = ref(0);
-const deletedCleanupPanel = ref<InstanceType<typeof DeletedUsersCleanupPanel> | null>(null), deletedBusy = ref(false);
 const previewMode = ref<"leave" | "history">("leave");
 const loading = ref(false), discovering = ref(false), previewLoading = ref(false), confirming = ref(false);
 const checked = ref(0), total = ref(0), relatedCount = ref(0), showPreview = ref(false), preview = ref<BotChatPreview | null>(null);
@@ -267,11 +261,10 @@ const search = ref(""), kind = ref("all"), role = ref("all");
 const everLoaded = ref(false), loadError = ref(""), pollFailed = ref(false);
 const leaving = computed(() => job.value?.status === "running");
 const cleaning = computed(() => historyJob.value?.status === "running");
-const running = computed(() => leaving.value || cleaning.value || deletedBusy.value);
+const running = computed(() => leaving.value || cleaning.value);
 const firstLoading = computed(() => loading.value && !everLoaded.value);
 const degraded = computed(() => pollFailed.value && everLoaded.value && !loadError.value);
 const discoverPercent = computed(() => total.value > 0 ? Math.min(100, Math.round((checked.value / total.value) * 100)) : 0);
-const panelBlocked = computed(() => discovering.value || leaving.value || cleaning.value || previewLoading.value || confirming.value);
 const managedGroups = computed(() => chats.value.filter(chat => chat.joined === true && chat.is_admin === true && chat.identity_verified && chat.is_standalone && !chat.error && ["group", "supergroup"].includes(chat.chat_type)));
 const joinedCount = computed(() => chats.value.filter(chat => chat.joined === true).length);
 const adminCount = computed(() => chats.value.filter(chat => chat.joined === true && chat.is_admin === true).length);
@@ -345,8 +338,8 @@ const columns: DataTableColumns<BotChat> = [
       ? h(NButton, {
           size: "small", type: "warning", secondary: true,
           disabled: running.value || discovering.value || previewLoading.value,
-          onClick: () => deletedCleanupPanel.value?.cleanGroup(row.chat_id),
-        }, { default: () => "清理已销号" })
+          onClick: () => openDeletedCleanup(row.chat_id),
+        }, { default: () => t("members.cleanup") })
       : h("span", { class: "bc-muted" }, "—"),
   },
 ];
@@ -383,9 +376,8 @@ const historyResultColumns: DataTableColumns<BotHistoryCleanup["results"][number
 ];
 const resultCount = (status: string, results: { status: string }[] | undefined = job.value?.results) => results?.filter(row => row.status === status).length || 0;
 
-function openDeletedCleanup() {
-  // 明确入口：工具栏按钮只打开流程弹窗，不直接触发清理
-  void deletedCleanupPanel.value?.open();
+function openDeletedCleanup(chatID?: number) {
+  void router.push({ name: "Members", query: { tab: "cleanup", chat: chatID === undefined ? undefined : String(chatID) } });
 }
 
 let timer: ReturnType<typeof setTimeout> | null = null;

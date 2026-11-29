@@ -206,6 +206,7 @@ func TestGuardActionsRPCsViaMockInvoker(t *testing.T) {
 		case *tg.ChannelsGetParticipantsRequest:
 			delUser := &tg.User{ID: 701, Deleted: true, FirstName: "Deleted"}
 			normalUser := &tg.User{ID: 702, Deleted: false, FirstName: "Active"}
+			normalUser.SetUsername("active_member")
 			res := &tg.ChannelsChannelParticipants{
 				Count: 2,
 				Participants: []tg.ChannelParticipantClass{
@@ -338,6 +339,10 @@ func TestGuardActionsRPCsViaMockInvoker(t *testing.T) {
 	delPage, err := guard.ScanDeletedParticipants(ctx, supergroupMarkedID, 0, 200)
 	if err != nil || len(delPage.DeletedUsers) != 1 || delPage.DeletedUsers[0].ID != 701 || !delPage.Done {
 		t.Fatalf("ScanDeletedParticipants mismatch: page=%+v err=%v", delPage, err)
+	}
+	matches, err := guard.SearchGroupMembers(ctx, supergroupMarkedID, "@Active")
+	if err != nil || len(matches) != 1 || matches[0] != (GroupMember{ID: 702, Name: "Active", Username: "active_member", Status: "member"}) {
+		t.Fatalf("SearchGroupMembers mismatch: %+v, %v", matches, err)
 	}
 
 	histPage, err := guard.ScanHistoryDeletedSenders(ctx, supergroupMarkedID, 0, 100)

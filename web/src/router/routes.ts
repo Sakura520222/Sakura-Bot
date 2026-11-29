@@ -40,6 +40,11 @@ export const appRoutes: RouteRecordRaw[] = [
         component: () => import("../views/CommunitiesView.vue"),
       },
       {
+        path: "members",
+        name: "Members",
+        component: () => import("../views/MembersView.vue"),
+      },
+      {
         path: "channels",
         redirect: "/communities",
       },

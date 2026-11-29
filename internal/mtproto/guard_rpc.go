@@ -898,18 +898,83 @@ func (g *GuardActions) GetFullUserBio(ctx context.Context, userID int64) (*Profi
 
 // ScanDeletedParticipants 分页扫描群内已销号（deleted=true）的活跃成员（对齐 deleted_cleanup.py:_scan）。
 func (g *GuardActions) ScanDeletedParticipants(ctx context.Context, chatID int64, offset, limit int) (*DeletedParticipantsPage, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	page, err := g.readParticipants(ctx, chatID, "", offset, limit)
+	if err != nil {
+		return nil, err
+	}
+	selfID := g.client.SelfID()
+	var deleted []ProfileSummary
+	for _, uc := range page.users {
+		u, ok := uc.(*tg.User)
+		if !ok || u == nil || !u.Deleted || u.ID == selfID || page.status[u.ID] == "" {
+			continue
+		}
+		deleted = append(deleted, tgUserToProfileSummary(u))
+	}
+	return &DeletedParticipantsPage{
+		DeletedUsers: deleted, Scanned: page.scanned, NextOffset: page.next, Total: page.total, Done: page.done,
+	}, nil
+}
+
+type GroupMember struct {
+	ID       int64
+	Name     string
+	Username string
+	Status   string
+}
+
+// SearchGroupMembers reads the selected group's roster. The result contains
+// display fields only, even when Telegram returns a full peer record.
+func (g *GuardActions) SearchGroupMembers(ctx context.Context, chatID int64, query string) ([]GroupMember, error) {
+	query = strings.TrimSpace(query)
+	usernameOnly := strings.HasPrefix(query, "@")
+	query = strings.TrimSpace(strings.TrimPrefix(query, "@"))
+	if query == "" {
+		return nil, errors.New("empty group member search")
+	}
+	const limit = 40
+	page, err := g.readParticipants(ctx, chatID, query, 0, limit)
+	if err != nil {
+		return nil, err
+	}
+	term := strings.ToLower(query)
+	items := make([]GroupMember, 0, min(limit, len(page.users)))
+	for _, entry := range page.users {
+		user, ok := entry.(*tg.User)
+		if !ok || user == nil || user.Deleted || page.status[user.ID] == "" {
+			continue
+		}
+		name := strings.TrimSpace(user.FirstName + " " + user.LastName)
+		username := user.Username
+		if !strings.Contains(strings.ToLower(username), term) && (usernameOnly || !strings.Contains(strings.ToLower(name), term)) {
+			continue
+		}
+		items = append(items, GroupMember{ID: user.ID, Name: name, Username: username, Status: page.status[user.ID]})
+		if len(items) == limit {
+			break
+		}
+	}
+	return items, nil
+}
+
+type groupParticipantPage struct {
+	users                []tg.UserClass
+	status               map[int64]string
+	scanned, next, total int
+	done                 bool
+}
+
+func (g *GuardActions) readParticipants(ctx context.Context, chatID int64, query string, offset, limit int) (*groupParticipantPage, error) {
 	api, err := g.api()
 	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 {
-		limit = 200
-	}
-
 	callCtx, cancel := g.withTimeout(ctx)
 	defer cancel()
 
-	selfID := g.client.SelfID()
 	kind, rawID := ParseMarkedPeerID(chatID)
 
 	if kind == PeerKindChat {
@@ -928,29 +993,23 @@ func (g *GuardActions) ScanDeletedParticipants(ctx context.Context, chatID int64
 			return nil, errors.New("Telegram 未提供成员列表，本群未完成扫描")
 		}
 
-		activeIDs := make(map[int64]struct{}, len(cp.Participants))
+		status := make(map[int64]string, len(cp.Participants))
 		for _, pc := range cp.Participants {
-			if uid, _ := chatParticipantActiveUserID(pc); uid > 0 {
-				activeIDs[uid] = struct{}{}
+			if uid, admin := chatParticipantActiveUserID(pc); uid > 0 {
+				_, creator := pc.(*tg.ChatParticipantCreator)
+				switch {
+				case creator:
+					status[uid] = "creator"
+				case admin:
+					status[uid] = "administrator"
+				default:
+					status[uid] = "member"
+				}
 			}
 		}
-
-		var deleted []ProfileSummary
-		for _, uc := range res.Users {
-			u, ok := uc.(*tg.User)
-			if !ok || u == nil || !u.Deleted || u.ID <= 0 || u.ID == selfID {
-				continue
-			}
-			if _, isMember := activeIDs[u.ID]; isMember {
-				deleted = append(deleted, tgUserToProfileSummary(u))
-			}
-		}
-		return &DeletedParticipantsPage{
-			DeletedUsers: deleted,
-			Scanned:      len(cp.Participants),
-			NextOffset:   len(cp.Participants),
-			Total:        len(cp.Participants),
-			Done:         true,
+		return &groupParticipantPage{
+			users: res.Users, status: status, scanned: len(cp.Participants), next: len(cp.Participants),
+			total: len(cp.Participants), done: true,
 		}, nil
 	}
 
@@ -961,7 +1020,7 @@ func (g *GuardActions) ScanDeletedParticipants(ctx context.Context, chatID int64
 
 	res, err := api.ChannelsGetParticipants(callCtx, &tg.ChannelsGetParticipantsRequest{
 		Channel: inputCh,
-		Filter:  &tg.ChannelParticipantsSearch{Q: ""},
+		Filter:  &tg.ChannelParticipantsSearch{Q: query},
 		Offset:  offset,
 		Limit:   limit,
 		Hash:    0,
@@ -972,36 +1031,31 @@ func (g *GuardActions) ScanDeletedParticipants(ctx context.Context, chatID int64
 
 	cp, ok := res.(*tg.ChannelsChannelParticipants)
 	if !ok || cp == nil {
-		return &DeletedParticipantsPage{Done: true}, nil
+		return &groupParticipantPage{done: true}, nil
 	}
 	g.client.Peers().ApplyUsersChats(cp.Users, cp.Chats)
 
-	activeIDs := make(map[int64]struct{}, len(cp.Participants))
+	status := make(map[int64]string, len(cp.Participants))
 	for _, pc := range cp.Participants {
 		if uid := channelParticipantActiveUserID(pc); uid > 0 {
-			activeIDs[uid] = struct{}{}
-		}
-	}
-
-	var deleted []ProfileSummary
-	for _, uc := range cp.Users {
-		u, ok := uc.(*tg.User)
-		if !ok || u == nil || !u.Deleted || u.ID <= 0 || u.ID == selfID {
-			continue
-		}
-		if _, isMember := activeIDs[u.ID]; isMember {
-			deleted = append(deleted, tgUserToProfileSummary(u))
+			switch pc.(type) {
+			case *tg.ChannelParticipantCreator:
+				status[uid] = "creator"
+			case *tg.ChannelParticipantAdmin:
+				status[uid] = "administrator"
+			case *tg.ChannelParticipantBanned:
+				status[uid] = "restricted"
+			default:
+				status[uid] = "member"
+			}
 		}
 	}
 
 	nextOffset := offset + len(cp.Participants)
 	done := len(cp.Participants) == 0 || nextOffset >= cp.Count
-	return &DeletedParticipantsPage{
-		DeletedUsers: deleted,
-		Scanned:      len(cp.Participants),
-		NextOffset:   nextOffset,
-		Total:        cp.Count,
-		Done:         done,
+	return &groupParticipantPage{
+		users: cp.Users, status: status, scanned: len(cp.Participants), next: nextOffset,
+		total: cp.Count, done: done,
 	}, nil
 }
 

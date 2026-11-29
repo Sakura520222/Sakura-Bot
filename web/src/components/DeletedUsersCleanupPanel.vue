@@ -17,20 +17,24 @@
       <!-- 第一步：选择范围并启动 -->
       <section class="dum-step">
         <div class="dum-step-title">清理范围</div>
+        <n-select
+          v-model:value="selectedChat" :options="groupOptions" clearable
+          :placeholder="t('members.cleanup_scope_all')" :aria-label="t('members.select_group')"
+        />
         <div class="dum-step-actions">
           <n-button
             type="warning"
             :loading="starting"
-            :disabled="blocked || busy || !state?.available || !groups.length"
-            @click="clean(null)"
+            :disabled="blocked || busy || !state?.available || !validScope"
+            @click="clean(selectedChat === null ? null : [selectedChat])"
           >
-            清理全部管理群组（{{ groups.length }}）
+            {{ selectedChat === null ? t("members.cleanup_all", { count: groups.length }) : t("members.cleanup_group") }}
           </n-button>
           <n-button quaternary :loading="loading" @click="load">刷新清理状态</n-button>
         </div>
-        <p v-if="!state?.available" class="dum-hint">{{ error || "清理服务正在加载…" }}</p>
+        <p v-if="!state?.available" class="dum-hint">{{ error || (state ? t("members.cleanup_unavailable") : "清理服务正在加载…") }}</p>
+        <p v-else-if="selectedChat !== null && !validScope" class="dum-hint">{{ t("members.cleanup_stale_group") }}</p>
         <p v-else-if="!groups.length" class="dum-hint">暂无可用管理群组；先在会话列表确认机器人身份为管理员后重试。</p>
-        <p v-else class="dum-hint">已选 {{ groups.length }} 个已核实的管理群组，启动后逐群扫描并移除已销号成员。</p>
       </section>
 
       <!-- 第二步：定时清理（自动保存，无需确认按钮） -->
@@ -153,7 +157,16 @@ import { getDeletedCleanup, getDeletedCleanupJob, saveDeletedCleanupSettings, st
 import { createAutosave, saveError, type Autosave } from "@/composables/autosave";
 import { integerError } from "@/composables/guard-form";
 
+import { useI18n } from "@/i18n";
+
 const props = defineProps<{ groups: BotChat[]; blocked: boolean }>();
+const { t } = useI18n();
+const selectedChat = ref<number | null>(null);
+const groupOptions = computed(() => props.groups.map(chat => ({
+  value: chat.chat_id, label: getChannelName(chat.chat_id, chat.username, chat.title),
+})));
+const validScope = computed(() => selectedChat.value === null ? props.groups.length > 0
+  : props.groups.some(chat => chat.chat_id === selectedChat.value));
 const emit = defineEmits<{ busy: [value: boolean]; changed: [] }>();
 const message = useMessage();
 const show = ref(false);
@@ -233,13 +246,11 @@ async function clean(chatIds: number[] | null) {
   finally { starting.value = false; }
 }
 
-// 明确入口：打开弹窗查看/发起清理；行内按钮经 cleanGroup 打开弹窗并直接发起单群清理
-function open() { show.value = true; }
-function cleanGroup(chatId: number) {
+function open(chatId?: number) {
+  selectedChat.value = chatId ?? null;
   show.value = true;
-  void clean([chatId]);
 }
-defineExpose({ open, cleanGroup });
+defineExpose({ open });
 
 function beforeUnload(event: BeforeUnloadEvent) { if (editor.value?.hasUnsaved()) { event.preventDefault(); event.returnValue = ""; } }
 onBeforeRouteLeave(async () => {

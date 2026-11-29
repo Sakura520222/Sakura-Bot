@@ -4,6 +4,7 @@
 package webapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -65,30 +66,10 @@ func (s *Server) handleV1ManagedChatPermissions(w http.ResponseWriter, r *http.R
 		writeV1Error(w, http.StatusInternalServerError, "CHAT_LOOKUP_FAILED", "读取受管会话失败", nil)
 		return
 	}
-	var botID int64
-	var username string
-	token := s.botToken()
-	if s.deps.ControlPlane || (s.deps.Config != nil && s.deps.Config.InPlaceSaaS()) || s.deps.CustomBots != nil {
-		accountID, err := s.tenantRepo.BoundCustomBot(r.Context(), chat.ID)
-		if err != nil {
-			customBotError(w, err)
-			return
-		}
-		if accountID != "" {
-			if s.deps.CustomBots == nil {
-				customBotError(w, botingress.ErrCustomUnavailable)
-				return
-			}
-			a, credential, err := s.deps.CustomBots.Binding(r.Context(), accountID)
-			if err != nil {
-				customBotError(w, err)
-				return
-			}
-			botID, username, token = a.BotID, a.Username, credential
-		}
-	}
-	if botID == 0 {
-		botID, username = s.bindingBot(r.Context())
+	botID, username, token, err := s.managedChatBot(r.Context(), chat.ID)
+	if err != nil {
+		customBotError(w, err)
+		return
 	}
 	if s.deps.DirectBotAPI == nil || botID <= 0 {
 		writeV1Error(w, http.StatusServiceUnavailable, "ONBOARDING_UNAVAILABLE", "主机器人暂时无法核对权限", nil)
@@ -106,6 +87,27 @@ func (s *Server) handleV1ManagedChatPermissions(w http.ResponseWriter, r *http.R
 		"missing":   missing,
 		"grant_url": telegramAdminGrantURL(username, channel, missing),
 	}, "")
+}
+
+func (s *Server) managedChatBot(ctx context.Context, assetID string) (int64, string, string, error) {
+	if s.deps.ControlPlane || (s.deps.Config != nil && s.deps.Config.InPlaceSaaS()) || s.deps.CustomBots != nil {
+		accountID, err := s.tenantRepo.BoundCustomBot(ctx, assetID)
+		if err != nil {
+			return 0, "", "", err
+		}
+		if accountID != "" {
+			if s.deps.CustomBots == nil {
+				return 0, "", "", botingress.ErrCustomUnavailable
+			}
+			account, token, err := s.deps.CustomBots.Binding(ctx, accountID)
+			if err != nil {
+				return 0, "", "", err
+			}
+			return account.BotID, account.Username, token, nil
+		}
+	}
+	id, username := s.bindingBot(ctx)
+	return id, username, s.botToken(), nil
 }
 
 func telegramAdminGrantURL(username string, channel bool, missing []string) string {

@@ -3,7 +3,9 @@
 package webapi
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
@@ -13,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -36,19 +39,40 @@ CREATE TABLE managed_guard_policies(tenant_id TEXT,community_id TEXT,managed_cha
 		t.Fatal(err)
 	}
 	var rights bool
+	var checked atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/bot99:fixture/getChatMember" {
 			t.Error("unexpected method")
+		}
+		checked.Add(1)
+		var member struct {
+			Chat int64 `json:"chat_id"`
+			User int64 `json:"user_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&member); err != nil || member.Chat != -100111 {
+			t.Errorf("wrong member lookup scope: %+v %v", member, err)
+		}
+		switch member.User {
+		case 9007199254740993:
+			fmt.Fprint(w, `{"ok":true,"result":{"status":"member","user":{"id":9007199254740993,"first_name":"Group member","username":"fixture_member"}}}`)
+			return
+		case 43:
+			fmt.Fprint(w, `{"ok":true,"result":{"status":"left","user":{"id":43,"first_name":"Outside member","username":"outside_member"}}}`)
+			return
+		case 99:
+		default:
+			t.Errorf("unexpected Telegram user ID %d", member.User)
 		}
 		fmt.Fprintf(w, `{"ok":true,"result":{"status":"administrator","user":{"id":99,"is_bot":true},"can_delete_messages":%t}}`, rights)
 	}))
 	defer upstream.Close()
 	db := database.NewPlatformDB(raw)
 	s := &Server{tenantRepo: tenantstore.NewRepository(db), deps: Deps{Config: newTestConfigWithEnv(t, "TELEGRAM_BOT_TOKEN=99:fixture\n"), ManagedGuard: managedguard.New(db.Scoped(), database.DialectSQLite), DirectBotAPI: tg.NewDirectBotAPI(tg.WithDirectBaseURL(upstream.URL)), WebhookQueue: &fakeWebhookQueue{}}}
+	s.deps.BindingBotIdentity = func(context.Context) (int64, string) { return 99, "fixture_bot" }
 	mux := http.NewServeMux()
 	s.registerManagedGuard(mux)
 	path := "/api/v1/communities/c/managed-chats/asset/guard"
-	req := func(tc tenant.Context, method, url, body string, want int) {
+	req := func(tc tenant.Context, method, url, body string, want int) string {
 		t.Helper()
 		r := httptest.NewRequest(method, url, strings.NewReader(body))
 		tc.ActorID = "operator"
@@ -58,6 +82,7 @@ CREATE TABLE managed_guard_policies(tenant_id TEXT,community_id TEXT,managed_cha
 		if w.Code != want {
 			t.Fatalf("%s: got %d want %d %s", method, w.Code, want, w.Body.String())
 		}
+		return w.Body.String()
 	}
 	owner := tenant.Context{TenantID: "a", Roles: []string{tenant.RoleTenantOwner}}
 	groupRole := func(c, role string) tenant.Context {
@@ -75,4 +100,21 @@ CREATE TABLE managed_guard_policies(tenant_id TEXT,community_id TEXT,managed_cha
 	req(owner, "PUT", path, payload, 409)
 	req(owner, "PUT", path, strings.Replace(payload, `"action":"delete"`, `"action":"ban"`, 1), 400)
 	req(groupRole("c", tenant.RoleModerator), "GET", path+"/audit", "", 200)
+	members := path + "/members"
+	before := checked.Load()
+	req(groupRole("different", tenant.RoleModerator), "GET", members+"/43", "", 403)
+	req(tenant.Context{TenantID: "other", Roles: owner.Roles}, "GET", members+"/43", "", 404)
+	req(owner, "GET", members+"/not-an-id", "", 400)
+	req(owner, "GET", members+"?query=fixture_member", "", 409)
+	if checked.Load() != before {
+		t.Fatal("invalid or unauthorized lookup reached Telegram")
+	}
+	data := req(groupRole("c", tenant.RoleModerator), "GET", members+"/9007199254740993", "", 200)
+	if !strings.Contains(data, `"id":"9007199254740993"`) || !strings.Contains(data, `"username":"fixture_member"`) {
+		t.Fatal("member identity was lost", data)
+	}
+	left := req(owner, "GET", members+"/43", "", 200)
+	if !strings.Contains(left, `"status":"left"`) || strings.Contains(left, "outside_member") {
+		t.Fatal("profile data was returned for a non-member", left)
+	}
 }
