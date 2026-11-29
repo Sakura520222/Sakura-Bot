@@ -43,7 +43,10 @@ func ReadReconciliationPage(ctx context.Context, reader ReconciliationReader, wo
 	}
 	result := reconciliationDelta(delta, work.Rule.ExternalNative())
 	if work.Side == ReconcileSource && work.Rule.External != nil && result.State == ReconciliationCurrent {
-		result.Delay = max(30*time.Second, result.Earliest)
+		// The timeout on a successful difference is a fallback polling
+		// interval. A socket update can wake this source before it expires.
+		result.Delay = max(30*time.Second, delta.RetryAfter)
+		result.Earliest = 0
 	}
 	return result, nil
 }

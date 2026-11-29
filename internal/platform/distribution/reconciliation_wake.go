@@ -43,9 +43,12 @@ func (s *Store) wakePublicSources(ctx context.Context, account, edge string, bot
 			if chat >= 0 || pts < 0 {
 				return ErrRule
 			}
+			// The original collector used to store the successful polling
+			// interval in earliest_at. Its failed reads use a separate status.
 			if _, err := tx.ExecContext(ctx, `UPDATE forward_reconciliation AS f
  SET wake_revision=wake_revision+1,
-     due_at=CASE WHEN due_at>? AND due_at>earliest_at THEN
+     due_at=CASE WHEN ? AND status='current' AND due_at>? THEN ?
+       WHEN due_at>? AND due_at>earliest_at THEN
        CASE WHEN earliest_at>? THEN earliest_at ELSE ? END ELSE due_at END
  WHERE f.tenant_id=? AND f.bot_id=? AND f.side='source' AND (?=0 OR f.pts<?)
  AND EXISTS (
@@ -55,7 +58,7 @@ func (s *Store) wakePublicSources(ctx context.Context, account, edge string, bot
    WHERE r.tenant_id=f.tenant_id AND r.community_id=f.community_id AND r.id=f.rule_id
 	     AND r.enabled=TRUE AND ((?<>'' AND r.source_userbot=?) OR (?<>'' AND r.source_edge=?))
 	     AND src.telegram_chat_id=?
-	 )`, now, now, now, tid, bot, pts, pts, account, account, edge, edge, chat); err != nil {
+	 )`, account == OriginalUserBotID, now, now, now, now, now, tid, bot, pts, pts, account, account, edge, edge, chat); err != nil {
 				return err
 			}
 		}

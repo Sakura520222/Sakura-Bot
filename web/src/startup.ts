@@ -1,6 +1,6 @@
 import type { StartupDashboard, StartupSession, StartupState } from "./api/startup";
 
-function preloadModules(page: "login" | "dashboard") {
+function preloadModules(page: "login" | "dashboard" | "forwarding") {
   const list = document.querySelector<HTMLMetaElement>(`meta[name="sakura-${page}-modules"]`);
   if (!list) return;
   const existing = new Set(Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel="modulepreload"]'), (link) => link.href));
@@ -31,8 +31,9 @@ async function fetchJSON<T>(path: string): Promise<T | null> {
 }
 
 const path = location.pathname.replace(/\/+$/, "") || "/";
-if (path === "/" || path === "/login") {
+if (path === "/" || path === "/login" || path === "/forwarding") {
   if (path === "/login") preloadModules("login");
+  if (path === "/forwarding") preloadModules("forwarding");
   let usesLegacyToken = true;
   try {
     usesLegacyToken = Boolean(localStorage.getItem("sakura_bot_token"));

@@ -134,6 +134,35 @@ func TestMySQLOriginalUserBotDeliveryClaims(t *testing.T) {
 		return rule
 	}
 	copyRule := add(-1001789045601, "copy")
+	checked := time.Now()
+	fallback := checked.Add(5 * time.Minute).UnixMilli()
+	if _, err := raw.ExecContext(ctx, `INSERT INTO forward_reconciliation
+		(rule_id,tenant_id,community_id,bot_id,side,pts,status,checked_at,due_at,earliest_at)
+		VALUES(?,?,?,?,'source',19,'current',?,?,?)`,
+		copyRule.ID, copyRule.Tenant, copyRule.Community, botID, checked.UnixMilli(), fallback, fallback); err != nil {
+		t.Fatal(err)
+	}
+	guard := func(context.Context, *database.TenantTx) error { return nil }
+	hints := map[int64]int64{copyRule.SourceChat: 20}
+	if err := store.WakeUserBotSources(ctx, distribution.OriginalUserBotID, botID, hints, guard); err != nil {
+		t.Fatal(err)
+	}
+	work, err := store.ClaimUserBotReconciliation(ctx, botID, distribution.OriginalUserBotID)
+	if err != nil || work == nil || work.Rule.ID != copyRule.ID || work.PTS != 19 {
+		t.Fatalf("socket hint should wake the original source without advancing its cursor: %+v, %v", work, err)
+	}
+	if err := store.FinishCollected(ctx, *work, distribution.ReconciliationResult{
+		State: distribution.ReconciliationUnavailable, Delay: time.Minute, Earliest: time.Minute,
+	}, guard); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WakeUserBotSources(ctx, distribution.OriginalUserBotID, botID, hints, guard); err != nil {
+		t.Fatal(err)
+	}
+	if work, err := store.ClaimUserBotReconciliation(ctx, botID, distribution.OriginalUserBotID); err != nil || work != nil {
+		t.Fatalf("socket hint bypassed a failed read's retry interval: %+v, %v", work, err)
+	}
+
 	nativePost := &tg.Message{}
 	nativePost.SetRichMessage(tg.RichMessage{Blocks: []tg.PageBlockClass{
 		&tg.PageBlockHeading1{Text: &tg.TextPlain{Text: "Rich-only source"}},

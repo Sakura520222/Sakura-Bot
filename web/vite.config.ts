@@ -33,9 +33,11 @@ function startupHints(): Plugin {
         const providers = "components/AdminProviders.vue";
         const login = collect(["views/LoginView.vue", providers]);
         const dashboard = collect(["components/AppLayout.vue", "views/DashboardView.vue", providers]);
+        const forwarding = collect(["components/AppLayout.vue", "views/ManagedForwardingView.vue", providers]);
         html.source = html.source.replace("</head>", [
           `<meta name="sakura-login-modules" content="${login}">`,
           `<meta name="sakura-dashboard-modules" content="${dashboard}">`,
+          `<meta name="sakura-forwarding-modules" content="${forwarding}">`,
           `<script async type="module" src="/${startup.fileName}"></script>`,
           "</head>",
         ].join("\n  "));
@@ -43,6 +45,10 @@ function startupHints(): Plugin {
     },
   };
 }
+
+const adminFormComponents = new Set([
+  "form", "input", "input-number", "checkbox", "select", "dynamic-input", "grid", "list", "tag",
+]);
 
 export default defineConfig({
   plugins: [vue(), Components({ dirs: [], dts: false, resolvers: [NaiveUiResolver()] }), startupHints()],
@@ -69,11 +75,13 @@ export default defineConfig({
       input: { app: resolve(__dirname, "index.html"), startup: resolve(__dirname, "src/startup.ts") },
       output: {
         experimentalMinChunkSize: 60_000,
-        manualChunks: {
-          vendor: ["vue", "vue-router", "axios"],
-          "locale-en-US": [resolve(__dirname, "src/i18n/locales/en-US.json")],
-          "locale-zh-TW": [resolve(__dirname, "src/i18n/locales/zh-TW.json")],
-          "locale-ja-JP": [resolve(__dirname, "src/i18n/locales/ja-JP.json")],
+        manualChunks(id) {
+          const path = normalizePath(id);
+          if (/\/node_modules\/(?:@vue\/|vue\/|vue-router\/|axios\/)/.test(path)) return "vendor";
+          const locale = path.match(/\/src\/i18n\/locales\/(en-US|zh-TW|ja-JP)\.json$/);
+          if (locale) return "locale-" + locale[1];
+          const ui = path.match(/\/node_modules\/naive-ui\/(?:es|lib)\/([^/]+)/);
+          if (ui && adminFormComponents.has(ui[1])) return "admin-forms";
         },
       },
     },

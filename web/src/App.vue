@@ -1,15 +1,27 @@
 <template>
-  <RouterView v-if="isWiki" />
-  <AdminProviders v-else-if="route.matched.length" class="sakura-admin"><RouterView /></AdminProviders>
+  <StartupStatus v-if="!route.matched.length" :failed="startupFailed" />
+  <RouterView v-else-if="isWiki" />
+  <AdminProviders v-else class="sakura-admin"><RouterView /></AdminProviders>
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent } from "vue";
-import { useRoute } from "vue-router";
+import { computed, defineAsyncComponent, h, onUnmounted, ref } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import StartupStatus from "./components/StartupStatus.vue";
 
 const route = useRoute();
 const isWiki = computed(() => route.matched.some((record) => record.name === "PublicWiki"));
-const AdminProviders = defineAsyncComponent(() => import("./components/AdminProviders.vue"));
+const startupFailed = ref(false);
+const removeErrorListener = useRouter().onError(() => {
+  if (!route.matched.length) startupFailed.value = true;
+});
+onUnmounted(removeErrorListener);
+const AdminProviders = defineAsyncComponent({
+  loader: () => import("./components/AdminProviders.vue"),
+  loadingComponent: StartupStatus,
+  errorComponent: () => h(StartupStatus, { failed: true }),
+  delay: 0,
+});
 </script>
 
 <style>
@@ -94,6 +106,20 @@ button,
 input,
 textarea {
   font: inherit;
+}
+
+.startup-status {
+  min-height: 100vh;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+}
+
+.startup-status a {
+  color: var(--sb-accent);
 }
 
 ::selection {
