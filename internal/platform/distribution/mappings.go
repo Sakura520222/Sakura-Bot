@@ -356,7 +356,16 @@ type Batch struct {
 }
 
 func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
-	return s.claimDelivery(ctx, bot, "", "")
+	return s.claimDelivery(ctx, bot, "", "", false)
+}
+
+// ClaimOriginal keeps copies collected by the local UserBot on the process
+// that can verify its connection. Shared workers still recover expired fences.
+func (s *Store) ClaimOriginal(ctx context.Context, bot int64) (*Batch, error) {
+	if s.originalUserBot == nil || !s.originalUserBot() {
+		return nil, nil
+	}
+	return s.claimDelivery(ctx, bot, tenant.DefaultTenantID, OriginalUserBotID, false)
 }
 
 func (s *Store) ClaimNative(ctx context.Context, bot int64, collector string) (*Batch, error) {
@@ -367,7 +376,15 @@ func (s *Store) ClaimNative(ctx context.Context, bot int64, collector string) (*
 	if collector == "" || bot <= 0 {
 		return nil, ErrRule
 	}
-	return s.claimDelivery(ctx, bot, tid, collector)
+	if collector == OriginalUserBotID {
+		if tid != tenant.DefaultTenantID {
+			return nil, ErrRule
+		}
+		if s.originalUserBot == nil || !s.originalUserBot() {
+			return nil, nil
+		}
+	}
+	return s.claimDelivery(ctx, bot, tid, collector, true)
 }
 
 const nativePublicationSQL = `(r.external_source IS NOT NULL AND r.mode='native' AND m.target_message_id=0 AND m.source_deleted=FALSE)`
@@ -391,18 +408,31 @@ func NativeWorkerDue(bot int64, clock string) string {
    AND m.bot_id=` + strconv.FormatInt(bot, 10) + ` AND m.sync_status IN ('pending','working') AND m.due_at<=` + clock + deliveryReadySQL + ")"
 }
 
-func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collector string) (*Batch, error) {
+func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collector string, native bool) (*Batch, error) {
 	now := s.now().UnixMilli()
 	var tid, community, id string
 	var msg int64
+	selector := "(m.sync_status='sending' OR (COALESCE(r.source_userbot,'')<>? AND NOT " + nativePublicationSQL + "))"
+	args := []any{bot, now, OriginalUserBotID}
+	if collector != "" {
+		selector = "m.tenant_id=? AND r.source_userbot=?"
+		args = []any{bot, now, tenantID, collector}
+		if collector == OriginalUserBotID {
+			selector += " AND r.community_id=?"
+			args = append(args, tenant.DefaultCommunityID)
+		}
+		if native {
+			selector += " AND " + nativePublicationSQL
+		} else {
+			selector += " AND NOT " + nativePublicationSQL
+		}
+	}
 	// Platform routing only selects IDs. Content and both assets are then locked at tenant scope.
 	err := s.db.Raw().QueryRowContext(ctx, `SELECT m.tenant_id,m.community_id,m.rule_id,m.source_message_id FROM forward_message_mappings m JOIN forwarding_rules r ON r.id=m.rule_id AND r.tenant_id=m.tenant_id
       JOIN tenants tn ON tn.id=r.tenant_id AND tn.status='active'`+sourceJoins+`
       JOIN managed_chats dst ON dst.id=r.target_asset AND dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.enabled=TRUE AND dst.chat_type='channel'
       WHERE `+usableSource+` AND m.bot_id=? AND (r.enabled=TRUE OR m.sync_status='sending') AND m.sync_status IN ('pending','working','sending') AND m.due_at<=?
-      AND ((?='' AND (m.sync_status='sending' OR NOT `+nativePublicationSQL+`)) OR
-           (m.tenant_id=? AND r.source_userbot=? AND `+nativePublicationSQL+`))`+
-		deliveryReadySQL+` ORDER BY m.due_at,m.id LIMIT 1`, bot, now, collector, tenantID, collector).Scan(&tid, &community, &id, &msg)
+      AND (`+selector+`)`+deliveryReadySQL+` ORDER BY m.due_at,m.id LIMIT 1`, args...).Scan(&tid, &community, &id, &msg)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -437,7 +467,13 @@ func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collecto
 			return nil
 		}
 		b := Batch{Rule: r, Lease: database.NewUUIDv7Hex(), Items: []Mapping{m}, Publish: m.TargetID == 0 && !m.Deleted}
-		if (collector != "") != (b.Publish && r.ExternalNative()) || (collector != "" && r.External.UserBot != collector) {
+		if native != (b.Publish && r.ExternalNative()) {
+			return nil
+		}
+		if collector == "" && r.External != nil && r.External.UserBot == OriginalUserBotID {
+			return nil
+		}
+		if collector != "" && (r.External == nil || r.External.UserBot != collector) {
 			return nil
 		}
 		if b.Publish {

@@ -535,12 +535,18 @@ func runBot(
 				accounts.main.UseDistributionTargetReader(bot)
 				group.Go(func() error { return accounts.main.RunDistributionReconciliation(runCtx, bot) })
 				if userOpts.Enabled && userOpts.Dispatcher != nil {
-					current := func() bool {
+					userbotID := func() int64 {
 						client := user.Client()
-						return client != nil && client.IsConnected() && client.SelfID() > 0
+						if client == nil || !client.IsConnected() {
+							return 0
+						}
+						return client.SelfID()
 					}
+					current := func() bool { return userbotID() > 0 }
 					deps.OriginalUserBot = current
+					deps.OriginalUserBotTelegramID = userbotID
 					accounts.main.Distribution().UseOriginalUserBot(current)
+					group.Go(func() error { return accounts.main.RunOriginalDistribution(runCtx) })
 					if id, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
 						group.Go(func() error {
 							return userbotpool.RunOriginalForwarding(runCtx, accounts.main.Distribution(), mediaStore, id,

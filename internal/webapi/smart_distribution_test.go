@@ -173,7 +173,7 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	mux := http.NewServeMux()
 	s.registerDistribution(mux)
 	configure := func(role string, consent bool, want int) {
-		body := fmt.Sprintf(`{"source_asset":%q,"target_asset":%q,"mode":"smart","consent":%t,"enabled":true,"sync_edits":true,"delete_policy":"keep","smart":{"model":"editor","price_version":"v1","daily_limit":6,"daily_token_alert":30,"instruction":"Polish without changing facts."}}`, src.ID, dst.ID, consent)
+		body := fmt.Sprintf(`{"source_asset":%q,"target_asset":%q,"mode":"smart","consent":%t,"enabled":true,"sync_edits":true,"delete_policy":"keep","smart":{"model":"editor","price_version":"v1","daily_limit":1,"daily_token_alert":30,"instruction":%q}}`, src.ID, dst.ID, consent, strings.Repeat("Polish without changing facts. ", 40))
 		req := httptest.NewRequest("POST", "/api/v1/communities/"+comm.ID+"/forwarding/rules", strings.NewReader(body))
 		at := tc
 		at.Roles = []string{role}
@@ -345,16 +345,8 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	if err != nil || rule.Smart.DailyTokenAlert == nil || *rule.Smart.DailyTokenAlert != 30 {
 		t.Fatal("legacy rule edit did not preserve its alert", rule.Smart, err)
 	}
-	observe(32, "over daily limit", 1, false)
-	run()
-	if record(32).Reason != "smart_daily_limit" || calls.Load() != 6 {
-		t.Fatal("daily cap", record(32))
-	}
-	rule.Consent = true
-	rule.Smart.DailyLimit = 7
-	rule, err = st.Save(ctx, comm.ID, rule)
-	if err != nil {
-		t.Fatal(err)
+	if rule.Smart.DailyLimit != 0 || calls.Load() != 6 {
+		t.Fatal("legacy limit affected forwarding or was saved", rule.Smart.DailyLimit, calls.Load())
 	}
 	observe(33, "unsupported option fixture", 1, false)
 	run()
@@ -366,7 +358,6 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 		t.Fatal("rule usage", totals, err)
 	}
 	rule.Consent = true
-	rule.Smart.DailyLimit = 9
 	rule.Filters = &distribution.RuleFilters{
 		Replacements: []distribution.TextReplacement{{Pattern: `(?s)^.+$`, Replacement: "Final body"}},
 		Footer:       "Footer", OutputBlacklist: []string{"Footer"},

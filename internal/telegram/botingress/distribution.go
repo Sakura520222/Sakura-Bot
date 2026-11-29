@@ -50,6 +50,10 @@ var ErrNativeCollectorRights = errors.New("UserBot cannot publish in the target 
 
 func (r *Runtime) CheckNativeCollectorTarget(ctx context.Context, target, user int64) error {
 	member, err := r.api.GetChatMember(ctx, r.token, target, user)
+	var apiErr *tg.BotAPIError
+	if errors.As(err, &apiErr) && (apiErr.ErrorCode == 400 || apiErr.ErrorCode == 403) {
+		return ErrNativeCollectorRights
+	}
 	if err != nil {
 		return err
 	}
@@ -122,6 +126,14 @@ func (r *Runtime) checkDistributionAccess(ctx context.Context, source, target in
 	return chat.Username, nil
 }
 func (r *Runtime) RunDistribution(ctx context.Context) error {
+	return r.runDistribution(ctx, r.distribution.Claim)
+}
+
+func (r *Runtime) RunOriginalDistribution(ctx context.Context) error {
+	return r.runDistribution(ctx, r.distribution.ClaimOriginal)
+}
+
+func (r *Runtime) runDistribution(ctx context.Context, claim func(context.Context, int64) (*distribution.Batch, error)) error {
 	if r.distribution == nil {
 		return nil
 	}
@@ -133,7 +145,7 @@ func (r *Runtime) RunDistribution(ctx context.Context) error {
 			return nil
 		case <-timer.C:
 		}
-		worked, err := r.ProcessDistribution(ctx)
+		worked, err := r.processDistribution(ctx, claim)
 		delay := time.Second
 		if err != nil && ctx.Err() == nil {
 			r.logger.Warn("频道分发稍后重试")
@@ -145,7 +157,11 @@ func (r *Runtime) RunDistribution(ctx context.Context) error {
 }
 
 func (r *Runtime) ProcessDistribution(ctx context.Context) (bool, error) {
-	b, err := r.distribution.Claim(ctx, r.botID)
+	return r.processDistribution(ctx, r.distribution.Claim)
+}
+
+func (r *Runtime) processDistribution(ctx context.Context, claim func(context.Context, int64) (*distribution.Batch, error)) (bool, error) {
+	b, err := claim(ctx, r.botID)
 	if err != nil || b == nil {
 		return false, err
 	}

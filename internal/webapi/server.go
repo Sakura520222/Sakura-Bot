@@ -55,72 +55,73 @@ import (
 
 // Deps contains the services owned by the main Bot process.
 type Deps struct {
-	BusinessRoles            *rolegrants.Store
-	WikiDomainLookup         func(context.Context, string) ([]string, error)
-	WikiSpaces               *wikispaces.Store
-	WikiBuilds               *wikibuild.Service
-	BreakGlass               *breakglass.Store
-	Cache                    *sharedcache.Store
-	HostedAssistant          *botingress.Runtime
-	RateGate                 sharedcache.Gate
-	EdgeRelay                *edgerelay.Store
-	HostedUserBots           *userbotpool.Store
-	OriginalUserBot          func() bool
-	TenantLifecycle          *lifecycle.Service
-	Integrations             *integrations.Service
-	WikiMediaStatus          func(context.Context) (wiki.MediaProgress, error)
-	Workflows                *automation.Store
-	Agents                   *agentruntime.Store
-	MediaAssets              *mediaassets.Store
-	CustomBots               *botingress.CustomAccounts
-	BindingBotIdentity       func(context.Context) (int64, string)
-	ControlPlane             bool
-	Context                  context.Context
-	Config                   *config.Config
-	DB                       *db.Manager
-	BotClient                *mtproto.Client
-	UserBot                  *mtproto.UserBotManager
-	CommandRouter            *botcmd.Router
-	Scheduler                *scheduler.Scheduler
-	SummaryService           *summary.Service
-	TimeManager              *summary.TimeManager
-	PollRegenerations        *poll.RegenStore
-	Vector                   *vectors.Store
-	Images                   *media.ImagePipeline
-	Embedding                *embedder.Generator
-	HistoryClient            func() mtproto.Messenger
-	Guard                    *guard.Service
-	QAManager                QAProcess
-	LocalWikiAssistant       func() http.Handler
-	TriggerRestart           func(reason string)
-	StartedAt                time.Time
-	Wiki                     *wiki.Runtime
-	WikiReader               *wiki.PublicReader
-	WikiStore                *wiki.Store
-	WikiAccounts             *wiki.AccountService
-	WikiAvatars              *wiki.AvatarService
-	DirectBotAPI             *tg.DirectBotAPI
-	UpstreamHTTP             *http.Client
-	Identity                 *identity.Service
-	TenantRepo               *tenantstore.Repository
-	Onboarding               *tenantstore.OnboardingService
-	KnowledgeArchive         *knowledgearchive.Store
-	SharedKnowledge          *knowledgearchive.Sharing
-	ManagedGuard             *managedguard.Store
-	Distribution             *distribution.Store
-	Publications             *publishing.Store
-	SubmissionReviews        SubmissionPublisher
-	CheckDistribution        func(context.Context, int64, int64) error
-	PrivateKnowledge         *privateKnowledge
-	ChatBindVerifier         tenantstore.ChatBindVerifier
-	WebhookHandler           *botapi.WebhookHandler
-	WebhookQueue             botapi.QueueOperations
-	Billing                  *billing.Service
-	Payments                 *billing.PaymentRouter
-	BYOK                     *billing.BYOKStore
-	ConsumeLegacyLoginReplay func(context.Context, string, time.Time) (bool, error)
-	Logger                   *slog.Logger
-	StaticDir                string
+	BusinessRoles             *rolegrants.Store
+	WikiDomainLookup          func(context.Context, string) ([]string, error)
+	WikiSpaces                *wikispaces.Store
+	WikiBuilds                *wikibuild.Service
+	BreakGlass                *breakglass.Store
+	Cache                     *sharedcache.Store
+	HostedAssistant           *botingress.Runtime
+	RateGate                  sharedcache.Gate
+	EdgeRelay                 *edgerelay.Store
+	HostedUserBots            *userbotpool.Store
+	OriginalUserBot           func() bool
+	OriginalUserBotTelegramID func() int64
+	TenantLifecycle           *lifecycle.Service
+	Integrations              *integrations.Service
+	WikiMediaStatus           func(context.Context) (wiki.MediaProgress, error)
+	Workflows                 *automation.Store
+	Agents                    *agentruntime.Store
+	MediaAssets               *mediaassets.Store
+	CustomBots                *botingress.CustomAccounts
+	BindingBotIdentity        func(context.Context) (int64, string)
+	ControlPlane              bool
+	Context                   context.Context
+	Config                    *config.Config
+	DB                        *db.Manager
+	BotClient                 *mtproto.Client
+	UserBot                   *mtproto.UserBotManager
+	CommandRouter             *botcmd.Router
+	Scheduler                 *scheduler.Scheduler
+	SummaryService            *summary.Service
+	TimeManager               *summary.TimeManager
+	PollRegenerations         *poll.RegenStore
+	Vector                    *vectors.Store
+	Images                    *media.ImagePipeline
+	Embedding                 *embedder.Generator
+	HistoryClient             func() mtproto.Messenger
+	Guard                     *guard.Service
+	QAManager                 QAProcess
+	LocalWikiAssistant        func() http.Handler
+	TriggerRestart            func(reason string)
+	StartedAt                 time.Time
+	Wiki                      *wiki.Runtime
+	WikiReader                *wiki.PublicReader
+	WikiStore                 *wiki.Store
+	WikiAccounts              *wiki.AccountService
+	WikiAvatars               *wiki.AvatarService
+	DirectBotAPI              *tg.DirectBotAPI
+	UpstreamHTTP              *http.Client
+	Identity                  *identity.Service
+	TenantRepo                *tenantstore.Repository
+	Onboarding                *tenantstore.OnboardingService
+	KnowledgeArchive          *knowledgearchive.Store
+	SharedKnowledge           *knowledgearchive.Sharing
+	ManagedGuard              *managedguard.Store
+	Distribution              *distribution.Store
+	Publications              *publishing.Store
+	SubmissionReviews         SubmissionPublisher
+	CheckDistribution         func(context.Context, int64, int64) error
+	PrivateKnowledge          *privateKnowledge
+	ChatBindVerifier          tenantstore.ChatBindVerifier
+	WebhookHandler            *botapi.WebhookHandler
+	WebhookQueue              botapi.QueueOperations
+	Billing                   *billing.Service
+	Payments                  *billing.PaymentRouter
+	BYOK                      *billing.BYOKStore
+	ConsumeLegacyLoginReplay  func(context.Context, string, time.Time) (bool, error)
+	Logger                    *slog.Logger
+	StaticDir                 string
 
 	CheckDistributionTarget    func(context.Context, int64) error
 	CheckNativeCollectorTarget func(context.Context, int64, int64) error

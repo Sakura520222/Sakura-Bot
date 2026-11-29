@@ -93,6 +93,9 @@ func (s *Store) scanRule(row scanner) (Rule, error) {
 	}
 	if err == nil && policy != "" {
 		err = json.Unmarshal([]byte(policy), &r.Smart)
+		if r.Smart != nil {
+			r.Smart.DailyLimit = 0
+		}
 	}
 	if err == nil && filters != "" {
 		err = json.Unmarshal([]byte(filters), &r.Filters)
@@ -162,7 +165,7 @@ func valid(r Rule) bool {
 		return false
 	}
 	if r.External != nil {
-		return r.Source == "" && validExternal(*r.External) && (r.Mode != "native" || r.External.UserBot != "" && r.External.UserBot != OriginalUserBotID)
+		return r.Source == "" && validExternal(*r.External) && (r.Mode != "native" || r.External.UserBot != "")
 	}
 	return r.Source != "" && r.Source != r.Target
 }
@@ -307,6 +310,7 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 				return ErrSmartConsent
 			}
 			policy := *r.Smart
+			policy.DailyLimit = 0
 			if policy.DailyTokenAlert == nil {
 				policy.DailyTokenAlert = previousAlert
 			}

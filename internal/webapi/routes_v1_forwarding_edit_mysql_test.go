@@ -91,3 +91,91 @@ func TestMySQLForwardingRuleEditKeepsHistory(t *testing.T) {
 		t.Fatalf("older deliveries disappeared after two edits: %+v %v", history, err)
 	}
 }
+
+func TestMySQLOriginalUserBotDeliveryClaims(t *testing.T) {
+	raw := isolatedMySQLWikiStore(t).DB
+	ctx := tenant.WithContext(t.Context(), tenant.DefaultSelfHostedContext("operator", "en-US"))
+	manager := &db.Manager{DB: raw}
+	if err := manager.InitMainDatabase(ctx); err != nil {
+		t.Fatal(err)
+	}
+	repo := tenantstore.NewRepository(manager.PlatformDB())
+	store := distribution.New(manager.PlatformDB(), database.DialectMySQL, nil)
+	online := true
+	store.UseOriginalUserBot(func() bool { return online })
+	const botID int64 = 81
+	add := func(targetID int64, mode string) distribution.Rule {
+		t.Helper()
+		dst, err := repo.BindManagedChat(ctx, tenant.DefaultCommunityID, targetID, tenant.ChatTypeChannel, "Target", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rule, err := store.Save(ctx, tenant.DefaultCommunityID, distribution.Rule{
+			Target: dst.ID, Mode: mode, Delete: "keep", Enabled: true,
+			External: &distribution.ExternalSource{
+				ChatID: -1001789045600, Username: "originalfixture", Title: "Fixture source", UserBot: distribution.OriginalUserBotID,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = raw.ExecContext(ctx, `INSERT INTO forward_message_mappings
+      (id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,target_chat_id,
+      bot_id,source_time,source_update,desired_json,applied_json,sync_status,updated_at)
+      VALUES(?,?,?,?,?,19,?,81,1,1,'{"id":19,"kind":"text","text":"fixture"}','','pending',1)`,
+			database.NewUUIDv7Hex(), rule.Tenant, rule.Community, rule.ID, rule.SourceChat, rule.TargetChat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rule
+	}
+	copyRule := add(-1001789045601, "copy")
+	if b, err := store.Claim(ctx, botID); b != nil || err != nil {
+		t.Fatalf("a shared worker claimed an original UserBot copy: %v %v", b, err)
+	}
+	b, err := store.ClaimOriginal(ctx, botID)
+	if b == nil || err != nil || b.Rule.ID != copyRule.ID {
+		t.Fatalf("the original worker did not claim its copy: %v %v", b, err)
+	}
+	online = false
+	err = store.Dispatch(ctx, *b, distribution.Outcome{}, func(context.Context, distribution.Batch) distribution.Outcome {
+		t.Fatal("attempted to send with a disconnected original account")
+		return distribution.Outcome{}
+	})
+	records, readErr := store.Mappings(ctx, copyRule.Community, copyRule.ID)
+	if err != nil || readErr != nil || len(records) != 1 || records[0].Status != "pending" || records[0].Reason != "source_account_offline" {
+		t.Fatalf("a temporary disconnect permanently blocked a copy: %+v %v %v", records, err, readErr)
+	}
+	if _, err := raw.ExecContext(ctx, "UPDATE forward_message_mappings SET due_at=0 WHERE tenant_id=? AND rule_id=?", copyRule.Tenant, copyRule.ID); err != nil {
+		t.Fatal(err)
+	}
+	online = true
+	b, err = store.ClaimOriginal(ctx, botID)
+	if b == nil || err != nil || b.Rule.ID != copyRule.ID {
+		t.Fatalf("copy was not reclaimed after reconnect: %v %v", b, err)
+	}
+	if err := store.Dispatch(ctx, *b, distribution.Outcome{}, func(_ context.Context, b distribution.Batch) distribution.Outcome {
+		return distribution.Outcome{Status: "sent", IDs: []int64{72}, Applied: []distribution.Content{b.Items[0].Desired}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	native := add(-1001789045602, "native")
+	if b, err := store.ClaimOriginal(ctx, botID); b != nil || err != nil {
+		t.Fatalf("copy dispatch claimed a native forward: %v %v", b, err)
+	}
+	b, err = store.ClaimNative(ctx, botID, distribution.OriginalUserBotID)
+	if b == nil || err != nil || b.Rule.ID != native.ID {
+		t.Fatalf("original native dispatch did not claim its forward: %v %v", b, err)
+	}
+	if err := store.DispatchNative(ctx, *b, distribution.Outcome{}, func(context.Context, *database.TenantTx) error {
+		return nil
+	}, func(_ context.Context, b distribution.Batch) distribution.Outcome {
+		return distribution.Outcome{Status: "sent", IDs: []int64{73}, Applied: []distribution.Content{b.Items[0].Desired}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	records, err = store.Mappings(ctx, native.Community, native.ID)
+	if err != nil || len(records) != 1 || records[0].Status != "sent" || records[0].TargetID != 73 {
+		t.Fatalf("original native receipt was not saved: %+v %v", records, err)
+	}
+}

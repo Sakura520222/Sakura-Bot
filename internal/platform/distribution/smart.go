@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -18,21 +17,21 @@ import (
 var ErrSmartConsent = errors.New("active AI billing authorization required")
 var ErrSmartUnconfirmed = errors.New("smart rewrite has no replayable result")
 var ErrSmartOutput = errors.New("smart rewrite cannot fit Telegram message")
-var ErrSmartLimit = errors.New("daily rewrite limit reached")
 
 type SmartPolicy struct {
-	Owner           string `json:"authorized_by,omitempty"`
-	Model           string `json:"model"`
-	PriceVersion    string `json:"price_version,omitempty"`
-	CredentialID    string `json:"credential_id,omitempty"`
-	Instruction     string `json:"instruction"`
+	Owner        string `json:"authorized_by,omitempty"`
+	Model        string `json:"model"`
+	PriceVersion string `json:"price_version,omitempty"`
+	CredentialID string `json:"credential_id,omitempty"`
+	Instruction  string `json:"instruction"`
+	// DailyLimit is kept for older clients and persisted receipt hashes.
 	DailyLimit      int    `json:"daily_limit"`
 	DailyTokenAlert *int64 `json:"daily_token_alert,omitempty"`
 }
 
 func (p SmartPolicy) valid() bool {
 	return (p.DailyTokenAlert == nil || *p.DailyTokenAlert >= 0 && *p.DailyTokenAlert <= (1<<53)-1) &&
-		p.DailyLimit >= 1 && p.DailyLimit <= 1000 && strings.TrimSpace(p.Instruction) != "" && utf8.RuneCountInString(p.Instruction) <= 512 &&
+		strings.TrimSpace(p.Instruction) != "" &&
 		strings.TrimSpace(p.Model) != "" && len(p.Model) <= 128 &&
 		((p.CredentialID != "" && len(p.CredentialID) <= 32 && p.PriceVersion == "") ||
 			(p.CredentialID == "" && p.PriceVersion != "" && len(p.PriceVersion) <= 32))
@@ -115,21 +114,6 @@ func policyDigest(p *SmartPolicy) string {
 	return hex.EncodeToString(h[:])
 }
 
-func (s *Store) smartCapacity(ctx context.Context, tx *database.TenantTx, r Rule) error {
-	row, err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_smart_versions WHERE tenant_id=? AND rule_id=? AND utc_day=?`, r.Tenant, r.ID, s.now().UTC().Unix()/86400)
-	if err != nil {
-		return err
-	}
-	var n int
-	if err = row.Scan(&n); err != nil {
-		return err
-	}
-	if n >= r.Smart.DailyLimit {
-		return ErrSmartLimit
-	}
-	return nil
-}
-
 type Rewrite func(context.Context, Rule, Content, string, func(context.Context) error) (string, error)
 
 // PrepareSmart leases the exact source version before the model boundary and
@@ -175,7 +159,7 @@ func (s *Store) PrepareSmart(ctx context.Context, b *Batch, rewrite Rewrite) err
 			}
 			var storedDigest, state string
 			if err = row.Scan(&storedDigest, &state, &output); errors.Is(err, sql.ErrNoRows) {
-				return s.smartCapacity(ctx, tx, b.Rule)
+				return nil
 			} else if err != nil {
 				return err
 			}
@@ -195,9 +179,6 @@ func (s *Store) PrepareSmart(ctx context.Context, b *Batch, rewrite Rewrite) err
 			output, err = rewrite(ctx, b.Rule, m.Desired, key, func(call context.Context) error {
 				return s.scoped.WithTenantTx(call, nil, func(tx *database.TenantTx) error {
 					if err := authorized(call, tx); err != nil {
-						return err
-					}
-					if err := s.smartCapacity(call, tx, b.Rule); err != nil {
 						return err
 					}
 					_, err := tx.ExecContext(call, `INSERT INTO forward_smart_versions(tenant_id,rule_id,mapping_id,billing_key,policy_hash,utc_day,state,output_text) VALUES(?,?,?,?,?,?,'submitted','')`, b.Rule.Tenant, b.Rule.ID, m.ID, key, digest, s.now().UTC().Unix()/86400)

@@ -67,8 +67,7 @@
         <n-form-item :label="t('dist.mode')"><n-select v-model:value="draft.mode" :options="modeOptions"/></n-form-item>
         <n-form-item><n-checkbox v-model:checked="draft.enabled">{{ t("dist.enable") }}</n-checkbox></n-form-item>
         <template v-if="draft.mode==='smart' && mayPay && draft.enabled">
-          <n-form-item :label="t('dist.instruction')"><n-input v-model:value="smart.instruction" type="textarea" maxlength="512" show-count /></n-form-item>
-          <n-form-item :label="t('dist.daily_limit')"><n-input-number v-model:value="smart.daily_limit" :min="1" :max="1000" :precision="0"/></n-form-item>
+          <n-form-item :label="t('dist.instruction')"><n-input v-model:value="smart.instruction" type="textarea" /></n-form-item>
           <n-form-item :label="t('dist.daily_token_alert')">
             <n-input-number v-model:value="smart.daily_token_alert" :min="0" :max="Number.MAX_SAFE_INTEGER" :precision="0" clearable />
             <template #feedback>{{ t('dist.daily_token_alert_help') }}</template>
@@ -76,7 +75,7 @@
           <n-form-item :label="t('dist.model_source')"><n-select v-model:value="smart.credential_id" :options="credentialOptions"/></n-form-item>
           <n-form-item v-if="smart.credential_id" :label="t('dist.byok_model')"><n-input v-model:value="smart.model" maxlength="128"/></n-form-item>
           <n-text v-else depth="2">{{ quote }}</n-text>
-          <n-form-item :label="t('dist.payer')+' · '+session?.tenant_id"><n-checkbox v-model:checked="consent" :disabled="!modelReady">{{ t('dist.consent') }}</n-checkbox></n-form-item>
+          <n-form-item><n-checkbox v-model:checked="consent" :disabled="!modelReady">{{ t('dist.consent') }}</n-checkbox></n-form-item>
         </template>
         <ForwardingFiltersForm
           :key="editorRevision"
@@ -137,7 +136,6 @@ interface SmartPolicy {
   price_version: string;
   credential_id: string;
   instruction: string;
-  daily_limit: number | null;
   daily_token_alert: number | null;
 }
 interface ExternalSource { username: string; title?: string; telegram_chat_id?: number; userbot_id?: string; edge_device_id?: string }
@@ -179,6 +177,7 @@ const originalUserBot = ref("");
 const externalReady = computed(() => hostedReady.value || edgeReady.value || !!originalUserBot.value);
 const externalMediaReady = ref(false);
 const externalNativeReady = ref(false);
+const originalNativeReady = ref(false);
 const hostedCollectors = ref<HostedBot[]>([]);
 const edgeCollectors = ref<EdgeDevice[]>([]);
 const loadingCollectors = ref(false);
@@ -207,7 +206,7 @@ function defaults(): Rule {
 const draft = ref<Rule>(defaults());
 const filters = ref<DistributionFilters>({});
 const editorRevision = ref(0);
-const smartDefaults=():SmartPolicy=>({model:"",price_version:"",credential_id:"",instruction:"",daily_limit:10,daily_token_alert:null});
+const smartDefaults=():SmartPolicy=>({model:"",price_version:"",credential_id:"",instruction:"",daily_token_alert:null});
 const smart=ref<SmartPolicy>(smartDefaults());
 const consent=ref(false);
 const mayPay=computed(()=>session.value?.roles?.includes("tenant_owner"));
@@ -295,19 +294,25 @@ const collectorOptions = computed(() => {
 });
 const collectorHint = computed(() => hostedReady.value && edgeReady.value
   ? "dist.external_collector_bind" : edgeReady.value ? "dist.external_edge_bind" : "dist.external_bind");
-const nativeAvailable = computed(() => !draft.value.external_source
-  || (externalNativeReady.value && !!draft.value.external_source.userbot_id
-    && draft.value.external_source.userbot_id !== originalUserBot.value));
+const nativeAvailable = computed(() => {
+  const source = draft.value.external_source;
+  if (!source) return true;
+  if (!source.userbot_id) return false;
+  return source.userbot_id === originalUserBot.value ? originalNativeReady.value : externalNativeReady.value;
+});
 const modeOptions = computed(() => {
-  const modes = nativeAvailable.value || (draft.value.id && draft.value.mode === "native") ? ["copy", "native"] : ["copy"];
+  const modes = ["copy", "native"];
   if (mayPay.value || draft.value.mode === "smart") modes.push("smart");
-  return choices(modes);
+  return choices(modes).map(option => ({
+    ...option, disabled: option.value === "native" && !nativeAvailable.value,
+  }));
 });
 const valid = computed(() => !!draft.value.target_asset
   && (draft.value.external_source
     ? !!draft.value.external_source.username.trim() && !!collectorValue.value
     : !!draft.value.source_asset && draft.value.source_asset !== draft.value.target_asset)
-  && (draft.value.mode!=="smart" || !draft.value.enabled || (mayPay.value && consent.value && smart.value.instruction.trim() && smart.value.daily_limit && modelReady.value)));
+  && (draft.value.mode !== "native" || !draft.value.enabled || nativeAvailable.value)
+  && (draft.value.mode!=="smart" || !draft.value.enabled || (mayPay.value && consent.value && smart.value.instruction.trim() && modelReady.value)));
 const choices = (keys: string[]) => keys.map(value => ({ label: t("dist." + value), value }));
 
 function selectSource(value: string) {
@@ -388,6 +393,7 @@ async function reload() {
     originalUserBot.value = res.data.data.original_userbot_id ?? "";
     externalMediaReady.value = res.data.data.external_media_ready === true;
     externalNativeReady.value = res.data.data.external_native_ready === true;
+    originalNativeReady.value = res.data.data.original_native_ready === true;
   } catch (e) {
     if (key === sequence) problem(e);
   } finally {
@@ -418,6 +424,7 @@ watch(community, () => {
   originalUserBot.value = "";
   externalMediaReady.value = false;
   externalNativeReady.value = false;
+  originalNativeReady.value = false;
   rules.value = [];
   void reload();
 });
@@ -513,7 +520,8 @@ async function save() {
   error.value = "";
   const { id, mode, enabled } = draft.value;
   const policy = mode === "smart" && enabled ? {
-    ...smart.value,
+    instruction: smart.value.instruction,
+    credential_id: smart.value.credential_id,
     daily_token_alert: smart.value.daily_token_alert ?? 0,
     model: smart.value.credential_id ? smart.value.model : price.value?.model ?? "",
     price_version: smart.value.credential_id ? "" : price.value?.price_version ?? "",

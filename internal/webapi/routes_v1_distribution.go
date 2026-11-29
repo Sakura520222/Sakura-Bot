@@ -92,6 +92,7 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 	originalAllowed := tc.TenantID == tenant.DefaultTenantID && c == tenant.DefaultCommunityID && s.canAccessLegacyAdminAPI(user, tc)
 	originalReady := originalAllowed && s.deps.OriginalUserBot != nil && s.deps.OriginalUserBot() &&
 		s.deps.ResolveDistributionSource != nil && s.deps.CheckDistributionTarget != nil
+	originalNativeReady := originalReady && s.deps.OriginalUserBotTelegramID != nil && s.deps.CheckNativeCollectorTarget != nil
 	switch {
 	case r.Method == "GET" && id == "":
 		var items []distribution.Rule
@@ -103,7 +104,8 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 		}
 		result := map[string]any{"items": items, "sender_ready": s.deps.CheckDistribution != nil,
 			"external_source_ready": externalReady, "external_edge_ready": edgeReady, "external_media_ready": (externalReady || edgeReady || originalReady) && s.deps.MediaAssets != nil,
-			"external_native_ready": externalReady && s.deps.CheckNativeCollectorTarget != nil}
+			"external_native_ready": externalReady && s.deps.CheckNativeCollectorTarget != nil,
+			"original_native_ready": originalNativeReady}
 		if originalReady {
 			result["original_userbot_id"] = distribution.OriginalUserBotID
 		}
@@ -152,7 +154,7 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 		if input.External != nil {
 			original := input.External.UserBot == distribution.OriginalUserBotID
 			if rule.Source != "" || (input.External.UserBot == "") == (input.External.Edge == "") ||
-				(input.External.Edge != "" || original) && rule.Mode == "native" {
+				input.External.Edge != "" && rule.Mode == "native" {
 				err = distribution.ErrRule
 				break
 			}
@@ -228,13 +230,23 @@ func (s *Server) handleDistribution(w http.ResponseWriter, r *http.Request) {
 			}
 			if rule.ExternalNative() {
 				if s.deps.CheckNativeCollectorTarget == nil {
-					writeV1Error(w, 409, "DISTRIBUTION_USERBOT_REQUIRED", "公开频道原生转发需要云端 UserBot", nil)
+					writeV1Error(w, 409, "DISTRIBUTION_USERBOT_REQUIRED", "公开频道原生转发需要已连接的 UserBot", nil)
 					return
 				}
-				user, accountErr := svc.CollectorTelegramID(r.Context(), rule.External.UserBot)
-				if accountErr != nil {
-					err = accountErr
-					break
+				var user int64
+				if rule.External.UserBot == distribution.OriginalUserBotID {
+					if originalNativeReady {
+						user = s.deps.OriginalUserBotTelegramID()
+					}
+					if user <= 0 {
+						writeV1Error(w, 409, "DISTRIBUTION_ORIGINAL_USERBOT_OFFLINE", "UserBot 未连接", nil)
+						return
+					}
+				} else {
+					user, err = svc.CollectorTelegramID(r.Context(), rule.External.UserBot)
+					if err != nil {
+						break
+					}
 				}
 				if err = s.deps.CheckNativeCollectorTarget(r.Context(), chats[0], user); err != nil {
 					break

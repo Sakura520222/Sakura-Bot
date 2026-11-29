@@ -152,6 +152,9 @@ func (s *Store) dispatch(ctx context.Context, b Batch, pre Outcome, guard func(c
 			}
 			if !allowed {
 				o = Outcome{Status: "blocked", Code: "source_account_inactive"}
+				if b.Rule.External.UserBot == OriginalUserBotID {
+					o = Outcome{Status: "pending", Code: "source_account_offline", Delay: 3 * time.Second}
+				}
 			}
 		}
 		if b.Rule.Mode == "smart" && !b.Items[0].Deleted && o.Status == "" {

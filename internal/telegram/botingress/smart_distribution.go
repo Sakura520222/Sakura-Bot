@@ -46,8 +46,6 @@ func (r *Runtime) prepareSmart(ctx context.Context, b *distribution.Batch) distr
 		return distributionRightsOutcome(err, b.Items[0].Attempts)
 	case errors.Is(err, distribution.ErrSmartOutput):
 		return distribution.Outcome{Status: "blocked", Code: "smart_output_invalid"}
-	case errors.Is(err, distribution.ErrSmartLimit):
-		return distribution.Outcome{Status: "blocked", Code: "smart_daily_limit"}
 	case errors.Is(err, distribution.ErrSmartConsent), errors.Is(err, billing.ErrAIDisabled), errors.Is(err, billing.ErrPriceChanged), errors.Is(err, billing.ErrUnpricedModel), errors.Is(err, billing.ErrBYOKNotFound), errors.Is(err, billing.ErrInferenceConfig):
 		return distribution.Outcome{Status: "blocked", Code: "smart_authorization"}
 	case errors.Is(err, billing.ErrInsufficientBalance), errors.Is(err, billing.ErrSubscriptionReadOnly):

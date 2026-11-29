@@ -35,6 +35,9 @@ func (t Telegram) PublishNativeForward(ctx context.Context, access Access, batch
 func publishNativeOnClient(ctx context.Context, client *mtproto.Client, batch distribution.Batch, sourcePeer, targetPeer Peer) (nativeForwardResult, error) {
 	var result nativeForwardResult
 	api := client.API()
+	if api == nil {
+		return result, ErrInput
+	}
 	target, to, err := verifiedNativeDestination(ctx, client, batch.Rule.TargetChat, targetPeer)
 	if err != nil {
 		return result, err
@@ -109,7 +112,11 @@ func verifiedNativeDestination(ctx context.Context, client *mtproto.Client, mark
 		}
 		peer = Peer{ID: rawID, Hash: info.AccessHash}
 	}
-	res, err := client.API().ChannelsGetChannels(ctx, []tg.InputChannelClass{&tg.InputChannel{ChannelID: rawID, AccessHash: peer.Hash}})
+	api := client.API()
+	if api == nil {
+		return nil, Peer{}, ErrInput
+	}
+	res, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{&tg.InputChannel{ChannelID: rawID, AccessHash: peer.Hash}})
 	if tgerr.Is(err, "CHANNEL_PRIVATE", "CHANNEL_INVALID", "PEER_ID_INVALID") {
 		return nil, Peer{}, errNativeTargetRights
 	}

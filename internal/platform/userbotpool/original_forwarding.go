@@ -38,14 +38,20 @@ func RunOriginalForwarding(ctx context.Context, rules *distribution.Store, media
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	peers := make(map[string]Peer)
+	targets := make(map[string]Peer)
+	var previous *mtproto.Client
 	var account int64
+	var nativeAfter time.Time
 	for ctx.Err() == nil {
 		client := current()
 		if client != nil && client.IsConnected() && client.SelfID() > 0 {
 			id := client.SelfID()
-			if account != id {
+			if account != id || previous != client {
 				account = id
+				previous = client
 				clear(peers)
+				clear(targets)
+				nativeAfter = time.Time{}
 			}
 			guard := func(c context.Context, _ *database.TenantTx) error {
 				scope, err := tenant.RequireContext(c)
@@ -64,11 +70,23 @@ func RunOriginalForwarding(ctx context.Context, rules *distribution.Store, media
 			if err != nil && !errors.Is(err, distribution.ErrConflict) && ctx.Err() == nil {
 				log.Warn("原实例 UserBot 频道采集失败", "error", err)
 			}
+			var published bool
+			var nativeErr error
+			if !time.Now().Before(nativeAfter) {
+				var wait time.Duration
+				published, wait, nativeErr = publishOriginalNative(ctx, rules, client, botID, peers, targets, guard)
+				if wait > 0 {
+					nativeAfter = time.Now().Add(wait)
+				}
+				if nativeErr != nil && !errors.Is(nativeErr, distribution.ErrConflict) && ctx.Err() == nil {
+					log.Warn("UserBot 原生转发稍后重试", "error", nativeErr)
+				}
+			}
 			staged, mediaErr := collectOriginalMedia(ctx, rules, media, client, botID, peers, guard)
 			if mediaErr != nil && !errors.Is(mediaErr, distribution.ErrConflict) && ctx.Err() == nil {
 				log.Warn("原实例 UserBot 媒体采集失败", "error", mediaErr)
 			}
-			if (collected || staged) && err == nil && mediaErr == nil {
+			if (collected || staged || published) && err == nil && mediaErr == nil && nativeErr == nil {
 				continue
 			}
 		}
@@ -79,6 +97,40 @@ func RunOriginalForwarding(ctx context.Context, rules *distribution.Store, media
 		}
 	}
 	return nil
+}
+
+func publishOriginalNative(ctx context.Context, rules *distribution.Store, client *mtproto.Client, botID int64,
+	peers, targets map[string]Peer, guard func(context.Context, *database.TenantTx) error) (bool, time.Duration, error) {
+	b, err := rules.ClaimNative(ctx, botID, distribution.OriginalUserBotID)
+	if err != nil || b == nil {
+		return false, 0, err
+	}
+	pre := b.FilterSource()
+	if pre.Status == "" {
+		pre = b.PrepareOutput()
+	}
+	var wait time.Duration
+	err = rules.DispatchNative(ctx, *b, pre, guard, func(c context.Context, current distribution.Batch) distribution.Outcome {
+		work, cancel := context.WithTimeout(c, 25*time.Second)
+		defer cancel()
+		source, target := current.Rule.External.ID, current.Rule.Target
+		result, err := publishNativeOnClient(work, client, current, peers[source], targets[target])
+		if result.account.peer.ID != 0 && result.account.peer.Hash != 0 {
+			peers[source] = result.account.peer
+		}
+		if result.target.ID != 0 && result.target.Hash != 0 {
+			targets[target] = result.target
+		}
+		if result.outcome.Status != "" {
+			return result.outcome
+		}
+		out := nativeForwardFailure(err, result.attempted, current.Items[0].Attempts)
+		if out.Code == "telegram_429" {
+			wait = out.Delay
+		}
+		return out
+	})
+	return true, wait, err
 }
 
 func collectOriginalSource(ctx context.Context, rules *distribution.Store, client *mtproto.Client, botID int64,

@@ -257,6 +257,17 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 	connected := true
 	s.deps.HostedUserBots = nil
 	s.deps.OriginalUserBot = func() bool { return connected }
+	s.deps.OriginalUserBotTelegramID = func() int64 { return 507 }
+	var nativeRights bool
+	s.deps.CheckNativeCollectorTarget = func(_ context.Context, target, user int64) error {
+		if target != -1001234567899 || user != 507 {
+			t.Fatalf("wrong original native publisher: %d %d", target, user)
+		}
+		if !nativeRights {
+			return botingress.ErrNativeCollectorRights
+		}
+		return nil
+	}
 	s.deps.Distribution.UseOriginalUserBot(s.deps.OriginalUserBot)
 	s.deps.CheckDistributionTarget = func(_ context.Context, target int64) error {
 		if target != -1001234567899 {
@@ -280,14 +291,18 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 		}
 		return w.Body.String()
 	}
-	if out := callOriginal("GET", "", 200); !strings.Contains(out, `"original_userbot_id":"`+distribution.OriginalUserBotID+`"`) {
-		t.Fatal("original administrator did not see the existing connected UserBot")
+	if out := callOriginal("GET", "", 200); !strings.Contains(out, `"original_userbot_id":"`+distribution.OriginalUserBotID+`"`) || !strings.Contains(out, `"original_native_ready":true`) {
+		t.Fatal("original administrator did not see the native forwarding capability", out)
 	}
-	callOriginal("POST", strings.Replace(originalRule, `"copy"`, `"native"`, 1), 400)
+	nativeRule := strings.Replace(originalRule, `"copy"`, `"native"`, 1)
+	if out := callOriginal("POST", nativeRule, 409); !strings.Contains(out, "DISTRIBUTION_NATIVE_RIGHTS") {
+		t.Fatal("native save did not check the selected UserBot's publishing permission", out)
+	}
 	connected = false
 	callOriginal("POST", originalRule, 409)
 	connected = true
-	if out := callOriginal("POST", originalRule, 201); !strings.Contains(out, `"userbot_id":"`+distribution.OriginalUserBotID+`"`) {
-		t.Fatal("rule did not reuse the original collector")
+	nativeRights = true
+	if out := callOriginal("POST", nativeRule, 201); !strings.Contains(out, `"userbot_id":"`+distribution.OriginalUserBotID+`"`) || !strings.Contains(out, `"mode":"native"`) {
+		t.Fatal("native rule did not reuse the original collector", out)
 	}
 }
