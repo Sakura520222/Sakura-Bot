@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 // Entitlements 定义套餐的基础设施与协作资源配额（绝不限制单次 AI 推理 Token 上限，RFC §8.5）。
@@ -384,6 +385,19 @@ func (s *Service) AdmitForwardingRule(ctx context.Context, tx *database.TenantTx
 	return s.admitResource(ctx, tx.QueryRowContext, "forwarding_rules")
 }
 
+// AdmitInPlaceForwardingRule preserves the original deployment owner's own
+// forwarding configuration. Ordinary tenants continue through plan admission.
+func (s *Service) AdmitInPlaceForwardingRule(ctx context.Context, tx *database.TenantTx) error {
+	tc, err := tenant.RequireContext(ctx)
+	if err != nil {
+		return err
+	}
+	if tc.TenantID == tenant.DefaultTenantID && tc.ActorID != "" && tc.HasRole(tenant.RolePlatformOwner) {
+		return s.lockActiveTenant(ctx, tx.QueryRowContext, tc.TenantID)
+	}
+	return s.AdmitForwardingRule(ctx, tx)
+}
+
 func (s *Service) AdmitWikiSpace(ctx context.Context, tx *database.TenantTx) error {
 	return s.admitResource(ctx, tx.QueryRowContext, "wiki_spaces")
 }
@@ -420,15 +434,10 @@ func (s *Service) admitResource(ctx context.Context, queryRow func(context.Conte
 	if err != nil {
 		return err
 	}
-	row, err := queryRow(ctx, `SELECT id AS tenant_id FROM tenants WHERE id = ? AND status = 'active'`+s.forUpdateSuffix(), tid)
-	if err != nil {
+	if err := s.lockActiveTenant(ctx, queryRow, tid); err != nil {
 		return err
 	}
-	var lockedID string
-	if err := row.Scan(&lockedID); err != nil {
-		return err
-	}
-	row, err = queryRow(ctx, `SELECT COALESCE(s.plan_code,'free'), COALESCE(s.status,'active'), CAST(s.current_period_end AS CHAR),
+	row, err := queryRow(ctx, `SELECT COALESCE(s.plan_code,'free'), COALESCE(s.status,'active'), CAST(s.current_period_end AS CHAR),
 		CAST(s.grace_until AS CHAR), COALESCE(p.grace_period_days,f.grace_period_days), CAST(COALESCE(p.entitlements,f.entitlements) AS CHAR),
 		CAST(f.entitlements AS CHAR) FROM tenants t LEFT JOIN tenant_subscriptions s ON s.tenant_id=t.id
 		JOIN plans f ON f.code='free' LEFT JOIN plans p ON p.code=s.plan_code AND p.active=TRUE WHERE t.id=?`, tid)
@@ -533,4 +542,13 @@ func (s *Service) admitResource(ctx context.Context, queryRow func(context.Conte
 		return ErrEntitlementExceeded
 	}
 	return nil
+}
+
+func (s *Service) lockActiveTenant(ctx context.Context, queryRow func(context.Context, string, ...any) (*sql.Row, error), tid string) error {
+	row, err := queryRow(ctx, `SELECT id AS tenant_id FROM tenants WHERE id = ? AND status = 'active'`+s.forUpdateSuffix(), tid)
+	if err != nil {
+		return err
+	}
+	var lockedID string
+	return row.Scan(&lockedID)
 }

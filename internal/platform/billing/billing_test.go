@@ -35,6 +35,56 @@ import (
 //go:embed testdata/recurring_sqlite.sql
 var recurringDDL string
 
+func TestOriginalPlatformOwnerForwardingAdmission(t *testing.T) {
+	pdb, svc := openBillingTestDB(t)
+	raw := pdb.Raw()
+	if _, err := raw.Exec(`CREATE TABLE tenants (id TEXT PRIMARY KEY,status TEXT NOT NULL);
+		CREATE TABLE forwarding_rules (tenant_id TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	const other = "00000000000070008000000000000003"
+	for _, id := range []string{tenant.DefaultTenantID, other} {
+		if _, err := raw.Exec(`INSERT INTO tenants VALUES(?,'active')`, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.Exec(`INSERT INTO forwarding_rules VALUES(?),(?),(?)`, id, id, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(tid, role string, inPlace bool) error {
+		ctx := tenant.WithContext(t.Context(), tenant.Context{
+			TenantID: tid, ActorID: "fixture-owner", Roles: []string{role},
+		})
+		return pdb.Scoped().WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+			if inPlace {
+				return svc.AdmitInPlaceForwardingRule(ctx, tx)
+			}
+			return svc.AdmitForwardingRule(ctx, tx)
+		})
+	}
+	if err := check(tenant.DefaultTenantID, tenant.RolePlatformOwner, true); err != nil {
+		t.Fatalf("original platform owner was limited: %v", err)
+	}
+	for _, tc := range []struct {
+		tid, role string
+		inPlace   bool
+	}{
+		{tenant.DefaultTenantID, tenant.RoleTenantAdmin, true},
+		{other, tenant.RolePlatformOwner, true},
+		{tenant.DefaultTenantID, tenant.RolePlatformOwner, false},
+	} {
+		if err := check(tc.tid, tc.role, tc.inPlace); !errors.Is(err, ErrEntitlementExceeded) {
+			t.Fatalf("plan admission did not remain in force for %+v: %v", tc, err)
+		}
+	}
+	if _, err := raw.Exec(`UPDATE tenants SET status='suspended' WHERE id=?`, tenant.DefaultTenantID); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(tenant.DefaultTenantID, tenant.RolePlatformOwner, true); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("inactive tenant could create forwarding rules: %v", err)
+	}
+}
+
 func openBillingTestDB(t *testing.T) (*database.PlatformDB, *Service) {
 	t.Helper()
 	raw, err := sql.Open("sqlite", ":memory:")

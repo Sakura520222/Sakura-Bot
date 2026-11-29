@@ -140,8 +140,13 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 		logger = slog.Default()
 	}
 	repo := tenantstore.NewRepository(db)
+	admission := billing.NewService(db, dialect)
+	admitRule := admission.AdmitForwardingRule
+	if cfg.InPlaceSaaS() {
+		admitRule = admission.AdmitInPlaceForwardingRule
+	}
 	r := &Runtime{standaloneMain: account == "main" && cfg.IsSaaSMode() && dialect == database.DialectMySQL, account: account, token: token, botID: botID, secret: secret, publicURL: endpoint, db: db, dialect: dialect,
-		distribution: distribution.New(db, dialect, billing.NewService(db, dialect).AdmitForwardingRule),
+		distribution: distribution.New(db, dialect, admitRule),
 		guard:        managedguard.New(db.Scoped(), dialect),
 		archive:      knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
 		api: api.ForAccount(opmetrics.Main), logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
