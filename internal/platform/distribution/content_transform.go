@@ -24,26 +24,37 @@ func (f *RuleFilters) changesOutput() bool {
 	return f != nil && (len(f.Replacements) != 0 || f.Footer != "" || f.SourceLink)
 }
 
-func compileReplacements(mode string, f *RuleFilters) ([]*regexp.Regexp, error) {
+type outputTreatment struct {
+	patterns []*regexp.Regexp
+	footer   Content
+}
+
+func compileOutput(mode string, f *RuleFilters) (outputTreatment, error) {
+	var out outputTreatment
 	if !f.changesOutput() {
-		return nil, nil
+		return out, nil
 	}
 	if mode == "native" || len(f.Replacements) > maxFilterEntries ||
 		!utf8.ValidString(f.Footer) || utf8.RuneCountInString(f.Footer) > 1024 {
-		return nil, ErrRuleFilters
+		return out, ErrRuleFilters
 	}
-	patterns := make([]*regexp.Regexp, 0, len(f.Replacements))
+	var err error
+	out.footer, err = compileFooter(f.Footer)
+	if err != nil {
+		return out, err
+	}
+	out.patterns = make([]*regexp.Regexp, 0, len(f.Replacements))
 	for _, edit := range f.Replacements {
 		if !validFilterEntries([]string{edit.Pattern}) || len(edit.Replacement) > 1024 || !utf8.ValidString(edit.Replacement) {
-			return nil, ErrRuleFilters
+			return out, ErrRuleFilters
 		}
 		pattern, err := regexp.Compile(edit.Pattern)
 		if err != nil {
-			return nil, ErrRuleFilters
+			return out, ErrRuleFilters
 		}
-		patterns = append(patterns, pattern)
+		out.patterns = append(out.patterns, pattern)
 	}
-	return patterns, nil
+	return out, nil
 }
 
 // PrepareOutput applies the deterministic publication policy after any model
@@ -52,11 +63,11 @@ func (b *Batch) PrepareOutput() Outcome {
 	if len(b.Items) == 0 || b.Items[0].Deleted || !b.Rule.Filters.changesOutput() {
 		return b.FilterOutput()
 	}
-	patterns, err := compileReplacements(b.Rule.Mode, b.Rule.Filters)
+	treatment, err := compileOutput(b.Rule.Mode, b.Rule.Filters)
 	if err != nil {
 		return Outcome{Status: "blocked", Code: "filter_invalid"}
 	}
-	if reason := b.transformOutput(patterns); reason != "" {
+	if reason := b.transformOutput(treatment); reason != "" {
 		return Outcome{Status: "blocked", Code: reason}
 	}
 	return b.FilterOutput()
@@ -94,11 +105,10 @@ func (b Batch) footerIndex() int {
 	return first
 }
 
-func (b *Batch) transformOutput(patterns []*regexp.Regexp) string {
+func (b *Batch) transformOutput(treatment outputTreatment) string {
 	f := b.Rule.Filters
-	footer := strings.TrimSpace(f.Footer)
 	anchor := -1
-	if footer != "" || f.SourceLink {
+	if treatment.footer.Text != "" || f.SourceLink {
 		anchor = b.footerIndex()
 	}
 	items := slices.Clone(b.Items)
@@ -108,31 +118,33 @@ func (b *Batch) transformOutput(patterns []*regexp.Regexp) string {
 		if !supportsPublicationText(c.Kind) {
 			continue
 		}
-		for j, pattern := range patterns {
+		for j, pattern := range treatment.patterns {
+			replacement := f.Replacements[j].Replacement
 			var fits bool
-			c, fits = replaceStyledText(c, pattern, f.Replacements[j].Replacement)
+			c, fits = replaceStyledText(c, pattern, func(dst []byte, src string, match []int) []byte {
+				return pattern.ExpandString(dst, replacement, src, match)
+			}, false)
 			if !fits {
 				return "transform_too_long"
 			}
 		}
 		if i == anchor {
+			footer, reason := renderFooter(treatment.footer, b.Rule, m.SourceID)
+			if reason != "" {
+				return reason
+			}
 			if c.Text != "" {
 				c.Text += "\n\n"
 			}
-			c.Text += footer
-			if f.SourceLink {
-				link := sourcePostLink(b.Rule, m.SourceID)
-				if link == "" {
-					return "transform_source_missing"
+			if len(footer.Entities) != 0 {
+				offset := utf16Length(c.Text)
+				c.Entities = slices.Clone(c.Entities)
+				for _, entity := range footer.Entities {
+					entity.Offset += offset
+					c.Entities = append(c.Entities, entity)
 				}
-				if footer != "" {
-					c.Text += "\n"
-				}
-				c.Entities = append(slices.Clone(c.Entities), models.MessageEntity{
-					Type: "url", Offset: utf16Length(c.Text), Length: len(link),
-				})
-				c.Text += link
 			}
+			c.Text += footer.Text
 			c.FooterAnchor = m.Album != ""
 		}
 		if c.Kind == "text" && strings.TrimSpace(c.Text) == "" {
@@ -162,6 +174,9 @@ func sourcePostLink(r Rule, id int64) string {
 		}
 		return ""
 	}
+	if name := PublicChannelUsername(r.SourceUsername); name != "" {
+		return "https://t.me/" + name + message
+	}
 	raw, _, err := tenant.ChannelIDs(strconv.FormatInt(r.SourceChat, 10))
 	if err != nil {
 		return ""
@@ -173,7 +188,7 @@ type textEdit struct {
 	start, end, delta int
 }
 
-func replaceStyledText(c Content, pattern *regexp.Regexp, replacement string) (Content, bool) {
+func replaceStyledText(c Content, pattern *regexp.Regexp, expand func([]byte, string, []int) []byte, keepLinkLabels bool) (Content, bool) {
 	if c.Text == "" {
 		return c, true
 	}
@@ -190,7 +205,7 @@ func replaceStyledText(c Content, pattern *regexp.Regexp, replacement string) (C
 		prefix := c.Text[sourceBytes:start]
 		text = append(text, prefix...)
 		before := len(text)
-		text = pattern.ExpandString(text, replacement, c.Text, match)
+		text = expand(text, c.Text, match)
 		if len(text) > maxBytes {
 			return c, false
 		}
@@ -212,7 +227,7 @@ func replaceStyledText(c Content, pattern *regexp.Regexp, replacement string) (C
 	}
 	var entities []models.MessageEntity
 	for _, entity := range c.Entities {
-		if moved, keep := moveReplacedEntity(entity, edits); keep {
+		if moved, keep := moveReplacedEntity(entity, edits, keepLinkLabels); keep {
 			entities = append(entities, moved)
 		}
 	}
@@ -220,15 +235,16 @@ func replaceStyledText(c Content, pattern *regexp.Regexp, replacement string) (C
 	return c, true
 }
 
-func moveReplacedEntity(entity models.MessageEntity, edits []textEdit) (models.MessageEntity, bool) {
+func moveReplacedEntity(entity models.MessageEntity, edits []textEdit, keepLinkLabels bool) (models.MessageEntity, bool) {
 	start, end := entity.Offset, entity.Offset+entity.Length
+	canResize := formattingEntity(entity.Type) || (keepLinkLabels && entity.Type == "text_link")
 	for _, edit := range edits {
 		switch {
 		case edit.end <= start:
 			entity.Offset += edit.delta
 		case edit.start >= end:
 			return entity, entity.Length > 0
-		case edit.start >= start && edit.end <= end && formattingEntity(entity.Type):
+		case edit.start >= start && edit.end <= end && canResize:
 			entity.Length += edit.delta
 		default:
 			return entity, false

@@ -52,6 +52,7 @@
         </n-form-item>
         <n-form-item :label="t('dist.filter.footer')">
           <n-input v-model:value="footer" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" maxlength="1024" />
+          <template #feedback>{{ t('dist.filter.footer_hint', { example: footerExample }) }}</template>
         </n-form-item>
         <n-form-item>
           <n-checkbox v-model:checked="includeSourceLink">{{ t("dist.filter.source_link") }}</n-checkbox>
@@ -70,7 +71,7 @@
       <n-form-item v-if="expectsOutput" :label="t('dist.filter.sample_output')">
         <n-input v-model:value="sampleOutput" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" maxlength="4096" />
       </n-form-item>
-      <n-form-item v-if="mode !== 'native' && includeSourceLink" :label="t('dist.filter.sample_message_id')">
+      <n-form-item v-if="mode !== 'native' && (includeSourceLink || footer.includes('{source_link}'))" :label="t('dist.filter.sample_message_id')">
         <n-input-number v-model:value="sampleMessageID" :min="1" :max="2147483647" :precision="0" clearable placeholder="1" />
       </n-form-item>
       <n-space align="center" justify="space-between">
@@ -84,7 +85,8 @@
         {{ result.reason ? t("dist.reason." + result.reason) : t(result.review_required ? "dist.review.preview_held" : "dist.filter." + result.result) }}
       </n-alert>
       <n-form-item v-if="previewBody" class="mt-md" :label="t('dist.filter.preview_body')">
-        <n-input :value="previewBody" type="textarea" readonly :autosize="{ minRows: 2, maxRows: 8 }" />
+        <n-card v-if="richPreview" class="forwarding-preview" size="small"><component :is="richPreview" /></n-card>
+        <n-input v-else :value="previewBody" type="textarea" readonly :autosize="{ minRows: 2, maxRows: 8 }" />
       </n-form-item>
     </n-collapse-item>
   </n-collapse>
@@ -95,10 +97,12 @@ import { computed, reactive, ref, watch } from "vue";
 import { isAxiosError } from "axios";
 import { previewDistributionFilters, type DistributionFilters, type FilterPreview, type TextReplacement } from "@/api/distribution";
 import { useI18n } from "@/i18n";
+import { renderTelegramText } from "@/utils/telegramText";
 
 const filters = defineModel<DistributionFilters>({ required: true });
-const props = defineProps<{ community: string; mode: string; sourceAsset?: string; externalUsername?: string }>();
+const props = defineProps<{ community: string; mode: string; sourceAsset?: string; externalUsername?: string; targetAsset?: string }>();
 const { t } = useI18n();
+const footerExample = "[Source]({source_link}) @{target_channel}";
 const listFields = ["keywords", "blacklist", "patterns", "blacklist_patterns", "output_blacklist_patterns"] as const;
 type ListField = typeof listFields[number];
 const lines = reactive({
@@ -141,6 +145,11 @@ const sampleMessageID = ref<number | null>(null);
 const expectsOutput = computed(() => props.mode === "smart" && !!sampleText.value.trim());
 const result = ref<FilterPreview | null>(null);
 const previewBody = computed(() => result.value?.output?.join("\n\n") ?? "");
+const richPreview = computed(() => {
+  const { output, output_entities: entities } = result.value ?? {};
+  if (!output || !entities?.some(item => item?.length)) return null;
+  return () => output.map((text, index) => renderTelegramText(text, entities[index] ?? []));
+});
 const previewTone = computed(() => result.value?.result === "allowed" ? "success" : result.value?.result === "blocked" ? "warning" : "info");
 const previewError = ref("");
 const previewing = ref(false);
@@ -169,7 +178,7 @@ function setReplacement(index: number, key: keyof TextReplacement, value: string
 }
 
 watch([filters, sampleText, sampleKind, sampleSize, sampleForwarded, sampleOutput, sampleMessageID,
-  () => props.mode, () => props.sourceAsset, () => props.externalUsername], () => {
+  () => props.mode, () => props.sourceAsset, () => props.externalUsername, () => props.targetAsset], () => {
   sampleRevision++;
   result.value = null;
   previewError.value = "";
@@ -188,7 +197,7 @@ async function preview() {
       forwarded: sampleForwarded.value,
       message_id: sampleMessageID.value ?? undefined,
       output_text: expectsOutput.value && sampleOutput.value.trim() ? sampleOutput.value : undefined,
-    }], { source_asset: props.sourceAsset, external_username: props.externalUsername });
+    }], { source_asset: props.sourceAsset, external_username: props.externalUsername, target_asset: props.targetAsset });
     if (revision === sampleRevision) result.value = output;
   } catch (e) {
     if (revision === sampleRevision) {
@@ -200,3 +209,8 @@ async function preview() {
   }
 }
 </script>
+
+<style scoped>
+.forwarding-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+.forwarding-preview :deep(.preview-spoiler) { border-bottom: 1px dotted currentColor; }
+</style>

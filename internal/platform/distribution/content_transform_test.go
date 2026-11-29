@@ -4,8 +4,10 @@ package distribution
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/go-telegram/bot/models"
 )
@@ -66,6 +68,73 @@ func TestPrepareOutputAlbumFooterStaysWithItsCaption(t *testing.T) {
 	nonAnchor := Batch{Rule: rule, Items: []Mapping{first}}
 	if out := nonAnchor.PrepareOutput(); out.Status != "" || nonAnchor.Items[0].Desired.Text != first.Desired.Text {
 		t.Fatalf("another album item acquired a footer: %+v %+v", nonAnchor, out)
+	}
+}
+
+func TestPrepareOutputRendersChannelFooterTemplates(t *testing.T) {
+	const source = "https://t.me/hiragara_leaks/81"
+	const nahida = "[Source]({source_link}) @{target_channel} 🌸[助推](https://t.me/boost/Nahida_Leak)\n[Ciallo～Firefly](https://t.me/FireflyLeak) | [DM/私信](https://t.me/xilian_and_ailixiya_bot)  | [助手BOT](https://t.me/NahidaQABot) | [投稿](https://t.me/NahidaQABot?start=submit)"
+	const firefly = "[Source]({source_link}) @{target_channel} 🌸[助推](https://t.me/boost/FireflyLeak)\n[Ciallo～Nahida](https://t.me/Nahida_Leak) | [DM/私信](https://t.me/xilian_and_ailixiya_bot)  | [助手BOT](https://t.me/NahidaQABot) | [投稿](https://t.me/NahidaQABot?start=submit)"
+	const zzz = "[Source]({source_link}) @{target_channel}\n\n[Ciallo～Firefly](https://t.me/FireflyLeak) | [Ciallo~Nahida](https://t.me/Nahida_Leak) | [助手BOT](https://t.me/NahidaQABot) | [投稿](https://t.me/NahidaQABot?start=submit)"
+	for _, tc := range []struct {
+		name, username, template, heading string
+		links                             map[string]string
+	}{
+		{"Nahida", "Nahida_Leak", nahida, "Source @Nahida_Leak 🌸助推\nCiallo～Firefly", map[string]string{
+			"助推": "https://t.me/boost/Nahida_Leak", "Ciallo～Firefly": "https://t.me/FireflyLeak", "DM/私信": "https://t.me/xilian_and_ailixiya_bot",
+		}},
+		{"Firefly", "FireflyLeak", firefly, "Source @FireflyLeak 🌸助推\nCiallo～Nahida", map[string]string{
+			"助推": "https://t.me/boost/FireflyLeak", "Ciallo～Nahida": "https://t.me/Nahida_Leak", "DM/私信": "https://t.me/xilian_and_ailixiya_bot",
+		}},
+		{"ZZZ", "ZZZ_Leak", zzz, "Source @ZZZ_Leak\n\nCiallo～Firefly", map[string]string{
+			"Ciallo～Firefly": "https://t.me/FireflyLeak", "Ciallo~Nahida": "https://t.me/Nahida_Leak",
+		}},
+		{"Nahida footer on a different destination", "Firefly520423", nahida, "Source @Firefly520423 🌸助推\nCiallo～Firefly", map[string]string{
+			"助推": "https://t.me/boost/Nahida_Leak", "Ciallo～Firefly": "https://t.me/FireflyLeak", "DM/私信": "https://t.me/xilian_and_ailixiya_bot",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := Rule{Mode: "copy", External: &ExternalSource{Username: "hiragara_leaks"}, TargetUsername: tc.username,
+				Filters: &RuleFilters{Footer: tc.template, SourceLink: true}}
+			original := models.MessageEntity{Type: "spoiler", Offset: 3, Length: 2}
+			item := Mapping{SourceID: 81, Desired: Content{Kind: "photo", Text: "🌸 剧透", Entities: []models.MessageEntity{original}}}
+			batch := Batch{Rule: rule, Items: []Mapping{item}, Publish: true}
+			if outcome := batch.PrepareOutput(); outcome.Status != "" {
+				t.Fatalf("template blocked: %+v", outcome)
+			}
+			out := batch.Items[0].Desired
+			if !strings.HasPrefix(out.Text, item.Desired.Text+"\n\n"+tc.heading) || strings.Contains(out.Text, source) ||
+				len(out.Entities) == 0 || !ValidTextEntities(out.Text, out.Entities) || !reflect.DeepEqual(out.Entities[0], original) {
+				t.Fatalf("unexpected footer or source entity: %+v", out)
+			}
+			utf := utf16.Encode([]rune(out.Text))
+			links := map[string]string{}
+			for _, e := range out.Entities[1:] {
+				if e.Type == "text_link" {
+					links[string(utf16.Decode(utf[e.Offset:e.Offset+e.Length]))] = e.URL
+				}
+			}
+			tc.links["Source"], tc.links["助手BOT"], tc.links["投稿"] = source, "https://t.me/NahidaQABot", "https://t.me/NahidaQABot?start=submit"
+			if !reflect.DeepEqual(links, tc.links) {
+				t.Fatalf("got footer links %v, want %v", links, tc.links)
+			}
+		})
+	}
+}
+
+func TestFooterPreviewExpandsMetadataAsText(t *testing.T) {
+	rule := Rule{Mode: "copy", SourceChat: -1001234567890, TargetTitle: "🚀 **内部** $1 {source_link}",
+		Filters: &RuleFilters{Footer: "[Source]({source_link}) [@{target_channel}](https://t.me/help)"}}
+	sample := FilterSample{Kind: "text", Text: "Post", MessageID: 23}
+	got, err := PreviewFilters(rule, []FilterSample{sample})
+	if err != nil || got.Result != "allowed" || len(got.Output) != 1 || got.Output[0] != "Post\n\nSource 🚀 **内部** $1 {source_link}" ||
+		len(got.OutputEntities) != 1 || len(got.OutputEntities[0]) != 2 || !ValidTextEntities(got.Output[0], got.OutputEntities[0]) ||
+		got.OutputEntities[0][0].URL != "https://t.me/c/1234567890/23" || got.OutputEntities[0][1].URL != "https://t.me/help" {
+		t.Fatalf("metadata expanded incorrectly: %+v, %v", got, err)
+	}
+	rule.Filters.Footer = "[Invalid](file:///tmp/fixture)"
+	if _, err := PreviewFilters(rule, []FilterSample{sample}); !errors.Is(err, ErrRuleFilters) {
+		t.Fatalf("unsupported footer link accepted: %v", err)
 	}
 }
 

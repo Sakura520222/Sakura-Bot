@@ -3,15 +3,17 @@
 package webapi
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"strconv"
+
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
-	"net/http"
-	"strconv"
 )
 
 const distributionPath = "/api/v1/communities/{community_id}/forwarding"
@@ -285,6 +287,7 @@ func (s *Server) previewDistributionFilters(w http.ResponseWriter, r *http.Reque
 		Samples          []distribution.FilterSample `json:"samples"`
 		SourceAsset      string                      `json:"source_asset,omitempty"`
 		ExternalUsername string                      `json:"external_username,omitempty"`
+		TargetAsset      string                      `json:"target_asset,omitempty"`
 	}
 	if readJSONStrict(r, &input, 650<<10) != nil {
 		s.distributionError(w, distribution.ErrRuleFilters)
@@ -298,25 +301,31 @@ func (s *Server) previewDistributionFilters(w http.ResponseWriter, r *http.Reque
 	for _, item := range items {
 		if item.ID == community {
 			rule := distribution.Rule{Mode: input.Mode, Filters: input.Filters}
-			if f := input.Filters; f != nil && f.SourceLink {
+			if input.Filters.NeedsSourceLink() {
 				switch {
 				case input.SourceAsset != "" && input.ExternalUsername != "":
 					s.distributionError(w, distribution.ErrRuleFilters)
 					return
 				case input.SourceAsset != "":
-					source, err := s.tenantRepo.GetManagedChat(r.Context(), input.SourceAsset)
+					source, err := s.previewForwardingChannel(r.Context(), community, input.SourceAsset)
 					if err != nil {
 						s.distributionError(w, err)
 						return
 					}
-					if source.CommunityID != community || !source.Enabled || source.ChatType != tenant.ChatTypeChannel {
-						s.distributionError(w, distribution.ErrMissing)
-						return
-					}
 					rule.SourceChat = source.TelegramChatID
+					rule.SourceUsername = source.Username
 				case input.ExternalUsername != "":
 					rule.External = &distribution.ExternalSource{Username: input.ExternalUsername}
 				}
+			}
+			if input.Filters.NeedsTargetChannel() && input.TargetAsset != "" {
+				target, err := s.previewForwardingChannel(r.Context(), community, input.TargetAsset)
+				if err != nil {
+					s.distributionError(w, err)
+					return
+				}
+				rule.TargetChat = target.TelegramChatID
+				rule.TargetUsername, rule.TargetTitle = target.Username, target.Title
 			}
 			result, err := distribution.PreviewFilters(rule, input.Samples)
 			if err != nil {
@@ -328,6 +337,17 @@ func (s *Server) previewDistributionFilters(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	s.distributionError(w, distribution.ErrMissing)
+}
+
+func (s *Server) previewForwardingChannel(ctx context.Context, community, asset string) (*tenant.ManagedChat, error) {
+	chat, err := s.tenantRepo.GetManagedChat(ctx, asset)
+	if err != nil {
+		return nil, err
+	}
+	if chat.CommunityID != community || !chat.Enabled || chat.ChatType != tenant.ChatTypeChannel {
+		return nil, distribution.ErrMissing
+	}
+	return chat, nil
 }
 
 type externalDistributionInput struct {

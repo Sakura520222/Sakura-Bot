@@ -1,3 +1,4 @@
+import type { TelegramTextEntity } from "@/utils/telegramText";
 import api from "./client";
 
 export interface TextReplacement {
@@ -33,6 +34,7 @@ export interface FilterPreview {
   result: "allowed" | "blocked" | "awaiting_output";
   reason?: string;
   output?: string[];
+  output_entities?: (TelegramTextEntity[] | null)[];
   review_required?: boolean;
 }
 
@@ -69,9 +71,10 @@ export async function decideDeliveryReview(community: string, id: string, decisi
   await api.post(reviewsPath(community) + "/" + encodeURIComponent(id) + "/decision", { decision }, { signal });
 }
 
-interface PreviewSource {
+interface PreviewRoute {
   source_asset?: string;
   external_username?: string;
+  target_asset?: string;
 }
 
 export function filtersForMode(filters: DistributionFilters, mode: string): DistributionFilters {
@@ -83,8 +86,8 @@ export function filtersForMode(filters: DistributionFilters, mode: string): Dist
   return result;
 }
 
-export async function previewDistributionFilters(community: string, mode: string, filters: DistributionFilters, samples: FilterSample[], source: PreviewSource) {
+export async function previewDistributionFilters(community: string, mode: string, filters: DistributionFilters, samples: FilterSample[], route: PreviewRoute) {
   const path = "/v1/communities/" + encodeURIComponent(community) + "/forwarding/rules/preview";
-  const response = await api.post<{ data: FilterPreview }>(path, { mode, filters: filtersForMode(filters, mode), samples, ...source });
+  const response = await api.post<{ data: FilterPreview }>(path, { mode, filters: filtersForMode(filters, mode), samples, ...route });
   return response.data.data;
 }

@@ -50,6 +50,9 @@ type Rule struct {
 	Revision             int64                 `json:"revision"`
 	SourceChat           int64                 `json:"source_chat_id"`
 	TargetChat           int64                 `json:"target_chat_id"`
+	SourceUsername       string                `json:"-"`
+	TargetUsername       string                `json:"-"`
+	TargetTitle          string                `json:"-"`
 	Locale               string                `json:"-"`
 	Smart                *SmartPolicy          `json:"smart,omitempty"`
 	Filters              *RuleFilters          `json:"filters,omitempty"`
@@ -61,7 +64,8 @@ type Rule struct {
 const ruleSelect = `SELECT r.id,r.tenant_id,r.community_id,COALESCE(r.source_asset,''),r.target_asset,r.mode,r.sync_edits,r.delete_policy,r.enabled,r.enabled_since,r.revision,
  COALESCE(src.telegram_chat_id,ext.telegram_chat_id),t.telegram_chat_id,(SELECT co.locale FROM communities co WHERE co.tenant_id=r.tenant_id AND co.id=r.community_id),
  COALESCE((SELECT p.policy_json FROM forward_smart_policies p WHERE p.tenant_id=r.tenant_id AND p.rule_id=r.id),''),
- COALESCE(ext.id,''),COALESCE(ext.username,''),COALESCE(ext.title,''),COALESCE(r.source_userbot,''),COALESCE(r.source_edge,''),COALESCE(r.filters_json,'')
+ COALESCE(ext.id,''),COALESCE(ext.username,''),COALESCE(ext.title,''),COALESCE(r.source_userbot,''),COALESCE(r.source_edge,''),COALESCE(r.filters_json,''),
+ COALESCE(src.username,''),COALESCE(t.username,''),COALESCE(t.title,'')
  FROM forwarding_rules r` + sourceJoins + `
  JOIN managed_chats t ON t.id=r.target_asset AND t.tenant_id=r.tenant_id AND t.community_id=r.community_id AND t.enabled=TRUE AND t.chat_type='channel'
  AND EXISTS (SELECT 1 FROM tenants tn WHERE tn.id=r.tenant_id AND tn.status='active') AND ` + usableSource
@@ -73,7 +77,8 @@ func scanRule(row scanner) (Rule, error) {
 	var ext ExternalSource
 	var policy, filters string
 	err := row.Scan(&r.ID, &r.Tenant, &r.Community, &r.Source, &r.Target, &r.Mode, &r.Edits, &r.Delete, &r.Enabled, &r.Since, &r.Revision,
-		&r.SourceChat, &r.TargetChat, &r.Locale, &policy, &ext.ID, &ext.Username, &ext.Title, &ext.UserBot, &ext.Edge, &filters)
+		&r.SourceChat, &r.TargetChat, &r.Locale, &policy, &ext.ID, &ext.Username, &ext.Title, &ext.UserBot, &ext.Edge, &filters,
+		&r.SourceUsername, &r.TargetUsername, &r.TargetTitle)
 	if ext.ID != "" {
 		ext.ChatID = r.SourceChat
 		r.External = &ext
@@ -163,7 +168,7 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 		if _, err := compileFilters(r.Filters); err != nil {
 			return Rule{}, err
 		}
-		if _, err := compileReplacements(r.Mode, r.Filters); err != nil {
+		if _, err := compileOutput(r.Mode, r.Filters); err != nil {
 			return Rule{}, err
 		}
 		data, err := json.Marshal(r.Filters)

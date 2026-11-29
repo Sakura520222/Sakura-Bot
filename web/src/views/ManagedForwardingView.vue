@@ -78,6 +78,7 @@
           :mode="draft.mode"
           :source-asset="draft.source_asset || undefined"
           :external-username="draft.external_source?.username || undefined"
+          :target-asset="draft.target_asset || undefined"
         />
         <n-form-item>
           <n-space vertical size="small">

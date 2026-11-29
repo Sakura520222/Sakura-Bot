@@ -42,6 +42,7 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
  CREATE TABLE managed_chats(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,telegram_chat_id INTEGER,chat_type TEXT,title TEXT,username TEXT,enabled INTEGER);
  INSERT INTO managed_chats VALUES('src','a','c',-1001,'channel','source','',TRUE),('dst','a','c',-1002,'channel','target','',TRUE),('foreign','b','other',-1003,'channel','foreign','',TRUE);
  INSERT INTO managed_chats VALUES('preview-src','a','c',-1001234567890,'channel','preview source','',TRUE);
+	 INSERT INTO managed_chats VALUES('preview-dst','a','c',-1009876543210,'channel','preview target','Example_Target',TRUE);
  CREATE TABLE external_source_chats(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,community_id TEXT NOT NULL,telegram_chat_id INTEGER,username TEXT,source_ref TEXT,title TEXT DEFAULT '',UNIQUE(tenant_id,community_id,source_ref));
  CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT,external_source TEXT,source_userbot TEXT,source_edge TEXT,target_asset TEXT,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT,filters_json TEXT);
  CREATE TABLE forward_message_mappings(tenant_id TEXT,community_id TEXT,rule_id TEXT,bot_id INTEGER,target_chat_id INTEGER,target_message_id INTEGER,applied_hash TEXT,sync_status TEXT,reason_code TEXT,review_id TEXT,lease_id TEXT,media_asset TEXT,due_at INTEGER,updated_at INTEGER);
@@ -89,6 +90,12 @@ func TestDistributionAPIChecksBothAssetsBeforeTelegram(t *testing.T) {
 		t.Fatalf("preview did not produce the final text: %s", body)
 	}
 	req("c", tenant.RoleOperator, "POST", strings.Replace(publication, "preview-src", "foreign", 1), 404)
+	richFooter := `{"mode":"copy","filters":{"footer":"[Source]({source_link}) @{target_channel}"},"source_asset":"preview-src","target_asset":"preview-dst","samples":[{"text":"Release","kind":"text","message_id":17}]}`
+	if body := req("c", tenant.RoleOperator, "POST", richFooter, 200); !strings.Contains(body, `"output":["Release\n\nSource @Example_Target"]`) ||
+		!strings.Contains(body, `"output_entities":[[{"type":"text_link","offset":9,"length":6,"url":"https://t.me/c/1234567890/17"`) {
+		t.Fatalf("preview did not return the rendered links and destination: %s", body)
+	}
+	req("c", tenant.RoleOperator, "POST", strings.Replace(richFooter, "preview-dst", "foreign", 1), 404)
 	var draftWrites int
 	if err := raw.QueryRow("SELECT COUNT(*) FROM forwarding_rules").Scan(&draftWrites); err != nil || draftWrites != 0 || checks != 0 {
 		t.Fatalf("preview changed a rule or contacted Telegram: %d %d %v", draftWrites, checks, err)

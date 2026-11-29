@@ -9,6 +9,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/go-telegram/bot/models"
+
 	"github.com/Sakura520222/Sakura-Bot/internal/forwarding/rulefilter"
 )
 
@@ -218,10 +220,11 @@ type FilterSample struct {
 }
 
 type FilterPreview struct {
-	Result         string   `json:"result"`
-	Reason         string   `json:"reason,omitempty"`
-	Output         []string `json:"output,omitempty"`
-	ReviewRequired bool     `json:"review_required,omitempty"`
+	Result         string                   `json:"result"`
+	Reason         string                   `json:"reason,omitempty"`
+	Output         []string                 `json:"output,omitempty"`
+	OutputEntities [][]models.MessageEntity `json:"output_entities,omitempty"`
+	ReviewRequired bool                     `json:"review_required,omitempty"`
 }
 
 // PreviewFilters uses the production predicates with operator-supplied
@@ -235,7 +238,7 @@ func PreviewFilters(rule Rule, samples []FilterSample) (FilterPreview, error) {
 	if err != nil {
 		return FilterPreview{}, err
 	}
-	patterns, err := compileReplacements(mode, f)
+	treatment, err := compileOutput(mode, f)
 	if err != nil {
 		return FilterPreview{}, err
 	}
@@ -274,16 +277,18 @@ func PreviewFilters(rule Rule, samples []FilterSample) (FilterPreview, error) {
 	}
 	batch := Batch{Rule: rule, Items: items, Publish: true}
 	if f.changesOutput() {
-		if reason := batch.transformOutput(patterns); reason != "" {
+		if reason := batch.transformOutput(treatment); reason != "" {
 			return FilterPreview{Result: "blocked", Reason: reason}, nil
 		}
 	}
 	output := make([]string, 0, len(batch.Items))
+	entities := make([][]models.MessageEntity, 0, len(batch.Items))
 	for _, item := range batch.Items {
 		output = append(output, item.Desired.Text)
+		entities = append(entities, item.Desired.Entities)
 	}
 	if reason := filters.outputReason(batch.Items); reason != "" {
-		return FilterPreview{Result: "blocked", Reason: reason, Output: output}, nil
+		return FilterPreview{Result: "blocked", Reason: reason, Output: output, OutputEntities: entities}, nil
 	}
-	return FilterPreview{Result: "allowed", Output: output, ReviewRequired: rule.RequiresReview()}, nil
+	return FilterPreview{Result: "allowed", Output: output, OutputEntities: entities, ReviewRequired: rule.RequiresReview()}, nil
 }
