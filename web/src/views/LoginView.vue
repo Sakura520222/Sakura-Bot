@@ -1,6 +1,6 @@
 <template>
   <div class="login-container">
-    <main class="login-card">
+    <main class="entry-card login-card">
       <header class="login-heading">
         <div class="login-brand"><span class="login-logo" aria-hidden="true">🌸</span><span>Sakura-Bot</span></div>
         <h1 class="login-title">{{ linkMode ? t("auth.telegram.link") : registering && activeTab === "password" ? registerLabel : "登录控制台" }}</h1>
@@ -403,15 +403,6 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.login-container {
-  display: grid;
-  place-items: center;
-  min-height: 100vh;
-  min-height: 100dvh;
-  padding: 32px;
-  background: var(--sb-bg);
-}
-
 .login-card {
   display: grid;
   grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr);
@@ -419,30 +410,6 @@ onMounted(async () => {
   gap: clamp(24px, 5vw, 64px);
   width: min(100%, 820px);
   padding: clamp(24px, 5vw, 48px);
-  background: var(--sb-surface);
-  border: 1px solid var(--sb-border);
-  border-radius: var(--sb-radius-xl);
-  box-shadow: var(--sb-shadow-1);
-}
-
-.login-brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  color: var(--sb-text);
-  font-size: 16px;
-  font-weight: 650;
-}
-
-.login-logo {
-  display: grid;
-  place-items: center;
-  width: 42px;
-  height: 42px;
-  flex: none;
-  border-radius: var(--sb-radius);
-  background: var(--sb-accent-container);
-  font-size: 23px;
 }
 
 .login-title {
@@ -486,10 +453,6 @@ onMounted(async () => {
 }
 
 @media (max-width: 640px) {
-  .login-container {
-    padding: 16px;
-  }
-
   .login-card {
     grid-template-columns: minmax(0, 1fr);
     max-width: 420px;

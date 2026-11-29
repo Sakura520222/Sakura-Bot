@@ -4,54 +4,34 @@ import Components from "unplugin-vue-components/vite";
 import { NaiveUiResolver } from "unplugin-vue-components/resolvers";
 import { resolve } from "path";
 
-function startupHints(): Plugin {
+function inlineStartup(): Plugin {
   return {
-    name: "sakura-startup-hints",
+    name: "sakura-inline-startup",
     generateBundle: {
       order: "post",
       handler(_, bundle) {
         const html = bundle["index.html"];
         if (!html || html.type !== "asset" || typeof html.source !== "string") return;
-        const find = (suffix: string) => Object.values(bundle).find((item) =>
-          item.type === "chunk" && item.facadeModuleId && normalizePath(item.facadeModuleId).endsWith(suffix));
-        const startup = find("/src/startup.ts");
-        if (!startup) return;
-        const collect = (components: string[]) => {
-          const seen = new Set<string>();
-          const visit = (name: string) => {
-            const chunk = bundle[name];
-            if (seen.has(name) || chunk?.type !== "chunk") return;
-            seen.add(name);
-            chunk.imports.forEach(visit);
-          };
-          for (const path of components) {
-            const chunk = find(`/src/${path}`);
-            if (chunk) visit(chunk.fileName);
-          }
-          return [...seen].map((name) => `/${name}`).join(" ");
-        };
-        const providers = "components/AdminProviders.vue";
-        const login = collect(["views/LoginView.vue", providers]);
-        const dashboard = collect(["components/AppLayout.vue", "views/DashboardView.vue", providers]);
-        const forwarding = collect(["components/AppLayout.vue", "views/ManagedForwardingView.vue", providers]);
-        html.source = html.source.replace("</head>", [
-          `<meta name="sakura-login-modules" content="${login}">`,
-          `<meta name="sakura-dashboard-modules" content="${dashboard}">`,
-          `<meta name="sakura-forwarding-modules" content="${forwarding}">`,
-          `<script async type="module" src="/${startup.fileName}"></script>`,
-          "</head>",
-        ].join("\n  "));
+        const startup = Object.values(bundle).find((item) =>
+          item.type === "chunk" && item.facadeModuleId && normalizePath(item.facadeModuleId).endsWith("/src/startup.ts"));
+        if (startup?.type !== "chunk") return;
+        const standalone = !startup.imports.length && !startup.dynamicImports.length && !startup.exports.length;
+        const script = standalone
+          ? `<script>(() => {${startup.code.replace(/<\/script/gi, "<\\/script")}\n})();</script>`
+          : `<script async type="module" src="/${startup.fileName}"></script>`;
+        html.source = html.source.replace(/(<meta charset[^>]*>)/i, (_, meta) => meta + "\n    " + script);
+        if (standalone) delete bundle[startup.fileName];
       },
     },
   };
 }
 
-const adminFormComponents = new Set([
-  "form", "input", "input-number", "checkbox", "select", "dynamic-input", "grid", "list", "tag",
+const advancedControls = new Set([
+  "calendar", "cascader", "color-picker", "data-table", "date-picker", "transfer", "tree", "tree-select",
 ]);
 
 export default defineConfig({
-  plugins: [vue(), Components({ dirs: [], dts: false, resolvers: [NaiveUiResolver()] }), startupHints()],
+  plugins: [vue(), Components({ dirs: [], dts: false, resolvers: [NaiveUiResolver()] }), inlineStartup()],
   resolve: {
     alias: {
       "@": resolve(__dirname, "src"),
@@ -74,14 +54,14 @@ export default defineConfig({
     rollupOptions: {
       input: { app: resolve(__dirname, "index.html"), startup: resolve(__dirname, "src/startup.ts") },
       output: {
-        experimentalMinChunkSize: 60_000,
+        experimentalMinChunkSize: 30_000,
         manualChunks(id) {
           const path = normalizePath(id);
           if (/\/node_modules\/(?:@vue\/|vue\/|vue-router\/|axios\/)/.test(path)) return "vendor";
           const locale = path.match(/\/src\/i18n\/locales\/(en-US|zh-TW|ja-JP)\.json$/);
           if (locale) return "locale-" + locale[1];
           const ui = path.match(/\/node_modules\/naive-ui\/(?:es|lib)\/([^/]+)/);
-          if (ui && adminFormComponents.has(ui[1])) return "admin-forms";
+          if (ui && !advancedControls.has(ui[1])) return "admin-ui";
         },
       },
     },

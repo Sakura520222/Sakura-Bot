@@ -27,7 +27,6 @@ import {
   NNotificationProvider,
 } from "naive-ui";
 import { adminDarkTheme, adminLightTheme } from "../styles/admin-theme";
-import "../admin.css";
 
 const isDark = ref(document.documentElement.classList.contains("dark"));
 const themeOverrides = computed(() => isDark.value ? adminDarkTheme : adminLightTheme);

@@ -8,9 +8,15 @@
   </head>
   <body>
     <div id="app">
-      <main class="startup-status" role="status">
-        <p>正在加载 Sakura-Bot…</p>
-        <a href="">重新加载</a>
+      <main class="sakura-admin login-container startup-status">
+        <section class="entry-card startup-card">
+          <div class="login-brand"><span class="login-logo" aria-hidden="true">🌸</span><span>Sakura-Bot</span></div>
+          <div class="startup-feedback" role="status">
+            <span class="startup-spinner" aria-hidden="true"></span>
+            <p>正在加载…</p>
+          </div>
+          <a class="startup-reload" href="">重新加载</a>
+        </section>
       </main>
     </div>
     <script type="module" src="/src/main.ts"></script>

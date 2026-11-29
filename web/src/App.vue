@@ -108,20 +108,6 @@ textarea {
   font: inherit;
 }
 
-.startup-status {
-  min-height: 100vh;
-  display: grid;
-  place-content: center;
-  justify-items: center;
-  gap: 12px;
-  padding: 24px;
-  text-align: center;
-}
-
-.startup-status a {
-  color: var(--sb-accent);
-}
-
 ::selection {
   color: var(--sb-on-accent);
   background: var(--sb-accent);

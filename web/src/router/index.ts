@@ -16,28 +16,25 @@ const router = createRouter({
 // Route access follows the permissions reported by the server session.
 router.beforeEach(async (to) => {
   const catalog = preloadLocale().catch(() => undefined);
-  void loadRouteLocation(to).catch(() => undefined);
+  if (!to.meta.public) {
+    const session = await fetchSession();
+    if (!session.authenticated) {
+      const proposal = to.query.proposal;
+      return to.name === "WikiAdmin" && typeof proposal === "string" && /^[a-f0-9]{32}$/.test(proposal)
+        ? { name: "Login", query: { wiki_proposal: proposal } }
+        : "/login";
+    }
+    if (to.name === "PlatformAdmin") return platformStartPath(session) ?? workspaceStartPath(session);
+    if (to.meta.adminArea) {
+      if (!canAccessPlatformPage(to.meta.platformAccess, session)) return workspaceStartPath(session);
+    } else if (session.legacy_admin_access === false && !isTenantPage(to.path) && !(to.name === "WikiAdmin" && session.original_wiki_admin_access)) {
+      return "/communities";
+    }
+  }
   if (!to.matched.some((record) => record.name === "PublicWiki")) {
-    // Start the shared providers while the router checks the session and resolves the view.
     void import("../components/AdminProviders.vue").catch(() => undefined);
   }
-  if (to.meta.public) {
-    await catalog;
-    return true;
-  }
-  const session = await fetchSession();
-  if (!session.authenticated) {
-    const proposal = to.query.proposal;
-    return to.name === "WikiAdmin" && typeof proposal === "string" && /^[a-f0-9]{32}$/.test(proposal)
-      ? { name: "Login", query: { wiki_proposal: proposal } }
-      : "/login";
-  }
-  if (to.name === "PlatformAdmin") return platformStartPath(session) ?? workspaceStartPath(session);
-  if (to.meta.adminArea) {
-    if (!canAccessPlatformPage(to.meta.platformAccess, session)) return workspaceStartPath(session);
-  } else if (session.legacy_admin_access === false && !isTenantPage(to.path) && !(to.name === "WikiAdmin" && session.original_wiki_admin_access)) {
-    return "/communities";
-  }
+  void loadRouteLocation(to).catch(() => undefined);
   await catalog;
   return true;
 });

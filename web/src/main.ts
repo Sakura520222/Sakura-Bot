@@ -2,6 +2,8 @@ import "@/api/wiki-domain";
 import { createApp } from "vue";
 import App from "@/App.vue";
 import router from "@/router";
+import "./admin.css";
+import "./styles/entry.css";
 
 const app = createApp(App);
 
