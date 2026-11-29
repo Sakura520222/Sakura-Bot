@@ -71,35 +71,8 @@ func New(db *database.PlatformDB) *Store {
 	return &Store{db: db, grants: rolegrants.New(db)}
 }
 
-func (s *Store) authorize(ctx context.Context, tx *database.TenantTx, tc tenant.Context, community string) error {
-	if !idPattern.MatchString(community) || !idPattern.MatchString(tc.ActorID) {
-		return ErrDenied
-	}
-	row, err := tx.QueryRowContext(ctx, `SELECT m.role,COALESCE(g.role,'') FROM tenant_members m
-		JOIN platform_users u ON u.id=m.user_id AND u.status='active'
-		JOIN tenants t ON t.id=m.tenant_id AND t.status='active'
-		JOIN communities c ON c.tenant_id=m.tenant_id AND c.id=?
-		LEFT JOIN team_community_grants g ON g.tenant_id=m.tenant_id AND g.user_id=m.user_id AND g.community_id=c.id
-		WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' FOR SHARE`, community, tc.TenantID, tc.ActorID)
-	if err != nil {
-		return err
-	}
-	var role, grant string
-	if err = row.Scan(&role, &grant); errors.Is(err, sql.ErrNoRows) {
-		return ErrDenied
-	} else if err != nil {
-		return err
-	}
-	roles := []string{role}
-	if role == tenant.RoleCommunityMember && grant != "" {
-		roles = append(roles, grant)
-	}
-	subject := rbac.Subject{Authenticated: true, UserID: tc.ActorID, TenantID: tc.TenantID, Roles: roles}
-	resource := rbac.Resource{TenantID: tc.TenantID, CommunityID: community}
-	if rbac.Authorize(subject, rbac.PermContentOperate, resource) == nil {
-		return nil
-	}
-	allowed, err := s.grants.InTenantTx(ctx, tx, community, rolegrants.ContentPublish, true)
+func (s *Store) authorize(ctx context.Context, tx *database.TenantTx, community string) error {
+	allowed, err := s.grants.AuthorizeMember(ctx, tx, community, rbac.PermContentOperate, rolegrants.ContentPublish)
 	if err != nil {
 		return err
 	}
@@ -115,7 +88,7 @@ func (s *Store) inCommunity(ctx context.Context, community string, fn func(*data
 		return ErrDenied
 	}
 	return s.db.Scoped().WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
-		if err := s.authorize(ctx, tx, tc, community); err != nil {
+		if err := s.authorize(ctx, tx, community); err != nil {
 			return err
 		}
 		return fn(tx, tc)

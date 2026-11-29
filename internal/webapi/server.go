@@ -109,6 +109,7 @@ type Deps struct {
 	ManagedGuard             *managedguard.Store
 	Distribution             *distribution.Store
 	Publications             *publishing.Store
+	SubmissionReviews        SubmissionPublisher
 	CheckDistribution        func(context.Context, int64, int64) error
 	PrivateKnowledge         *privateKnowledge
 	ChatBindVerifier         tenantstore.ChatBindVerifier

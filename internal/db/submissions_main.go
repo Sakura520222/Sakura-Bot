@@ -18,7 +18,15 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
+
+var ErrSubmissionConflict = errors.New("submission is no longer pending")
+
+const legacySubmissionScope = "tenant_id = ? AND community_id = ?"
+
+const SubmissionMediaMaxBytes = 20 * 1024 * 1024
 
 // Submission 对齐 submissions 表完整记录（core/infrastructure/database/submission_repo.py）。
 type Submission struct {
@@ -36,8 +44,10 @@ type Submission struct {
 	AIOptimizedTitle   *string          `json:"ai_optimized_title"`
 	ReviewMessageID    *int64           `json:"review_message_id"`
 	ReviewedBy         *int64           `json:"reviewed_by"`
+	ReviewedByPlatform string           `json:"reviewed_by_platform_id,omitempty"`
 	ReviewedAt         *time.Time       `json:"reviewed_at"`
 	CreatedAt          time.Time        `json:"created_at"`
+	ReviewRevision     int64            `json:"review_revision"`
 }
 
 // SubmissionInsert 创建投稿输入结构（submission_repo.py:48-99）。
@@ -65,7 +75,7 @@ type SubmissionStatusUpdate struct {
 const submissionColumnsSQL = `id, submitter_id, submitter_name, title, content,
 	media_files, target_channel, is_anonymous, signature_forced, status,
 	ai_optimized_content, ai_optimized_title, review_message_id,
-	reviewed_by, reviewed_at, created_at`
+	reviewed_by, reviewed_at, created_at, reviewed_by_platform_id, review_revision`
 
 // CreateSubmission 创建一条待审核投稿记录（submission_repo.py:48-99）。
 func (m *Manager) CreateSubmission(ctx context.Context, in SubmissionInsert) (int64, error) {
@@ -80,10 +90,10 @@ func (m *Manager) CreateSubmission(ctx context.Context, in SubmissionInsert) (in
 
 	res, err := m.DB.ExecContext(ctx, `
 		INSERT INTO submissions
-		(submitter_id, submitter_name, title, content, media_files,
+		(tenant_id, community_id, submitter_id, submitter_name, title, content, media_files,
 		 target_channel, is_anonymous, status)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
-	`, in.SubmitterID, nullableString(in.SubmitterName), in.Title,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+	`, tenant.DefaultTenantID, tenant.DefaultCommunityID, in.SubmitterID, nullableString(in.SubmitterName), in.Title,
 		nullableString(in.Content), mediaArg, nullableString(in.TargetChannel), in.IsAnonymous)
 	if err != nil {
 		slog.Error(fmt.Sprintf("创建投稿记录失败: %T: %s", err, err))
@@ -100,7 +110,8 @@ func (m *Manager) CreateSubmission(ctx context.Context, in SubmissionInsert) (in
 // GetSubmissionByID 按 ID 获取单条投稿记录（submission_repo.py:101-125；不存在返回 nil, nil）。
 func (m *Manager) GetSubmissionByID(ctx context.Context, id int64) (*Submission, error) {
 	rows, err := m.DB.QueryContext(ctx,
-		"SELECT "+submissionColumnsSQL+" FROM submissions WHERE id = ? LIMIT 1", id)
+		"SELECT "+submissionColumnsSQL+" FROM submissions WHERE "+legacySubmissionScope+" AND id = ? LIMIT 1",
+		tenant.DefaultTenantID, tenant.DefaultCommunityID, id)
 	if err != nil {
 		slog.Error(fmt.Sprintf("获取投稿记录失败: %T: %s", err, err))
 		return nil, err
@@ -123,9 +134,9 @@ func (m *Manager) ListPendingSubmissions(ctx context.Context) ([]Submission, err
 	rows, err := m.DB.QueryContext(ctx, `
 		SELECT `+submissionColumnsSQL+`
 		FROM submissions
-		WHERE status = 'pending' AND review_message_id IS NULL
+		WHERE tenant_id = ? AND community_id = ? AND status = 'pending' AND review_message_id IS NULL
 		ORDER BY created_at ASC
-	`)
+	`, tenant.DefaultTenantID, tenant.DefaultCommunityID)
 	if err != nil {
 		slog.Error(fmt.Sprintf("获取待审核投稿失败: %T: %s", err, err))
 		return nil, err
@@ -142,10 +153,10 @@ func (m *Manager) ListUserSubmissions(ctx context.Context, userID int64, limit i
 	rows, err := m.DB.QueryContext(ctx, `
 		SELECT `+submissionColumnsSQL+`
 		FROM submissions
-		WHERE submitter_id = ?
+		WHERE tenant_id = ? AND community_id = ? AND submitter_id = ?
 		ORDER BY created_at DESC
 		LIMIT ?
-	`, userID, limit)
+	`, tenant.DefaultTenantID, tenant.DefaultCommunityID, userID, limit)
 	if err != nil {
 		slog.Error(fmt.Sprintf("获取用户投稿历史失败: %T: %s", err, err))
 		return nil, err
@@ -160,7 +171,7 @@ func (m *Manager) UpdateSubmissionStatus(ctx context.Context, id int64, opts Sub
 	if status == "" {
 		status = "pending"
 	}
-	fields := []string{"status = ?"}
+	fields := []string{"status = ?", "review_revision = review_revision + 1"}
 	params := []any{status}
 
 	if opts.ReviewedBy != nil {
@@ -187,11 +198,19 @@ func (m *Manager) UpdateSubmissionStatus(ctx context.Context, id int64, opts Sub
 		params = append(params, *opts.SignatureForced)
 	}
 
-	params = append(params, id)
-	query := "UPDATE submissions SET " + strings.Join(fields, ", ") + " WHERE id = ?"
-	if _, err := m.DB.ExecContext(ctx, query, params...); err != nil {
+	params = append(params, tenant.DefaultTenantID, tenant.DefaultCommunityID, id)
+	query := "UPDATE submissions SET " + strings.Join(fields, ", ") + " WHERE " + legacySubmissionScope + " AND id = ? AND status = 'pending'"
+	result, err := m.DB.ExecContext(ctx, query, params...)
+	if err != nil {
 		slog.Error(fmt.Sprintf("更新投稿状态失败: %T: %s", err, err))
 		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed == 0 {
+		return ErrSubmissionConflict
 	}
 	slog.Info(fmt.Sprintf("更新投稿状态: ID=%d, status=%s", id, status))
 	return nil
@@ -249,9 +268,9 @@ func (m *Manager) RejectSubmission(ctx context.Context, id, reviewedBy int64) er
 func (m *Manager) MarkSubmissionPublished(ctx context.Context, id int64) error {
 	_, err := m.DB.ExecContext(ctx, `
 		UPDATE submissions
-		SET status = 'published', reviewed_at = COALESCE(reviewed_at, ?)
-		WHERE id = ?
-	`, MysqlDatetime(NowUTC()), id)
+		SET status = 'published', reviewed_at = COALESCE(reviewed_at, ?), review_revision = review_revision + 1
+		WHERE tenant_id = ? AND community_id = ? AND id = ? AND status = 'approved'
+	`, MysqlDatetime(NowUTC()), tenant.DefaultTenantID, tenant.DefaultCommunityID, id)
 	if err != nil {
 		slog.Error(fmt.Sprintf("标记投稿已发布失败: %T: %s", err, err))
 		return err
@@ -264,8 +283,9 @@ func (m *Manager) GetSubmissionStats(ctx context.Context) (map[string]int64, err
 	rows, err := m.DB.QueryContext(ctx, `
 		SELECT status, COUNT(*) AS count
 		FROM submissions
+		WHERE tenant_id = ? AND community_id = ?
 		GROUP BY status
-	`)
+	`, tenant.DefaultTenantID, tenant.DefaultCommunityID)
 	if err != nil {
 		return nil, err
 	}
@@ -289,30 +309,32 @@ func scanSubmissions(rows *sql.Rows) ([]Submission, error) {
 	out := make([]Submission, 0)
 	for rows.Next() {
 		var (
-			s          Submission
-			subName    sql.NullString
-			content    sql.NullString
-			mediaRaw   []byte
-			targetCh   sql.NullString
-			isAnon     sql.NullBool
-			sigForced  sql.NullBool
-			status     sql.NullString
-			aiContent  sql.NullString
-			aiTitle    sql.NullString
-			reviewMsg  sql.NullInt64
-			reviewedBy sql.NullInt64
-			reviewedAt sql.NullTime
-			createdAt  sql.NullTime
+			s           Submission
+			subName     sql.NullString
+			content     sql.NullString
+			mediaRaw    []byte
+			targetCh    sql.NullString
+			isAnon      sql.NullBool
+			sigForced   sql.NullBool
+			status      sql.NullString
+			aiContent   sql.NullString
+			aiTitle     sql.NullString
+			reviewMsg   sql.NullInt64
+			reviewedBy  sql.NullInt64
+			reviewedAt  sql.NullTime
+			createdAt   sql.NullTime
+			webReviewer sql.NullString
 		)
 		if err := rows.Scan(
 			&s.ID, &s.SubmitterID, &subName, &s.Title, &content,
 			&mediaRaw, &targetCh, &isAnon, &sigForced, &status,
 			&aiContent, &aiTitle, &reviewMsg,
-			&reviewedBy, &reviewedAt, &createdAt,
+			&reviewedBy, &reviewedAt, &createdAt, &webReviewer, &s.ReviewRevision,
 		); err != nil {
 			return nil, err
 		}
 		s.SubmitterName = subName.String
+		s.ReviewedByPlatform = webReviewer.String
 		s.Content = content.String
 		s.MediaFiles = parseSubmissionMediaFiles(mediaRaw)
 		s.TargetChannel = targetCh.String

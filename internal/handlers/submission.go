@@ -51,6 +51,7 @@ import (
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 )
@@ -58,7 +59,7 @@ import (
 // ────────────────────────────── 常量 ──────────────────────────────
 
 // maxMediaSize 媒体文件大小上限 20MB（submission_handler.py:54）。
-const maxMediaSize int64 = 20 * 1024 * 1024
+const maxMediaSize int64 = db.SubmissionMediaMaxBytes
 
 // chPattern 回调数据 ^ch_\d+$ 过滤器（submission_handler.py:620）。
 // 注意 Python 的 \d 匹配 Unicode 十进制数字，Go regexp 的 \d 仅限 [0-9]；

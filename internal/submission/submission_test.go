@@ -71,6 +71,11 @@ func (r *fakeSubRepo) RejectSubmission(_ context.Context, _, reviewedBy int64) e
 	return nil
 }
 
+func (r *fakeSubRepo) MarkSubmissionPublished(context.Context, int64) error {
+	r.sub.Status = "published"
+	return nil
+}
+
 func (r *fakeSubRepo) EnqueueNotification(_ context.Context, in db.NotificationInsert) (int64, error) {
 	r.notifications = append(r.notifications, in)
 	return int64(len(r.notifications)), nil

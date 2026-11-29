@@ -94,6 +94,11 @@ export const appRoutes: RouteRecordRaw[] = [
         component: () => import("../views/ScheduledPublicationsView.vue"),
       },
       {
+        path: "submissions",
+        name: "SubmissionReview",
+        component: () => import("../views/SubmissionReviewView.vue"),
+      },
+      {
         path: "interaction",
         name: "Interaction",
         component: () => import("../views/InteractionView.vue"),

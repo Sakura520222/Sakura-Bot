@@ -236,6 +236,10 @@ var ddlStatements = []string{
                     review_message_id INT,
                     reviewed_by BIGINT,
                     reviewed_at DATETIME,
+                    review_revision BIGINT NOT NULL DEFAULT 1,
+                    reviewed_by_platform_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL,
+                    managed_chat_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL,
+                    telegram_chat_id BIGINT NULL,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                     INDEX idx_submissions_status (status, created_at),
                     INDEX idx_submissions_submitter (submitter_id)

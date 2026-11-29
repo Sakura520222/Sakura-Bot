@@ -24,9 +24,10 @@ const (
 	MediaRead      = "community.media.read"
 	MediaUpload    = "community.media.upload"
 	ContentPublish = "content.publish"
+	ContentReview  = "content.review"
 )
 
-var catalog = []string{WikiEdit, WikiReview, MediaRead, MediaUpload, ContentPublish}
+var catalog = []string{WikiEdit, WikiReview, MediaRead, MediaUpload, ContentPublish, ContentReview}
 var (
 	ErrDenied   = errors.New("business role owner or membership required")
 	ErrInput    = errors.New("invalid business role or grant")

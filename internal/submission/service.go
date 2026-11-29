@@ -25,6 +25,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 const aiOptimizeSystemPrompt = "你是一个专业的内容编辑助手。用户会给你一段投稿的标题和正文，请你优化标题和正文的可读性和表达质量，保持原意不变。必须严格使用以下JSON格式返回，不要添加任何其他内容：\n{\"title\": \"优化后的标题\", \"content\": \"优化后的正文\"}"
@@ -38,6 +39,7 @@ type SubmissionRepo interface {
 	ClearAIOptimization(ctx context.Context, id int64) error
 	ApproveSubmission(ctx context.Context, id, reviewedBy int64, signatureForced bool) (*db.Submission, error)
 	RejectSubmission(ctx context.Context, id, reviewedBy int64) error
+	MarkSubmissionPublished(ctx context.Context, id int64) error
 	EnqueueNotification(ctx context.Context, in db.NotificationInsert) (int64, error)
 }
 
@@ -46,13 +48,19 @@ type Completer interface {
 	CompleteChat(ctx context.Context, req llm.CompleteRequest) (*llm.CompleteResponse, error)
 }
 
+type ReviewedChannelSender interface {
+	ResolveSubmissionTarget(context.Context, string) (int64, error)
+	SendReviewedSubmission(context.Context, db.Submission, int64) (string, string, error)
+}
+
 // ReviewDeps 配置主 Bot 投稿审核处理器。
 type ReviewDeps struct {
-	Config    *config.Config
-	Repo      SubmissionRepo
-	BotClient func() mtproto.Messenger
-	Completer func() (Completer, string)
-	Logger    *slog.Logger
+	ReviewedSender ReviewedChannelSender
+	Config         *config.Config
+	Repo           SubmissionRepo
+	BotClient      func() mtproto.Messenger
+	Completer      func() (Completer, string)
+	Logger         *slog.Logger
 }
 
 // ReviewService 负责待审投稿轮询通知管理员、AI 优化/恢复原文、同意/署名通过/拒绝与频道发布（对齐 submission_review_handler.py + submission_service.py）。
@@ -89,7 +97,7 @@ func (s *ReviewService) CheckPendingSubmissions(ctx context.Context) {
 	for _, sub := range pending {
 		reviewText := buildReviewText(sub)
 		buttons := buildReviewButtons(sub.ID, false, canForceSignature(sub))
-		uploads := decodeSubmissionMedia(sub.MediaFiles)
+		uploads := DecodeSubmissionMedia(sub.MediaFiles)
 
 		var firstMsgID int64
 		for _, adminID := range adminIDs {
@@ -200,6 +208,11 @@ func (s *ReviewService) handleApprove(ctx context.Context, botCli mtproto.Messen
 	}
 
 	pubChannel, pubURL, pubErr := s.publishToChannel(ctx, botCli, *approved)
+	if pubErr == nil {
+		if err := s.deps.Repo.MarkSubmissionPublished(ctx, subID); err != nil {
+			s.deps.Logger.Warn("投稿发布回执暂未保存", "submission_id", subID)
+		}
+	}
 	s.notifySubmitter(ctx, *approved, "approved", pubChannel, pubURL, pubErr == nil, approved.SignatureForced)
 
 	statusMsg := fmt.Sprintf("✅ 投稿已通过\n\n投稿ID: %d\n审核人: %d", subID, ev.SenderID)
@@ -212,6 +225,54 @@ func (s *ReviewService) handleApprove(ctx context.Context, botCli mtproto.Messen
 		statusMsg += fmt.Sprintf("\n\n⚠️ 发布到频道失败: %v", pubErr)
 	}
 	return botCli.EditMessage(ctx, ev.ChatID, ev.MessageID, statusMsg, mtproto.SendOptions{})
+}
+
+func (s *ReviewService) ResolveSubmissionTarget(ctx context.Context, ref string) (int64, error) {
+	if s.deps.ReviewedSender != nil {
+		return s.deps.ReviewedSender.ResolveSubmissionTarget(ctx, ref)
+	}
+	bot := s.resolveBotClient()
+	if bot == nil {
+		return 0, fmt.Errorf("频道发布 Bot 尚未就绪")
+	}
+	info, err := bot.ResolveChannel(ctx, strings.TrimSpace(ref))
+	if err != nil {
+		return 0, err
+	}
+	if info == nil || !info.Broadcast {
+		return 0, db.ErrSubmissionTarget
+	}
+	return tenant.ToCanonicalChannelID(info.ID)
+}
+
+// PublishReviewedSubmission consumes one already-claimed decision. The route
+// supplies the canonical, currently bound channel rather than a mutable alias.
+func (s *ReviewService) PublishReviewedSubmission(ctx context.Context, sub db.Submission, target int64) error {
+	if sub.Status != "approved" {
+		return db.ErrSubmissionConflict
+	}
+	var channel, url string
+	var err error
+	if s.deps.ReviewedSender != nil {
+		channel, url, err = s.deps.ReviewedSender.SendReviewedSubmission(ctx, sub, target)
+	} else {
+		bot := s.resolveBotClient()
+		if bot == nil {
+			return fmt.Errorf("频道发布 Bot 尚未就绪")
+		}
+		sub.TargetChannel = strconv.FormatInt(target, 10)
+		channel, url, err = s.publishToChannel(ctx, bot, sub)
+	}
+	if tc, ok := tenant.FromContext(ctx); ok && tc.TenantID == tenant.DefaultTenantID && tc.CommunityID == tenant.DefaultCommunityID {
+		s.notifySubmitter(ctx, sub, "approved", channel, url, err == nil, sub.SignatureForced)
+	}
+	return err
+}
+
+func (s *ReviewService) NotifyRejectedSubmission(ctx context.Context, sub db.Submission) {
+	if tc, ok := tenant.FromContext(ctx); ok && tc.TenantID == tenant.DefaultTenantID && tc.CommunityID == tenant.DefaultCommunityID {
+		s.notifySubmitter(ctx, sub, "rejected", "", "", false, false)
+	}
 }
 
 func (s *ReviewService) handleReject(ctx context.Context, botCli mtproto.Messenger, ev mtproto.CallbackEvent, subID int64) error {
@@ -268,7 +329,7 @@ func (s *ReviewService) publishToChannel(ctx context.Context, botCli mtproto.Mes
 		return "", "", fmt.Errorf("未指定目标频道")
 	}
 	caption := BuildPublishCaption(sub)
-	uploads := decodeSubmissionMedia(sub.MediaFiles)
+	uploads := DecodeSubmissionMedia(sub.MediaFiles)
 
 	var firstMsgID int
 	var err error
@@ -289,6 +350,9 @@ func (s *ReviewService) publishToChannel(ctx context.Context, botCli mtproto.Mes
 		if len(ids) > 0 {
 			firstMsgID = ids[0]
 		}
+	}
+	if firstMsgID <= 0 {
+		return "", "", fmt.Errorf("没有取得 Telegram 发布回执")
 	}
 
 	parts := strings.Split(strings.TrimRight(target, "/"), "/")
@@ -424,7 +488,7 @@ func buildReviewButtons(subID int64, showRestore, canForceSig bool) [][]mtproto.
 	return [][]mtproto.InlineButton{row1, row2}
 }
 
-func decodeSubmissionMedia(files []map[string]any) []mtproto.MediaUpload {
+func DecodeSubmissionMedia(files []map[string]any) []mtproto.MediaUpload {
 	var out []mtproto.MediaUpload
 	for i, item := range files {
 		b64, _ := item["file_data"].(string)

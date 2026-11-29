@@ -17,6 +17,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/edgerelay"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/userbotpool"
+	"github.com/Sakura520222/Sakura-Bot/internal/submission"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/webapi"
 	"golang.org/x/sync/errgroup"
@@ -119,6 +120,9 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 		deps.CheckDistributionTarget = main.CheckDistributionTarget
 		deps.CheckNativeCollectorTarget = main.CheckNativeCollectorTarget
 		deps.ResolveDistributionSource = main.ResolveDistributionSource
+		deps.SubmissionReviews = submission.NewReviewService(submission.ReviewDeps{
+			Repo: deps.DB, ReviewedSender: main, Logger: deps.Logger,
+		})
 		deps.WebhookQueue = main
 		if !inPlace || cfg.MainWebhookTransport() {
 			main.UseStarsPayments(deps.Payments)

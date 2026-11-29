@@ -434,7 +434,8 @@ func runBot(
 	archive := knowledgearchive.NewStore(manager.ScopedDB(), database.DialectMySQL).WithChangeHook(workflows.ArchiveChanged).WithChangeHook(external.ArchiveChanged)
 	platformDeps := webapi.Deps{Config: cfg, DB: manager, Cache: cache, RateGate: sharedcache.RateGate(cache, manager.DB, cfg.IsSaaSMode() || cfg.MultiReplicaEnabled()),
 		Context: runCtx, TenantRepo: tenantRepo, DirectBotAPI: directBot, Integrations: external, Workflows: workflows, Agents: agents, Billing: billingSvc, Payments: payments,
-		KnowledgeArchive: archive, MediaAssets: mediaStore, WikiMediaStatus: store.MediaProgress, StartedAt: startedAt, Logger: logger, StaticDir: webStaticDir()}
+		KnowledgeArchive: archive, MediaAssets: mediaStore, WikiMediaStatus: store.MediaProgress, SubmissionReviews: reviews,
+		StartedAt: startedAt, Logger: logger, StaticDir: webStaticDir()}
 	if cfg.InPlaceSaaS() {
 		if err := attachHostedArchive(cfg, manager.PlatformDB(), billingSvc, &platformDeps); err != nil {
 			return err
