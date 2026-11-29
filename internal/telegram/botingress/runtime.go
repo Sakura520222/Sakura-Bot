@@ -150,6 +150,9 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 		guard:        managedguard.New(db.Scoped(), dialect),
 		archive:      knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
 		api: api.ForAccount(opmetrics.Main), logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
+	if cfg.InPlaceSaaS() {
+		r.distribution.AllowOriginalAdmin()
+	}
 	if dialect == database.DialectMySQL {
 		r.publications = publishing.New(db)
 	}

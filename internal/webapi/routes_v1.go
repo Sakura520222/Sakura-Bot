@@ -286,7 +286,7 @@ func (s *Server) isLegacyPlatformOwner(u WebUIUser) bool {
 	if u.IsDev {
 		return s.devMode()
 	}
-	if u.UserID == "admin" {
+	if u.UserID == tenant.LegacyAdminActorID {
 		return true
 	}
 	id, err := strconv.ParseInt(u.UserID, 10, 64)

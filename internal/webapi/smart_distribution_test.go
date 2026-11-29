@@ -491,6 +491,9 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	if err != nil || mode != billing.BillingModeUnpriced || quote != "" || in != 12 || output != 3 || cost != 0 {
 		t.Fatalf("incorrect unpriced usage: %s %s %d %d %d %v", mode, quote, in, output, cost, err)
 	}
+	t.Run("original administrator", func(t *testing.T) {
+		exerciseOriginalAdminSmartDistribution(t, db, dialect, remote.URL, chosen, out)
+	})
 	price.Model, price.PriceVersion = chosen.Model, "now-priced"
 	if err := svc.PublishModelPrice(ctx, price); err != nil {
 		t.Fatal(err)
@@ -498,6 +501,123 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	before := calls.Load()
 	if _, err = s.RewriteDistribution(ctx, rule, distribution.Content{Kind: "text", Text: "Original post"}, key+"-later", membership); !errors.Is(err, billing.ErrPriceChanged) || calls.Load() != before {
 		t.Fatal("an unpriced grant started a paid call", err)
+	}
+}
+
+func exerciseOriginalAdminSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialect, url string, chosen forwardingModel, rewritten string) {
+	const targetChat = -1001789045601
+	const oldFooter = "[Source]({source_link}) {target_channel}\n🌸[助推](https://t.me/boost/{target_channel}) | {assistant_bot} | {submission}"
+	tc := tenant.DefaultSelfHostedContext(tenant.LegacyAdminActorID, "en-US")
+	ctx := tenant.WithContext(t.Context(), tc)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO tenants(id,slug,name,status,default_locale,timezone,created_at,updated_at)
+		SELECT ?,'default','Default','active','en-US','UTC',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
+		WHERE NOT EXISTS (SELECT 1 FROM tenants WHERE id=?)`, tc.TenantID, tc.TenantID)
+	exec(`INSERT INTO communities(id,tenant_id,slug,name,locale,telegram_admin_sync_policy,created_at,updated_at)
+		SELECT ?,?,'default','Default','en-US','none',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
+		WHERE NOT EXISTS (SELECT 1 FROM communities WHERE id=?)`, tc.CommunityID, tc.TenantID, tc.CommunityID)
+
+	const token = "81:test"
+	cfg := newTestConfigWithEnv(t, "TELEGRAM_BOT_TOKEN="+token+"\nSAKURA_DEPLOY_MODE=saas\nSAKURA_IN_PLACE=true\n")
+	setTestPurposePool(t, cfg, url, "model-test", map[string]string{"summary": "editor", "assistant": "other-chat"})
+	pdb := database.NewPlatformDB(db)
+	repo := tenantstore.NewRepository(pdb)
+	svc := billing.NewService(pdb, dialect)
+	rt, err := botingress.NewNativeMain(cfg, pdb, dialect, tg.NewDirectBotAPI(tg.WithDirectBaseURL(url)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := rt.Distribution()
+	connected := func() bool { return true }
+	st.UseOriginalUserBot(connected)
+	target, err := repo.BindManagedChat(ctx, tc.CommunityID, targetChat, tenant.ChatTypeChannel, "Target", "target_fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := distribution.ExternalSource{ChatID: -1001789045600, Username: "source_fixture", UserBot: distribution.OriginalUserBotID}
+	rule, err := st.Save(ctx, tc.CommunityID, distribution.Rule{
+		Target: target.ID, External: &source, Mode: "copy", Delete: "keep", Enabled: true,
+		Filters: &distribution.RuleFilters{Footer: oldFooter},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rule.Filters == nil || !strings.Contains(rule.Filters.Footer, ") @{target_channel}\n") {
+		t.Fatalf("saved default footer was not repaired on read: %+v", rule.Filters)
+	}
+	s := Server{billingSvc: svc, tenantRepo: repo, deps: Deps{
+		Config: cfg, Distribution: st, OriginalUserBot: connected, CheckDistributionTarget: rt.CheckDistributionTarget,
+		ResolveDistributionSource: func(context.Context, string) (distribution.ExternalSource, error) { return source, nil },
+	}}
+	mux := http.NewServeMux()
+	s.registerDistribution(mux)
+	jwt, err := CreateAccessToken(tc.ActorID, token, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := fmt.Sprintf(`{"external_source":{"username":%q,"userbot_id":%q},"target_asset":%q,
+		"mode":"smart","consent":true,"enabled":true,"delete_policy":"keep","revision":%d,
+		"smart":{"model":%q,"provider_id":%q,"instruction":"Polish this post."}}`,
+		source.Username, source.UserBot, target.ID, rule.Revision, chosen.Model, chosen.ProviderID)
+	req := httptest.NewRequest("PUT", "http://example.test/api/v1/communities/"+tc.CommunityID+"/forwarding/rules/"+rule.ID, strings.NewReader(payload))
+	req.Header.Set("Origin", "http://example.test")
+	req.AddCookie(&http.Cookie{Name: cookieNameHTTP, Value: jwt})
+	w := httptest.NewRecorder()
+	s.authMiddleware(mux).ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("legacy administrator save: %d %s", w.Code, w.Body.String())
+	}
+	var saved struct{ Data distribution.Rule }
+	if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil || saved.Data.Smart == nil || saved.Data.Smart.Owner != tc.ActorID {
+		t.Fatalf("legacy grant was not saved: %s %v", w.Body.String(), err)
+	}
+	rule, err = st.Get(ctx, tc.CommunityID, saved.Data.ID)
+	if err != nil || rule.Smart == nil || rule.Smart.PriceVersion != "" || rule.Smart.Model != chosen.Model {
+		t.Fatalf("wrong stored policy: %+v %v", rule.Smart, err)
+	}
+	hosted := distribution.New(pdb, dialect, nil)
+	hosted.UseOriginalUserBot(connected)
+	rule.Consent = true
+	if _, err := hosted.Save(ctx, tc.CommunityID, rule); !errors.Is(err, distribution.ErrSmartConsent) {
+		t.Fatalf("legacy grant accepted without the original runtime: %v", err)
+	}
+	exec(`INSERT INTO forward_message_mappings
+		(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,target_chat_id,bot_id,
+		source_time,source_update,source_deleted,source_grouped_id,desired_json,applied_json,sync_status,reason_code,due_at,updated_at)
+		VALUES(?,?,?,?,?,19,?,81,1,1,FALSE,'','{"id":19,"kind":"text","text":"fixture"}','','pending','',0,1)`,
+		database.NewUUIDv7Hex(), tc.TenantID, tc.CommunityID, rule.ID, source.ChatID, targetChat)
+	batch, err := st.ClaimOriginal(ctx, 81)
+	if err != nil || batch == nil || batch.Rule.ID != rule.ID {
+		t.Fatalf("original worker claim: %+v %v", batch, err)
+	}
+	if err := st.PrepareSmart(ctx, batch, s.RewriteDistribution); err != nil || batch.Items[0].Desired.Text != rewritten {
+		t.Fatalf("original worker rewrite: %+v %v", batch.Items[0].Desired, err)
+	}
+	if outcome := batch.PrepareOutput(); outcome.Status != "" {
+		t.Fatalf("footer blocked: %+v", outcome)
+	}
+	body := batch.Items[0].Desired
+	if !strings.Contains(body.Text, "Source @target_fixture\n") {
+		t.Fatalf("missing target mention: %q", body.Text)
+	}
+	boost := false
+	for _, entity := range body.Entities {
+		if entity.URL == "https://t.me/boost/target_fixture" {
+			boost = true
+		}
+	}
+	if !boost {
+		t.Fatalf("incorrect boost link: %+v", body.Entities)
+	}
+	usage, err := svc.ListUsageRecords(ctx, 10)
+	if err != nil || len(usage) != 1 || usage[0].ActorUserID != tc.ActorID || usage[0].Model != chosen.Model || usage[0].ManagedChatID != target.ID ||
+		usage[0].InputTokens != 12 || usage[0].OutputTokens != 3 || usage[0].TotalCostMicros != 0 {
+		t.Fatalf("incorrect original administrator usage: %+v %v", usage, err)
 	}
 }
 

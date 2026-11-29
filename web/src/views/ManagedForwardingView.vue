@@ -1,7 +1,7 @@
 <template>
   <div class="page">
     <header class="page-header"><h2 class="page-title">{{ t("platform.nav.forwarding") }}</h2></header>
-    <n-alert v-if="error" class="mt-md" type="error">{{ t(error) }}</n-alert>
+    <n-alert v-if="error && !editing" class="mt-md" type="error">{{ t(error) }}</n-alert>
     <n-card class="mt-md">
       <n-space align="center" justify="space-between">
         <n-select v-model:value="community" :options="communities.map(c => ({ label: c.name, value: c.id }))" :disabled="busy" :placeholder="t('dist.community')" class="community" />
@@ -105,8 +105,15 @@
         <n-form-item :label="t('dist.on_delete')"><n-select v-model:value="draft.delete_policy" :options="choices(['mark','delete','keep'])"/></n-form-item>
         <n-form-item><n-checkbox v-model:checked="draft.sync_edits">{{ t("dist.sync_edits") }}</n-checkbox></n-form-item>
       </n-form>
-      <n-alert v-if="error" class="mt-md" type="error">{{ t(error) }}</n-alert>
-      <template #footer><n-space justify="end"><n-button :disabled="busy" @click="editing=false">{{ t("onboarding.close") }}</n-button><n-button type="primary" :loading="busy" :disabled="!valid" @click="save">{{ t("dist.save_rule") }}</n-button></n-space></template>
+      <template #footer>
+        <n-space vertical>
+          <n-alert v-if="error" type="error">{{ t(error) }}</n-alert>
+          <n-space justify="end">
+            <n-button :disabled="busy" @click="editing=false">{{ t("onboarding.close") }}</n-button>
+            <n-button type="primary" :loading="busy" :disabled="!valid" @click="save">{{ t("dist.save_rule") }}</n-button>
+          </n-space>
+        </n-space>
+      </template>
     </n-modal>
     <ForwardingReviewQueue v-if="reviewing" :key="community" :community="community" :route-label="reviewRoute"
       @close="reviewing = false" />

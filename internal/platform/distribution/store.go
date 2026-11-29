@@ -25,6 +25,7 @@ type Store struct {
 	now               func() time.Time
 	originalUserBot   func() bool
 	footerBotUsername func() string
+	originalAdmin     bool
 }
 
 func New(db *database.PlatformDB, d database.Dialect, admit func(context.Context, *database.TenantTx) error) *Store {
@@ -34,6 +35,10 @@ func New(db *database.PlatformDB, d database.Dialect, admit func(context.Context
 // UseOriginalUserBot supplies the established account of the in-place service.
 func (s *Store) UseOriginalUserBot(connected func() bool)    { s.originalUserBot = connected }
 func (s *Store) UseFooterBotUsername(username func() string) { s.footerBotUsername = username }
+
+// AllowOriginalAdmin recognizes the authenticated local administrator in the in-place runtime.
+func (s *Store) AllowOriginalAdmin() { s.originalAdmin = true }
+
 func (s *Store) lockSuffix() string {
 	if s.dialect == database.DialectMySQL {
 		return " FOR UPDATE"
@@ -99,6 +104,9 @@ func (s *Store) scanRule(row scanner) (Rule, error) {
 	}
 	if err == nil && filters != "" {
 		err = json.Unmarshal([]byte(filters), &r.Filters)
+		if r.Filters != nil {
+			r.Filters.Footer = normalizeDefaultFooter(r.Filters.Footer)
+		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrMissing
@@ -309,6 +317,9 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 			if !r.Consent || r.Smart == nil || !r.Smart.valid() {
 				return ErrSmartConsent
 			}
+			if tc.ActorID == tenant.LegacyAdminActorID && !tc.HasRole(tenant.RolePlatformOwner) {
+				return ErrSmartConsent
+			}
 			policy := *r.Smart
 			policy.DailyLimit = 0
 			if policy.DailyTokenAlert == nil {
@@ -317,6 +328,7 @@ func (s *Store) Save(ctx context.Context, c string, r Rule) (Rule, error) {
 			policy.Owner = tc.ActorID
 			r.Smart = &policy
 			r.Tenant = tc.TenantID
+			r.Community = c
 			if err = s.smartAuthorized(ctx, tx, r); err != nil {
 				return err
 			}

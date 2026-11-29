@@ -26,7 +26,7 @@ defineProps<{ maxlength?: number }>();
 const { t } = useI18n();
 const picked = ref<string | null>(null);
 const templates = [
-  ["default", "[Source]({source_link}) {target_channel}\n🌸[助推](https://t.me/boost/{target_channel}) | {assistant_bot} | {submission}"],
+  ["default", "[Source]({source_link}) @{target_channel}\n🌸[助推](https://t.me/boost/{target_channel}) | {assistant_bot} | {submission}"],
   ["simple", "📢 来源: {source_title}\n🔗 {source_link}"],
   ["attribution", "Source: {source_title} | {source_link}"],
   ["full", "📌 来源频道: {source_title}\n🎯 目标频道: {target_title}\n🆔 消息 ID: {message_id}\n🔗 原文: {source_link}"],

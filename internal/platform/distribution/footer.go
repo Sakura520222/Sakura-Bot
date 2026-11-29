@@ -18,6 +18,15 @@ import (
 const sourceLinkVariable = "{source_link}"
 const targetChannelVariable = "{target_channel}"
 
+const oldDefaultFooter = "[Source]({source_link}) {target_channel}\n🌸[助推](https://t.me/boost/{target_channel}) | {assistant_bot} | {submission}"
+
+func normalizeDefaultFooter(footer string) string {
+	if footer == oldDefaultFooter {
+		return strings.Replace(footer, targetChannelVariable, "@"+targetChannelVariable, 1)
+	}
+	return footer
+}
+
 var footerVariablePattern = regexp.MustCompile(`\{(?:source_link|source_title|source_channel|target_title|message_id)\}|@?\{target_channel\}`)
 
 func (f *RuleFilters) NeedsSourceLink() bool {
@@ -57,7 +66,7 @@ func renderFooter(footer Content, rule Rule, messageID int64) (Content, string) 
 			assistant = fmt.Sprintf("[助手BOT](https://t.me/%s)", user)
 			submission = fmt.Sprintf("[投稿](https://t.me/%s?start=submit)", user)
 		}
-		expanded := strings.NewReplacer("{assistant_bot}", assistant, "{submission}", submission).Replace(f.Footer)
+		expanded := strings.NewReplacer("{assistant_bot}", assistant, "{submission}", submission).Replace(normalizeDefaultFooter(f.Footer))
 		var err error
 		footer, err = compileFooter(expanded)
 		if err != nil {

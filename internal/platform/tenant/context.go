@@ -104,6 +104,9 @@ func (c Context) HasRole(roles ...string) bool {
 	return false
 }
 
+// LegacyAdminActorID is the deployment administrator authenticated by the original WebUI.
+const LegacyAdminActorID = "admin"
+
 // DefaultSelfHostedContext 返回单机自部署兼容模式下的默认租户上下文。
 func DefaultSelfHostedContext(actorID, locale string) Context {
 	return Context{

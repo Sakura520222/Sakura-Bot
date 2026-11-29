@@ -38,8 +38,8 @@ func (p SmartPolicy) valid() bool {
 			(p.CredentialID == "" && len(p.PriceVersion) <= 32))
 }
 
-// Re-check the paying owner's live membership, account opt-in and pinned quote
-// or tenant-owned credential. This also guards cached output before delivery.
+// Re-check the grant owner, account opt-in and pinned quote or tenant-owned credential.
+// This also guards cached output before delivery.
 func (s *Store) smartAuthorized(ctx context.Context, tx *database.TenantTx, r Rule) error {
 	p := r.Smart
 	if p == nil || !p.valid() || p.Owner == "" {
@@ -60,10 +60,20 @@ func (s *Store) smartAuthorized(ctx context.Context, tx *database.TenantTx, r Ru
 	}
 	unpriced := p.CredentialID == "" && p.PriceVersion == ""
 	ruleOptIn := p.PriceVersion == ""
-	row, err := tx.QueryRowContext(ctx, `SELECT m.user_id FROM tenant_members m JOIN platform_users u ON u.id=m.user_id AND u.status='active'
+	var row *sql.Row
+	var err error
+	if p.Owner == tenant.LegacyAdminActorID {
+		if !s.originalAdmin || r.Tenant != tenant.DefaultTenantID || r.Community != tenant.DefaultCommunityID {
+			return ErrSmartConsent
+		}
+		row, err = tx.QueryRowContext(ctx, `SELECT t.id AS tenant_id FROM tenants t LEFT JOIN billing_accounts a ON a.tenant_id=t.id
+		WHERE t.id=? AND t.status='active' AND (a.ai_enabled=TRUE OR ?)`+lock, r.Tenant, ruleOptIn)
+	} else {
+		row, err = tx.QueryRowContext(ctx, `SELECT m.user_id FROM tenant_members m JOIN platform_users u ON u.id=m.user_id AND u.status='active'
 	LEFT JOIN billing_accounts a ON a.tenant_id=m.tenant_id
 	WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' AND m.role='tenant_owner'
 	AND (a.ai_enabled=TRUE OR ?)`+lock, r.Tenant, p.Owner, ruleOptIn)
+	}
 	if err != nil {
 		return err
 	}
@@ -77,7 +87,8 @@ func (s *Store) smartAuthorized(ctx context.Context, tx *database.TenantTx, r Ru
 	if p.CredentialID != "" {
 		row, err = tx.QueryRowContext(ctx, `SELECT id FROM ai_byok_credentials WHERE tenant_id=? AND id=? AND enabled=TRUE`+lock, r.Tenant, p.CredentialID)
 	} else {
-		row, err = tx.QueryRowContext(ctx, `SELECT p.price_version FROM tenant_members m JOIN model_prices p ON p.provider='platform' AND p.model=? AND p.active=TRUE WHERE m.tenant_id=? AND m.user_id=? ORDER BY p.created_at DESC,p.id DESC LIMIT 1`+lock, p.Model, r.Tenant, p.Owner)
+		row, err = tx.QueryRowContext(ctx, `SELECT p.price_version FROM communities c JOIN model_prices p ON p.provider='platform' AND p.model=? AND p.active=TRUE
+		WHERE c.tenant_id=? AND c.id=? ORDER BY p.created_at DESC,p.id DESC LIMIT 1`+lock, p.Model, r.Tenant, r.Community)
 	}
 	if err != nil {
 		return err

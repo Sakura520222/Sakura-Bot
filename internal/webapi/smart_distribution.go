@@ -110,7 +110,12 @@ func (s *Server) RewriteDistribution(ctx context.Context, r distribution.Rule, s
 		return "", distribution.ErrSmartConsent
 	}
 	grant := r.Smart
-	chat := tenant.ManagedChat{ID: r.Source, TenantID: r.Tenant, CommunityID: r.Community, Enabled: true, ChatType: tenant.ChatTypeChannel}
+	assetID := r.Source
+	// An external feed has no managed source asset. Record usage against its destination.
+	if r.External != nil {
+		assetID = r.Target
+	}
+	chat := tenant.ManagedChat{ID: assetID, TenantID: r.Tenant, CommunityID: r.Community, Enabled: true, ChatType: tenant.ChatTypeChannel}
 	req := billing.CompletionRequest{Model: grant.Model, CredentialID: grant.CredentialID, PriceVersion: grant.PriceVersion, Prompt: grant.Instruction}
 	res, err := s.billingSvc.CompleteChannel(ctx, s.byokStore, s.smartPlatformModel(grant), req, key, chat, billing.SmartForward, func(c context.Context) ([]llm.Message, error) {
 		if err := verify(c); err != nil {
