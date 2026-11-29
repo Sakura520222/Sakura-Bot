@@ -293,6 +293,7 @@ const allGroups = computed<MenuGroupDef[]>(() => [
       { key: "/schedules", label: t("platform.nav.schedules"), icon: ScheduleOutlined },
       ...(session.value?.csrf_token ? [{ key: "/workflows", label: t("flows.title"), icon: SwapOutlined }] : []),
       { key: "/forwarding", label: t("platform.nav.forwarding"), icon: SwapOutlined },
+      ...(session.value?.deploy_mode === "saas" ? [{ key: "/publishing", label: t("publishing.title"), icon: ScheduleOutlined }] : []),
       { key: "/interaction", label: t("platform.nav.interaction"), icon: LikeOutlined },
     ],
   },

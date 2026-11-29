@@ -95,6 +95,7 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	s.registerV1KnowledgeRoutes(mux)
 	s.registerManagedGuard(mux)
 	s.registerDistribution(mux)
+	s.registerPublications(mux)
 	s.registerBreakGlass(mux)
 	s.registerAssistantGrants(mux)
 	s.registerLifecycle(mux)

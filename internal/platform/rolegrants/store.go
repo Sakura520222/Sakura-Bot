@@ -19,13 +19,14 @@ import (
 )
 
 const (
-	WikiEdit    = "wiki.draft.edit"
-	WikiReview  = "wiki.draft.review"
-	MediaRead   = "community.media.read"
-	MediaUpload = "community.media.upload"
+	WikiEdit       = "wiki.draft.edit"
+	WikiReview     = "wiki.draft.review"
+	MediaRead      = "community.media.read"
+	MediaUpload    = "community.media.upload"
+	ContentPublish = "content.publish"
 )
 
-var catalog = []string{WikiEdit, WikiReview, MediaRead, MediaUpload}
+var catalog = []string{WikiEdit, WikiReview, MediaRead, MediaUpload, ContentPublish}
 var (
 	ErrDenied   = errors.New("business role owner or membership required")
 	ErrInput    = errors.New("invalid business role or grant")

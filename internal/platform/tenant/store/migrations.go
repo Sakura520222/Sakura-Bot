@@ -638,6 +638,7 @@ func P0Migrations() []database.Migration {
 		starsCheckoutMigration(),
 		starsHistoryMigration(),
 		activityReportMigration(),
+		scheduledPublicationMigration(),
 	}
 }
 

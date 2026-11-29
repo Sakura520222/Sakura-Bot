@@ -30,6 +30,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/publishing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
@@ -51,6 +52,7 @@ type Runtime struct {
 	qaConsumer                        string
 	agents                            agentApprovalService
 	distribution                      *distribution.Store
+	publications                      *publishing.Store
 	guard                             *managedguard.Store
 	customOwner                       string
 	customGeneration                  int64
@@ -143,6 +145,9 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 		guard:        managedguard.New(db.Scoped(), dialect),
 		archive:      knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
 		api: api.ForAccount(opmetrics.Main), logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
+	if dialect == database.DialectMySQL {
+		r.publications = publishing.New(db)
+	}
 	if account == "main" {
 		r.mainInbox = &mainInboxSlots{active: make(map[string]int)}
 	}

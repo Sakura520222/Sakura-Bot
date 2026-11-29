@@ -89,6 +89,11 @@ export const appRoutes: RouteRecordRaw[] = [
         component: () => import("../views/ForwardingPage.vue"),
       },
       {
+        path: "publishing",
+        name: "ScheduledPublications",
+        component: () => import("../views/ScheduledPublicationsView.vue"),
+      },
+      {
         path: "interaction",
         name: "Interaction",
         component: () => import("../views/InteractionView.vue"),

@@ -114,6 +114,7 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 		main.UseWorkflowSignals(deps.Workflows)
 		deps.ManagedGuard = main.ManagedGuard()
 		deps.Distribution = main.Distribution()
+		deps.Publications = main.Publications()
 		deps.CheckDistribution = main.CheckDistribution
 		deps.CheckDistributionTarget = main.CheckDistributionTarget
 		deps.CheckNativeCollectorTarget = main.CheckNativeCollectorTarget
@@ -148,6 +149,7 @@ func (a hostedAccounts) start(ctx context.Context, g *errgroup.Group, deps webap
 		r.UseSmartDistribution(server.RewriteDistribution)
 		g.Go(func() error { return r.Run(ctx) })
 		g.Go(func() error { return r.RunDistribution(ctx) })
+		g.Go(func() error { return r.RunPublications(ctx) })
 	}
 	if deps.CustomBots != nil {
 		g.Go(func() error { return deps.CustomBots.Run(ctx) })

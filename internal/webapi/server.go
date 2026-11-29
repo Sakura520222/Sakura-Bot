@@ -36,6 +36,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/lifecycle"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/publishing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rolegrants"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
@@ -106,6 +107,7 @@ type Deps struct {
 	SharedKnowledge          *knowledgearchive.Sharing
 	ManagedGuard             *managedguard.Store
 	Distribution             *distribution.Store
+	Publications             *publishing.Store
 	CheckDistribution        func(context.Context, int64, int64) error
 	PrivateKnowledge         *privateKnowledge
 	ChatBindVerifier         tenantstore.ChatBindVerifier
