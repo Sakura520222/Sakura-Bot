@@ -8,7 +8,7 @@
 >
 > **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `894c8f3`（V65，含 §5.63 控制台响应热修和 §5.64 智能助手频道标签修复）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 生产升级和回滚点见 §5.58、§5.59、§5.63、§5.64。下一次 Webhook 交接候选为 §5.66 的 `0a50b5a`，按 §5.37 的条件在原实例切换。
+> 生产升级和回滚点见 §5.58、§5.59、§5.63、§5.64。下一次 Webhook 交接候选为 §5.67 的 `362d8c4`，按 §5.37 的条件在原实例切换。
 
 ---
 
@@ -945,6 +945,14 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 隔离 MySQL 8.4.13 两轮通过 V65 存量数据升级、V66 幂等、四项聚合和社区授权复核。浏览器通过桌面与 390 像素宽布局、筛选、导出、失败重试与旧总结入口验收。59 项 WebUI 测试、全量 Go 回归和租户 SQL 门禁通过。
 - 候选 `0a50b5a` 已在 `server` 核验三个程序、243 个 WebUI 文件和运行配置，保留原 8081 的 97 个旧版本静态资源。镜像 `sakura-bot:saas-inplace-0a50b5a` 的 ID 为 `sha256:bfa82d5e57117b531cfcf7497a8249284acee1614e03bad5f58d35d64240cfa1`。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-0a50b5a\release.txt`。
 - 只读预检确认候选与原 Compose 匹配。Telegram 待投递 1,082 条，原 MTProto 连续回执 45,215 秒，预检返回 2。原 8081 就绪检查返回 HTTP 200。
+
+## 5.67 富文本定时发布与 V67 交接候选
+
+- 「内容与互动」加入定时发布。运营者可对社区频道编写并预览 Telegram 富文本，设置发布时间、编辑和取消待发计划。选择器沿用 `@用户名 · 频道名称`。资料导出包含发布记录，租户擦除沿用现有租户表清理流程。[Telegram 消息格式](https://core.telegram.org/bots/api#formatting-options)
+- V67 持久化请求去重、计划版本和投递租约。原主 Bot 使用既有限流发送。每次投递核对租户、作者、频道绑定和 Telegram 发布权限。发件前复核租约，明确限流后延迟重试，回执不明时转为「投递待确认」。
+- 两轮隔离 MySQL 与模拟 Telegram 验收通过，覆盖权限隔离、幂等创建、版本冲突、取消、两个 Worker、权限撤销、回执中断和发件前租约失效。桌面和移动端通过格式工具、预览、计划保存、编辑定位和取消。全量 Go、59 项 WebUI 和租户 SQL 门禁通过。
+- 累计候选 `362d8c4` 已在 `server` 核验三个程序、246 个 WebUI 文件和启动配置，保留原 8081 的 98 个旧静态资源。镜像为 `sakura-bot:saas-inplace-362d8c4`，ID 为 `sha256:3702ff1cbf1e13fea21c3709fda417b836bd30b598a710512a6ed343f6f4c77f`。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-362d8c4\release.txt`。
+- 原 Compose 的只读预检返回 2。Telegram 待投递 1,081 条，连续回执 47,284 秒。原 8081 就绪 HTTP 200。
 
 ## 6. 验证命令速查（供接手者复核）
 
