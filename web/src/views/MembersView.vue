@@ -4,6 +4,7 @@
     <n-tabs type="line" :value="tab" @update:value="selectTab">
       <n-tab name="lookup">{{ t("members.lookup") }}</n-tab>
       <n-tab name="lists">{{ t("guardlist.title") }}</n-tab>
+      <n-tab name="appeals">{{ t("members.appeal.title") }}</n-tab>
       <n-tab name="cleanup">{{ t("members.cleanup") }}</n-tab>
     </n-tabs>
 
@@ -28,6 +29,7 @@
       <n-empty v-else-if="!loadingCommunities && !loadingGroups && !asset" class="mt-md" :description="t('members.no_groups')" />
       <template v-else-if="base">
         <ManagedGuardSubjects v-if="tab === 'lists'" :key="base" :base="base" :refresh-key="0" />
+        <MemberAppealsPanel v-else-if="tab === 'appeals'" :key="base" :base="base" />
         <template v-else>
           <form class="mt-md" @submit.prevent="lookup">
             <n-form-item :label="queryLabel" label-placement="top">
@@ -68,6 +70,7 @@ import { useI18n } from "@/i18n";
 import { getChannelName } from "@/utils/formatters";
 import ManagedGuardSubjects from "./communities/ManagedGuardSubjects.vue";
 import MembersCleanupPanel from "./communities/MembersCleanupPanel.vue";
+import MemberAppealsPanel from "./communities/MemberAppealsPanel.vue";
 
 type MemberStatus = "creator" | "administrator" | "member" | "restricted" | "left" | "kicked";
 interface Member { id: string; status: MemberStatus; name?: string; username?: string }
@@ -76,7 +79,10 @@ const { t } = useI18n();
 const { session } = useAuthSession();
 const route = useRoute();
 const router = useRouter();
-const tab = computed(() => route.query.tab === "lists" || route.query.tab === "cleanup" ? route.query.tab : "lookup");
+const tab = computed(() => {
+  const name = route.query.tab;
+  return name === "lists" || name === "appeals" || name === "cleanup" ? name : "lookup";
+});
 function selectTab(value: string) {
   void router.replace({ query: value === "lookup" ? {} : { tab: value } });
 }

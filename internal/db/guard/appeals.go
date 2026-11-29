@@ -304,12 +304,29 @@ func (s *Store) Publish(ctx context.Context, appeal Row, reviewers []int64) erro
 // QueueRequest 入队审核请求（appeal_repository.py:212-230）：INSERT IGNORE，
 // id 为调用方派生的幂等键（见 QuickReviewRequestID）。
 func (s *Store) QueueRequest(ctx context.Context, appealID string, actorID int64, action string, revision int64, originChatID, originMessageID int64, reason, requestID string) error {
+	return s.queueAppealRequest(ctx, appealID, actorID, action, revision, originChatID, originMessageID, requestID, map[string]any{"reason": reason}, false)
+}
+
+// QueueWebAppealRequest retains the authenticated platform identity for live
+// authorization at execution. The console reads the receipt itself.
+func (s *Store) QueueWebAppealRequest(ctx context.Context, appealID string, actorID int64, action string, revision int64, reason, requestID, platformActor string) error {
+	return s.queueAppealRequest(ctx, appealID, actorID, action, revision, 0, 0, requestID,
+		map[string]any{"reason": reason, "web_actor_id": platformActor}, true)
+}
+
+func (s *Store) queueAppealRequest(ctx context.Context, appealID string, actorID int64, action string, revision int64, originChatID, originMessageID int64, requestID string, payload map[string]any, notified bool) error {
 	_, err := s.Exec(ctx, "INSERT IGNORE INTO moderation_appeal_requests"+
-		" (id,appeal_id,actor_id,action,revision,origin_chat_id,origin_message_id,payload,retry_at,created_at)"+
-		" VALUES (?,?,?,?,?,?,?,?,?,?)",
+		" (id,appeal_id,actor_id,action,revision,origin_chat_id,origin_message_id,payload,notified,retry_at,created_at)"+
+		" VALUES (?,?,?,?,?,?,?,?,?,?,?)",
 		requestID, appealID, actorID, action, revision, originChatID, originMessageID,
-		db.EncodeJSONMust(map[string]any{"reason": reason}),
+		db.EncodeJSONMust(payload), notified,
 		db.MysqlDatetime6(db.NowUTC()), db.MysqlDatetime6(db.NowUTC()))
+	return err
+}
+
+func (s *Store) DeferAppealRequest(ctx context.Context, requestID string) error {
+	_, err := s.Exec(ctx, "UPDATE moderation_appeal_requests SET retry_at=? WHERE id=? AND status='pending'",
+		db.MysqlDatetime6(db.NowUTC().Add(30*time.Second)), requestID)
 	return err
 }
 

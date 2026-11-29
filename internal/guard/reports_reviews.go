@@ -825,7 +825,9 @@ func (rh *ReviewHandler) ReleaseRestriction(ctx context.Context, st *guarddb.Sto
 	payload := rowPayload(caseRow)
 	isBan := caseAct == "ban" || rowBool(payload, "review_ban_confirmed")
 
-	if otherBan, _ := st.ActiveBan(ctx, chatID, userID, caseID); otherBan != nil {
+	if otherBan, err := st.ActiveBan(ctx, chatID, userID, caseID); err != nil {
+		return err
+	} else if otherBan != nil {
 		return GuardError("guard.other_ban_conflict")
 	}
 
@@ -835,7 +837,7 @@ func (rh *ReviewHandler) ReleaseRestriction(ctx context.Context, st *guarddb.Sto
 		}
 		curRights, err := rh.svc.ops.Rights(ctx, chatID, userID)
 		if err != nil {
-			return nil
+			return err
 		}
 		if curRights.ViewMessages {
 			if err := rh.svc.ops.Unban(ctx, chatID, userID); err != nil {
@@ -1228,7 +1230,11 @@ func (aw *AppealWorkflow) publishAppeal(ctx context.Context, st *guarddb.Store, 
 }
 
 func (aw *AppealWorkflow) processRequest(ctx context.Context, st *guarddb.Store, req guarddb.Row) {
-	ap, _ := st.Get(ctx, rowStr(req, "appeal_id"))
+	ap, err := st.Get(ctx, rowStr(req, "appeal_id"))
+	if err != nil {
+		_ = st.DeferAppealRequest(ctx, rowStr(req, "id"))
+		return
+	}
 	if ap == nil {
 		errCode := "guard.invalid_callback"
 		_ = st.FinishRequest(ctx, req, &errCode, nil)
@@ -1237,7 +1243,14 @@ func (aw *AppealWorkflow) processRequest(ctx context.Context, st *guarddb.Store,
 	actorID := rowInt64(req, "actor_id")
 	action := rowStr(req, "action")
 	chatID := rowInt64(ap, "chat_id")
-	if actorID == rowInt64(ap, "user_id") || !aw.svc.Authorized(ctx, actorID, chatID) {
+	reqPayload := rowPayload(req)
+	webActor := rowStr(reqPayload, "web_actor_id")
+	allowed, err := aw.appealReviewerAllowed(ctx, st, chatID, actorID, webActor, action == "approve")
+	if err != nil {
+		_ = st.DeferAppealRequest(ctx, rowStr(req, "id"))
+		return
+	}
+	if actorID == rowInt64(ap, "user_id") || !allowed {
 		errCode := "error.permission_denied"
 		_ = st.FinishRequest(ctx, req, &errCode, nil)
 		return
@@ -1268,7 +1281,6 @@ func (aw *AppealWorkflow) processRequest(ctx context.Context, st *guarddb.Store,
 		return
 	}
 
-	reqPayload := rowPayload(req)
 	reason := strings.TrimSpace(rowStr(reqPayload, "reason"))
 	if reason == "" {
 		errCode := "appeal.reason_required"
@@ -1281,6 +1293,9 @@ func (aw *AppealWorkflow) processRequest(ctx context.Context, st *guarddb.Store,
 		"reason":        reason,
 		"authorized_at": time.Now().UTC().Format(time.RFC3339),
 		"request_id":    rowStr(req, "id"),
+	}
+	if webActor != "" {
+		decision["web_actor_id"] = webActor
 	}
 	newPayload := deepCloneAnyMap(apPayload)
 	newPayload["last_request_id"] = rowStr(req, "id")
@@ -1304,7 +1319,11 @@ func (aw *AppealWorkflow) processRequest(ctx context.Context, st *guarddb.Store,
 		return
 	}
 
-	black, _ := st.Blacklist(ctx, rowInt64(ap, "user_id"))
+	black, err := st.Blacklist(ctx, rowInt64(ap, "user_id"))
+	if err != nil {
+		_ = st.DeferAppealRequest(ctx, rowStr(req, "id"))
+		return
+	}
 	if black != nil && action != "global" {
 		errCode := "guard.blacklist_conflict"
 		_ = st.FinishRequest(ctx, req, &errCode, nil)
@@ -1329,13 +1348,43 @@ func (aw *AppealWorkflow) processRequest(ctx context.Context, st *guarddb.Store,
 	}
 }
 
+func (aw *AppealWorkflow) appealReviewerAllowed(ctx context.Context, st *guarddb.Store, chatID, actor int64, webActor string, unban bool) (bool, error) {
+	if webActor == "" {
+		return aw.svc.Authorized(ctx, actor, chatID), nil
+	}
+	current, err := memberAppealActor(ctx, st, chatID, webActor)
+	if err != nil || current <= 0 || current != actor {
+		return false, err
+	}
+	allowed, err := aw.svc.webAppealPermission(ctx, chatID, actor, unban)
+	return allowed && aw.svc.Authorized(ctx, actor, chatID), err
+}
+
 func (aw *AppealWorkflow) executeApproval(ctx context.Context, st *guarddb.Store, ap guarddb.Row) {
-	caseRow, _ := st.Case(ctx, rowStr(ap, "case_id"))
+	caseRow, err := st.Case(ctx, rowStr(ap, "case_id"))
+	if err != nil {
+		_ = st.ExecutionError(ctx, ap, "guard.operation_failed")
+		return
+	}
 	p := rowPayload(ap)
 	if !appealCaseEligible(caseRow) || appealSourceSignature(caseRow) != rowStr(p, "source_signature") {
 		errCode := "appeal.source_changed"
 		_, _ = st.Transition(ctx, ap, "superseded", "system", "execution_blocked", guarddb.TransitionOptions{Error: &errCode})
 		return
+	}
+	decision, _ := p["decision"].(map[string]any)
+	actorID := rowInt64(decision, "actor_id")
+	if webActor := rowStr(decision, "web_actor_id"); webActor != "" {
+		allowed, err := aw.appealReviewerAllowed(ctx, st, rowInt64(ap, "chat_id"), actorID, webActor, true)
+		if err != nil {
+			_ = st.ExecutionError(ctx, ap, "guard.operation_failed")
+			return
+		}
+		if !allowed {
+			errCode := "error.permission_denied"
+			_, _ = st.Transition(ctx, ap, "pending", "system", "execution_blocked", guarddb.TransitionOptions{Error: &errCode})
+			return
+		}
 	}
 	if aw.svc.reviews != nil {
 		synthetic := guarddb.Row{
@@ -1352,16 +1401,14 @@ func (aw *AppealWorkflow) executeApproval(ctx context.Context, st *guarddb.Store
 				_, _ = st.Transition(ctx, ap, "pending", "system", "execution_blocked", guarddb.TransitionOptions{Error: &errCode})
 				return
 			}
-			_ = st.ExecutionError(ctx, ap, err.Error())
+			_ = st.ExecutionError(ctx, ap, "guard.operation_failed")
 			return
 		}
 	}
 	if _, err := st.FinishApproval(ctx, ap, caseRow); err != nil {
-		_ = st.ExecutionError(ctx, ap, err.Error())
+		_ = st.ExecutionError(ctx, ap, "guard.operation_failed")
 		return
 	}
-	decision, _ := p["decision"].(map[string]any)
-	actorID := rowInt64(decision, "actor_id")
 	if aw.svc.learning != nil {
 		aw.svc.learning.RecordWhitelist(ctx, st, rowInt64(ap, "chat_id"), rowInt64(ap, "user_id"), fmt.Sprintf("telegram:%d", actorID))
 	}

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	db "github.com/Sakura520222/Sakura-Bot/internal/db"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/guardstate"
 )
 
 // Get 按 ID 取申诉（免锁读，appeal_repository.py:316-318）。nil = 不存在。
@@ -80,20 +81,22 @@ func (r *Repository) UserRows(ctx context.Context, userID int64, cases bool, off
 //
 // 返回 (申诉行, 请求行)。
 func (r *Repository) Work(ctx context.Context) ([]Row, []Row, error) {
+	sc := guardstate.FromLegacyContext(ctx)
 	var appeals, requests []Row
 	err := r.Reader(ctx, func(s *Store) error {
 		var e error
 		appeals, e = s.All(ctx,
-			`SELECT a.* FROM moderation_appeals a JOIN moderation_cases c ON c.id=a.case_id WHERE
-            (a.status='executing' AND a.retry_at<=?) OR a.published_revision<a.revision
+			`SELECT a.* FROM moderation_appeals a JOIN moderation_cases c ON c.id=a.case_id AND c.tenant_id=a.tenant_id
+            WHERE a.tenant_id=? AND c.community_id=? AND
+            ((a.status='executing' AND a.retry_at<=?) OR a.published_revision<a.revision
             OR (a.status='draft' AND a.updated_at<?)
             OR (a.status IN ('pending','need_info') AND
             (c.status<>JSON_UNQUOTE(JSON_EXTRACT(a.payload,'$.source.status'))
             OR c.action<>JSON_UNQUOTE(JSON_EXTRACT(a.payload,'$.source.action'))
             OR COALESCE(JSON_UNQUOTE(JSON_EXTRACT(c.payload,'$.review_generation')),'0')<>
-            COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.payload,'$.source.payload.review_generation')),'0')))
+            COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.payload,'$.source.payload.review_generation')),'0'))))
             ORDER BY a.updated_at ASC LIMIT 50`,
-			db.MysqlDatetime6(db.NowUTC()),
+			sc.Tenant, sc.Community, db.MysqlDatetime6(db.NowUTC()),
 			db.MysqlDatetime6(db.NowUTC().Add(-24*time.Hour)))
 		if e != nil {
 			return e
@@ -101,7 +104,9 @@ func (r *Repository) Work(ctx context.Context) ([]Row, []Row, error) {
 		requests, e = s.All(ctx,
 			`SELECT r.*,a.user_id FROM moderation_appeal_requests r
             JOIN moderation_appeals a ON a.id=r.appeal_id
-            WHERE r.status='pending' ORDER BY r.created_at ASC LIMIT 50`)
+            JOIN moderation_cases c ON c.id=a.case_id AND c.tenant_id=a.tenant_id
+            WHERE a.tenant_id=? AND c.community_id=? AND r.status='pending' AND r.retry_at<=?
+            ORDER BY r.created_at ASC LIMIT 50`, sc.Tenant, sc.Community, db.MysqlDatetime6(db.NowUTC()))
 		return e
 	})
 	if err != nil {
@@ -113,9 +118,12 @@ func (r *Repository) Work(ctx context.Context) ([]Row, []Row, error) {
 // InvalidateRouting 路由失效（appeal_repository.py:361-365）：进程重启后
 // 让进行中的申诉重新发布卡片。
 func (r *Repository) InvalidateRouting(ctx context.Context) error {
+	sc := guardstate.FromLegacyContext(ctx)
 	return r.Reader(ctx, func(s *Store) error {
-		_, e := s.Exec(ctx,
-			"UPDATE moderation_appeals SET published_revision=0 WHERE status IN ('submitted','pending','need_info','executing')")
+		_, e := s.Exec(ctx, `UPDATE moderation_appeals a
+JOIN moderation_cases c ON c.id=a.case_id AND c.tenant_id=a.tenant_id SET a.published_revision=0
+WHERE a.tenant_id=? AND c.community_id=? AND a.status IN ('submitted','pending','need_info','executing')`,
+			sc.Tenant, sc.Community)
 		return e
 	})
 }
@@ -124,22 +132,27 @@ func (r *Repository) InvalidateRouting(ctx context.Context) error {
 //   - notices：kind<>'retired' 且 synced_revision<revision 且到期的通知；
 //   - results：已结束（非 pending）且未 notified 且到期的请求回执。
 func (r *Repository) Deliveries(ctx context.Context) ([]Row, []Row, error) {
+	sc := guardstate.FromLegacyContext(ctx)
 	var notices, results []Row
 	err := r.Reader(ctx, func(s *Store) error {
 		var e error
 		notices, e = s.All(ctx,
 			`SELECT n.*,a.user_id FROM moderation_appeal_notifications n
             JOIN moderation_appeals a ON a.id=n.appeal_id
-            WHERE n.kind<>'retired' AND n.synced_revision<a.revision AND n.retry_at<=?
+            JOIN moderation_cases c ON c.id=a.case_id AND c.tenant_id=a.tenant_id
+            WHERE a.tenant_id=? AND c.community_id=? AND n.kind<>'retired' AND n.synced_revision<a.revision AND n.retry_at<=?
             ORDER BY n.retry_at ASC LIMIT 50`,
-			db.MysqlDatetime6(db.NowUTC()))
+			sc.Tenant, sc.Community, db.MysqlDatetime6(db.NowUTC()))
 		if e != nil {
 			return e
 		}
 		results, e = s.All(ctx,
-			`SELECT * FROM moderation_appeal_requests WHERE status<>'pending'
-            AND notified=FALSE AND retry_at<=? ORDER BY created_at ASC LIMIT 50`,
-			db.MysqlDatetime6(db.NowUTC()))
+			`SELECT r.* FROM moderation_appeal_requests r
+            JOIN moderation_appeals a ON a.id=r.appeal_id
+            JOIN moderation_cases c ON c.id=a.case_id AND c.tenant_id=a.tenant_id
+            WHERE a.tenant_id=? AND c.community_id=? AND r.status<>'pending'
+            AND r.notified=FALSE AND r.retry_at<=? ORDER BY r.created_at ASC LIMIT 50`,
+			sc.Tenant, sc.Community, db.MysqlDatetime6(db.NowUTC()))
 		return e
 	})
 	if err != nil {
