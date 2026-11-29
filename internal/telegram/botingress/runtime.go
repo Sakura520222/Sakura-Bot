@@ -45,6 +45,7 @@ type Runtime struct {
 	assistantEngine                   AssistantEngine
 	smartRewrite                      distribution.Rewrite
 	targetReader                      channelMessageReader
+	richPublisher                     nativeRichPublisher
 	forwardingMedia                   *mediaassets.Store
 	pollingAssistant                  bool
 	qaWebhookKeys                     *crypto.KeyRing

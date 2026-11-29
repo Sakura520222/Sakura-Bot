@@ -285,6 +285,9 @@ func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distributio
 	m := b.Items[0]
 	rule := b.Rule
 	if b.Publish {
+		if len(m.Desired.Rich) != 0 && rule.Mode != "native" {
+			return r.publishRichDistribution(ctx, b)
+		}
 		if rule.External != nil {
 			return r.publishDistributionText(ctx, b)
 		}
@@ -358,6 +361,14 @@ func (r *Runtime) deliver(ctx context.Context, b distribution.Batch) distributio
 			}
 			status = "marked"
 		}
+	}
+	if method == "" && len(c.Rich) != 0 {
+		if r.targetReader != nil {
+			if outcome := r.verifyDistributionTarget(ctx, rule, m, c, status); outcome.Status != "" {
+				return outcome
+			}
+		}
+		return r.editRichDistribution(ctx, rule.TargetChat, m, c, status)
 	}
 	if method == "" {
 		switch {

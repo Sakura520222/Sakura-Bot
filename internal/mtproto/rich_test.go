@@ -82,6 +82,67 @@ func TestNativeRichMessagesKeepReplyButtonsAndStableID(t *testing.T) {
 	}
 }
 
+func TestNativeRichChannelSnapshotCompletesPartialDocument(t *testing.T) {
+	channel := &tg.InputChannel{ChannelID: 2039687763, AccessHash: 31}
+	chat := &tg.PeerChannel{ChannelID: channel.ChannelID}
+	partial := &tg.Message{ID: 10301, PeerID: chat}
+	partial.SetRichMessage(tg.RichMessage{Part: true, Blocks: []tg.PageBlockClass{
+		&tg.PageBlockHeading1{Text: &tg.TextPlain{Text: "Partial"}},
+	}})
+	full := &tg.Message{ID: partial.ID, PeerID: chat}
+	full.SetRichMessage(tg.RichMessage{Blocks: []tg.PageBlockClass{
+		&tg.PageBlockHeading1{Text: &tg.TextPlain{Text: "Complete body"}},
+	}})
+	calls := 0
+	api := tg.NewClient(mockInvokerFunc(func(_ context.Context, input bin.Encoder, output bin.Decoder) error {
+		calls++
+		req, ok := input.(*tg.MessagesGetRichMessageRequest)
+		if !ok || req.ID != partial.ID || req.Peer.(*tg.InputPeerChannel).AccessHash != channel.AccessHash {
+			t.Fatalf("unexpected Rich request: %T", input)
+		}
+		return encodeReply(output, &tg.MessagesMessages{Messages: []tg.MessageClass{full}})
+	}))
+	got, err := completeChannelRichMessage(t.Context(), api, channel, PeerMarkedID(chat), partial)
+	if err != nil || got == nil || calls != 1 {
+		t.Fatalf("could not read the complete Rich message: %v", err)
+	}
+	doc, _ := got.GetRichMessage()
+	if doc.Part || doc.Blocks[0].(*tg.PageBlockHeading1).Text.(*tg.TextPlain).Text != "Complete body" {
+		t.Fatal("full Rich message was not used")
+	}
+	partial.Noforwards = true
+	got, err = completeChannelRichMessage(t.Context(), api, channel, PeerMarkedID(chat), partial)
+	if err != nil || got != partial || calls != 1 {
+		t.Fatal("protected content triggered an additional fetch")
+	}
+}
+
+func TestExplicitRichDocumentEdit(t *testing.T) {
+	doc := &tg.RichMessage{Blocks: []tg.PageBlockClass{
+		&tg.PageBlockHeading1{Text: &tg.TextPlain{Text: "Updated source"}},
+	}}
+	client := NewClientFromInvoker(mockInvokerFunc(func(_ context.Context, input bin.Encoder, output bin.Decoder) error {
+		req, ok := input.(*tg.MessagesEditMessageRequest)
+		if !ok || req.ID != 44 || req.Message != "" {
+			t.Fatalf("unexpected edit request: %T", input)
+		}
+		native, ok := req.RichMessage.(*tg.InputRichMessage)
+		if !ok || len(native.Blocks) != 1 {
+			t.Fatal("did not send native Rich content")
+		}
+		if _, ok := native.Blocks[0].(*tg.PageBlockHeading1); !ok {
+			t.Fatal("Rich edit lost the original heading")
+		}
+		return encodeReply(output, &tg.Updates{})
+	}))
+	if err := client.Peers().Put(CachedPeer{MarkedID: 321, RawID: 321, Kind: PeerKindUser, AccessHash: 123, HasAccessHash: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.EditMessage(t.Context(), int64(321), 44, "", SendOptions{SourceRich: doc}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRichTextPreservesClassicHTMLLineBreaks(t *testing.T) {
 	client := NewClient()
 	rich := client.inputRichMessage(t.Context(), "<b>通知</b>\n详情", SendOptions{ParseMode: "html"}).(*tg.InputRichMessage)

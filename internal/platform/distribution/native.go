@@ -92,6 +92,15 @@ func FromMTProto(msg *mtproto.IncomingMessage, edited bool) (Content, bool) {
 	if m.Protected {
 		return normalizePost(&m, edited)
 	}
+	if rich := mtproto.MessageRichContent(msg); rich != nil {
+		raw, err := mtproto.EncodeRichDocument(rich)
+		if err != nil {
+			return Content{}, false
+		}
+		text, spans := mtproto.RichDocumentProjection(rich)
+		m.Text, m.Entities, m.Rich = text, BotAPIEntities(spans), raw
+		return normalizePost(&m, edited)
+	}
 	entities := BotAPIEntities(msg.Entities)
 	if raw, ok := msg.Raw.(*tg.Message); ok && raw != nil {
 		for _, entity := range raw.Entities {

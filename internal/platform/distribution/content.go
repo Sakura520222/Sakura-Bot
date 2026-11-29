@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/go-telegram/bot/models"
 )
 
@@ -32,6 +33,7 @@ type Content struct {
 	Changed      int64                  `json:"changed"`
 	Text         string                 `json:"text"`
 	Entities     []models.MessageEntity `json:"entities,omitempty"`
+	Rich         []byte                 `json:"rich_mtproto,omitempty"`
 	Kind         string                 `json:"kind"`
 	Media        Media                  `json:"media,omitempty"`
 	Forward      *ForwardOrigin         `json:"forward,omitempty"`
@@ -47,6 +49,7 @@ type Content struct {
 	SourcePTS    int64                  `json:"-"`
 }
 type post struct {
+	Rich            []byte                 `json:"-"`
 	ID              int64                  `json:"message_id"`
 	Date            int64                  `json:"date"`
 	EditDate        int64                  `json:"edit_date"`
@@ -144,12 +147,13 @@ func normalizePost(m *post, edited bool) (Content, bool) {
 		c.Kind, c.Media = "video_note", *m.VideoNote
 	case m.Poll != nil:
 		c.Kind = "poll"
-	case m.Text != "":
+	case m.Text != "" || len(m.Rich) != 0:
 		c.Kind, c.Text, c.Entities = "text", m.Text, m.Entities
+		c.Rich = m.Rich
 	default:
 		return Content{}, false
 	}
-	if len(c.Text) > 16384 || len(c.Media.File) > 2048 || !ValidTextEntities(c.Text, c.Entities) {
+	if len(c.Rich) == 0 && (len(c.Text) > 16384 || len(c.Media.File) > 2048 || !ValidTextEntities(c.Text, c.Entities)) {
 		return Content{}, false
 	}
 	return c, true
@@ -185,7 +189,11 @@ func (c Content) hash() string {
 	if c.Media.Origin != "" {
 		mediaID = c.Media.Origin
 	}
-	raw, _ := json.Marshal([]any{c.Kind, c.Text, c.Entities, mediaID})
+	fields := []any{c.Kind, c.Text, c.Entities, mediaID}
+	if len(c.Rich) != 0 {
+		fields = append(fields, mtproto.RichDocumentStructure(c.Rich))
+	}
+	raw, _ := json.Marshal(fields)
 	h := sha256.Sum256(raw)
 	return hex.EncodeToString(h[:])
 }
@@ -204,6 +212,9 @@ func DeletedSourceNotice(locale string) string {
 
 func MarkDeleted(c Content, locale string) (Content, bool) {
 	notice := DeletedSourceNotice(locale)
+	if len(c.Rich) != 0 {
+		return appendRichText(c, Content{Text: notice})
+	}
 	marker := "\n\n" + notice
 	if c.Kind != "text" && c.Text == "" {
 		marker = notice
@@ -216,6 +227,9 @@ func MarkDeleted(c Content, locale string) (Content, bool) {
 }
 
 func (c Content) fitsText(text string) bool {
+	if len(c.Rich) != 0 {
+		return utf8.ValidString(text)
+	}
 	limit := 1024
 	if c.Kind == "text" {
 		limit = 4096

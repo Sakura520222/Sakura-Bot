@@ -292,8 +292,8 @@ func (c *Client) EditMessage(ctx context.Context, target any, messageID int, tex
 		Peer:      peer,
 		ID:        messageID,
 	}
-	if text != "" || opts.Buttons == nil {
-		if c.richMessages {
+	if text != "" || opts.SourceRich != nil || opts.Buttons == nil {
+		if c.richMessages || opts.SourceRich != nil {
 			req.SetRichMessage(c.inputRichMessage(ctx, text, opts))
 		} else {
 			editText, entities := c.prepareTextAndEntities(ctx, text, opts.ParseMode, opts.Entities)

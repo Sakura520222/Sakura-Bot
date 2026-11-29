@@ -120,6 +120,12 @@ func (b *Batch) transformOutput(treatment outputTreatment) string {
 		}
 		for j, pattern := range treatment.patterns {
 			replacement := f.Replacements[j].Replacement
+			if len(c.Rich) != 0 {
+				if pattern.ReplaceAllString(c.Text, replacement) != c.Text {
+					return "rich_replacement_unsupported"
+				}
+				continue
+			}
 			var fits bool
 			c, fits = replaceStyledText(c, pattern, func(dst []byte, src string, match []int) []byte {
 				return pattern.ExpandString(dst, replacement, src, match)
@@ -133,30 +139,38 @@ func (b *Batch) transformOutput(treatment outputTreatment) string {
 			if reason != "" {
 				return reason
 			}
-			if c.Text != "" {
-				c.Text += "\n\n"
-			}
-			if len(footer.Entities) != 0 {
-				offset := utf16Length(c.Text)
-				c.Entities = slices.Clone(c.Entities)
-				for _, entity := range footer.Entities {
-					entity.Offset += offset
-					c.Entities = append(c.Entities, entity)
+			if len(c.Rich) != 0 {
+				var fits bool
+				c, fits = appendRichText(c, footer)
+				if !fits {
+					return "filter_invalid"
 				}
+			} else {
+				if c.Text != "" {
+					c.Text += "\n\n"
+				}
+				if len(footer.Entities) != 0 {
+					offset := utf16Length(c.Text)
+					c.Entities = slices.Clone(c.Entities)
+					for _, entity := range footer.Entities {
+						entity.Offset += offset
+						c.Entities = append(c.Entities, entity)
+					}
+				}
+				c.Text += footer.Text
 			}
-			c.Text += footer.Text
 			c.FooterAnchor = m.Album != ""
 		}
-		if c.Kind == "text" && strings.TrimSpace(c.Text) == "" {
+		if c.Kind == "text" && len(c.Rich) == 0 && strings.TrimSpace(c.Text) == "" {
 			return "transform_empty"
 		}
 		if !c.fitsText(c.Text) {
 			return "transform_too_long"
 		}
-		if !ValidTextEntities(c.Text, c.Entities) {
+		if len(c.Rich) == 0 && !ValidTextEntities(c.Text, c.Entities) {
 			return "transform_entities"
 		}
-		changed = changed || c.Text != m.Desired.Text || !slices.Equal(c.Entities, m.Desired.Entities)
+		changed = changed || c.Text != m.Desired.Text || !slices.Equal(c.Entities, m.Desired.Entities) || !slices.Equal(c.Rich, m.Desired.Rich)
 		items[i].Desired = c
 	}
 	b.Items, b.OutputTransformed = items, changed

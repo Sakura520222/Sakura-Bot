@@ -4,14 +4,18 @@ package webapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/gotd/td/tg"
 )
 
 func TestMySQLForwardingRuleEditKeepsHistory(t *testing.T) {
@@ -130,6 +134,24 @@ func TestMySQLOriginalUserBotDeliveryClaims(t *testing.T) {
 		return rule
 	}
 	copyRule := add(-1001789045601, "copy")
+	nativePost := &tg.Message{}
+	nativePost.SetRichMessage(tg.RichMessage{Blocks: []tg.PageBlockClass{
+		&tg.PageBlockHeading1{Text: &tg.TextPlain{Text: "Rich-only source"}},
+	}})
+	rich, ok := distribution.FromMTProto(&mtproto.IncomingMessage{
+		ID: 19, Date: time.Now(), IsBroadcast: true, Raw: nativePost,
+	}, false)
+	if !ok {
+		t.Fatal("Rich post was skipped during source normalization")
+	}
+	richJSON, err := json.Marshal(rich)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, "UPDATE forward_message_mappings SET desired_json=? WHERE tenant_id=? AND rule_id=?",
+		string(richJSON), copyRule.Tenant, copyRule.ID); err != nil {
+		t.Fatal(err)
+	}
 	if b, err := store.Claim(ctx, botID); b != nil || err != nil {
 		t.Fatalf("a shared worker claimed an original UserBot copy: %v %v", b, err)
 	}
@@ -155,9 +177,16 @@ func TestMySQLOriginalUserBotDeliveryClaims(t *testing.T) {
 		t.Fatalf("copy was not reclaimed after reconnect: %v %v", b, err)
 	}
 	if err := store.Dispatch(ctx, *b, distribution.Outcome{}, func(_ context.Context, b distribution.Batch) distribution.Outcome {
+		if !b.Publish || !mtproto.EqualRichDocuments(b.Items[0].Desired.Rich, rich.Rich) {
+			t.Fatal("Rich block information was lost while queued for the original worker")
+		}
 		return distribution.Outcome{Status: "sent", IDs: []int64{72}, Applied: []distribution.Content{b.Items[0].Desired}}
 	}); err != nil {
 		t.Fatal(err)
+	}
+	records, readErr = store.Mappings(ctx, copyRule.Community, copyRule.ID)
+	if readErr != nil || len(records) != 1 || records[0].TargetID != 72 || !mtproto.EqualRichDocuments(records[0].Applied.Rich, rich.Rich) {
+		t.Fatalf("the native Rich receipt or its content was lost: %+v %v", records, readErr)
 	}
 	native := add(-1001789045602, "native")
 	if b, err := store.ClaimOriginal(ctx, botID); b != nil || err != nil {

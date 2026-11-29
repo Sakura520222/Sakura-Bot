@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/go-telegram/bot/models"
 	"github.com/gotd/td/fileid"
 )
@@ -26,6 +27,9 @@ func TargetContentConflict(applied, observed Content) string {
 	}
 	if applied.Kind != observed.Kind || applied.Text != observed.Text ||
 		!slices.Equal(targetEntities(applied.Entities), targetEntities(observed.Entities)) {
+		return TargetChanged
+	}
+	if (len(applied.Rich) != 0 || len(observed.Rich) != 0) && !mtproto.EqualRichDocuments(applied.Rich, observed.Rich) {
 		return TargetChanged
 	}
 	if applied.Forward != nil {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 )
 
 type ChannelChanges struct {
@@ -159,7 +160,15 @@ func (c *Client) FetchChannelSnapshot(ctx context.Context, chatID int64, usernam
 		case *tg.Message:
 			if m != nil && wanted[m.ID] && PeerMarkedID(m.PeerID) == chatID {
 				delete(wanted, m.ID)
-				result.Messages = append(result.Messages, convertTGMessage(m, entities, c.Peers(), c.SelfID()))
+				full, err := completeChannelRichMessage(ctx, api, input, chatID, m)
+				if err != nil {
+					return ChannelSnapshot{}, err
+				}
+				if full == nil {
+					result.Missing = append(result.Missing, int64(m.ID))
+					continue
+				}
+				result.Messages = append(result.Messages, convertTGMessage(full, entities, c.Peers(), c.SelfID()))
 				continue
 			}
 		case *tg.MessageService:
@@ -252,8 +261,49 @@ func (c *Client) loadChannelChanges(ctx context.Context, api *tg.Client, input *
 		if _, wanted := ids[msg.ID]; !wanted || PeerMarkedID(msg.PeerID) != chatID {
 			return errors.New("Telegram channel snapshot contains an unrelated message")
 		}
-		result.Messages = append(result.Messages, convertTGMessage(msg, entities, c.Peers(), c.SelfID()))
+		full, err := completeChannelRichMessage(ctx, api, input, chatID, msg)
+		if err != nil {
+			return err
+		}
+		if full != nil {
+			result.Messages = append(result.Messages, convertTGMessage(full, entities, c.Peers(), c.SelfID()))
+		}
 		delete(ids, msg.ID)
 	}
 	return nil
+}
+
+func completeChannelRichMessage(ctx context.Context, api *tg.Client, channel *tg.InputChannel, chatID int64, message *tg.Message) (*tg.Message, error) {
+	rich, ok := message.GetRichMessage()
+	if !ok || !rich.Part || message.Noforwards {
+		return message, nil
+	}
+	res, err := api.MessagesGetRichMessage(ctx, &tg.MessagesGetRichMessageRequest{
+		Peer: &tg.InputPeerChannel{ChannelID: channel.ChannelID, AccessHash: channel.AccessHash}, ID: message.ID,
+	})
+	if tgerr.Is(err, "MESSAGE_ID_INVALID") {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	result, ok := res.(interface{ GetMessages() []tg.MessageClass })
+	if !ok || len(result.GetMessages()) != 1 {
+		return nil, errors.New("Telegram returned an incomplete Rich message")
+	}
+	switch full := result.GetMessages()[0].(type) {
+	case *tg.MessageEmpty:
+		if full != nil && full.ID == message.ID && (full.PeerID == nil || PeerMarkedID(full.PeerID) == chatID) {
+			return nil, nil
+		}
+	case *tg.Message:
+		if full == nil || full.ID != message.ID || PeerMarkedID(full.PeerID) != chatID {
+			break
+		}
+		doc, stillRich := full.GetRichMessage()
+		if full.Noforwards || !stillRich || !doc.Part {
+			return full, nil
+		}
+	}
+	return nil, errors.New("Telegram returned an unrelated or partial Rich message")
 }

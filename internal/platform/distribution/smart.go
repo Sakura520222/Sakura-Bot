@@ -153,6 +153,10 @@ func (s *Store) PrepareSmart(ctx context.Context, b *Batch, rewrite Rewrite) err
 		if strings.TrimSpace(m.Desired.Text) == "" {
 			continue
 		}
+		if len(m.Desired.Rich) != 0 {
+			// Text-entity rewriting has no mapping back to nested Rich blocks.
+			continue
+		}
 		if len(m.Desired.Entities) != 0 && !markRewriteText(m.Desired).valid {
 			continue
 		}

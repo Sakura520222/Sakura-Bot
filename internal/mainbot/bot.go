@@ -533,6 +533,7 @@ func runBot(
 			}
 			if accounts.main != nil {
 				accounts.main.UseDistributionTargetReader(bot)
+				accounts.main.UseDistributionRichPublisher(bot)
 				group.Go(func() error { return accounts.main.RunDistributionReconciliation(runCtx, bot) })
 				if userOpts.Enabled && userOpts.Dispatcher != nil {
 					userbotID := func() int64 {

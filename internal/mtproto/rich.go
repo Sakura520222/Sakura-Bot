@@ -6,6 +6,7 @@ package mtproto
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/richtext"
@@ -95,6 +96,12 @@ func (c *Client) richMarkupFallback(ctx context.Context, text, mode string) *tg.
 // Explicit spans are counted in UTF-16 even though the native rich text nodes
 // store strings. Ignore invalid spans rather than slicing through a surrogate.
 func (c *Client) explicitRichMessage(ctx context.Context, text string, spans []EntitySpan) *tg.InputRichMessage {
+	return buildExplicitRichMessage(text, spans, func(id int64) (tg.InputUserClass, error) {
+		return c.Peers().ResolveInputUser(ctx, nil, id)
+	})
+}
+
+func buildExplicitRichMessage(text string, spans []EntitySpan, resolveUser func(int64) (tg.InputUserClass, error)) *tg.InputRichMessage {
 	byteAt := map[int]int{0: 0}
 	units := 0
 	for start, char := range text {
@@ -171,8 +178,8 @@ func (c *Client) explicitRichMessage(ctx context.Context, text string, spans []E
 			case "mention":
 				node = &tg.TextURL{Text: node, URL: "https://t.me/" + strings.TrimPrefix(text[byteAt[span.Offset]:byteAt[span.Offset+span.Length]], "@")}
 			case "text_mention":
-				if _, known := users[span.UserID]; !known {
-					user, err := c.Peers().ResolveInputUser(ctx, nil, span.UserID)
+				if _, known := users[span.UserID]; !known && resolveUser != nil {
+					user, err := resolveUser(span.UserID)
 					if err == nil && user != nil {
 						users[span.UserID] = user
 						message.Users = append(message.Users, user)
@@ -180,6 +187,8 @@ func (c *Client) explicitRichMessage(ctx context.Context, text string, spans []E
 				}
 				if users[span.UserID] != nil {
 					node = &tg.TextMentionName{Text: node, UserID: span.UserID}
+				} else if resolveUser == nil && span.UserID > 0 {
+					node = &tg.TextURL{Text: node, URL: "tg://user?id=" + strconv.FormatInt(span.UserID, 10)}
 				}
 			case "pre", "blockquote":
 				kind, language = span.Kind, span.Language
