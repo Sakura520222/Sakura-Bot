@@ -95,8 +95,9 @@ func TestNativeRichDistributionPreservesBlocks(t *testing.T) {
 		t.Fatal("original link or spoiler was lost")
 	}
 	footer := pub.sent.Blocks[2].(*tl.PageBlockParagraph).Text.(*tl.TextConcat).Texts
+	mention, ok := footer[len(footer)-1].(*tl.TextURL)
 	if footer[0].(*tl.TextURL).URL != "https://t.me/fireflyleak/10301" ||
-		!strings.Contains(out.Applied[0].Text, "@fireflymc") {
+		!strings.Contains(out.Applied[0].Text, "@fireflymc") || !ok || mention.URL != "https://t.me/fireflymc" {
 		t.Fatal("footer source link or target did not render")
 	}
 	raw.SetRichMessage(*pub.sent)

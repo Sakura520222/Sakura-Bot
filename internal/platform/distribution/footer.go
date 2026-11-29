@@ -115,6 +115,9 @@ func renderFooter(footer Content, rule Rule, messageID int64) (Content, string) 
 	if targetTitle == "" {
 		targetTitle = name
 	}
+	if username != "" {
+		footer = linkFooterTargetMentions(footer, username)
+	}
 	labels := strings.NewReplacer(sourceLinkVariable, source, "@"+targetChannelVariable, mention, targetChannelVariable, name,
 		"{source_title}", sourceTitle, "{source_channel}", sourceID, "{target_title}", targetTitle,
 		"{message_id}", strconv.FormatInt(messageID, 10))
@@ -149,4 +152,28 @@ func renderFooter(footer Content, rule Rule, messageID int64) (Content, string) 
 		footer.Text += source
 	}
 	return footer, ""
+}
+
+// Add the link before substituting the label so the existing UTF-16 edit
+// mapping also moves it past any preceding variables.
+func linkFooterTargetMentions(footer Content, username string) Content {
+	token := "@" + targetChannelVariable
+	footer.Entities = slices.Clone(footer.Entities)
+	for _, match := range footerVariablePattern.FindAllStringIndex(footer.Text, -1) {
+		if footer.Text[match[0]:match[1]] != token {
+			continue
+		}
+		start := utf16Length(footer.Text[:match[0]])
+		length := utf16Length(token)
+		if slices.ContainsFunc(footer.Entities, func(entity models.MessageEntity) bool {
+			overlaps := entity.Offset < start+length && entity.Offset+entity.Length > start
+			return overlaps && (!formattingEntity(entity.Type) || entity.Type == "code" || entity.Type == "pre")
+		}) {
+			continue
+		}
+		footer.Entities = append(footer.Entities, models.MessageEntity{
+			Type: "text_link", Offset: start, Length: length, URL: "https://t.me/" + username,
+		})
+	}
+	return footer
 }

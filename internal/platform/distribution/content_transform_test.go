@@ -115,6 +115,7 @@ func TestPrepareOutputRendersChannelFooterTemplates(t *testing.T) {
 				}
 			}
 			tc.links["Source"], tc.links["助手BOT"], tc.links["投稿"] = source, "https://t.me/NahidaQABot", "https://t.me/NahidaQABot?start=submit"
+			tc.links["@"+tc.username] = "https://t.me/" + tc.username
 			if !reflect.DeepEqual(links, tc.links) {
 				t.Fatalf("got footer links %v, want %v", links, tc.links)
 			}
@@ -135,6 +136,32 @@ func TestFooterPreviewExpandsMetadataAsText(t *testing.T) {
 	rule.Filters.Footer = "[Invalid](file:///tmp/fixture)"
 	if _, err := PreviewFilters(rule, []FilterSample{sample}); !errors.Is(err, ErrRuleFilters) {
 		t.Fatalf("unsupported footer link accepted: %v", err)
+	}
+}
+
+func TestFooterOnlyLinksUnlinkedTargetMentions(t *testing.T) {
+	rule := Rule{Mode: "copy", TargetUsername: "FireflyMC", SourceTitle: "🚀 来源", Filters: &RuleFilters{
+		Footer: "{source_title} **@{target_channel}** [@{target_channel}](https://t.me/custom) `@{target_channel}`",
+	}}
+	preview, err := PreviewFilters(rule, []FilterSample{{Kind: "text", Text: "原帖", MessageID: 1}})
+	if err != nil || preview.Result != "allowed" {
+		t.Fatalf("footer preview failed: %+v %v", preview, err)
+	}
+	text := preview.Output[0]
+	const want = "原帖\n\n🚀 来源 @FireflyMC @FireflyMC @FireflyMC"
+	if text != want || !ValidTextEntities(text, preview.OutputEntities[0]) {
+		t.Fatalf("incorrect target labels or spans: %+v", preview)
+	}
+	links := map[string]int{}
+	for _, e := range preview.OutputEntities[0] {
+		if e.Type == "text_link" {
+			links[e.URL] = e.Offset
+		}
+	}
+	offset := utf16Length("原帖\n\n🚀 来源 ")
+	if len(links) != 2 || links["https://t.me/FireflyMC"] != offset ||
+		links["https://t.me/custom"] != offset+utf16Length("@FireflyMC ") {
+		t.Fatalf("incorrect link entities: %+v", preview.OutputEntities[0])
 	}
 }
 

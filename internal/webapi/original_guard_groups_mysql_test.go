@@ -65,7 +65,7 @@ func TestMySQLOriginalGuardGroupAdoption(t *testing.T) {
 		case "/bot99:test/getChatMember":
 			switch {
 			case req.UserID == 99:
-				fmt.Fprintf(w, `{"ok":true,"result":{"status":"administrator","user":{"id":99,"is_bot":true,"first_name":"Guard"},"can_delete_messages":%t,"can_restrict_members":true,"can_invite_users":true}}`, req.ChatID != noRights)
+				fmt.Fprintf(w, `{"ok":true,"result":{"status":"administrator","user":{"id":99,"is_bot":true,"first_name":"Guard"},"can_manage_chat":true,"can_delete_messages":%t,"can_restrict_members":true,"can_invite_users":true}}`, req.ChatID != noRights)
 			case req.UserID == 42 && req.ChatID == basic:
 				fmt.Fprint(w, `{"ok":true,"result":{"status":"member","user":{"id":42,"first_name":"Member"}}}`)
 			case req.UserID == 42 || req.UserID == 43:
