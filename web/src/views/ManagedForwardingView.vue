@@ -42,12 +42,15 @@
         </n-form-item>
         <template v-if="draft.external_source">
           <n-form-item :label="t('dist.external_channel')">
-            <n-input v-model:value="draft.external_source.username" placeholder="@channel" maxlength="75" :disabled="!!draft.id" />
+            <n-input v-model:value="draft.external_source.username" placeholder="https://t.me/channel" maxlength="75" :disabled="!!draft.id" />
           </n-form-item>
           <n-form-item :label="t('dist.external_collector')">
-            <n-select :value="collectorValue" :options="collectorOptions" :loading="loadingCollectors" :disabled="!!draft.id" :placeholder="t('dist.external_collector')" @update:value="selectCollector" />
+            <n-select :value="collectorValue" :options="collectorOptions" :loading="loadingCollectors" :disabled="!!draft.id || !externalReady" :placeholder="t('dist.external_collector')" @update:value="selectCollector" />
+            <template v-if="!draft.id && !loadingCollectors && !collectorOptions.length" #feedback>
+              {{ t(externalReady ? collectorHint : 'dist.external_disabled') }}
+              <router-link v-if="externalReady && mayManageAccounts" :to="{ name: 'UserBot' }">{{ t('platform.nav.telegram_accounts') }}</router-link>
+            </template>
           </n-form-item>
-          <n-text v-if="!draft.id && !loadingCollectors && !collectorOptions.length" depth="2">{{ t(collectorHint) }}</n-text>
           <template v-if="draft.external_source.edge_device_id">
             <n-form-item v-if="draft.external_source.telegram_chat_id" :label="t('dist.external_edge_authorize')">
               <n-input :value="'sakura-worker edge allow --channel=' + draft.external_source.telegram_chat_id" readonly />
@@ -197,6 +200,7 @@ const smartDefaults=():SmartPolicy=>({model:"",price_version:"",credential_id:""
 const smart=ref<SmartPolicy>(smartDefaults());
 const consent=ref(false);
 const mayPay=computed(()=>session.value?.roles?.includes("tenant_owner"));
+const mayManageAccounts = computed(() => session.value?.roles?.some(role => role === "tenant_owner" || role === "tenant_admin"));
 const price=ref<PlatformModelPrice|null>(null);
 const credentials=ref<BYOKCredentialItem[]>([]);
 const credentialOptions=computed(()=>[{label:t("dist.platform_model"),value:""},...credentials.value.map(c=>({label:c.name,value:c.id}))]);
@@ -232,10 +236,10 @@ function reviewRoute(review: DeliveryReview) {
   return rule ? ruleRoute(rule) : channelName(review.target_asset);
 }
 const externalValue = "external-public-channel";
-const canCreate = computed(() => channels.value.length >= (externalReady.value ? 1 : 2));
-const sourceOptions = computed(() => externalReady.value || draft.value.external_source
-  ? [...channelOptions.value, { label: t("dist.external_option"), value: externalValue }]
-  : channelOptions.value);
+const canCreate = computed(() => channels.value.length > 0);
+const sourceOptions = computed(() => [
+  { label: t("dist.external_option"), value: externalValue }, ...channelOptions.value,
+]);
 const collectorValue = computed(() => {
   const source = draft.value.external_source;
   if (source?.edge_device_id) return "edge:" + source.edge_device_id;
@@ -326,7 +330,7 @@ async function reload() {
       api.get(base.value),
     ]);
     if (key !== sequence) return;
-    channels.value = assets.filter(c => c.chat_type === "channel");
+    channels.value = assets.filter(c => c.chat_type === "channel" && c.enabled);
     rules.value = res.data.data.items;
     hostedReady.value = res.data.data.external_source_ready === true;
     edgeReady.value = res.data.data.external_edge_ready === true;
@@ -371,7 +375,10 @@ async function open(rule?: Rule) {
   hostedCollectors.value = [];
   edgeCollectors.value = [];
   loadingCollectors.value = externalReady.value;
-  if (!rule && externalReady.value && channels.value.length === 1) selectSource(externalValue);
+  if (!rule) {
+    selectSource(externalValue);
+    if (channels.value.length === 1) draft.value.target_asset = channels.value[0].id;
+  }
   smart.value={...smartDefaults(),...rule?.smart};
   consent.value=false;
   error.value = "";
