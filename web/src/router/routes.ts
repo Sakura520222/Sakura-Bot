@@ -26,7 +26,7 @@ export const appRoutes: RouteRecordRaw[] = [
       {
         path: "stats",
         name: "Stats",
-        component: () => import("../views/StatsView.vue"),
+        component: () => import("../views/StatsPage.vue"),
       },
 
       { path: "knowledge/spaces", name: "WikiSpaces", component: () => import("../views/wiki/SpaceWorkbench.vue") },

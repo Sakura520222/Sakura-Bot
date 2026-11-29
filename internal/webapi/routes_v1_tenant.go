@@ -30,6 +30,10 @@ import (
 )
 
 func (s *Server) rbacSubject(r *http.Request) rbac.Subject {
+	return s.rbacSubjectForCommunity(r, r.PathValue("community_id"))
+}
+
+func (s *Server) rbacSubjectForCommunity(r *http.Request, communityID string) rbac.Subject {
 	u, ok := UserFromContext(r.Context())
 	if !ok {
 		return rbac.Subject{}
@@ -38,7 +42,7 @@ func (s *Server) rbacSubject(r *http.Request) rbac.Subject {
 	roles := tc.Roles
 	if tc.HasRole(tenant.RoleCommunityMember) {
 		roles = []string{tenant.RoleCommunityMember}
-		if role := tc.CommunityRoles[r.PathValue("community_id")]; role != "" {
+		if role := tc.CommunityRoles[communityID]; role != "" {
 			roles = append(roles, role)
 		}
 	}

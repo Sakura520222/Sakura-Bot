@@ -637,6 +637,7 @@ func P0Migrations() []database.Migration {
 		paddleAdjustmentMigration(),
 		starsCheckoutMigration(),
 		starsHistoryMigration(),
+		activityReportMigration(),
 	}
 }
 

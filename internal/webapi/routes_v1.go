@@ -85,6 +85,7 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 
 	// 租户上下文、Bot-First 防抢注社区接入与平台运维物理分域接口（/api/v1/*）
 	mux.HandleFunc("GET /api/v1/tenants/current", s.handleV1CurrentTenant)
+	mux.HandleFunc("GET /api/v1/analytics", s.handleV1Analytics)
 	mux.HandleFunc("GET /api/v1/communities", s.handleV1ListCommunities)
 	mux.HandleFunc("GET /api/v1/communities/{community_id}/managed-chats", s.handleV1ListManagedChats)
 	mux.HandleFunc("POST /api/v1/communities/{community_id}/bind-challenges", s.handleV1CreateBindChallenge)
