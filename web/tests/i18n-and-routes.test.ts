@@ -6,6 +6,9 @@ import { fileURLToPath } from "node:url";
 import { createMemoryHistory, createRouter } from "vue-router";
 import { normalizeLocale, preloadLocale, SUPPORTED_LOCALES, translate } from "../src/i18n/index.ts";
 import { appRoutes } from "../src/router/routes.ts";
+import type { AuthSessionData } from "../src/api/auth.ts";
+import { canAccessPlatformPage, platformStartPath } from "../src/router/platform-access.ts";
+import { isTenantPage } from "../src/router/tenant-pages.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webLocalesDir = path.resolve(__dirname, "../src/i18n/locales");
@@ -71,16 +74,6 @@ test("P0 WebUI routes split Security, unify Communities, and remove DatabaseView
   assert.equal(router.resolve("/security/policies").name, "SecurityPolicies");
   assert.equal(router.resolve("/security/ai-learning").name, "SecurityAILearning");
 
-  // P1 物理分域：平台运维后台隔离至 /admin/* 并要求 platform_owner 权限。
-  assert.equal(router.resolve("/admin/runtime").name, "AdminRuntime");
-  assert.equal(router.resolve("/admin/runtime").meta.requiresPlatformOwner, true);
-  assert.equal(router.resolve("/admin/telegram").name, "AdminTelegram");
-  assert.equal(router.resolve("/admin/telegram").meta.requiresPlatformOwner, true);
-  assert.equal(router.resolve("/admin/pricing").name, "AdminPricing");
-  assert.equal(router.resolve("/admin/pricing").meta.requiresPlatformOwner, true);
-  assert.equal(router.resolve("/admin/commands").name, "AdminCommands");
-  assert.equal(router.resolve("/admin/commands").meta.requiresPlatformOwner, true);
-
   // P2 AI 与商业域拆解：Models & Prompts + AI Assistant + Billing & Usage。
   assert.equal(router.resolve("/ai/models").name, "ModelsAndPrompts");
   assert.equal(router.resolve("/ai/assistant").name, "AIAssistant");
@@ -98,4 +91,56 @@ test("P0 WebUI routes split Security, unify Communities, and remove DatabaseView
     query: { tab: "bot-chats" },
   });
   assert.equal(router.getRoutes().some((r) => r.name === "Database"), false);
+});
+
+test("platform pages use a separate route tree and respect each session's capabilities", () => {
+  const router = createRouter({ history: createMemoryHistory(), routes: appRoutes });
+  const tenant: AuthSessionData = {
+    authenticated: true,
+    https: true,
+    deploy_mode: "saas",
+    dev_mode: false,
+    local_auth_ready: true,
+    needs_local_setup: false,
+    legacy_token_auth: false,
+    legacy_admin_access: false,
+    roles: ["tenant_admin"],
+  };
+  const owner = { ...tenant, is_platform_owner: true };
+  const originalOwner = { ...owner, legacy_admin_access: true };
+  const support = { ...tenant, break_glass_operator: true };
+  const reviewer = { ...tenant, can_confirm_channel_mappings: true };
+  const expected = {
+    "/admin/runtime": ["AdminRuntime", "legacy-owner", [true, false, false, false, false]],
+    "/admin/commands": ["AdminCommands", "legacy-owner", [true, false, false, false, false]],
+    "/admin/operations": ["AdminOperations", "mappings", [true, true, false, true, false]],
+    "/admin/break-glass": ["BreakGlass", "support", [false, false, true, false, false]],
+    "/admin/telegram": ["AdminTelegram", "owner", [true, true, false, false, false]],
+    "/admin/pricing": ["AdminPricing", "owner", [true, true, false, false, false]],
+    "/admin/tenants": ["AdminTenants", "owner", [true, true, false, false, false]],
+    "/admin/invites": ["AdminInvites", "owner", [true, true, false, false, false]],
+    "/admin/shared-knowledge": ["SharedReview", "owner", [true, true, false, false, false]],
+  } as const;
+  for (const [path, [name, access, permitted]] of Object.entries(expected)) {
+    const resolved = router.resolve(path);
+    assert.equal(resolved.name, name);
+    assert.equal(resolved.matched[0]?.path, "/admin", path);
+    assert.equal(resolved.meta.adminArea, true, path);
+    assert.equal(resolved.meta.platformAccess, access, path);
+    assert.equal(isTenantPage(path), false, path);
+    assert.deepEqual(
+      [originalOwner, owner, support, reviewer, tenant].map((session) => canAccessPlatformPage(resolved.meta.platformAccess, session)),
+      permitted,
+      path,
+    );
+    assert.equal(canAccessPlatformPage(resolved.meta.platformAccess, { ...originalOwner, authenticated: false }), false);
+  }
+  assert.equal(router.resolve("/admin").name, "PlatformAdmin");
+  assert.equal(router.resolve("/forwarding").matched[0]?.path, "/");
+  assert.equal(router.resolve("/forwarding").meta.adminArea, undefined);
+  assert.equal(platformStartPath(originalOwner), "/admin/runtime");
+  assert.equal(platformStartPath(owner), "/admin/operations");
+  assert.equal(platformStartPath(reviewer), "/admin/operations");
+  assert.equal(platformStartPath(support), "/admin/break-glass");
+  assert.equal(platformStartPath(tenant), undefined);
 });

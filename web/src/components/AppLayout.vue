@@ -7,17 +7,17 @@
       id="admin-navigation"
       ref="navigation"
       class="app-sider"
-      aria-label="管理后台导航"
+      :aria-label="areaLabel"
       @close="handleDrawerClose"
       @click.self="closeMobileNavigation"
     >
       <div class="sider-inner">
         <div class="sider-header">
-          <RouterLink to="/" class="brand" aria-label="Sakura-Bot 管理后台首页" @click="handleNavigationClick($event, '/')">
+          <RouterLink :to="homePath" class="brand" :aria-label="'Sakura-Bot · ' + areaLabel" @click="handleNavigationClick($event, homePath)">
             <span class="logo-mark" aria-hidden="true">🌸</span>
             <span class="brand-copy">
               <strong>Sakura-Bot</strong>
-              <small>管理后台</small>
+              <small>{{ areaLabel }}</small>
             </span>
           </RouterLink>
           <button v-if="isMobile" type="button" class="header-action drawer-close" autofocus @click="closeMobileNavigation">
@@ -26,9 +26,9 @@
           </button>
         </div>
 
-        <nav class="app-navigation" aria-label="管理后台页面">
+        <nav class="app-navigation" :aria-label="areaLabel">
           <div v-for="group in menuGroups" :key="group.key" class="navigation-group">
-            <p class="group-label">{{ group.label }}</p>
+            <p v-if="group.label" class="group-label">{{ group.label }}</p>
             <ul class="navigation-list">
               <li v-for="item in group.items" :key="item.key">
                 <n-tooltip placement="right" trigger="focus" :disabled="!collapsed || isMobile">
@@ -149,6 +149,7 @@
 </template>
 
 <script setup lang="ts">
+import { canAccessPlatformPage, platformStartPath, workspaceStartPath } from "@/router/platform-access";
 import { isTenantPage } from "@/router/tenant-pages";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Component } from "vue";
 import {refreshPaymentUnread,unreadPayments,resetPaymentUnread} from "@/api/payments";
@@ -176,11 +177,16 @@ import {
 
 const router = useRouter();
 const route = useRoute();
+const props = defineProps<{ platform?: boolean }>();
 function prefetchRoute(path: string) {
   void loadRouteLocation(router.resolve(path)).catch(() => undefined);
 }
 const { session, fetchSession } = useAuthSession();
 const { locale, locales, setLocale, t } = useI18n();
+const areaLabel = computed(() => t(props.platform ? "platform.nav.admin" : "platform.nav.workspace"));
+const homePath = computed(() =>
+  (props.platform ? platformStartPath(session.value) : workspaceStartPath(session.value)) ?? "/",
+);
 const mobileViewport = window.matchMedia("(max-width: 760px)");
 const isMobile = ref(mobileViewport.matches);
 const navigation = ref<HTMLElement | null>(null);
@@ -201,10 +207,10 @@ interface LifecycleNotice {
 const lifecycleNotices = ref<LifecycleNotice[] | null>(null);
 const noticeScope = computed(() => {
   const auth = session.value;
-  if (!auth?.authenticated || !auth.user_id || !auth.csrf_token || !auth.tenant_lifecycle_available) return "";
+  if (props.platform || !auth?.authenticated || !auth.user_id || !auth.csrf_token || !auth.tenant_lifecycle_available) return "";
   return auth.user_id + "/" + (auth.tenant_id ?? "");
 });
-const showLifecycleAlert = computed(() => Boolean(
+const showLifecycleAlert = computed(() => !props.platform && Boolean(
   lifecycleNotices.value?.length || (lifecycleNotices.value === null && session.value?.tenant_closing),
 ));
 const lifecycleDate = (epoch: number) => new Date(epoch * 1000).toLocaleString(locale.value, {
@@ -256,12 +262,11 @@ interface MenuItemDef {
 
 interface MenuGroupDef {
   key: string;
-  label: string;
+  label?: string;
   items: MenuItemDef[];
 }
 
-// RFC §11.3：重构为 6 个边界清晰的一级功能域，移除租户端危险裸库编辑入口 DatabaseView。
-const allGroups = computed<MenuGroupDef[]>(() => [
+const workspaceGroups = computed<MenuGroupDef[]>(() => [
   {
     key: "group-overview",
     label: t("platform.nav.overview"),
@@ -319,46 +324,52 @@ const allGroups = computed<MenuGroupDef[]>(() => [
         ? [{ key: "/userbot", label: t("platform.nav.telegram_accounts"), icon: UserOutlined }] : []),
       ...(session.value?.csrf_token ? [{ key: "/team", label: t("team.title"), icon: UserOutlined }] : []),
       ...(session.value?.csrf_token ? [{ key: "/integrations", label: t("integrations.title"), icon: BuildOutlined }] : []),
-      ...(session.value?.can_confirm_channel_mappings && !session.value?.is_platform_owner ? [{ key: "/admin/operations", label: t("ops.title"), icon: BuildOutlined }] : []),
       { key: "/billing", label: t("platform.nav.billing"), icon: BarChartOutlined },
     ],
   },
-  ...(session.value?.break_glass_operator && !session.value.is_platform_owner ? [{
-    key: "group-support", label: t("support.operations"),
-    items: [{key:"/admin/break-glass",label:t("support.title"),icon:BuildOutlined}],
-  }] : []),
-  ...(session.value?.is_platform_owner !== false
-    ? [
-        {
-          key: "group-platform-admin",
-          label: "平台运维 (/admin)",
-          items: [
-            ...(session.value?.break_glass_operator ? [{key:"/admin/break-glass",label:t("support.title"),icon:BuildOutlined}] : []),
-            { key: "/admin/runtime", label: t("platform.nav.admin_runtime"), icon: BuildOutlined },
-            { key: "/admin/telegram", label: t("webhook.title"), icon: BuildOutlined },
-            { key: "/admin/operations", label: t("ops.title"), icon: BuildOutlined },
-            { key: "/admin/tenants", label: t("platform.terms.title"), icon: UserOutlined },
-            { key: "/admin/invites", label: t("platform.invites.title"), icon: UserOutlined },
-            { key: "/admin/pricing", label: t("ai.pricing.title"), icon: BarChartOutlined },
-            {key:"/admin/shared-knowledge",label:t("shared.review"),icon:DatabaseOutlined},
-            { key: "/admin/commands", label: "命令中心", icon: TerminalOutlined },
-          ],
-        },
-      ]
-    : []),
 ]);
 
-const menuGroups = computed(() => {
-  if (session.value?.legacy_admin_access !== false) return allGroups.value;
-  return allGroups.value
-    .map(group => ({ ...group, items: group.items.filter(item => isTenantPage(item.key) || (item.key==="/wiki/admin" && session.value?.original_wiki_admin_access===true)) }))
-    .filter(group => group.items.length > 0);
+const platformItems = computed<MenuItemDef[]>(() => [
+  { key: "/admin/runtime", label: t("platform.nav.admin_runtime"), icon: BuildOutlined },
+  { key: "/admin/telegram", label: t("webhook.title"), icon: BuildOutlined },
+  { key: "/admin/operations", label: t("ops.title"), icon: BuildOutlined },
+  { key: "/admin/tenants", label: t("platform.terms.title"), icon: UserOutlined },
+  { key: "/admin/invites", label: t("platform.invites.title"), icon: UserOutlined },
+  { key: "/admin/pricing", label: t("ai.pricing.title"), icon: BarChartOutlined },
+  { key: "/admin/shared-knowledge", label: t("shared.review"), icon: DatabaseOutlined },
+  { key: "/admin/commands", label: t("platform.nav.admin_commands"), icon: TerminalOutlined },
+  { key: "/admin/break-glass", label: t("support.title"), icon: BuildOutlined },
+]);
+
+const menuGroups = computed<MenuGroupDef[]>(() => {
+  const auth = session.value;
+  if (props.platform) {
+    return [
+      { key: "switch-area", items: [{ key: workspaceStartPath(auth), label: t("platform.nav.back_to_workspace"), icon: SwapOutlined }] },
+      { key: "group-platform", items: platformItems.value.filter(item =>
+        canAccessPlatformPage(router.resolve(item.key).meta.platformAccess, auth),
+      ) },
+    ];
+  }
+
+  const groups = auth?.legacy_admin_access === false
+    ? workspaceGroups.value.map(group => ({
+        ...group,
+        items: group.items.filter(item =>
+          isTenantPage(item.key) || (item.key === "/wiki/admin" && auth.original_wiki_admin_access),
+        ),
+      })).filter(group => group.items.length > 0)
+    : workspaceGroups.value;
+  const platform = platformStartPath(auth);
+  return platform
+    ? [{ key: "switch-area", items: [{ key: platform, label: t("platform.nav.admin"), icon: SwapOutlined }] }, ...groups]
+    : groups;
 });
 
 const currentGroup = computed(() => menuGroups.value.find((group) => group.items.some((item) => item.key === route.path)));
 const currentItem = computed(() => currentGroup.value?.items.find((item) => item.key === route.path));
 const pageTitle = computed(() => currentItem.value?.header ?? currentItem.value?.label ?? "Sakura-Bot");
-const headerSubtitle = computed(() => currentGroup.value?.label ?? "Sakura-Bot WebUI");
+const headerSubtitle = computed(() => currentGroup.value?.label ?? areaLabel.value);
 const themeAction = computed(() => isDark.value ? "切换到浅色模式" : "切换到深色模式");
 const navigationAction = computed(() => {
   if (isMobile.value) return "打开导航";
@@ -434,11 +445,11 @@ async function checkBotStatus() {
 
 let paymentTimer:ReturnType<typeof setInterval>|undefined;
 function pollPayments(){
-  if(!document.hidden && session.value?.authenticated && session.value.roles?.some(r=>r==="tenant_owner"||r==="tenant_admin"))
+  if(!props.platform && !document.hidden && session.value?.authenticated && session.value.roles?.some(r=>r==="tenant_owner"||r==="tenant_admin"))
     void refreshPaymentUnread().catch(()=>{});
   else unreadPayments.value=0;
 }
-watch(()=>session.value?.tenant_id,()=>{resetPaymentUnread();pollPayments()},{immediate:true});
+watch([() => props.platform, () => session.value?.tenant_id],()=>{resetPaymentUnread();pollPayments()},{immediate:true});
 onMounted(() => {
   paymentTimer=setInterval(pollPayments,60000);
   mobileViewport.addEventListener("change", handleViewportChange);

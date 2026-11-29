@@ -3,6 +3,7 @@ import { createRouter, createWebHistory, loadRouteLocation } from "vue-router";
 import { fetchSession } from "../api/auth";
 import { preloadLocale } from "../i18n";
 import { appRoutes } from "./routes.ts";
+import { canAccessPlatformPage, platformStartPath, workspaceStartPath } from "./platform-access";
 
 const router = createRouter({
   history: createWebHistory(),
@@ -12,8 +13,7 @@ const router = createRouter({
   routes: appRoutes,
 });
 
-// P1 路由守卫：以服务端 HttpOnly Cookie 会话（/api/v1/auth/session）为权威真相源，
-// 并对 /admin/* 强制校验 platform_owner 权限。
+// Route access follows the permissions reported by the server session.
 router.beforeEach(async (to) => {
   const catalog = preloadLocale().catch(() => undefined);
   if (!to.matched.some((record) => record.name === "PublicWiki")) {
@@ -33,11 +33,12 @@ router.beforeEach(async (to) => {
         ? { name: "Login", query: { wiki_proposal: proposal } }
         : "/login";
     }
-    if (to.meta.requiresPlatformOwner && !session.is_platform_owner && !(to.name === "AdminOperations" && session.can_confirm_channel_mappings)) {
-      return "/";
+    if (to.name === "PlatformAdmin") return platformStartPath(session) ?? workspaceStartPath(session);
+    if (to.meta.adminArea) {
+      if (!canAccessPlatformPage(to.meta.platformAccess, session)) return workspaceStartPath(session);
+    } else if (session.legacy_admin_access === false && !isTenantPage(to.path) && !(to.name === "WikiAdmin" && session.original_wiki_admin_access)) {
+      return "/communities";
     }
-    if (to.meta.requiresSupportOperator && !session.break_glass_operator) return "/communities";
-    if (session.legacy_admin_access === false && !isTenantPage(to.path) && !(to.name==="WikiAdmin" && session.original_wiki_admin_access)) return "/communities";
     void loadRouteLocation(to).catch(() => undefined);
     await catalog;
     return true;

@@ -1,6 +1,8 @@
 import type { RouteRecordRaw } from "vue-router";
 import { wikiRoutes } from "./wiki-routes.ts";
 
+const loadAppLayout = () => import("../components/AppLayout.vue");
+
 export const appRoutes: RouteRecordRaw[] = [
   wikiRoutes,
   {path:"/w-auth",name:"WikiDomainAuthorize",component:()=>import("../views/wiki/WikiDomainAuthorize.vue"),meta:{public:true}},
@@ -15,7 +17,7 @@ export const appRoutes: RouteRecordRaw[] = [
   },
   {
     path: "/",
-    component: () => import("../components/AppLayout.vue"),
+    component: loadAppLayout,
     children: [
       // 一、总览（Overview）
       {
@@ -107,7 +109,6 @@ export const appRoutes: RouteRecordRaw[] = [
       // 五、AI 与知识库（AI & Knowledge：P2 彻底拆解为 Models & Prompts + AI Assistant）
       {path:"automation/agents",name:"AgentRuntime",component:()=>import("../views/automation/AgentsView.vue")},
       {path:"ai/shared",name:"SharedKnowledge",component:()=>import("../views/ai/SharedKnowledgeView.vue")},
-      {path:"admin/shared-knowledge",name:"SharedReview",component:()=>import("../views/ai/SharedKnowledgeView.vue"),props:{admin:true},meta:{requiresPlatformOwner:true,adminArea:true}},
       {
         path: "ai/models",
         name: "ModelsAndPrompts",
@@ -147,55 +148,6 @@ export const appRoutes: RouteRecordRaw[] = [
         component: () => import("../views/billing/BillingView.vue"),
       },
 
-      // 独立平台运维后台（/admin/*，仅 platform_owner 可访问，与租户工作台物理分域）
-      {
-        path: "admin/operations",
-        name: "AdminOperations",
-        component: () => import("../views/admin/OperationsView.vue"),
-        meta: { requiresPlatformOwner: true },
-      },
-      {
-        path: "admin/tenants",
-        name: "AdminTenants",
-        component: () => import("../views/billing/PlatformTenantsView.vue"),
-        meta: { requiresPlatformOwner: true },
-      },
-      {
-        path: "admin/invites",
-        name: "AdminInvites",
-        component: () => import("../views/billing/PlatformInvitesView.vue"),
-        meta: { requiresPlatformOwner: true },
-      },
-      {
-        path: "admin/pricing",
-        name: "AdminPricing",
-        component: () => import("../views/billing/PricingView.vue"),
-        meta: { requiresPlatformOwner: true, adminArea: true },
-      },
-      {
-        path: "admin/runtime",
-        name: "AdminRuntime",
-        component: () => import("../views/SystemView.vue"),
-        meta: { requiresPlatformOwner: true, adminArea: true },
-      },
-      {
-        path: "admin/break-glass",
-        name: "BreakGlass",
-        component: () => import("../views/admin/BreakGlassView.vue"),
-        meta: { requiresSupportOperator: true, adminArea: true },
-      },
-      {
-        path: "admin/telegram",
-        name: "AdminTelegram",
-        component: () => import("../views/admin/TelegramWebhookView.vue"),
-        meta: { requiresPlatformOwner: true, adminArea: true },
-      },
-      {
-        path: "admin/commands",
-        name: "AdminCommands",
-        component: () => import("../views/CommandsView.vue"),
-        meta: { requiresPlatformOwner: true, adminArea: true },
-      },
       {
         path: "system",
         redirect: "/admin/runtime",
@@ -204,11 +156,73 @@ export const appRoutes: RouteRecordRaw[] = [
         path: "commands",
         redirect: "/admin/commands",
       },
-
-      // RFC §11.4 P0：租户控制台彻底下线危险的裸库编辑页面 DatabaseView
       {
         path: "database",
         redirect: "/",
+      },
+    ],
+  },
+  {
+    path: "/admin",
+    name: "PlatformAdmin",
+    component: loadAppLayout,
+    props: { platform: true },
+    meta: { adminArea: true },
+    children: [
+      {
+        path: "operations",
+        name: "AdminOperations",
+        component: () => import("../views/admin/OperationsView.vue"),
+        meta: { platformAccess: "mappings" },
+      },
+      {
+        path: "tenants",
+        name: "AdminTenants",
+        component: () => import("../views/billing/PlatformTenantsView.vue"),
+        meta: { platformAccess: "owner" },
+      },
+      {
+        path: "invites",
+        name: "AdminInvites",
+        component: () => import("../views/billing/PlatformInvitesView.vue"),
+        meta: { platformAccess: "owner" },
+      },
+      {
+        path: "pricing",
+        name: "AdminPricing",
+        component: () => import("../views/billing/PricingView.vue"),
+        meta: { platformAccess: "owner" },
+      },
+      {
+        path: "runtime",
+        name: "AdminRuntime",
+        component: () => import("../views/SystemView.vue"),
+        meta: { platformAccess: "legacy-owner" },
+      },
+      {
+        path: "break-glass",
+        name: "BreakGlass",
+        component: () => import("../views/admin/BreakGlassView.vue"),
+        meta: { platformAccess: "support" },
+      },
+      {
+        path: "telegram",
+        name: "AdminTelegram",
+        component: () => import("../views/admin/TelegramWebhookView.vue"),
+        meta: { platformAccess: "owner" },
+      },
+      {
+        path: "commands",
+        name: "AdminCommands",
+        component: () => import("../views/CommandsView.vue"),
+        meta: { platformAccess: "legacy-owner" },
+      },
+      {
+        path: "shared-knowledge",
+        name: "SharedReview",
+        component: () => import("../views/ai/SharedKnowledgeView.vue"),
+        props: { admin: true },
+        meta: { platformAccess: "owner" },
       },
     ],
   },
