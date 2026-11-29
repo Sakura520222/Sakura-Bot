@@ -20,7 +20,26 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/contracts"
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/richtext"
 )
+
+func TestTelegramSpoilerDemonstration(t *testing.T) {
+	h := newHarness(t, nil)
+	const example = "遮罩示例\n\n||钥匙一直在门后。||"
+	chunks := collectChunks(t, h.engine.ProcessQueryStream(t.Context(), "发个剧透格式给我看看。", 42, ""))
+	assertChunks(t, chunks, []Chunk{
+		CtrlChunk(contracts.CtrlNewSession),
+		TextChunk(example),
+		CtrlChunk(contracts.CtrlDone),
+	})
+	if got := richtext.Markdown(chunks[1].Text); got != "遮罩示例\n\n<tg-spoiler>钥匙一直在门后。</tg-spoiler>" {
+		t.Fatal("example was not rendered as a Telegram spoiler", got)
+	}
+	prompt := h.engine.buildSystemPrompt(t.Context(), "", false)
+	if !strings.Contains(prompt, "||要隐藏的内容||") {
+		t.Fatal("spoiler format missing from assistant system prompt")
+	}
+}
 
 // TestProcessQueryStreamFallbackVerbatim 降级路径与逐字文案断言。
 func TestProcessQueryStreamFallbackVerbatim(t *testing.T) {

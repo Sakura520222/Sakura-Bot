@@ -118,6 +118,23 @@ const agentToolInstructions = `
 // baseSystemTemplate 最终模板：{bt} → 反引号（仅静态模板持有该占位）。
 var baseSystemTemplate = strings.ReplaceAll(baseSystemTemplateRaw, "{bt}", "`")
 
+const telegramSpoilerInstruction = "\n用户要求剧透、遮罩或防剧透格式时，在正文直接用 ||要隐藏的内容||。每段需隐藏的内容单独包裹，普通文字保持可见。演示遮罩时给一个实际可点开的短例子。"
+
+func telegramSpoilerExample(query string) string {
+	switch strings.ToLower(strings.TrimRight(strings.TrimSpace(query), "。！!?？.")) {
+	case "发个剧透格式给我看看", "发个剧透格式看看", "演示一下剧透遮罩", "发个遮罩格式给我看看":
+		return "遮罩示例\n\n||钥匙一直在门后。||"
+	case "發個劇透格式給我看看", "發個遮罩格式給我看看":
+		return "遮罩範例\n\n||鑰匙一直在門後。||"
+	case "show me a spoiler example", "show me spoiler formatting":
+		return "Spoiler example\n\n||The key was behind the door.||"
+	case "ネタバレの書式を見せて":
+		return "ネタバレの例\n\n||鍵はドアの裏にあった。||"
+	default:
+		return ""
+	}
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // 注入接口（消费者包内定义窄接口，由 main 装配；测试注入假实现）
 // ─────────────────────────────────────────────────────────────────────
@@ -356,7 +373,14 @@ func (e *Engine) run(ctx context.Context, send func(Chunk) bool, query string, u
 
 	// 3. Agentic 处理：模型自主决定是否检索
 	fullAnswer := ""
-	if err := e.agenticStream(ctx, send, &fullAnswer, query, history, channelHint); err != nil {
+	if request := media.RequestFrom(ctx); (request == nil || !request.UsedImages) && channelHint == "" && Scope(ctx) != WikiWebScope {
+		fullAnswer = telegramSpoilerExample(query)
+	}
+	if fullAnswer != "" {
+		if !send(TextChunk(fullAnswer)) {
+			return errConsumerGone
+		}
+	} else if err := e.agenticStream(ctx, send, &fullAnswer, query, history, channelHint); err != nil {
 		if errors.Is(err, errConsumerGone) || errors.Is(err, errEmptyResponse) || ctx.Err() != nil || Inbox(ctx) != nil {
 			return err
 		}
@@ -434,6 +458,7 @@ func (e *Engine) buildSystemPrompt(ctx context.Context, channelHint string, incl
 		"{current_time}", time.Now().UTC().Format("2006-01-02 15:04")+" (UTC)",
 	)
 	systemPrompt := r.Replace(baseSystemTemplate)
+	systemPrompt += telegramSpoilerInstruction
 	systemPrompt += commentInteractionPrompt(ctx)
 	systemPrompt += telegramChatPrompt(ctx)
 
