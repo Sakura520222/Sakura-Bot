@@ -32,7 +32,21 @@ const (
 // ErrInvalidPromptType 表示未知的提示词类型。
 var ErrInvalidPromptType = errors.New("invalid prompt type")
 
-const defaultSummaryPrompt = `请按主题归类并总结下面的 Telegram 消息。直接输出总结正文，省略前言、备注、解释和后语。
+const summarySpoilerRule = `6. **遮罩格式**：保留原消息的遮罩，用 ` + "`" + `||需隐藏的内容||` + "`" + ` 包裹原本被遮罩或涉及剧透的具体短语。标题、链接和普通事实保持可见。`
+
+const summaryPromptBase = `请按主题归类并高度压缩总结下面的 Telegram 消息。直接输出总结正文，省略前言、备注、解释和后语。
+
+压缩与整理规则：
+1. **按主题与事件整合，不要逐条对应**：跨消息提炼，将同一事件、同一观点或互为补充的多条消息合并为单一要点；直接忽略无实质信息、纯寒暄、情绪宣泄或无信息增量的消息。
+2. **只留干货，主动裁剪**：仅保留核心结论、关键事实、核心数据、明确时间/条件及原文表达的不确定性；删去背景铺垫、展开举例、修辞修饰、重复论述和琐碎过程。长消息只提炼结论与关键依据，不复述完整行文。
+3. **高密度精简输出**：使用普通 Markdown，以「二级标题（主题）+ 精简无序列表」为主，避免长段落和过深层级。单条要点控制在 1–2 句内，用简洁语言高度概括结果与要点，不照搬原文措辞。
+4. **链接嵌入规则**：将对应原消息链接嵌入每条要点的加粗短标题中，格式为 ` + "`" + `- **[短标题](链接)**：要点内容` + "`" + `。多条消息合并为一条时，将主链接嵌入加粗短标题，其余关键出处可直接嵌入句中对应短语（如 [补充数据](链接)），不单独罗列链接；无明确对应链接时直接用加粗文字。省略单独列出的链接、Source/来源/出处字段、来源署名和 Tags/标签。
+5. **严守事实边界**：忠于原文，保留限定条件与不确定性；禁止添加、推测、外推或补全原文没有的信息。
+`
+
+const defaultSummaryPrompt = summaryPromptBase + summarySpoilerRule
+
+const legacyDefaultSummaryPrompt = `请按主题归类并总结下面的 Telegram 消息。直接输出总结正文，省略前言、备注、解释和后语。
 
 使用普通 Markdown，按内容组织标题、列表和段落。提炼每条有实质信息的消息的核心内容，合并重复信息，保留关键事实、数据、时间、条件和原文中的不确定性。
 
@@ -62,6 +76,16 @@ const defaultPollPrompt = `根据以下内容生成一个有趣的单选投票�
 
 // DefaultSummaryPrompt 返回内置默认总结提示词。
 func DefaultSummaryPrompt() string { return defaultSummaryPrompt }
+
+// SummaryPromptWithSpoiler applies the formatting convention to saved templates
+// without replacing the author's content.
+func SummaryPromptWithSpoiler(prompt string) string {
+	prompt = promptWithDefault(PromptSummary, prompt, defaultSummaryPrompt)
+	if strings.Contains(prompt, summarySpoilerRule) {
+		return prompt
+	}
+	return strings.TrimRight(prompt, "\r\n") + "\n\n" + strings.TrimPrefix(summarySpoilerRule, "6. ")
+}
 
 // DefaultPollPrompt 返回内置默认投票生成提示词。
 func DefaultPollPrompt() string { return defaultPollPrompt }
@@ -140,6 +164,9 @@ func (c *Config) GetPrompt(kind PromptType) (string, error) {
 	}
 
 	trimmed := strings.TrimSpace(string(raw))
+	if canonicalKind == PromptSummary {
+		return promptWithDefault(canonicalKind, trimmed, def), nil
+	}
 	if trimmed == "" {
 		return def, nil
 	}

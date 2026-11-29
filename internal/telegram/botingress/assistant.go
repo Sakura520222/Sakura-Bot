@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,7 +19,9 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -514,6 +517,13 @@ func (r *Runtime) sendAssistantPart(ctx, parent context.Context, e entry, reply 
 		return err
 	}
 	args := map[string]any{"chat_id": e.body.Destination, "text": reply.chunks[reply.part], "protect_content": true, "link_preview_options": map[string]bool{"is_disabled": true}, "reply_parameters": map[string]int64{"message_id": e.body.MessageID}}
+	part := reply.chunks[reply.part]
+	if strings.Contains(part, "||") {
+		text, spans := mtproto.ParseMarkdownSpans(part)
+		if slices.ContainsFunc(spans, func(span mtproto.EntitySpan) bool { return span.Kind == "spoiler" }) {
+			args["text"], args["entities"] = text, distribution.BotAPIEntities(spans)
+		}
+	}
 	if e.body.Topic > 0 {
 		args["message_thread_id"] = e.body.Topic
 	}

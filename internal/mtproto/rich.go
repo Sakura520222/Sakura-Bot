@@ -8,17 +8,21 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/richtext"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 )
 
 func (c *Client) inputRichMessage(ctx context.Context, text string, opts SendOptions) tg.InputRichMessageClass {
+	if opts.SourceRich != nil {
+		return c.appendRichFooter(ctx, *opts.SourceRich, text)
+	}
 	if len(opts.Entities) != 0 {
 		return c.explicitRichMessage(ctx, text, opts.Entities)
 	}
 	switch strings.ToLower(strings.TrimSpace(opts.ParseMode)) {
 	case "markdown", "md":
-		return &tg.InputRichMessageMarkdown{Markdown: text}
+		return &tg.InputRichMessageMarkdown{Markdown: richtext.Markdown(text)}
 	case "html":
 		// Legacy HTML strings use literal newlines. Converting them locally
 		// preserves the card layout without HTML whitespace normalization.
@@ -29,12 +33,37 @@ func (c *Client) inputRichMessage(ctx context.Context, text string, opts SendOpt
 	}
 }
 
+func (c *Client) appendRichFooter(ctx context.Context, source tg.RichMessage, footer string) *tg.InputRichMessage {
+	out := &tg.InputRichMessage{Rtl: source.Rtl, Noautolink: true, Blocks: slices.Clone(source.Blocks)}
+	for _, class := range source.Photos {
+		if photo, ok := class.(*tg.Photo); ok && photo != nil {
+			out.Photos = append(out.Photos, &tg.InputPhoto{
+				ID: photo.ID, AccessHash: photo.AccessHash, FileReference: photo.FileReference,
+			})
+		}
+	}
+	for _, class := range source.Documents {
+		if document, ok := class.(*tg.Document); ok && document != nil {
+			out.Documents = append(out.Documents, &tg.InputDocument{
+				ID: document.ID, AccessHash: document.AccessHash, FileReference: document.FileReference,
+			})
+		}
+	}
+	if strings.TrimSpace(footer) != "" {
+		plain, spans := ParseMarkdownSpans(footer)
+		added := c.explicitRichMessage(ctx, plain, spans)
+		out.Blocks = append(out.Blocks, added.Blocks...)
+		out.Users = added.Users
+	}
+	return out
+}
+
 func plainRichMessage(text string) *tg.InputRichMessage {
 	return &tg.InputRichMessage{Blocks: []tg.PageBlockClass{&tg.PageBlockParagraph{Text: &tg.TextPlain{Text: text}}}}
 }
 
 func isRichMarkupMode(opts SendOptions) bool {
-	if len(opts.Entities) != 0 {
+	if opts.SourceRich != nil || len(opts.Entities) != 0 {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(opts.ParseMode)) {
@@ -49,13 +78,18 @@ func isRichFormattingError(err error) bool {
 		"RICH_MESSAGE_MARKDOWN_INVALID", "RICH_MESSAGE_HTML_INVALID", "MESSAGE_EMPTY")
 }
 
-func richMarkupPlainText(text, mode string) string {
+func (c *Client) richMarkupFallback(ctx context.Context, text, mode string) *tg.InputRichMessage {
+	var plain string
+	var spans []EntitySpan
 	if strings.EqualFold(strings.TrimSpace(mode), "html") {
-		plain, _ := ParseHTMLSpans(text)
-		return plain
+		plain, spans = ParseHTMLSpans(text)
+	} else {
+		plain, spans = ParseMarkdownSpans(text)
 	}
-	plain, _ := ParseMarkdownSpans(text)
-	return plain
+	if slices.ContainsFunc(spans, func(span EntitySpan) bool { return span.Kind == "spoiler" }) {
+		return c.explicitRichMessage(ctx, plain, spans)
+	}
+	return plainRichMessage(plain)
 }
 
 // Explicit spans are counted in UTF-16 even though the native rich text nodes

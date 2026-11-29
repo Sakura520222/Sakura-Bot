@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gotd/td/tg"
+
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
@@ -60,9 +62,12 @@ func (r *fakeFwdRepo) UpdateForwardingStats(_ context.Context, ch string, inc in
 
 type fakeFwdMessenger struct {
 	mtproto.Messenger
-	mu     sync.Mutex
-	albums [][]mtproto.MediaUpload
-	texts  []string
+	mu           sync.Mutex
+	albums       [][]mtproto.MediaUpload
+	texts        []string
+	albumOptions []mtproto.SendOptions
+	textOptions  []mtproto.SendOptions
+	richOptions  []mtproto.SendOptions
 }
 
 func (m *fakeFwdMessenger) ResolveChannel(_ context.Context, ref string) (*mtproto.ChannelInfo, error) {
@@ -76,18 +81,36 @@ func (m *fakeFwdMessenger) DownloadMediaBytes(_ context.Context, _ *mtproto.Medi
 	return []byte("fake-jpeg-bytes"), nil
 }
 
-func (m *fakeFwdMessenger) SendAlbum(_ context.Context, _ any, items []mtproto.MediaUpload, _ mtproto.SendOptions) ([]int, error) {
+func (m *fakeFwdMessenger) SendAlbum(_ context.Context, _ any, items []mtproto.MediaUpload, opts mtproto.SendOptions) ([]int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.albums = append(m.albums, items)
+	m.albumOptions = append(m.albumOptions, opts)
 	return []int{901, 902}, nil
 }
 
-func (m *fakeFwdMessenger) SendLongMessage(_ context.Context, _ any, text string, _ mtproto.SendOptions) ([]int, error) {
+func (m *fakeFwdMessenger) SendLongMessage(_ context.Context, _ any, text string, opts mtproto.SendOptions) ([]int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.texts = append(m.texts, text)
+	m.textOptions = append(m.textOptions, opts)
 	return []int{801}, nil
+}
+
+func (m *fakeFwdMessenger) SendMessage(_ context.Context, _ any, _ string, opts mtproto.SendOptions) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.richOptions = append(m.richOptions, opts)
+	return 803, nil
+}
+
+func hasLink(entities []mtproto.EntitySpan, link string) bool {
+	for _, span := range entities {
+		if span.Kind == "text_url" && span.URL == link {
+			return true
+		}
+	}
+	return false
 }
 
 func TestThreeStageFiltersAndStrategies(t *testing.T) {
@@ -186,7 +209,8 @@ func TestUncaptionedFirstPhotoAlbumAndFooter(t *testing.T) {
 		t.Fatalf("expected 1 forwarded album with 2 items, got %d", len(cli.albums))
 	}
 	caption := cli.albums[0][0].Caption
-	if !strings.Contains(caption, "重磅发布") || !strings.Contains(caption, "[Source](https://t.me/src_ch/10)") || !strings.Contains(caption, "sakura_qa_bot?start=submit") {
+	if !strings.Contains(caption, "重磅发布") || !hasLink(cli.albumOptions[0].Entities, "https://t.me/src_ch/10") ||
+		!hasLink(cli.albumOptions[0].Entities, "https://t.me/sakura_qa_bot?start=submit") {
 		t.Fatalf("unexpected album caption with footer: %q", caption)
 	}
 	if len(repo.records) != 1 || repo.records[0].MessageKey != "group_777888" {
@@ -239,8 +263,34 @@ func TestForwardWebpagePreviewAsText(t *testing.T) {
 		}
 		err := svc.executeForward(t.Context(), []*mtproto.IncomingMessage{msg}, "src_ch", "target_ch",
 			config.ForwardingRule{CopyMode: copyMode}, true)
-		if err != nil || len(cli.texts) != 1 || !strings.Contains(cli.texts[0], link) || !strings.Contains(cli.texts[0], "[Source]") {
+		if err != nil || len(cli.texts) != 1 || !strings.Contains(cli.texts[0], link) || !hasLink(cli.textOptions[0].Entities, "https://t.me/src_ch/10") {
 			t.Fatalf("copy mode %v: expected link and footer in text delivery, got %v (%v)", copyMode, cli.texts, err)
 		}
+	}
+}
+
+func TestForwardedCaptionKeepsSourceSpoilerAndLiteralText(t *testing.T) {
+	secret := mtproto.EntitySpan{Kind: "spoiler", Offset: 2, Length: 2}
+	first := &mtproto.IncomingMessage{Text: "🌸剧透 **字面**", Entities: []mtproto.EntitySpan{secret}}
+	second := &mtproto.IncomingMessage{Text: "后续", Entities: []mtproto.EntitySpan{{Kind: "bold", Length: 2}}}
+	out := forwardedCaption([]*mtproto.IncomingMessage{first, second}, "[来源](https://t.me/source/18)")
+	if out.text != "🌸剧透 **字面**\n\n后续\n\n来源" || len(out.entities) != 3 ||
+		out.entities[0] != secret || out.entities[1].Offset != mtproto.UTF16Len(first.Text)+2 ||
+		!hasLink(out.entities, "https://t.me/source/18") || out.options().ParseMode != "plain" {
+		t.Fatalf("source formatting changed: %+v", out)
+	}
+}
+
+func TestCopyForwardsNativeRichBlocksWithoutFlattening(t *testing.T) {
+	cli := &fakeFwdMessenger{}
+	svc := NewService(ServiceDeps{SendingClient: func() mtproto.Messenger { return cli }, CacheDir: t.TempDir()})
+	block := &tg.PageBlockParagraph{Text: &tg.TextSpoiler{Text: &tg.TextPlain{Text: "剧情"}}}
+	raw := &tg.Message{}
+	raw.SetRichMessage(tg.RichMessage{Blocks: []tg.PageBlockClass{block}})
+	msg := &mtproto.IncomingMessage{ID: 6, ChatID: -1001, Raw: raw}
+	err := svc.executeForward(t.Context(), []*mtproto.IncomingMessage{msg}, "src_ch", "target_ch",
+		config.ForwardingRule{CopyMode: true}, true)
+	if err != nil || len(cli.richOptions) != 1 || cli.richOptions[0].SourceRich.Blocks[0] != block {
+		t.Fatalf("native rich document lost: %+v (%v)", cli.richOptions, err)
 	}
 }

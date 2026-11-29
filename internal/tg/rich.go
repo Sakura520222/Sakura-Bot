@@ -3,6 +3,7 @@ package tg
 import (
 	"context"
 	"github.com/Sakura520222/Sakura-Bot/internal/contracts"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/richtext"
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 	"strings"
@@ -11,10 +12,14 @@ import (
 )
 
 func (c *Client) SendRichMessage(ctx context.Context, p *bot.SendRichMessageParams) (*models.Message, error) {
-	return writeCall(ctx, c, c.timeout, p.ChatID, func(ctx context.Context) (*models.Message, error) { return c.b.SendRichMessage(ctx, p) })
+	request := *p
+	request.RichMessage.Markdown = richtext.Markdown(p.RichMessage.Markdown)
+	return writeCall(ctx, c, c.timeout, p.ChatID, func(ctx context.Context) (*models.Message, error) { return c.b.SendRichMessage(ctx, &request) })
 }
 func (c *Client) SendRichMessageDraft(ctx context.Context, p *bot.SendRichMessageDraftParams) (bool, error) {
-	return writeCall(ctx, c, c.timeout, p.ChatID, func(ctx context.Context) (bool, error) { return c.b.SendRichMessageDraft(ctx, p) })
+	request := *p
+	request.RichMessage.Markdown = richtext.DraftMarkdown(p.RichMessage.Markdown)
+	return writeCall(ctx, c, c.timeout, p.ChatID, func(ctx context.Context) (bool, error) { return c.b.SendRichMessageDraft(ctx, &request) })
 }
 
 // SplitRich keeps ordinary paragraphs, fenced code and table rows intact. Fences
@@ -106,7 +111,11 @@ func (c *Client) StreamRich(ctx context.Context, msg *models.Message, chunks <-c
 		draft = 1
 	}
 	publish := func(final bool) error {
-		parts := SplitRich(text)
+		visible := text
+		if !final {
+			visible = richtext.DraftMarkdown(text)
+		}
+		parts := SplitRich(visible)
 		if len(parts) == 0 {
 			return nil
 		}
@@ -115,7 +124,7 @@ func (c *Client) StreamRich(ctx context.Context, msg *models.Message, chunks <-c
 			return err
 		}
 		for i, part := range parts {
-			rich := models.InputRichMessage{Markdown: part}
+			rich := models.InputRichMessage{Markdown: richtext.Markdown(part)}
 			if i < len(ids) {
 				edited, err := c.EditMessageText(ctx, &bot.EditMessageTextParams{ChatID: msg.Chat.ID, MessageID: ids[i], RichMessage: &rich})
 				if err != nil && !IsNotModified(err) {

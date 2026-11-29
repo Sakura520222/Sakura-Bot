@@ -36,6 +36,16 @@ func TestRichStreamPrivateDraftAndGroupEdit(t *testing.T) {
 				if _, ok := payload["parse_mode"]; ok {
 					t.Error("legacy parse_mode used")
 				}
+				if method != "sendChatAction" {
+					raw, _ := json.Marshal(payload["rich_message"])
+					if encoded, ok := payload["rich_message"].(string); ok {
+						raw = []byte(encoded)
+					}
+					var rich models.InputRichMessage
+					if err := json.Unmarshal(raw, &rich); err != nil || !strings.Contains(rich.Markdown, "<tg-spoiler>剧情🌸</tg-spoiler>") {
+						t.Errorf("native spoiler missing from %s: %s", method, raw)
+					}
+				}
 				if method == "sendRichMessageDraft" {
 					if kind != models.ChatTypePrivate {
 						t.Error("draft sent to group")
@@ -69,7 +79,7 @@ func TestRichStreamPrivateDraftAndGroupEdit(t *testing.T) {
 			go func() {
 				finished <- c.StreamRich(ctx, &models.Message{ID: 1, Chat: models.Chat{ID: 7, Type: kind}}, ch)
 			}()
-			ch <- StreamChunk{Text: "# 标题\n\n|a|b|\n|---|---|\n|1|2|"}
+			ch <- StreamChunk{Text: "# 标题\n\n|a|b|\n|---|---|\n|1|2|\n\n||剧情🌸||"}
 			select {
 			case <-draftSeen:
 			case <-ctx.Done():

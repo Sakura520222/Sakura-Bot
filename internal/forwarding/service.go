@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -257,7 +258,7 @@ func (s *Service) executeForward(
 
 	first := msgs[0]
 	footer := s.RenderFooter(ctx, monCli, first, sourceKey, targetChannel, rule, showDefaultFooter)
-	caption := joinCaptionAndFooter(extractGroupText(msgs), footer)
+	caption := forwardedCaption(msgs, footer)
 
 	// 非复制模式且无需附加底栏时（或原生转发优先路径）：仅当未开 copy_mode 且未加底栏？
 	// 注意：Python 版当 copy_mode=False 且无需改写文案时走 forward_messages，若需加底栏或原生转发因权限/noforwards 失败则自动降级为复制重发！
@@ -280,6 +281,18 @@ func (s *Service) executeForward(
 		}
 	}
 
+	if len(msgs) == 1 {
+		if rich := mtproto.MessageRichContent(first); rich != nil {
+			if first.ProtectedContent {
+				return fmt.Errorf("source Rich message restricts forwarding")
+			}
+			_, err := sendCli.SendMessage(ctx, targetChannel, footer, mtproto.SendOptions{
+				ParseMode: "markdown", NoWebpage: true, SourceRich: rich,
+			})
+			return err
+		}
+	}
+
 	// 纯文本消息直接发送长文本
 	mediaMessages := make([]*mtproto.IncomingMessage, 0, len(msgs))
 	for _, m := range msgs {
@@ -288,13 +301,10 @@ func (s *Service) executeForward(
 		}
 	}
 	if len(mediaMessages) == 0 {
-		if strings.TrimSpace(caption) == "" {
+		if strings.TrimSpace(caption.text) == "" {
 			return nil
 		}
-		_, err := sendCli.SendLongMessage(ctx, targetChannel, caption, mtproto.SendOptions{
-			ParseMode: "markdown",
-			NoWebpage: true,
-		})
+		_, err := sendCli.SendLongMessage(ctx, targetChannel, caption.text, caption.options())
 		return err
 	}
 
@@ -332,25 +342,19 @@ func (s *Service) executeForward(
 			FileName:      filepath.Base(paths[mediaIdx]),
 			MimeType:      m.Media.MimeType,
 			ForceDocument: m.Media.Kind == "document",
+			Spoiler:       mtproto.MessageMediaSpoiler(m),
 		}
 		if len(uploads) == 0 {
-			up.Caption = caption
-			up.ParseMode = "markdown"
+			up.Caption = caption.text
 		}
 		uploads = append(uploads, up)
 		mediaIdx++
 	}
 	if len(uploads) == 1 {
-		_, err = sendCli.SendMedia(ctx, targetChannel, uploads[0], mtproto.SendOptions{
-			ParseMode: "markdown",
-			NoWebpage: true,
-		})
+		_, err = sendCli.SendMedia(ctx, targetChannel, uploads[0], caption.options())
 		return err
 	}
-	_, err = sendCli.SendAlbum(ctx, targetChannel, uploads, mtproto.SendOptions{
-		ParseMode: "markdown",
-		NoWebpage: true,
-	})
+	_, err = sendCli.SendAlbum(ctx, targetChannel, uploads, caption.options())
 	return err
 }
 
@@ -359,7 +363,7 @@ func (s *Service) forwardViaMemory(
 	monCli, sendCli mtproto.Messenger,
 	msgs []*mtproto.IncomingMessage,
 	targetChannel string,
-	caption string,
+	caption forwardCaption,
 ) error {
 	uploads := make([]mtproto.MediaUpload, 0, len(msgs))
 	for i, m := range msgs {
@@ -375,10 +379,10 @@ func (s *Service) forwardViaMemory(
 			FileName:      buildMediaFilename(m, i),
 			MimeType:      m.Media.MimeType,
 			ForceDocument: m.Media.Kind == "document",
+			Spoiler:       mtproto.MessageMediaSpoiler(m),
 		}
 		if len(uploads) == 0 {
-			up.Caption = caption
-			up.ParseMode = "markdown"
+			up.Caption = caption.text
 		}
 		uploads = append(uploads, up)
 	}
@@ -386,16 +390,10 @@ func (s *Service) forwardViaMemory(
 		return fmt.Errorf("empty media uploads")
 	}
 	if len(uploads) == 1 {
-		_, err := sendCli.SendMedia(ctx, targetChannel, uploads[0], mtproto.SendOptions{
-			ParseMode: "markdown",
-			NoWebpage: true,
-		})
+		_, err := sendCli.SendMedia(ctx, targetChannel, uploads[0], caption.options())
 		return err
 	}
-	_, err := sendCli.SendAlbum(ctx, targetChannel, uploads, mtproto.SendOptions{
-		ParseMode: "markdown",
-		NoWebpage: true,
-	})
+	_, err := sendCli.SendAlbum(ctx, targetChannel, uploads, caption.options())
 	return err
 }
 
@@ -543,32 +541,53 @@ func messageChannelKey(msg *mtproto.IncomingMessage) string {
 	return ""
 }
 
-func extractGroupText(msgs []*mtproto.IncomingMessage) string {
-	seen := make(map[string]bool)
-	var parts []string
-	for _, m := range msgs {
-		if m == nil {
-			continue
-		}
-		t := strings.TrimSpace(m.Text)
-		if t != "" && !seen[t] {
-			seen[t] = true
-			parts = append(parts, t)
-		}
-	}
-	return strings.Join(parts, "\n\n")
+type forwardCaption struct {
+	text     string
+	entities []mtproto.EntitySpan
 }
 
-func joinCaptionAndFooter(caption, footer string) string {
-	caption = strings.TrimSpace(caption)
-	footer = strings.TrimSpace(footer)
-	if caption == "" {
-		return footer
+func (caption forwardCaption) options() mtproto.SendOptions {
+	return mtproto.SendOptions{ParseMode: "plain", Entities: caption.entities, NoWebpage: true}
+}
+
+// Telegram already parsed the original message. Only the configured footer
+// is Markdown, so preserve the source text and move its UTF-16 entity spans.
+func forwardedCaption(msgs []*mtproto.IncomingMessage, footer string) forwardCaption {
+	var out forwardCaption
+	var text strings.Builder
+	units := 0
+	appendText := func(value string, entities []mtproto.EntitySpan) {
+		if strings.TrimSpace(value) == "" {
+			return
+		}
+		if text.Len() > 0 {
+			text.WriteString("\n\n")
+			units += 2
+		}
+		text.WriteString(value)
+		for _, entity := range entities {
+			entity.Offset += units
+			out.entities = append(out.entities, entity)
+		}
+		units += mtproto.UTF16Len(value)
 	}
-	if footer == "" {
-		return caption
+	seen := make(map[string][][]mtproto.EntitySpan)
+	for _, msg := range msgs {
+		if msg == nil || strings.TrimSpace(msg.Text) == "" {
+			continue
+		}
+		if slices.ContainsFunc(seen[msg.Text], func(old []mtproto.EntitySpan) bool {
+			return slices.Equal(old, msg.Entities)
+		}) {
+			continue
+		}
+		seen[msg.Text] = append(seen[msg.Text], msg.Entities)
+		appendText(msg.Text, msg.Entities)
 	}
-	return caption + "\n\n" + footer
+	plain, spans := mtproto.ParseMarkdownSpans(strings.TrimSpace(footer))
+	appendText(plain, spans)
+	out.text = text.String()
+	return out
 }
 
 func hashMessagesMD5(msgs []*mtproto.IncomingMessage) string {

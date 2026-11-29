@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/richtext"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
@@ -82,11 +83,11 @@ func (p *PushHandler) NotifySummarySubscribers(ctx context.Context, channelID, c
 		return 0
 	}
 
-	preview := truncateRunes(mtproto.StripEmoji(summaryText), 300)
+	previewHTML := richtext.HTMLPreview(truncateRunes(mtproto.StripEmoji(summaryText), 300))
 	msgText := fmt.Sprintf(
 		"<h3>新总结通知</h3><p>频道 %s 发布了新总结。</p><p><b>总结预览</b><br>%s</p><p>使用 <code>/mysubscriptions</code> 查看订阅<br>使用 <code>/unsubscribe &lt;频道链接&gt;</code> 取消订阅</p>",
 		html.EscapeString(mtproto.StripEmoji(channelName)),
-		strings.ReplaceAll(html.EscapeString(preview), "\n", "<br>"),
+		previewHTML,
 	)
 
 	successCount := 0

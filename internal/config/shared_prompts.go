@@ -29,6 +29,12 @@ func promptWithDefault(kind PromptType, value, fallback string) string {
 	if value == "" || value == strings.TrimSpace(fallback) {
 		return fallback
 	}
+	if kind == PromptSummary {
+		normalized := strings.ReplaceAll(value, "\r\n", "\n")
+		if normalized == strings.TrimSpace(summaryPromptBase) || normalized == legacyDefaultSummaryPrompt {
+			return fallback
+		}
+	}
 	if kind == PromptQA {
 		return migratePersona(value)
 	}

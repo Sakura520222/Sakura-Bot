@@ -218,11 +218,12 @@ func (c *Client) uploadMediaItem(ctx context.Context, up *uploader.Uploader, ite
 		strings.EqualFold(mimeType, "image/jpg") ||
 		strings.EqualFold(mimeType, "image/png"))
 	if isPhotoCandidate {
-		return &tg.InputMediaUploadedPhoto{File: inputFile}, nil
+		return &tg.InputMediaUploadedPhoto{File: inputFile, Spoiler: item.Spoiler}, nil
 	}
 
 	return &tg.InputMediaUploadedDocument{
 		ForceFile: item.ForceDocument,
+		Spoiler:   item.Spoiler,
 		File:      inputFile,
 		MimeType:  mimeType,
 		Attributes: []tg.DocumentAttributeClass{
@@ -285,6 +286,25 @@ func (c *Client) SendMedia(ctx context.Context, target any, item MediaUpload, op
 	return extractSentMessageID(upd, randomID), nil
 }
 
+// MessageMediaSpoiler reports the spoiler flag on a received photo or file.
+func MessageMediaSpoiler(msg *IncomingMessage) bool {
+	if msg == nil {
+		return false
+	}
+	raw, ok := msg.Raw.(*tg.Message)
+	if !ok || raw == nil {
+		return false
+	}
+	switch attachment := raw.Media.(type) {
+	case *tg.MessageMediaPhoto:
+		return attachment != nil && attachment.Spoiler
+	case *tg.MessageMediaDocument:
+		return attachment != nil && attachment.Spoiler
+	default:
+		return false
+	}
+}
+
 // SendAlbum 上传并作为相册组合（messages.sendMultiMedia）发送多个媒体项。
 func (c *Client) SendAlbum(ctx context.Context, target any, items []MediaUpload, opts SendOptions) ([]int, error) {
 	if len(items) == 0 {
@@ -326,6 +346,12 @@ func (c *Client) SendAlbum(ctx context.Context, target any, items []MediaUpload,
 			Media: uploaded,
 		}); upErr == nil {
 			if converted, ok := messageMediaToInputMedia(msgMedia); ok {
+				switch attachment := converted.(type) {
+				case *tg.InputMediaPhoto:
+					attachment.Spoiler = item.Spoiler
+				case *tg.InputMediaDocument:
+					attachment.Spoiler = item.Spoiler
+				}
 				finalMedia = converted
 			}
 		}

@@ -76,6 +76,7 @@ type PipelineOptions struct {
 	Model         string
 	RetryBackoff  func(attempt int) time.Duration
 	Logger        *slog.Logger
+	WeeklyTools   *WeeklyTools
 }
 
 // SummarizeComplete 对输入消息执行零截断单轮或分层摘要，并在 AuditDir 写入原子审计文件（对齐 summary_pipeline.py:summarize_complete）。
@@ -155,6 +156,34 @@ func SummarizeComplete(
 		return failRun(&SummaryIntegrityError{Message: "LLM completer is nil"})
 	}
 
+	finishSingle := func(result string) (string, error) {
+		record.ChunkCount = 1
+		record.Status = "completed"
+		record.Summary = result
+		record.ProcessedCount = len(messages)
+		record.ProcessedChunks = 1
+		if err := saveRunAudit(auditPath, record); err != nil {
+			return failRun(err)
+		}
+		logger.Info("Summary integrity completed", "run_id", runID, "input", len(messages),
+			"processed", len(messages), "failed", 0, "chunks", 1)
+		return result, nil
+	}
+	combined := strings.Join(messages, "\n\n---\n\n")
+	if opts.WeeklyTools != nil {
+		record.ChunkCount = 1
+		result, err := opts.WeeklyTools.complete(ctx, completer, opts.Model, prompt, combined)
+		if err == nil {
+			return finishSingle(result)
+		}
+		var contextError *initialSummaryContextError
+		if !errors.As(err, &contextError) {
+			return failRun(err)
+		}
+		// The provider rejected the full source context. Reuse the existing
+		// lossless partitioner; its headroom is never sent as max_tokens.
+	}
+
 	budget := contextLimit - outputLimit - TokenUpperBound(SystemInstruction) - 256
 	dataBudget := budget - TokenUpperBound(prompt+MergePrefix) - 128
 	if outputLimit <= 0 || dataBudget < 256 {
@@ -162,6 +191,9 @@ func SummarizeComplete(
 	}
 
 	requestChunk := func(text, instruction string) (string, error) {
+		if opts.WeeklyTools != nil {
+			return opts.WeeklyTools.complete(ctx, completer, opts.Model, instruction, text)
+		}
 		content := strings.TrimRight(instruction, "\r\n") + "\n\n" + text
 		inputBound := TokenUpperBound(content)
 		if inputBound > budget {
@@ -229,28 +261,13 @@ func SummarizeComplete(
 		return "", &SummaryIntegrityError{Message: "Summary request exhausted retries"}
 	}
 
-	combined := strings.Join(messages, "\n\n---\n\n")
-	if TokenUpperBound(combined) <= dataBudget {
+	if opts.WeeklyTools == nil && TokenUpperBound(combined) <= dataBudget {
 		record.ChunkCount = 1
 		res, err := requestChunk(combined, prompt)
 		if err != nil {
 			return failRun(err)
 		}
-		record.Status = "completed"
-		record.Summary = res
-		record.ProcessedCount = len(messages)
-		record.ProcessedChunks = 1
-		if err := saveRunAudit(auditPath, record); err != nil {
-			return failRun(err)
-		}
-		logger.Info("Summary integrity completed",
-			"run_id", runID,
-			"input", len(messages),
-			"processed", len(messages),
-			"failed", 0,
-			"chunks", 1,
-		)
-		return res, nil
+		return finishSingle(res)
 	}
 
 	var chunks []string
@@ -299,7 +316,7 @@ func SummarizeComplete(
 	}
 
 	converged := false
-	for depth := 0; depth < maxMergeDepth; depth++ {
+	for depth := 0; opts.WeeklyTools != nil || depth < maxMergeDepth; depth++ {
 		if len(summaries) == 1 {
 			converged = true
 			break

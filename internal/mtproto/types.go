@@ -14,6 +14,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/gotd/td/tg"
 )
 
 // InlineButton 表示 Telegram 内联键盘按钮（Data 与 URL 二选一）。
@@ -196,6 +198,7 @@ type SendOptions struct {
 	NoWebpage    bool             // 禁用链接预览
 	Silent       bool             // 静默推送
 	Entities     []EntitySpan     // 显式实体（非空时优先于 ParseMode）
+	SourceRich   *tg.RichMessage  // 已解析的源 Rich 消息，text 参数用于追加底栏
 }
 
 // PollSendOptions 控制原生投票发送参数。
@@ -215,6 +218,7 @@ type MediaUpload struct {
 	FileName      string
 	MimeType      string
 	ForceDocument bool
+	Spoiler       bool // media itself is covered until the recipient opens it
 	Caption       string
 	ParseMode     string
 }

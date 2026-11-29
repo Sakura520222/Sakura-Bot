@@ -131,7 +131,7 @@ func (c *Client) sendMessageWithID(ctx context.Context, target any, text string,
 	if markup := BuildInlineMarkup(c.cleanButtons(opts.Buttons)); markup != nil {
 		req.SetReplyMarkup(markup)
 	}
-	if c.richMessages {
+	if c.richMessages || opts.SourceRich != nil {
 		req.SetRichMessage(c.inputRichMessage(ctx, text, opts))
 	} else {
 		sendText, entities := c.prepareTextAndEntities(ctx, text, opts.ParseMode, opts.Entities)
@@ -143,7 +143,7 @@ func (c *Client) sendMessageWithID(ctx context.Context, target any, text string,
 
 	upd, err := api.MessagesSendMessage(ctx, req)
 	if c.richMessages && isRichFormattingError(err) && isRichMarkupMode(opts) {
-		req.SetRichMessage(plainRichMessage(richMarkupPlainText(text, opts.ParseMode)))
+		req.SetRichMessage(c.richMarkupFallback(ctx, text, opts.ParseMode))
 		upd, err = api.MessagesSendMessage(ctx, req)
 	}
 	if err != nil {
@@ -290,7 +290,7 @@ func (c *Client) EditMessage(ctx context.Context, target any, messageID int, tex
 	}
 	upd, err := api.MessagesEditMessage(ctx, req)
 	if c.richMessages && req.RichMessage != nil && isRichFormattingError(err) && isRichMarkupMode(opts) {
-		req.SetRichMessage(plainRichMessage(richMarkupPlainText(text, opts.ParseMode)))
+		req.SetRichMessage(c.richMarkupFallback(ctx, text, opts.ParseMode))
 		upd, err = api.MessagesEditMessage(ctx, req)
 	}
 	if err != nil {

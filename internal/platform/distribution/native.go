@@ -92,24 +92,7 @@ func FromMTProto(msg *mtproto.IncomingMessage, edited bool) (Content, bool) {
 	if m.Protected {
 		return normalizePost(&m, edited)
 	}
-	entities := make([]models.MessageEntity, 0, len(msg.Entities))
-	for _, ent := range msg.Entities {
-		t := ent.Kind
-		if t == "text_url" {
-			t = "text_link"
-		} else if t == "strike" {
-			t = "strikethrough"
-		}
-		item := models.MessageEntity{Type: models.MessageEntityType(t), Offset: ent.Offset, Length: ent.Length, URL: ent.URL, Language: ent.Language}
-		if t == "text_mention" {
-			if ent.UserID <= 0 {
-				continue
-			}
-			item.User = &models.User{ID: ent.UserID}
-			item.URL = ""
-		}
-		entities = append(entities, item)
-	}
+	entities := BotAPIEntities(msg.Entities)
 	if raw, ok := msg.Raw.(*tg.Message); ok && raw != nil {
 		for _, entity := range raw.Entities {
 			switch e := entity.(type) {

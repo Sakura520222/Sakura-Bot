@@ -262,7 +262,10 @@ func runBot(
 	summaries := summary.NewService(summary.ServiceDeps{
 		ScopeSource: legacy.summaryScope, SourceAllowed: legacy.permitsOrigin,
 		Config: cfg, BotClient: botClient, HistoryClient: legacyHistory, DB: manager,
-		Completer:   func() (summary.Completer, string) { return summaryLLM, cfg.EffectiveAIConfig("summary").Model },
+		Completer: func() (summary.Completer, string) { return summaryLLM, cfg.EffectiveAIConfig("summary").Model },
+		WeeklyWebSearch: func(ctx context.Context, query string) (map[string]any, error) {
+			return wikiRuntime.Research.Search(ctx, query, nil, false)
+		},
 		VectorStore: vectorIndex, ImagePipeline: images, TimeManager: timeManager, PollSender: polls,
 		PushHandler: summary.NewPushHandler(manager, directBot, cfg.QABotToken, logger), Logger: logger,
 	})

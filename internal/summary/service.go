@@ -116,21 +116,22 @@ type GenerateResult struct {
 
 // ServiceDeps 注入总结核心服务所需的所有依赖。
 type ServiceDeps struct {
-	ScopeSource   func(context.Context, string) (context.Context, bool)
-	SourceAllowed func(context.Context) bool
-	Config        *config.Config
-	BotClient     func() mtproto.Messenger
-	HistoryClient func() mtproto.Messenger // 优先返回 UserBot，未启用或回退时返回可用 MTProto 客户端
-	Completer     func() (Completer, string)
-	DB            SummaryRepo
-	VectorStore   VectorAdder
-	ImagePipeline *media.ImagePipeline
-	TimeManager   *TimeManager
-	PushHandler   *PushHandler
-	PollSender    PollSender
-	SourceArchDir string
-	AuditDir      string
-	Logger        *slog.Logger
+	ScopeSource     func(context.Context, string) (context.Context, bool)
+	SourceAllowed   func(context.Context) bool
+	Config          *config.Config
+	BotClient       func() mtproto.Messenger
+	HistoryClient   func() mtproto.Messenger // 优先返回 UserBot，未启用或回退时返回可用 MTProto 客户端
+	Completer       func() (Completer, string)
+	WeeklyWebSearch func(context.Context, string) (map[string]any, error)
+	DB              SummaryRepo
+	VectorStore     VectorAdder
+	ImagePipeline   *media.ImagePipeline
+	TimeManager     *TimeManager
+	PushHandler     *PushHandler
+	PollSender      PollSender
+	SourceArchDir   string
+	AuditDir        string
+	Logger          *slog.Logger
 }
 
 // Service 统一承载手动命令、定时调度与跨 Bot 请求三种路径的频道总结编排。
@@ -233,7 +234,9 @@ func (s *Service) fetchChannelMessages(ctx context.Context, channels []string, s
 			var images []media.RemoteImageMessage
 			for _, msg := range rawList {
 				if msg != nil && !excluded[msg.ID] && msg.Media.IsStaticImage() {
-					images = append(images, summaryImage(ch, chInfo, msg))
+					source := summaryImage(ch, chInfo, msg)
+					source.Caption = mtproto.MarkdownSpoilers(msg.Text, msg.Entities)
+					images = append(images, source)
 				}
 			}
 			var err error
@@ -249,9 +252,12 @@ func (s *Service) fetchChannelMessages(ctx context.Context, channels []string, s
 			if excluded[msg.ID] {
 				continue
 			}
+			sourceText := mtproto.MarkdownSpoilers(msg.Text, msg.Entities)
 			text, ok := enriched[int64(msg.ID)]
 			if !ok {
-				text = msg.Text
+				text = sourceText
+			} else if sourceText != msg.Text && strings.TrimSpace(msg.Text) != "" {
+				text = strings.Replace(text, strings.TrimSpace(msg.Text), strings.TrimSpace(sourceText), 1)
 			}
 			if strings.TrimSpace(text) == "" {
 				continue
@@ -416,13 +422,17 @@ func (s *Service) GenerateChannelSummary(
 	}
 
 	completer, modelName := s.resolveCompleter()
-	summaryBody, err := SummarizeComplete(ctx, messages, prompt, completer, PipelineOptions{
+	opts := PipelineOptions{
 		AuditDir:      auditDir,
 		ContextTokens: contextTokens,
 		OutputTokens:  outputTokens,
 		Model:         modelName,
 		Logger:        s.deps.Logger,
-	})
+	}
+	if frequency == "weekly" {
+		opts.WeeklyTools = s.weeklyTools(normChannel, observed[normChannel])
+	}
+	summaryBody, err := SummarizeComplete(ctx, messages, config.SummaryPromptWithSpoiler(prompt), completer, opts)
 	if err != nil {
 		return GenerateResult{Success: false, ChannelID: normChannel, ChannelName: channelName, Error: err.Error()}
 	}
