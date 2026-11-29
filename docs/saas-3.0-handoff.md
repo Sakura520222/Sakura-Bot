@@ -2,13 +2,13 @@
 
 > **权威架构总纲：** [Sakura-Bot 3.0 Architecture RFC.md](./Sakura-Bot%203.0%20Architecture%20RFC.md)（Draft 2.2）  
 > **实施分支：** `feat/saas-3.0`（基于 `main` v2.6.4 `8610ce0` 切出）  
-> **最后更新：** 2026-11-28
+> **最后更新：** 2026-11-29
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
 > **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `894c8f3`（V65，含 §5.63 控制台响应热修和 §5.64 智能助手频道标签修复）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 生产升级和回滚点见 §5.58、§5.59、§5.63、§5.64。下一次 Webhook 交接候选为 §5.65 的 `8e62eba`，按 §5.37 的条件在原实例切换。
+> 生产升级和回滚点见 §5.58、§5.59、§5.63、§5.64。下一次 Webhook 交接候选为 §5.66 的 `0a50b5a`，按 §5.37 的条件在原实例切换。
 
 ---
 
@@ -937,6 +937,14 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 最新累计候选 `8e62eba` 已带上 §5.64 的频道标签修复及上一版页面资源。服务器核验了三个程序、236 个 WebUI 文件和容器启动字段。镜像为 `sakura-bot:saas-inplace-8e62eba`，ID 为 `sha256:03431950d3cb906a4ab6b8e89259125b0817a234deb6a6e97cdd81c760725693`。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-8e62eba\release.txt`。
 - 只读交接预检确认候选镜像和原 Compose 匹配。Telegram 待投递 1,007 条，原 MTProto 连续回执 717 秒，心跳延迟 2,358 毫秒，预检返回 2。原 8081 返回就绪 HTTP 200，继续积累交接回执。
 - 已在隔离 MySQL 8.4.13 的 V65 库通过 Edge Relay 的 HTTPS 签名配对和设备指纹确认。验收入口为 `TestMySQLEdgeRelayLivePublicSource`，由测试账号本人扫码后读取 `@BotNews` 的公开内容，并核对签名投递进入对应租户的转发队列。本轮停在扫码，二维码和隔离资源已清理。
+- 2026-11-29，测试账号的真实扫码已触发 Telegram 两步验证。验收用例支持通过私有临时目录交换 Telegram 的 SRP 挑战和本机计算的一次性证明，现有浏览器算法与 gotd 的测试向量比对通过。第二次授权窗口到期，实际账号登录和公开频道采集仍待完成。
+
+## 5.66 租户社区运营分析与 V66 交接候选
+
+- 原「运营分析」入口支持按当前租户的可见社区及日期范围统计私有归档消息、频道总结、已送达分发记录和 Guard 成功拦截。支持社区对照和每日 UTC 明细的 CSV 导出。分发记录按每条映射最近一次成功送达或更新计数。原历史总结入口在具备原站管理权限时仍可使用。
+- 隔离 MySQL 8.4.13 两轮通过 V65 存量数据升级、V66 幂等、四项聚合和社区授权复核。浏览器通过桌面与 390 像素宽布局、筛选、导出、失败重试与旧总结入口验收。59 项 WebUI 测试、全量 Go 回归和租户 SQL 门禁通过。
+- 候选 `0a50b5a` 已在 `server` 核验三个程序、243 个 WebUI 文件和运行配置，保留原 8081 的 97 个旧版本静态资源。镜像 `sakura-bot:saas-inplace-0a50b5a` 的 ID 为 `sha256:bfa82d5e57117b531cfcf7497a8249284acee1614e03bad5f58d35d64240cfa1`。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-0a50b5a\release.txt`。
+- 只读预检确认候选与原 Compose 匹配。Telegram 待投递 1,082 条，原 MTProto 连续回执 45,215 秒，预检返回 2。原 8081 就绪检查返回 HTTP 200。
 
 ## 6. 验证命令速查（供接手者复核）
 
