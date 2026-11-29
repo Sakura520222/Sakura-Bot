@@ -64,10 +64,12 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	const from, to int64 = -100555111, -100555222
 	var calls, sends, edits, albums atomic.Int32
 	var protected, throttle, lose, prepared atomic.Bool
+	var usedModel atomic.Value
 	out := "A polished fixture."
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		data, _ := io.ReadAll(r.Body)
 		var req struct {
+			Model string                                  `json:"model"`
 			Chat  int64                                   `json:"chat_id"`
 			ID    int64                                   `json:"message_id"`
 			Text  string                                  `json:"text"`
@@ -76,6 +78,7 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 		_ = json.Unmarshal(data, &req)
 		switch r.URL.Path {
 		case "/chat/completions":
+			usedModel.Store(req.Model)
 			if r.Header.Get("Authorization") != "Bearer model-test" || strings.Contains(string(data), "file-fixture") || strings.Contains(string(data), "SECRET") || !strings.Contains(string(data), "untrusted_source") || strings.Contains(string(data), "max_tokens") {
 				t.Error("unexpected model scope or options", string(data))
 			}
@@ -429,6 +432,72 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 			}
 		}
 		assertForwardNoticeCount(t, db, ten.ID, parallelRule.ID, 1)
+	}
+
+	// A concrete second model can be chosen even with no quote and with
+	// the account-wide AI switch off. Its usage still goes through the ledger.
+	modelPath := "/api/v1/communities/" + comm.ID + "/forwarding/models"
+	catalog := httptest.NewRequest("GET", modelPath, nil)
+	catalog = catalog.WithContext(ContextWithUser(ctx, WebUIUser{UserID: owner}))
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, catalog)
+	var listed struct {
+		Data struct{ Items []forwardingModel }
+	}
+	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &listed) != nil {
+		t.Fatal("load configured models", response.Code, response.Body.String())
+	}
+	var chosen forwardingModel
+	for _, model := range listed.Data.Items {
+		if model.Model == "other-chat" {
+			chosen = model
+			break
+		}
+	}
+	if chosen.ProviderID == "" || chosen.Price != nil {
+		t.Fatalf("unpriced model missing from catalog: %+v", listed.Data.Items)
+	}
+	off := false
+	if _, err := svc.UpdateAccountSettings(ctx, billing.AccountSettingsPatch{AIEnabled: &off}); err != nil {
+		t.Fatal(err)
+	}
+	rule, err = st.Get(ctx, comm.ID, rule.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := fmt.Sprintf(`{"source_asset":%q,"target_asset":%q,"mode":"smart","consent":true,"enabled":true,"sync_edits":true,"delete_policy":"keep","revision":%d,"smart":{"model":%q,"provider_id":%q,"instruction":"Edit this post."}}`,
+		src.ID, dst.ID, rule.Revision, chosen.Model, chosen.ProviderID)
+	save := httptest.NewRequest("PUT", "/api/v1/communities/"+comm.ID+"/forwarding/rules/"+rule.ID, strings.NewReader(payload))
+	save = save.WithContext(ContextWithUser(ctx, WebUIUser{UserID: owner}))
+	response = httptest.NewRecorder()
+	mux.ServeHTTP(response, save)
+	if response.Code != 200 {
+		t.Fatalf("save unpriced model: %d %s", response.Code, response.Body.String())
+	}
+	rule, err = st.Get(ctx, comm.ID, rule.ID)
+	if err != nil || rule.Smart == nil || rule.Smart.ProviderID != chosen.ProviderID || rule.Smart.Model != chosen.Model || rule.Smart.PriceVersion != "" {
+		t.Fatal("selected model not persisted", rule.Smart, err)
+	}
+	key := "forward:" + rule.ID + ":unpriced"
+	membership := func(context.Context) error { return nil }
+	content, err := s.RewriteDistribution(ctx, rule, distribution.Content{Kind: "text", Text: "Original post"}, key, membership)
+	if err != nil || content != out || usedModel.Load() != chosen.Model {
+		t.Fatal("unpriced rewrite did not use the selected model", content, usedModel.Load(), err)
+	}
+	var mode, quote string
+	var in, output, cost int64
+	err = db.QueryRow("SELECT billing_mode,price_version,input_tokens,output_tokens,total_cost_micros FROM ai_usage_records WHERE tenant_id=? AND idempotency_key=?", ten.ID, "completion:"+key).
+		Scan(&mode, &quote, &in, &output, &cost)
+	if err != nil || mode != billing.BillingModeUnpriced || quote != "" || in != 12 || output != 3 || cost != 0 {
+		t.Fatalf("incorrect unpriced usage: %s %s %d %d %d %v", mode, quote, in, output, cost, err)
+	}
+	price.Model, price.PriceVersion = chosen.Model, "now-priced"
+	if err := svc.PublishModelPrice(ctx, price); err != nil {
+		t.Fatal(err)
+	}
+	before := calls.Load()
+	if _, err = s.RewriteDistribution(ctx, rule, distribution.Content{Kind: "text", Text: "Original post"}, key+"-later", membership); !errors.Is(err, billing.ErrPriceChanged) || calls.Load() != before {
+		t.Fatal("an unpriced grant started a paid call", err)
 	}
 }
 

@@ -27,6 +27,7 @@ func (s *Server) registerDistribution(mux *http.ServeMux) {
 		mux.HandleFunc(pattern, s.handleDistribution)
 	}
 	mux.HandleFunc("GET "+distributionReviewsPath, s.handleDistribution)
+	mux.HandleFunc("GET "+distributionPath+"/models", s.handleForwardingModels)
 	mux.HandleFunc(distributionReviewDecision, s.handleDistribution)
 }
 func (s *Server) distributionError(w http.ResponseWriter, err error) {
@@ -34,7 +35,7 @@ func (s *Server) distributionError(w http.ResponseWriter, err error) {
 	case errors.Is(err, distribution.ErrRuleFilters):
 		writeV1Error(w, 400, "INVALID_DISTRIBUTION_FILTERS", "请检查筛选与正文处理设置", nil)
 	case errors.Is(err, distribution.ErrSmartConsent):
-		writeV1Error(w, 409, "SMART_AUTHORIZATION", "需要租户所有者授权、已启用 AI 及有效的模型报价或 BYOK 凭据", nil)
+		writeV1Error(w, 409, "SMART_AUTHORIZATION", "请核对所选模型、当前价格和改写授权", nil)
 	case errors.Is(err, distribution.ErrRule):
 		writeV1Error(w, 400, "INVALID_DISTRIBUTION_RULE", "规则参数无效", nil)
 	case errors.Is(err, distribution.ErrCycle):

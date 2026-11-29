@@ -68,14 +68,22 @@
         <n-form-item><n-checkbox v-model:checked="draft.enabled">{{ t("dist.enable") }}</n-checkbox></n-form-item>
         <template v-if="draft.mode==='smart' && mayPay && draft.enabled">
           <n-form-item :label="t('dist.instruction')"><n-input v-model:value="smart.instruction" type="textarea" /></n-form-item>
-          <n-form-item :label="t('dist.daily_token_alert')">
-            <n-input-number v-model:value="smart.daily_token_alert" :min="0" :max="Number.MAX_SAFE_INTEGER" :precision="0" clearable />
-            <template #feedback>{{ t('dist.daily_token_alert_help') }}</template>
+          <n-form-item v-if="credentials.length" :label="t('dist.model_source')">
+            <n-select :value="smart.credential_id" :options="credentialOptions" @update:value="selectCredential" />
           </n-form-item>
-          <n-form-item :label="t('dist.model_source')"><n-select v-model:value="smart.credential_id" :options="credentialOptions"/></n-form-item>
-          <n-form-item v-if="smart.credential_id" :label="t('dist.byok_model')"><n-input v-model:value="smart.model" maxlength="128"/></n-form-item>
-          <n-text v-else depth="2">{{ quote }}</n-text>
-          <n-form-item><n-checkbox v-model:checked="consent" :disabled="!modelReady">{{ t('dist.consent') }}</n-checkbox></n-form-item>
+          <n-form-item :label="t('dist.rewrite_model')">
+            <n-select :value="selectedModel ? modelKey(selectedModel) : null" :options="modelChoices" :loading="modelsLoading"
+              :placeholder="t('dist.select_model')" filterable @update:value="selectModel" />
+          </n-form-item>
+          <n-alert v-if="modelsError" type="error" class="mb-md">
+            {{ t('dist.models_failed') }}
+            <n-button text @click="loadSmartModels">{{ t('mguard.reload') }}</n-button>
+          </n-alert>
+          <p v-else-if="!modelsLoading && !modelChoices.length">{{ t('dist.no_models') }}</p>
+          <template v-if="price">
+            <n-text depth="2">{{ quote }}</n-text>
+            <n-form-item><n-checkbox v-model:checked="consent">{{ t('dist.consent') }}</n-checkbox></n-form-item>
+          </template>
         </template>
         <ForwardingFiltersForm
           :key="editorRevision"
@@ -124,7 +132,7 @@ import api from "@/api/client";
 import { useAuthSession } from "@/api/auth";
 import { listCommunities, listManagedChats, type Community, type ManagedChat } from "@/api/onboarding";
 import { useI18n } from "@/i18n";
-import {getPlatformModelPrice, listBYOKCredentials,formatMicrosUSD,type PlatformModelPrice,type BYOKCredentialItem} from "@/api/billing";
+import { listBYOKCredentials, formatMicrosUSD, type PlatformModelPrice, type BYOKCredentialItem } from "@/api/billing";
 import { hostedBots, type HostedBot } from "@/api/hosted-userbots";
 import { edgeDevices, type EdgeDevice } from "@/api/edge-relay";
 import { userBotListChannels, type UserBotChannel } from "@/api/modules";
@@ -133,10 +141,17 @@ import ForwardingFiltersForm from "./ForwardingFiltersForm.vue";
 import ForwardingReviewQueue from "./ForwardingReviewQueue.vue";
 interface SmartPolicy {
   model: string;
+  provider_id?: string;
   price_version: string;
   credential_id: string;
   instruction: string;
-  daily_token_alert: number | null;
+}
+interface ForwardingModel {
+  model: string;
+  provider_id: string;
+  provider_name: string;
+  name: string;
+  price: PlatformModelPrice | null;
 }
 interface ExternalSource { username: string; title?: string; telegram_chat_id?: number; userbot_id?: string; edge_device_id?: string }
 interface Rule {
@@ -206,21 +221,42 @@ function defaults(): Rule {
 const draft = ref<Rule>(defaults());
 const filters = ref<DistributionFilters>({});
 const editorRevision = ref(0);
-const smartDefaults=():SmartPolicy=>({model:"",price_version:"",credential_id:"",instruction:"",daily_token_alert:null});
+const smartDefaults=():SmartPolicy=>({model:"",price_version:"",credential_id:"",instruction:""});
 const smart=ref<SmartPolicy>(smartDefaults());
 const consent=ref(false);
 const mayPay=computed(()=>session.value?.roles?.includes("tenant_owner"));
 const mayManageAccounts = computed(() => session.value?.roles?.some(role => role === "tenant_owner" || role === "tenant_admin"));
-const price=ref<PlatformModelPrice|null>(null);
 const credentials=ref<BYOKCredentialItem[]>([]);
 const credentialOptions=computed(()=>[{label:t("dist.platform_model"),value:""},...credentials.value.map(c=>({label:c.name,value:c.id}))]);
-const modelReady=computed(()=>smart.value.credential_id
-  ? !!smart.value.model.trim() && credentials.value.some(c=>c.id===smart.value.credential_id)
-  : !!price.value);
+const models = ref<ForwardingModel[]>([]);
+const modelsLoading = ref(false);
+const modelsError = ref(false);
+let modelSequence = 0;
+const modelKey = (model: ForwardingModel) => JSON.stringify([model.provider_id, model.model]);
+const modelChoices = computed(() => models.value.map(model => ({
+  value: modelKey(model),
+  label: [model.name || model.model, model.name && model.name !== model.model ? model.model : "", model.provider_name].filter(Boolean).join(" · "),
+})));
+const selectedModel = computed(() => {
+  const matches = models.value.filter(model => model.model === smart.value.model &&
+    (!smart.value.provider_id || model.provider_id === smart.value.provider_id));
+  return matches.length === 1 ? matches[0] : undefined;
+});
+const price = computed(() => selectedModel.value?.price ?? null);
+function selectCredential(value: string) {
+  smart.value.credential_id = value;
+  smart.value.provider_id = undefined;
+  smart.value.model = "";
+}
+function selectModel(value: string) {
+  const model = models.value.find(item => modelKey(item) === value);
+  smart.value.provider_id = model?.provider_id;
+  smart.value.model = model?.model ?? "";
+}
 const quote=computed(()=>{
   const p=price.value;
-  if(!p)return t("dist.no_price");
-  return [p.model,t("dist.input_price")+" "+formatMicrosUSD(p.input_micros_per_1m),
+  if(!p)return "";
+  return [t("dist.input_price")+" "+formatMicrosUSD(p.input_micros_per_1m),
     t("dist.output_price")+" "+formatMicrosUSD(p.output_micros_per_1m),
     t("ai.pricing.cache_read")+" "+formatMicrosUSD(p.cache_read_micros_per_1m || Math.floor(p.input_micros_per_1m/4)),
     t("ai.pricing.cache_write")+" "+formatMicrosUSD(p.cache_write_micros_per_1m || p.input_micros_per_1m),
@@ -228,6 +264,34 @@ const quote=computed(()=>{
 });
 watch([smart,draft,price,filters],()=>{consent.value=false},{deep:true,flush:"sync"});
 const base = computed(() => "/v1/communities/" + encodeURIComponent(community.value) + "/forwarding/rules");
+async function loadSmartModels() {
+  const key = ++modelSequence;
+  models.value = [];
+  modelsError.value = false;
+  const active = editing.value && mayPay.value && draft.value.mode === "smart" && draft.value.enabled && community.value;
+  modelsLoading.value = Boolean(active);
+  if (!active) return;
+  const credential = smart.value.credential_id;
+  const result = await Promise.allSettled([
+    api.get<{ data: { items: ForwardingModel[] } }>(base.value.replace(/\/rules$/, "/models"), {
+      params: credential ? { credential_id: credential } : undefined,
+    }),
+    listBYOKCredentials(),
+  ]);
+  if (key !== modelSequence) return;
+  const [catalog, byok] = result;
+  if (byok.status === "fulfilled") credentials.value = byok.value.items.filter(c => c.enabled);
+  if (catalog.status === "fulfilled") models.value = catalog.value.data.data.items;
+  else modelsError.value = true;
+  const saved = draft.value.smart;
+  if (credential && saved?.credential_id === credential && saved.model &&
+    credentials.value.some(c => c.id === credential) && !models.value.some(model => model.model === saved.model)) {
+    models.value.push({ provider_id: "", provider_name: "", model: saved.model, name: saved.model, price: null });
+  }
+  modelsLoading.value = false;
+}
+watch([editing, editorRevision, community, () => draft.value.mode, () => draft.value.enabled, () => smart.value.credential_id],
+  () => { void loadSmartModels(); });
 const mayDelete = computed(() =>
   session.value?.roles?.some(role => role === "tenant_owner" || role === "tenant_admin")
   || roles.value[community.value] === "community_admin");
@@ -312,7 +376,8 @@ const valid = computed(() => !!draft.value.target_asset
     ? !!draft.value.external_source.username.trim() && !!collectorValue.value
     : !!draft.value.source_asset && draft.value.source_asset !== draft.value.target_asset)
   && (draft.value.mode !== "native" || !draft.value.enabled || nativeAvailable.value)
-  && (draft.value.mode!=="smart" || !draft.value.enabled || (mayPay.value && consent.value && smart.value.instruction.trim() && modelReady.value)));
+  && (draft.value.mode!=="smart" || !draft.value.enabled ||
+    (mayPay.value && !!selectedModel.value && (!price.value || consent.value) && smart.value.instruction.trim())));
 const choices = (keys: string[]) => keys.map(value => ({ label: t("dist." + value), value }));
 
 function selectSource(value: string) {
@@ -422,6 +487,7 @@ watch(community, () => {
   joinedChannels.value = [];
   joinedError.value = false;
   originalUserBot.value = "";
+  credentials.value = [];
   externalMediaReady.value = false;
   externalNativeReady.value = false;
   originalNativeReady.value = false;
@@ -433,6 +499,7 @@ async function open(rule?: Rule) {
   draft.value = rule ? { ...rule, external_source: rule.external_source && { ...rule.external_source } } : defaults();
   const opened = draft.value;
   filters.value = { ...rule?.filters };
+  credentials.value = [];
   editorRevision.value++;
   manualExternal.value = false;
   hostedCollectors.value = [];
@@ -460,13 +527,6 @@ async function open(rule?: Rule) {
     selectDefaultCollector();
     loadingCollectors.value = false;
   });
-  if(!mayPay.value){await loadCollectors;return;}
-  price.value=null;
-  credentials.value=[];
-  const [p,creds]=await Promise.allSettled([getPlatformModelPrice(),listBYOKCredentials()]);
-  if(!isOpen())return;
-  if(p.status==="fulfilled")price.value=p.value;
-  if(creds.status==="fulfilled")credentials.value=creds.value.items.filter(c=>c.enabled);
   await loadCollectors;
 }
 
@@ -519,14 +579,15 @@ async function save() {
   busy.value = true;
   error.value = "";
   const { id, mode, enabled } = draft.value;
-  const policy = mode === "smart" && enabled ? {
+  const selected = selectedModel.value;
+  const policy = mode === "smart" && enabled && selected ? {
     instruction: smart.value.instruction,
     credential_id: smart.value.credential_id,
-    daily_token_alert: smart.value.daily_token_alert ?? 0,
-    model: smart.value.credential_id ? smart.value.model : price.value?.model ?? "",
-    price_version: smart.value.credential_id ? "" : price.value?.price_version ?? "",
+    provider_id: selected.provider_id,
+    model: selected.model,
+    price_version: price.value?.price_version ?? "",
   } : undefined;
-  const body = saveInput(draft.value, filters.value, policy, consent.value);
+  const body = saveInput(draft.value, filters.value, policy, !price.value || consent.value);
   try {
     if (id) await api.put(base.value + "/" + id, body);
     else await api.post(base.value, body);

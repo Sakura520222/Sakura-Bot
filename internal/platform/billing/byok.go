@@ -21,11 +21,32 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 const byokResourceType = "ai_byok_credential"
+
+// CredentialModels reads the catalog of a tenant's existing BYOK provider.
+func (b *BYOKStore) CredentialModels(ctx context.Context, credentialID string) ([]string, error) {
+	tc, err := tenant.RequireContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	_, base, key, _, err := b.resolve(ctx, credentialID)
+	if err != nil {
+		return nil, err
+	}
+	policy := b.OutboundMode(tc.TenantID)
+	base, err = netpolicy.ValidateBYOKEndpoint(base, policy)
+	if err != nil {
+		return nil, err
+	}
+	client := netpolicy.NewBYOKHTTPClient(policy, llm.DefaultResponseHdrTimeout, nil)
+	defer client.CloseIdleConnections()
+	return llm.ListModels(ctx, base, key, client)
+}
 
 var (
 	// ErrBYOKNotFound 表示当前租户作用域内未找到该 BYOK 凭据。

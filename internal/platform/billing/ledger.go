@@ -265,6 +265,9 @@ func (s *Service) admit(ctx context.Context, req AdmitRequest, call *SettleReque
 	if mode == "" {
 		mode = BillingModePlatform
 	}
+	if mode == BillingModeUnpriced && (call == nil || call.FeatureCode != SmartForward || call.Provider != "platform" || call.Price.PriceVersion != "") {
+		return nil, ErrInferenceInput
+	}
 	idem := strings.TrimSpace(req.IdempotencyKey)
 	if idem == "" {
 		idem = database.NewUUIDv7Hex()
@@ -297,7 +300,10 @@ func (s *Service) admit(ctx context.Context, req AdmitRequest, call *SettleReque
 	); err != nil {
 		return nil, err
 	}
-	if !acc.AIEnabled {
+	// Explicitly enabled forwarding without a platform charge has its own
+	// owner grant. Other paid AI still uses the account-wide opt-in.
+	ruleOptIn := call != nil && call.FeatureCode == SmartForward && (mode == BillingModeUnpriced || mode == BillingModeBYOK)
+	if !acc.AIEnabled && !ruleOptIn {
 		return nil, ErrAIDisabled
 	}
 
@@ -355,7 +361,7 @@ func (s *Service) admit(ctx context.Context, req AdmitRequest, call *SettleReque
 		minReserve = DefaultMinReserveMicros
 	}
 
-	if mode == BillingModeBYOK {
+	if mode == BillingModeBYOK || mode == BillingModeUnpriced {
 		minReserve = 0
 	} else if err := s.checkPlatformCapacity(ctx, tx, acc, minReserve); err != nil {
 		return nil, err
@@ -530,7 +536,7 @@ func (s *Service) SettleUsage(ctx context.Context, req SettleRequest) (*SettleRe
 		return nil, scanErr
 	}
 
-	// 4. 计算实际费用：BYOK 永远零平台 Token 收费（RFC §8.2/§8.3）。
+	// 4. Only platform calls with a published price change the wallet.
 	costMicros := int64(0)
 	if mode == BillingModePlatform {
 		costMicros = CalculateCostMicros(req.Usage, req.Price)

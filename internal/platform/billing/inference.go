@@ -112,7 +112,7 @@ func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.A
 	mode, provider := BillingModePlatform, "platform"
 	var options []llm.Option
 	if credential == "" {
-		if cfg.Model == "" || cfg.APIKey == "" || cfg.BaseURL == "" {
+		if cfg.Model == "" || cfg.BaseURL == "" || (settle.FeatureCode != SmartForward && cfg.APIKey == "") {
 			return nil, ErrInferenceConfig
 		}
 		if _, err := netpolicy.ParseHTTPURL(cfg.BaseURL); err != nil {
@@ -120,10 +120,13 @@ func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.A
 		}
 		options = append(options, llm.WithHTTPClient(platformHTTPClient))
 		price, err = s.ActiveModelPrice(ctx, provider, cfg.Model)
-		if err != nil {
+		if settle.FeatureCode == SmartForward && errors.Is(err, ErrUnpricedModel) && req.PriceVersion == "" {
+			mode = BillingModeUnpriced
+		} else if err != nil {
 			return nil, err
 		}
-		if (req.PriceVersion != "" && req.PriceVersion != price.PriceVersion) || (model != "" && model != cfg.Model) {
+		if ((settle.FeatureCode == SmartForward || req.PriceVersion != "") && req.PriceVersion != price.PriceVersion) ||
+			(model != "" && model != cfg.Model) {
 			return nil, ErrPriceChanged
 		}
 	} else {

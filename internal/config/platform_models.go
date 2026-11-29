@@ -48,6 +48,62 @@ func (c *Config) PlatformAIConfig(purpose string) contracts.AIConf {
 	return resolved
 }
 
+// ConfiguredChatModel identifies a pair already set up in Models & Prompts.
+type ConfiguredChatModel struct {
+	ProviderID   string `json:"provider_id"`
+	ProviderName string `json:"provider_name"`
+	Model        string `json:"model"`
+	Name         string `json:"name"`
+}
+
+func (c *Config) ConfiguredChatModels() ([]ConfiguredChatModel, error) {
+	doc, err := c.readRuntime()
+	if err != nil {
+		return nil, err
+	}
+	profiles, err := migrateAIProvidersInternal(doc, c.Env)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]ConfiguredChatModel, 0)
+	for providerID, provider := range profiles.providers {
+		for model, details := range provider.models {
+			items = append(items, ConfiguredChatModel{ProviderID: providerID, ProviderName: provider.name, Model: model, Name: details.name})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.ProviderName != b.ProviderName {
+			return a.ProviderName < b.ProviderName
+		}
+		if a.Model != b.Model {
+			return a.Model < b.Model
+		}
+		return a.ProviderID < b.ProviderID
+	})
+	return items, nil
+}
+
+func (c *Config) PlatformAIModel(providerID, model string) contracts.AIConf {
+	if c == nil || providerID == "" || model == "" {
+		return contracts.AIConf{}
+	}
+	doc, err := c.readRuntime()
+	if err != nil {
+		return contracts.AIConf{}
+	}
+	profiles, err := migrateAIProvidersInternal(doc, c.Env)
+	if err != nil {
+		return contracts.AIConf{}
+	}
+	provider, ok := profiles.providers[providerID]
+	details, configured := provider.models[model]
+	if !ok || !configured {
+		return contracts.AIConf{}
+	}
+	return contracts.AIConf{APIKey: provider.apiKey, BaseURL: provider.baseURL, Model: model, SupportsVision: details.supportsVision}
+}
+
 // PricingModel contains only display metadata. An upstream model has one
 // published retail price even if several configured providers can serve it.
 type PricingModel struct {

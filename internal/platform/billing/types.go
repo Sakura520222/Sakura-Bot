@@ -29,6 +29,7 @@ const (
 	MicrosPerUSD int64 = 1_000_000
 
 	BillingModePlatform = "platform"
+	BillingModeUnpriced = "unpriced"
 	BillingModeBYOK     = "byok"
 
 	CreditTierPrepaid    = "prepaid"

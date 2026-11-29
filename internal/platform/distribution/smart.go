@@ -27,14 +27,15 @@ type SmartPolicy struct {
 	// DailyLimit is kept for older clients and persisted receipt hashes.
 	DailyLimit      int    `json:"daily_limit"`
 	DailyTokenAlert *int64 `json:"daily_token_alert,omitempty"`
+	ProviderID      string `json:"provider_id,omitempty"`
 }
 
 func (p SmartPolicy) valid() bool {
 	return (p.DailyTokenAlert == nil || *p.DailyTokenAlert >= 0 && *p.DailyTokenAlert <= (1<<53)-1) &&
 		strings.TrimSpace(p.Instruction) != "" &&
-		strings.TrimSpace(p.Model) != "" && len(p.Model) <= 128 &&
-		((p.CredentialID != "" && len(p.CredentialID) <= 32 && p.PriceVersion == "") ||
-			(p.CredentialID == "" && p.PriceVersion != "" && len(p.PriceVersion) <= 32))
+		strings.TrimSpace(p.Model) != "" && len(p.Model) <= 128 && len(p.ProviderID) <= 64 &&
+		((p.CredentialID != "" && len(p.CredentialID) <= 32 && p.PriceVersion == "" && p.ProviderID == "") ||
+			(p.CredentialID == "" && len(p.PriceVersion) <= 32))
 }
 
 // Re-check the paying owner's live membership, account opt-in and pinned quote
@@ -57,9 +58,12 @@ func (s *Store) smartAuthorized(ctx context.Context, tx *database.TenantTx, r Ru
 	if s.dialect == database.DialectMySQL {
 		lock = " FOR SHARE"
 	}
+	unpriced := p.CredentialID == "" && p.PriceVersion == ""
+	ruleOptIn := p.PriceVersion == ""
 	row, err := tx.QueryRowContext(ctx, `SELECT m.user_id FROM tenant_members m JOIN platform_users u ON u.id=m.user_id AND u.status='active'
-	JOIN billing_accounts a ON a.tenant_id=m.tenant_id AND a.ai_enabled=TRUE
-	WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' AND m.role='tenant_owner'`+lock, r.Tenant, p.Owner)
+	LEFT JOIN billing_accounts a ON a.tenant_id=m.tenant_id
+	WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' AND m.role='tenant_owner'
+	AND (a.ai_enabled=TRUE OR ?)`+lock, r.Tenant, p.Owner, ruleOptIn)
 	if err != nil {
 		return err
 	}
@@ -73,13 +77,16 @@ func (s *Store) smartAuthorized(ctx context.Context, tx *database.TenantTx, r Ru
 	if p.CredentialID != "" {
 		row, err = tx.QueryRowContext(ctx, `SELECT id FROM ai_byok_credentials WHERE tenant_id=? AND id=? AND enabled=TRUE`+lock, r.Tenant, p.CredentialID)
 	} else {
-		row, err = tx.QueryRowContext(ctx, `SELECT p.price_version FROM billing_accounts a JOIN model_prices p ON p.provider='platform' AND p.model=? AND p.active=TRUE WHERE a.tenant_id=? ORDER BY p.created_at DESC,p.id DESC LIMIT 1`+lock, p.Model, r.Tenant)
+		row, err = tx.QueryRowContext(ctx, `SELECT p.price_version FROM tenant_members m JOIN model_prices p ON p.provider='platform' AND p.model=? AND p.active=TRUE WHERE m.tenant_id=? AND m.user_id=? ORDER BY p.created_at DESC,p.id DESC LIMIT 1`+lock, p.Model, r.Tenant, p.Owner)
 	}
 	if err != nil {
 		return err
 	}
 	if err = row.Scan(&value); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			if unpriced {
+				return nil
+			}
 			return ErrSmartConsent
 		}
 		return err
