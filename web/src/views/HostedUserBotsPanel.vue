@@ -1,9 +1,20 @@
 <template>
-  <n-card v-if="enabled" :title="t('hosted.title')" size="small">
+  <n-card v-if="enabled || deployment?.editable || deploymentError" :title="t('hosted.title')" size="small">
     <n-space vertical>
+      <n-form-item v-if="deployment?.editable" :label="t('hosted.deployment')">
+        <n-space align="center">
+          <n-switch v-model:value="deploymentDraft" :disabled="deploymentBusy" :aria-label="t('hosted.deployment')" />
+          <n-button size="small" type="primary" :loading="deploymentBusy" :disabled="deploymentDraft === deployment.running && deploymentDraft === deployment.enabled" @click="applyDeployment">
+            {{ t('hosted.apply') }}
+          </n-button>
+        </n-space>
+        <template #feedback>{{ t('hosted.deployment_help') }}</template>
+      </n-form-item>
+      <n-alert v-if="deploymentError" type="error">{{ deploymentError }}</n-alert>
+      <n-alert v-else-if="deploymentBusy || (deployment && deployment.enabled !== deployment.running)" type="info">{{ t('hosted.applying') }}</n-alert>
       <n-alert v-if="error" type="error" closable @close="error=''">{{ error }}</n-alert>
-      <n-text v-if="!eligible" depth="3">{{ t("hosted.plan") }}</n-text>
-      <n-button v-if="eligible && !myActive" :disabled="busy" @click="consent=false; showConsent=true">{{ t("hosted.enroll") }}</n-button>
+      <n-text v-if="enabled && !eligible" depth="3">{{ t("hosted.plan") }}</n-text>
+      <n-button v-if="enabled && eligible && !myActive" :disabled="busy || deploymentBusy" @click="consent=false; showConsent=true">{{ t("hosted.enroll") }}</n-button>
       <div v-for="bot in bots" :key="bot.id" class="account-row">
         <div><strong>UserBot · {{ bot.telegram_id || bot.id.slice(-8) }}</strong><small>{{ stateLabel(bot.state) }}<template v-if="bot.last_error"> · {{ failureLabel(bot.last_error) }}</template></small></div>
         <n-space size="small">
@@ -64,10 +75,15 @@ import { useI18n } from "@/i18n";
 import { useAuthSession } from "@/api/auth";
 import { listCommunities,listManagedChats,type Community,type ManagedChat } from "@/api/onboarding";
 import { hostedBots,startUserBot,stopUserBot,userBotPrompt,submitProof,historyJobs,stopHistory,startHistory,type HostedBot,type LoginPrompt,type HistoryJob } from "@/api/hosted-userbots";
+import { getHostedUserBotSettings, saveHostedUserBotSettings, type HostedUserBotSettings } from "@/api/hosted-userbots";
 import { telegramSRP } from "@/api/telegram-srp";
 
 const { t }=useI18n(),{session}=useAuthSession();
 const bots=ref<HostedBot[]>([]),enabled=ref(false),eligible=ref(false),busy=ref(false),error=ref("");
+const deployment = ref<HostedUserBotSettings>();
+const deploymentDraft = ref(false);
+const deploymentBusy = ref(false);
+const deploymentError = ref("");
 const consent=ref(false),showConsent=ref(false),authorizing=ref(""),prompt=ref<LoginPrompt>(),password=ref("");
 const invite=ref("");
 const history=ref(""),jobs=ref<HistoryJob[]>([]),communities=ref<Community[]>([]),channels=ref<ManagedChat[]>([]);
@@ -81,6 +97,34 @@ function report(e:unknown){error.value=isAxiosError(e)?e.response?.data?.message
 function togglePrompt(show:boolean){if(!show)closePrompt();}
 function toggleHistory(show:boolean){if(!show){history.value="";invite.value="";}}
 function closePrompt(){authorizing.value="";prompt.value=undefined;password.value="";}
+function reportDeployment(e: unknown) {
+  deploymentError.value = isAxiosError(e) ? e.response?.data?.message ?? t("hosted.failed") : t("hosted.failed");
+}
+async function loadDeployment() {
+  try {
+    const state = await getHostedUserBotSettings();
+    if (disposed) return;
+    deployment.value = state;
+    deploymentDraft.value = state.enabled;
+  } catch (e) { if (!disposed) reportDeployment(e); }
+}
+async function applyDeployment() {
+  if (deploymentBusy.value || !deployment.value?.editable) return;
+  const next = deploymentDraft.value;
+  deploymentBusy.value = true;
+  deploymentError.value = "";
+  try {
+    deployment.value = await saveHostedUserBotSettings(next);
+    const deadline = Date.now() + 45_000;
+    while (!disposed && deployment.value.running !== next && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (disposed) return;
+      try { deployment.value = await getHostedUserBotSettings(); } catch { /* The main Bot is restarting. */ }
+    }
+    if (!disposed && deployment.value.running === next) await load();
+  } catch (e) { if (!disposed) reportDeployment(e); }
+  finally { deploymentBusy.value = false; }
+}
 async function load(){
   const v=++version;clearTimeout(timer);
   try{
@@ -116,7 +160,11 @@ watch(asset,()=>{historyConsent.value=false;invite.value="";});
 function submitHistory(){if(!historyConsent.value||!days.value||!max.value)return;void act(async()=>{
   await startHistory(history.value,community.value,asset.value,days.value!,max.value!,invite.value);invite.value="";historyConsent.value=false;
 });}
-onMounted(load);onUnmounted(()=>{disposed=true;version++;clearTimeout(timer);closePrompt();});
+onMounted(() => {
+  void load();
+  if (session.value?.is_platform_owner) void loadDeployment();
+});
+onUnmounted(()=>{disposed=true;version++;clearTimeout(timer);closePrompt();});
 </script>
 <style scoped>
 .account-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:5px 0}

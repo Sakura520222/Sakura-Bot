@@ -46,11 +46,11 @@
           </n-form-item>
           <n-form-item :label="t('dist.external_collector')">
             <n-select :value="collectorValue" :options="collectorOptions" :loading="loadingCollectors" :disabled="!!draft.id || !externalReady" :placeholder="t('dist.external_collector')" @update:value="selectCollector" />
-            <template v-if="!draft.id && !loadingCollectors && !collectorOptions.length" #feedback>
-              {{ t(externalReady ? collectorHint : 'dist.external_disabled') }}
-              <router-link v-if="externalReady && mayManageAccounts" :to="{ name: 'UserBot' }">{{ t('platform.nav.telegram_accounts') }}</router-link>
-            </template>
           </n-form-item>
+          <n-space v-if="!draft.id && !loadingCollectors && !collectorOptions.length" align="center" size="small">
+            <n-text depth="2">{{ t(externalReady ? collectorHint : 'dist.external_disabled') }}</n-text>
+            <router-link v-if="externalReady && mayManageAccounts" :to="{ name: 'UserBot' }">{{ t('platform.nav.telegram_accounts') }}</router-link>
+          </n-space>
           <template v-if="draft.external_source.edge_device_id">
             <n-form-item v-if="draft.external_source.telegram_chat_id" :label="t('dist.external_edge_authorize')">
               <n-input :value="'sakura-worker edge allow --channel=' + draft.external_source.telegram_chat_id" readonly />
@@ -330,7 +330,7 @@ async function reload() {
       api.get(base.value),
     ]);
     if (key !== sequence) return;
-    channels.value = assets.filter(c => c.chat_type === "channel" && c.enabled);
+    channels.value = assets.filter(c => c.chat_type === "channel" && c.enabled !== false);
     rules.value = res.data.data.items;
     hostedReady.value = res.data.data.external_source_ready === true;
     edgeReady.value = res.data.data.external_edge_ready === true;

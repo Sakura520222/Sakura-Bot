@@ -5,6 +5,14 @@ export interface LoginPrompt {kind:string;nonce?:string;until_ms:number;qr_png?:
 export interface HistoryJob {id:string;account_id:string;managed_chat_id:string;community_id:string;state:string;since:number;max_messages:number;seen_count:number;saved_count:number;last_error?:string}
 interface Envelope<T>{data:T}
 const root="/v1/telegram/userbots";
+const settingsPath = "/v1/admin/telegram/userbots/settings";
+export interface HostedUserBotSettings { editable: boolean; enabled: boolean; running: boolean }
+export async function getHostedUserBotSettings() {
+  return (await api.get<Envelope<HostedUserBotSettings>>(settingsPath)).data.data;
+}
+export async function saveHostedUserBotSettings(enabled: boolean) {
+  return (await api.put<Envelope<HostedUserBotSettings>>(settingsPath, { enabled })).data.data;
+}
 const path=(id:string)=>root+"/"+encodeURIComponent(id);
 export async function hostedBots(){return (await api.get<Envelope<{enabled:boolean;eligible:boolean;items:HostedBot[]}>>(root)).data.data;}
 export async function startUserBot(){return (await api.post<Envelope<{id:string}>>(root,{consent:true})).data.data.id;}

@@ -16,6 +16,7 @@ export interface ManagedChat {
   chat_type: "group" | "supergroup" | "channel";
   title: string;
   username?: string;
+  enabled?: boolean;
 }
 
 export interface BindChallenge {

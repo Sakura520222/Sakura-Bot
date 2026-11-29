@@ -40,7 +40,9 @@ const (
 // Config 聚合 env 快照、config.json 热读器、事务持久化与配置事件总线。
 type Config struct {
 	// Env 是不可变的进程环境 + data/.env 快照。
-	Env *Env
+	Env                    *Env
+	envPath                string
+	hostedUserBotsOverride atomic.Pointer[bool]
 
 	shared  atomic.Pointer[sharedDocument]
 	runtime *RuntimeJSON
@@ -68,6 +70,7 @@ func New(envPath, jsonPath string) *Config {
 	}
 	return &Config{
 		Env:     NewEnv(envPath),
+		envPath: envPath,
 		runtime: NewRuntimeJSON(jsonPath),
 		dataDir: dir,
 		bus:     NewEventBus(),

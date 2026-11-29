@@ -41,7 +41,7 @@
         </n-space>
       </n-card>
     </section>
-    <HostedUserBotsPanel v-if="hostedAdmin" />
+    <HostedUserBotsPanel v-if="hostedAdmin || (session?.deploy_mode === 'saas' && session?.is_platform_owner)" />
     <EdgeRelayPanel v-if="hostedAdmin" />
     <UserBotView v-if="session?.legacy_admin_access" />
     <n-empty v-if="!hostedAdmin && !session?.legacy_admin_access" :description="t('custom.denied')" />

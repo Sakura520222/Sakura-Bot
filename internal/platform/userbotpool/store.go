@@ -54,7 +54,7 @@ type Store struct {
 }
 
 func Open(cfg *config.Config, db *database.PlatformDB, dialect database.Dialect) (*Store, error) {
-	if cfg == nil || cfg.Env == nil || !cfg.IsSaaSMode() || !cfg.Env.GetBoolDef("SAKURA_HOSTED_USERBOTS", false) {
+	if cfg == nil || cfg.Env == nil || !cfg.IsSaaSMode() || !cfg.HostedUserBotsEnabled() {
 		return nil, nil
 	}
 	kr, err := crypto.ParseKEKFromEnv(cfg.Env.Get(config.KeyMasterKEK))
