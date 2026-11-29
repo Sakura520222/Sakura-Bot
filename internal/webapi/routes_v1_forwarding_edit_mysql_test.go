@@ -100,7 +100,7 @@ func TestMySQLOriginalUserBotDeliveryClaims(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo := tenantstore.NewRepository(manager.PlatformDB())
-	store := distribution.New(manager.PlatformDB(), database.DialectMySQL, nil)
+	store := distribution.New(manager.PlatformDB(), database.DialectMySQL, func(context.Context, *database.TenantTx) error { return nil })
 	online := true
 	store.UseOriginalUserBot(func() bool { return online })
 	const botID int64 = 81

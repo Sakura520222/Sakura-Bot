@@ -546,7 +546,6 @@ func runBot(
 					deps.OriginalUserBot = current
 					deps.OriginalUserBotTelegramID = userbotID
 					accounts.main.Distribution().UseOriginalUserBot(current)
-					group.Go(func() error { return accounts.main.RunOriginalDistribution(runCtx) })
 					if id, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
 						group.Go(func() error {
 							return userbotpool.RunOriginalForwarding(runCtx, accounts.main.Distribution(), mediaStore, id,
@@ -562,6 +561,12 @@ func runBot(
 		}
 		if cfg.InPlaceSaaS() && embeddedTasks {
 			accounts.start(runCtx, group, deps, server)
+		}
+		if deps.OriginalUserBot != nil && accounts.main != nil {
+			if !embeddedTasks {
+				accounts.main.UseSmartDistribution(server.RewriteDistribution)
+			}
+			group.Go(func() error { return accounts.main.RunOriginalDistribution(runCtx) })
 		}
 		defer server.StopSummaryJobs()
 		if !originalWorker && cfg.WebUIEnabled() {
