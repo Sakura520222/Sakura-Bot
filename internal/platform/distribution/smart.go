@@ -153,9 +153,12 @@ func (s *Store) PrepareSmart(ctx context.Context, b *Batch, rewrite Rewrite) err
 		if strings.TrimSpace(m.Desired.Text) == "" {
 			continue
 		}
+		if len(m.Desired.Entities) != 0 && !markRewriteText(m.Desired).valid {
+			continue
+		}
 		key := smartKey(b.Rule, *m)
 		digest := policyDigest(b.Rule.Smart)
-		var output string
+		var output, state string
 		var cached bool
 		authorized := func(c context.Context, tx *database.TenantTx) error {
 			ok, err := s.validateBatch(c, tx, *b, "working")
@@ -175,7 +178,7 @@ func (s *Store) PrepareSmart(ctx context.Context, b *Batch, rewrite Rewrite) err
 			if err != nil {
 				return err
 			}
-			var storedDigest, state string
+			var storedDigest string
 			if err = row.Scan(&storedDigest, &state, &output); errors.Is(err, sql.ErrNoRows) {
 				return nil
 			} else if err != nil {
@@ -184,7 +187,7 @@ func (s *Store) PrepareSmart(ctx context.Context, b *Batch, rewrite Rewrite) err
 			if state == "invalid" {
 				return ErrSmartOutput
 			}
-			if state != "ready" || digest != storedDigest || output == "" {
+			if (state != "ready" && state != readyRichRewrite) || digest != storedDigest || output == "" {
 				return ErrSmartUnconfirmed
 			}
 			cached = true
@@ -206,11 +209,13 @@ func (s *Store) PrepareSmart(ctx context.Context, b *Batch, rewrite Rewrite) err
 			if err != nil {
 				return err
 			}
-			output = strings.TrimSpace(output)
-			state := "ready"
-			if output == "" || !m.Desired.fitsText(output) {
+			rewritten := formatRewrite(m.Desired, output)
+			if strings.TrimSpace(rewritten.Text) == "" || !m.Desired.fitsText(rewritten.Text) ||
+				!ValidTextEntities(rewritten.Text, rewritten.Entities) {
 				state = "invalid"
 				output = ""
+			} else {
+				state, output = saveRewriteText(rewritten)
 			}
 			err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
 				if err := authorized(ctx, tx); err != nil {
@@ -229,12 +234,15 @@ func (s *Store) PrepareSmart(ctx context.Context, b *Batch, rewrite Rewrite) err
 			if err != nil {
 				return err
 			}
-			if state != "ready" {
+			if state == "invalid" {
 				return ErrSmartOutput
 			}
 		}
-		m.Desired.Text = output
-		m.Desired.Entities = nil
+		resolved, ok := readRewriteText(m.Desired, state, output)
+		if !ok {
+			return ErrSmartOutput
+		}
+		m.Desired = resolved
 	}
 	return nil
 }

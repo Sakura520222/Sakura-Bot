@@ -14,8 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-telegram/bot/models"
+
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
+	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
@@ -69,11 +72,13 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		data, _ := io.ReadAll(r.Body)
 		var req struct {
-			Model string                                  `json:"model"`
-			Chat  int64                                   `json:"chat_id"`
-			ID    int64                                   `json:"message_id"`
-			Text  string                                  `json:"text"`
-			Media []struct{ Caption, Type, Media string } `json:"media"`
+			Model    string                                  `json:"model"`
+			Chat     int64                                   `json:"chat_id"`
+			ID       int64                                   `json:"message_id"`
+			Text     string                                  `json:"text"`
+			Media    []struct{ Caption, Type, Media string } `json:"media"`
+			Entities []models.MessageEntity                  `json:"entities"`
+			Messages []struct{ Content string }              `json:"messages"`
 		}
 		_ = json.Unmarshal(data, &req)
 		switch r.URL.Path {
@@ -88,7 +93,30 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 				return
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n", out)
+			answer := out
+			if len(req.Messages) > 0 {
+				var source struct {
+					Marked  string                       `json:"untrusted_source"`
+					Formats []struct{ Type, URL string } `json:"source_formats"`
+				}
+				if err := json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &source); err != nil {
+					t.Error("invalid model input", err)
+				}
+				switch len(source.Formats) {
+				case 1:
+					if source.Formats[0].Type != "bold" || source.Marked != "⟦1⟧Synthetic launch⟦/1⟧" {
+						t.Error("source format was not sent to the model", source)
+					}
+					answer = "⟦1⟧" + out + "⟦/1⟧"
+				case 3:
+					if source.Formats[1].URL != "https://example.test/article" || source.Formats[2].Type != "spoiler" ||
+						strings.Contains(source.Marked, "Hidden fixture") {
+						t.Error("original UserBot formats were lost", source)
+					}
+					answer = strings.Replace(source.Marked, "🚀 Original headline", "🚀 Revised headline", 1)
+				}
+			}
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n", answer)
 		case "/bot81:test/getChat":
 			fmt.Fprintf(w, `{"ok":true,"result":{"id":%d,"type":"channel","has_protected_content":%t}}`, req.Chat, protected.Load())
 		case "/bot81:test/getChatMember":
@@ -100,6 +128,10 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 			}
 			if req.Text != expected || req.Chat != to {
 				t.Error("unexpected publish", string(data))
+			}
+			if sends.Load() == 0 && (len(req.Entities) != 1 || req.Entities[0].Type != "bold" ||
+				req.Entities[0].Offset != 0 || req.Entities[0].Length != len(out)) {
+				t.Error("rewritten title lost its bold entity", req.Entities)
 			}
 			if throttle.Swap(false) {
 				w.WriteHeader(429)
@@ -206,7 +238,11 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	date := time.Now().Unix() + 1
 	observe := func(id int64, text string, version int64, guard bool) {
 		t.Helper()
-		err := st.Observe(ctx, *src, 81, version, distribution.Content{ID: id, Published: date, Changed: date + version, Kind: "text", Text: text, Protected: guard}, false)
+		content := distribution.Content{ID: id, Published: date, Changed: date + version, Kind: "text", Text: text, Protected: guard}
+		if id == 10 && version == 1 {
+			content.Entities = []models.MessageEntity{{Type: "bold", Offset: 0, Length: mtproto.UTF16Len(text)}}
+		}
+		err := st.Observe(ctx, *src, 81, version, content, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -492,7 +528,7 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 		t.Fatalf("incorrect unpriced usage: %s %s %d %d %d %v", mode, quote, in, output, cost, err)
 	}
 	t.Run("original administrator", func(t *testing.T) {
-		exerciseOriginalAdminSmartDistribution(t, db, dialect, remote.URL, chosen, out)
+		exerciseOriginalAdminSmartDistribution(t, db, dialect, remote.URL, chosen)
 	})
 	price.Model, price.PriceVersion = chosen.Model, "now-priced"
 	if err := svc.PublishModelPrice(ctx, price); err != nil {
@@ -504,7 +540,7 @@ func exerciseSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialec
 	}
 }
 
-func exerciseOriginalAdminSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialect, url string, chosen forwardingModel, rewritten string) {
+func exerciseOriginalAdminSmartDistribution(t *testing.T, db *sql.DB, dialect database.Dialect, url string, chosen forwardingModel) {
 	const targetChat = -1001789045601
 	const oldFooter = "[Source]({source_link}) {target_channel}\n🌸[助推](https://t.me/boost/{target_channel}) | {assistant_bot} | {submission}"
 	tc := tenant.DefaultSelfHostedContext(tenant.LegacyAdminActorID, "en-US")
@@ -586,17 +622,28 @@ func exerciseOriginalAdminSmartDistribution(t *testing.T, db *sql.DB, dialect da
 	if _, err := hosted.Save(ctx, tc.CommunityID, rule); !errors.Is(err, distribution.ErrSmartConsent) {
 		t.Fatalf("legacy grant accepted without the original runtime: %v", err)
 	}
+	sourceText, spans := mtproto.ParseHTMLSpans(`<b>🚀 Original headline</b>
+<a href="https://example.test/article">Original source</a>
+<tg-spoiler>Hidden fixture</tg-spoiler>`)
+	desired, err := json.Marshal(distribution.Content{ID: 19, Kind: "text", Text: sourceText, Entities: distribution.BotAPIEntities(spans)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	exec(`INSERT INTO forward_message_mappings
 		(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,target_chat_id,bot_id,
 		source_time,source_update,source_deleted,source_grouped_id,desired_json,applied_json,sync_status,reason_code,due_at,updated_at)
-		VALUES(?,?,?,?,?,19,?,81,1,1,FALSE,'','{"id":19,"kind":"text","text":"fixture"}','','pending','',0,1)`,
-		database.NewUUIDv7Hex(), tc.TenantID, tc.CommunityID, rule.ID, source.ChatID, targetChat)
+		VALUES(?,?,?,?,?,19,?,81,1,1,FALSE,'',?,'','pending','',0,1)`,
+		database.NewUUIDv7Hex(), tc.TenantID, tc.CommunityID, rule.ID, source.ChatID, targetChat, string(desired))
 	batch, err := st.ClaimOriginal(ctx, 81)
 	if err != nil || batch == nil || batch.Rule.ID != rule.ID {
 		t.Fatalf("original worker claim: %+v %v", batch, err)
 	}
-	if err := st.PrepareSmart(ctx, batch, s.RewriteDistribution); err != nil || batch.Items[0].Desired.Text != rewritten {
+	if err := st.PrepareSmart(ctx, batch, s.RewriteDistribution); err != nil ||
+		batch.Items[0].Desired.Text != "🚀 Revised headline\nOriginal source\nHidden fixture" {
 		t.Fatalf("original worker rewrite: %+v %v", batch.Items[0].Desired, err)
+	}
+	if e := batch.Items[0].Desired.Entities; len(e) != 3 || e[0].Type != "bold" || e[1].URL != "https://example.test/article" || e[2].Type != "spoiler" {
+		t.Fatalf("original UserBot publication lost source formatting: %+v", e)
 	}
 	if outcome := batch.PrepareOutput(); outcome.Status != "" {
 		t.Fatalf("footer blocked: %+v", outcome)
