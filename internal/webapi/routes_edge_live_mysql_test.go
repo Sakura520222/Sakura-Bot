@@ -171,8 +171,10 @@ func TestMySQLEdgeRelayLivePublicSource(t *testing.T) {
 			t.Logf("Telegram account authorization QR expires at %s", expires.UTC().Format(time.RFC3339))
 			return nil
 		},
-		SRP: func(context.Context, userbotpool.SRPParameters) (userbotpool.Proof, error) {
-			return userbotpool.Proof{}, errors.New("the test account requires local second-factor entry")
+		SRP: func(ctx context.Context, params userbotpool.SRPParameters) (userbotpool.Proof, error) {
+			_ = os.Remove(qrPath)
+			t.Log("waiting for the test account's locally computed Telegram SRP proof")
+			return waitForEdgeLiveSRPProof(ctx, qrDir, params)
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -244,4 +246,48 @@ func TestMySQLEdgeRelayLivePublicSource(t *testing.T) {
 		}
 	}
 	t.Fatal("no real, nonempty public-channel content reached the edge forwarding rule")
+}
+
+// Only Telegram's public challenge and a nonce-bound SRP proof are exchanged.
+// The proof is computed on the tester's own device.
+func waitForEdgeLiveSRPProof(ctx context.Context, dir string, params userbotpool.SRPParameters) (userbotpool.Proof, error) {
+	challengePath := filepath.Join(dir, "telegram-srp.json")
+	proofPath := filepath.Join(dir, "telegram-proof.json")
+	nonce := database.NewUUIDv7Hex()
+	challenge, err := json.Marshal(userbotpool.Prompt{Kind: "srp", Nonce: nonce, SRP: &params})
+	if err != nil {
+		return userbotpool.Proof{}, err
+	}
+	defer os.Remove(challengePath)
+	defer os.Remove(challengePath + ".next")
+	defer os.Remove(proofPath)
+	if err := os.WriteFile(challengePath+".next", challenge, 0600); err != nil {
+		return userbotpool.Proof{}, err
+	}
+	if err := os.Rename(challengePath+".next", challengePath); err != nil {
+		return userbotpool.Proof{}, err
+	}
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		raw, err := os.ReadFile(proofPath)
+		if err == nil {
+			var proof userbotpool.Proof
+			_ = os.Remove(proofPath)
+			if len(raw) > 2048 || json.Unmarshal(raw, &proof) != nil ||
+				len(proof.A) != 256 || len(proof.M1) != 32 {
+				return userbotpool.Proof{}, errors.New("invalid locally computed Telegram SRP proof")
+			}
+			if proof.Nonce == nonce {
+				return proof, nil
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return userbotpool.Proof{}, err
+		}
+		select {
+		case <-ctx.Done():
+			return userbotpool.Proof{}, ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
