@@ -24,6 +24,7 @@ type Store struct {
 	admit             func(context.Context, *database.TenantTx) error
 	now               func() time.Time
 	originalUserBot   func() bool
+	originalMedia     bool
 	footerBotUsername func() string
 	originalAdmin     bool
 }
@@ -35,6 +36,8 @@ func New(db *database.PlatformDB, d database.Dialect, admit func(context.Context
 // UseOriginalUserBot supplies the established account of the in-place service.
 func (s *Store) UseOriginalUserBot(connected func() bool)    { s.originalUserBot = connected }
 func (s *Store) UseFooterBotUsername(username func() string) { s.footerBotUsername = username }
+
+func (s *Store) EnableOriginalMediaRelay() { s.originalMedia = true }
 
 // AllowOriginalAdmin recognizes the authenticated local administrator in the in-place runtime.
 func (s *Store) AllowOriginalAdmin() { s.originalAdmin = true }

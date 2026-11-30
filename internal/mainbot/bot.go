@@ -547,6 +547,9 @@ func runBot(
 					deps.OriginalUserBot = current
 					deps.OriginalUserBotTelegramID = userbotID
 					accounts.main.Distribution().UseOriginalUserBot(current)
+					accounts.main.UseOriginalMediaRelay(func(ctx context.Context, w distribution.ExternalMediaWork) (string, distribution.Outcome) {
+						return userbotpool.PrepareOriginalForwardingMedia(ctx, user.Client, bot, w)
+					})
 					if id, ok := tg.BotIDFromToken(botOpts.BotToken); ok {
 						group.Go(func() error {
 							return userbotpool.RunOriginalForwarding(runCtx, accounts.main.Distribution(), mediaStore, id,

@@ -221,15 +221,43 @@ func (c *Client) uploadMediaItem(ctx context.Context, up *uploader.Uploader, ite
 		return &tg.InputMediaUploadedPhoto{File: inputFile, Spoiler: item.Spoiler}, nil
 	}
 
+	attributes := []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: fileName}}
+	attributes = append(attributes, item.DocumentAttributes...)
 	return &tg.InputMediaUploadedDocument{
-		ForceFile: item.ForceDocument,
-		Spoiler:   item.Spoiler,
-		File:      inputFile,
-		MimeType:  mimeType,
-		Attributes: []tg.DocumentAttributeClass{
-			&tg.DocumentAttributeFilename{FileName: fileName},
-		},
+		ForceFile:  item.ForceDocument,
+		Spoiler:    item.Spoiler,
+		File:       inputFile,
+		MimeType:   mimeType,
+		Attributes: attributes,
 	}, nil
+}
+
+// StageChannelMedia registers an upload under this Bot without publishing a message.
+func (c *Client) StageChannelMedia(ctx context.Context, chat int64, username string, item MediaUpload) (*MediaAttachment, error) {
+	api := c.API()
+	if api == nil {
+		return nil, errors.New("mtproto client not initialized")
+	}
+	channel, err := c.channelInput(ctx, api, chat, username)
+	if err != nil {
+		return nil, err
+	}
+	up := uploader.NewUploader(api).WithPartSize(uploader.MaximumPartSize).WithThreads(4)
+	media, err := c.uploadMediaItem(ctx, up, item)
+	if err != nil {
+		return nil, err
+	}
+	saved, err := api.MessagesUploadMedia(ctx, &tg.MessagesUploadMediaRequest{
+		Peer: &tg.InputPeerChannel{ChannelID: channel.ChannelID, AccessHash: channel.AccessHash}, Media: media,
+	})
+	if err != nil {
+		return nil, err
+	}
+	attachment := extractMediaAttachment(saved)
+	if attachment == nil {
+		return nil, errors.New("Telegram returned no attachment for the upload")
+	}
+	return attachment, nil
 }
 
 // SendMedia 上传并发送单个媒体文件（图片或通用文档），支持说明文字与内联键盘。
@@ -243,7 +271,6 @@ func (c *Client) SendMedia(ctx context.Context, target any, item MediaUpload, op
 	if err != nil {
 		return 0, err
 	}
-
 	up := uploader.NewUploader(api)
 	media, err := c.uploadMediaItem(ctx, up, item)
 	if err != nil {

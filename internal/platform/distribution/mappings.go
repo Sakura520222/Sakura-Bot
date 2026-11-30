@@ -109,7 +109,12 @@ func (s *Store) Retry(ctx context.Context, c, rule, id string) error {
 		} else if err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',attempts=0,due_at=0,lease_id='' WHERE tenant_id=? AND community_id=? AND rule_id=? AND (id=? OR (?<>'' AND ?=0 AND source_grouped_id=? AND target_message_id=0)) AND sync_status IN ('failed','blocked') AND reason_code NOT IN ('protected_content','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid','external_media_unsupported','external_media_too_large','native_edit_unsupported')`, tid, c, rule, id, album, target, album)
+		res, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings SET
+ media_pending=CASE WHEN reason_code='external_media_too_large' THEN TRUE ELSE media_pending END,
+ sync_status='pending',reason_code='',attempts=0,due_at=0,lease_id=''
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND (id=? OR (?<>'' AND ?=0 AND source_grouped_id=? AND target_message_id=0))
+ AND sync_status IN ('failed','blocked') AND reason_code NOT IN ('protected_content','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid','external_media_unsupported','native_edit_unsupported')
+ AND (reason_code<>'external_media_too_large' OR (? AND source_deleted=FALSE AND desired_json<>''))`, tid, c, rule, id, album, target, album, r.External != nil && !r.ExternalNative())
 		if err != nil {
 			return err
 		}
@@ -294,6 +299,11 @@ func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule
 				}
 			}
 		}
+		if r.External != nil && c.Album == "" {
+			if filtered := (Batch{Rule: r, Items: []Mapping{{Desired: c}}}).FilterSource(); filtered.Status != "" {
+				state, reason = filtered.Status, filtered.Code
+			}
+		}
 		raw, err := json.Marshal(c)
 		if err != nil {
 			return err
@@ -329,8 +339,10 @@ func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule
 		_, err = tx.ExecContext(ctx, `INSERT INTO forward_message_mappings(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,source_grouped_id,target_chat_id,bot_id,source_time,source_update,source_pts,source_deleted,desired_json,applied_json,sync_status,reason_code,due_at,updated_at,media_pending,media_asset,source_hash)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?,?)`, database.NewUUIDv7Hex(), r.Tenant, r.Community, r.ID, r.SourceChat, c.ID, album, r.TargetChat, bot, clock, seq, pts, deleted, payload, state, reason, due, now, mediaPending, asset, sourceHash)
 	}
-	if err == nil && !exists && album != "" && state == "pending" {
-		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',due_at=? WHERE tenant_id=? AND rule_id=? AND source_grouped_id=? AND target_message_id=0 AND sync_status='blocked' AND reason_code='album_incomplete' AND desired_json<>''`, due, r.Tenant, r.ID, album)
+	if err == nil && album != "" && state == "pending" && (!exists || r.External != nil && m.TargetID == 0) {
+		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='pending',reason_code='',due_at=?
+ WHERE tenant_id=? AND rule_id=? AND source_grouped_id=? AND target_message_id=0 AND source_deleted=FALSE AND sync_status='blocked'
+ AND (reason_code='album_incomplete' OR (? AND SUBSTR(reason_code,1,7)='filter_')) AND desired_json<>''`, due, r.Tenant, r.ID, album, r.External != nil)
 	}
 	return err
 }
@@ -353,6 +365,25 @@ type Batch struct {
 	Lease             string
 	Publish           bool
 	OutputTransformed bool
+}
+
+func albumMappings(ctx context.Context, tx *database.TenantTx, r Rule, m Mapping) ([]Mapping, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT "+mapFields+" FROM forward_message_mappings WHERE tenant_id=? AND rule_id=? AND source_grouped_id=? AND bot_id=? ORDER BY source_message_id LIMIT 11", r.Tenant, r.ID, m.Album, m.Bot)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Mapping
+	for rows.Next() {
+		item, err := scanMap(rows)
+		if err != nil {
+			return nil, err
+		}
+		if !item.Deleted {
+			items = append(items, item)
+		}
+	}
+	return items, rows.Err()
 }
 
 func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
@@ -483,23 +514,14 @@ func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collecto
 			}
 		}
 		if b.Publish && m.Album != "" {
-			rows, err := tx.QueryContext(ctx, "SELECT "+mapFields+" FROM forward_message_mappings WHERE tenant_id=? AND rule_id=? AND source_grouped_id=? AND bot_id=? ORDER BY source_message_id LIMIT 11", tid, id, m.Album, bot)
+			b.Items, err = albumMappings(ctx, tx, r, m)
 			if err != nil {
 				return err
 			}
-			b.Items = nil
 			var latest int64
 			var problem string
 			var waiting bool
-			for rows.Next() {
-				item, err := scanMap(rows)
-				if err != nil {
-					rows.Close()
-					return err
-				}
-				if item.Deleted {
-					continue
-				}
+			for _, item := range b.Items {
 				if item.TargetID != 0 || item.Status == "unknown" || item.Status == "sending" {
 					problem = "album_already_dispatched"
 				} else if item.Desired.Kind == "" {
@@ -512,11 +534,6 @@ func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collecto
 				if item.Due > latest {
 					latest = item.Due
 				}
-				b.Items = append(b.Items, item)
-			}
-			rows.Close()
-			if err = rows.Err(); err != nil {
-				return err
 			}
 			if waiting {
 				return nil
@@ -534,7 +551,7 @@ func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collecto
 			}
 		}
 		leaseDuration := time.Minute
-		if r.Mode == "smart" {
+		if r.Mode == "smart" || b.UsesOriginalMediaRelay() {
 			leaseDuration = 4 * time.Minute
 		}
 		for _, item := range b.Items {

@@ -38,10 +38,11 @@ func readForwardingMediaPage(ctx context.Context, client *mtproto.Client, w dist
 		return page, err
 	}
 	client.Peers().ApplyUsersChats(nil, []tg.ChatClass{channel})
-	attachment, err := forwardingAttachment(ctx, client, w, name)
+	msg, err := forwardingMediaMessage(ctx, client, w, name)
 	if err != nil {
 		return page, err
 	}
+	attachment := msg.Media
 	data, err := client.DownloadMediaBytes(ctx, attachment, limit)
 	if err != nil {
 		return page, err
@@ -50,7 +51,7 @@ func readForwardingMediaPage(ctx context.Context, client *mtproto.Client, w dist
 	if err != nil {
 		return page, err
 	}
-	if _, err = forwardingAttachment(ctx, client, w, name); err != nil {
+	if _, err = forwardingMediaMessage(ctx, client, w, name); err != nil {
 		return page, err
 	}
 	page.account.peer, page.account.name = peer, name
@@ -58,7 +59,7 @@ func readForwardingMediaPage(ctx context.Context, client *mtproto.Client, w dist
 	return page, nil
 }
 
-func forwardingAttachment(ctx context.Context, client *mtproto.Client, w distribution.ExternalMediaWork, username string) (*mtproto.MediaAttachment, error) {
+func forwardingMediaMessage(ctx context.Context, client *mtproto.Client, w distribution.ExternalMediaWork, username string) (*mtproto.IncomingMessage, error) {
 	msg, err := client.FetchChannelMessage(ctx, w.Rule.SourceChat, username, w.Mapping.SourceID)
 	if err != nil {
 		return nil, err
@@ -74,7 +75,7 @@ func forwardingAttachment(ctx context.Context, client *mtproto.Client, w distrib
 		c.Kind != w.Mapping.Desired.Kind || c.Media.Unique != w.Mapping.Desired.Media.Unique {
 		return nil, errForwardingMediaChanged
 	}
-	return msg.Media, nil
+	return msg, nil
 }
 
 func forwardingFilename(attachment *mtproto.MediaAttachment, kind string) string {

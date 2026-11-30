@@ -6,13 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/ratelimit"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/go-telegram/bot/models"
-	"strings"
-	"time"
 )
 
 func (r *Runtime) Distribution() *distribution.Store                 { return r.distribution }
@@ -169,6 +171,11 @@ func (r *Runtime) processDistribution(ctx context.Context, claim func(context.Co
 	defer cancel()
 	pre := distribution.Outcome{}
 	m := b.Items[0]
+	originalMedia := r.originalMedia != nil && b.UsesOriginalMediaRelay()
+	var sourceMedia []distribution.Mapping
+	if originalMedia {
+		sourceMedia = slices.Clone(b.Items)
+	}
 	if !m.Deleted && m.Desired.Kind == "" {
 		pre = distribution.Outcome{Status: "blocked", Code: "protected_content"}
 	}
@@ -184,7 +191,7 @@ func (r *Runtime) processDistribution(ctx context.Context, claim func(context.Co
 		pre = b.PrepareOutput()
 	}
 	var assets map[int64]mediaassets.Asset
-	if pre.Status == "" && b.Rule.External != nil && !m.Deleted && (m.Desired.Kind != "text" || len(b.Items) > 1) {
+	if pre.Status == "" && !originalMedia && b.Rule.External != nil && !m.Deleted && (m.Desired.Kind != "text" || len(b.Items) > 1) {
 		assets, pre = r.prepareExternalAssets(work, *b)
 	}
 	if pre.Status == "" && review && b.Publish && b.Rule.External == nil {
@@ -215,6 +222,10 @@ func (r *Runtime) processDistribution(ctx context.Context, claim func(context.Co
 		pre = r.reserveDistribution(sendCtx, *b)
 		stop()
 	}
+	var uploaded map[int64]string
+	if pre.Status == "" && originalMedia {
+		uploaded, pre = r.prepareOriginalMedia(ctx, *b, sourceMedia)
+	}
 	if pre.Code == "telegram_429" {
 		if err := r.floodWait(ctx, b.Rule.TargetChat, pre.Delay); err != nil {
 			return true, err
@@ -241,7 +252,7 @@ func (r *Runtime) processDistribution(ctx context.Context, claim func(context.Co
 		}
 		var out distribution.Outcome
 		if current.Rule.External != nil && !current.Items[0].Deleted && (current.Items[0].Desired.Kind != "text" || len(current.Items) > 1) {
-			out = r.deliverExternalMedia(call, current, assets)
+			out = r.deliverExternalMedia(call, current, assets, uploaded)
 		} else {
 			out = r.deliver(call, current)
 		}

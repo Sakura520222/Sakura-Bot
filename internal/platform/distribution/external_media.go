@@ -28,6 +28,25 @@ func SameSourceMedia(source, applied Content) bool {
 		source.Media.Unique == applied.Media.Origin && applied.Media.File != ""
 }
 
+// UsesOriginalMediaRelay selects MTProto staging when the batch contains an
+// attachment larger than the Bot API can receive as multipart data.
+func (b Batch) UsesOriginalMediaRelay() bool {
+	r := b.Rule
+	if r.Tenant != tenant.DefaultTenantID || r.Community != tenant.DefaultCommunityID ||
+		r.External == nil || r.External.UserBot != OriginalUserBotID || r.ExternalNative() {
+		return false
+	}
+	var oversized bool
+	for _, item := range b.Items {
+		limit := ExternalMediaLimit(item.Desired.Kind)
+		if item.Deleted || limit == 0 || item.Desired.Media.Unique == "" {
+			return false
+		}
+		oversized = oversized || item.Desired.Media.Size > limit && !SameSourceMedia(item.Desired, item.Applied)
+	}
+	return oversized
+}
+
 type ExternalMediaWork struct {
 	Rule    Rule
 	Mapping Mapping
@@ -86,9 +105,42 @@ func (s *Store) nextExternalMedia(ctx context.Context, account, edge string, bot
 		if err != nil {
 			return err
 		}
-		if m.Bot == bot && pendingExternalMedia(m, s.now().UnixMilli()) {
-			work = &ExternalMediaWork{Rule: r, Mapping: m}
+		now := s.now().UnixMilli()
+		if m.Bot != bot || !pendingExternalMedia(m, now) {
+			return nil
 		}
+		b := Batch{Rule: r, Items: []Mapping{m}, Publish: m.TargetID == 0}
+		if b.Publish && m.Album != "" {
+			b.Items, err = albumMappings(ctx, tx, r, m)
+			if err != nil {
+				return err
+			}
+			for _, item := range b.Items {
+				if item.TargetID > 0 || item.Desired.Kind == "" || item.Status == "unknown" || item.Status == "sending" {
+					// Preserve the delivery checks for a partially sent or unavailable album.
+					b.Items = nil
+					break
+				}
+				if item.Due > now && (item.Status == "pending" || item.Status == "working") {
+					return nil
+				}
+			}
+		}
+		if filtered := b.FilterSource(); filtered.Status != "" {
+			_, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status=?,reason_code=?,updated_at=?,lease_id=''
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND bot_id=? AND source_deleted=FALSE
+ AND (id=? OR (? AND source_grouped_id=? AND target_message_id=0)) AND sync_status IN ('pending','working')`,
+				filtered.Status, filtered.Code, now, r.Tenant, r.Community, r.ID, bot, m.ID, b.Publish && m.Album != "", m.Album)
+			return err
+		}
+		if s.originalMedia && b.UsesOriginalMediaRelay() {
+			_, err := tx.ExecContext(ctx, `UPDATE forward_message_mappings SET media_pending=FALSE,reason_code='',updated_at=?
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND bot_id=? AND source_deleted=FALSE AND media_pending=TRUE
+ AND (id=? OR (? AND source_grouped_id=? AND target_message_id=0)) AND sync_status IN ('pending','working')`,
+				now, r.Tenant, r.Community, r.ID, bot, m.ID, b.Publish && m.Album != "", m.Album)
+			return err
+		}
+		work = &ExternalMediaWork{Rule: r, Mapping: m}
 		return nil
 	})
 	return work, err

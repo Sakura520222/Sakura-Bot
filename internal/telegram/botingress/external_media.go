@@ -88,17 +88,19 @@ func replacementSupported(kind string) bool {
 	}
 }
 
-func (r *Runtime) deliverExternalMedia(ctx context.Context, b distribution.Batch, assets map[int64]mediaassets.Asset) distribution.Outcome {
+func (r *Runtime) deliverExternalMedia(ctx context.Context, b distribution.Batch, assets map[int64]mediaassets.Asset, uploaded map[int64]string) distribution.Outcome {
 	if !b.Publish {
-		return r.editExternalMedia(ctx, b, assets)
+		return r.editExternalMedia(ctx, b, assets, uploaded)
 	}
 	if len(b.Items) > 1 {
-		return r.publishExternalAlbum(ctx, b, assets)
+		return r.publishExternalAlbum(ctx, b, assets, uploaded)
 	}
 	m := b.Items[0]
 	kind := m.Desired.Kind
 	method := deliveryMediaMethod(kind)
-	if method == "" || assets[m.SourceID].ID == "" {
+	file := uploaded[m.SourceID]
+	asset := assets[m.SourceID]
+	if method == "" || (file == "" && asset.ID == "") {
 		return distribution.Outcome{Status: "blocked", Code: "external_media_unsupported"}
 	}
 	args := externalCaption(m.Desired, true)
@@ -107,7 +109,14 @@ func (r *Runtime) deliverExternalMedia(ctx context.Context, b distribution.Batch
 		args["reply_parameters"] = map[string]any{"message_id": b.ReplyTarget, "allow_sending_without_reply": true}
 	}
 	var raw json.RawMessage
-	if err := r.api.CallMultipartOnce(ctx, r.token, method, args, []tg.MultipartFile{r.externalPart(kind, assets[m.SourceID])}, &raw); err != nil {
+	var err error
+	if file != "" {
+		args[kind] = file
+		err = r.api.CallMethodOnce(ctx, r.token, method, args, &raw)
+	} else {
+		err = r.api.CallMultipartOnce(ctx, r.token, method, args, []tg.MultipartFile{r.externalPart(kind, asset)}, &raw)
+	}
+	if err != nil {
 		return distError(err, true, m.Attempts)
 	}
 	return externalMediaReceipts(b, []json.RawMessage{raw})
@@ -136,32 +145,44 @@ func deliveryMediaMethod(kind string) string {
 	}
 }
 
-func (r *Runtime) publishExternalAlbum(ctx context.Context, b distribution.Batch, assets map[int64]mediaassets.Asset) distribution.Outcome {
+func (r *Runtime) publishExternalAlbum(ctx context.Context, b distribution.Batch, assets map[int64]mediaassets.Asset, uploaded map[int64]string) distribution.Outcome {
 	if !externalAlbumSupported(b.Items) {
 		return distribution.Outcome{Status: "blocked", Code: "external_media_unsupported"}
 	}
 	input := make([]map[string]any, 0, len(b.Items))
 	files := make([]tg.MultipartFile, 0, len(b.Items))
 	for i, m := range b.Items {
+		media := externalCaption(m.Desired, true)
+		media["type"] = m.Desired.Kind
+		if file := uploaded[m.SourceID]; file != "" {
+			media["media"] = file
+			input = append(input, media)
+			continue
+		}
 		a := assets[m.SourceID]
 		if a.ID == "" {
 			return distribution.Outcome{Status: "blocked", Code: "external_media_unavailable"}
 		}
 		field := "attachment" + strconv.Itoa(i)
-		media := externalCaption(m.Desired, true)
-		media["type"], media["media"] = m.Desired.Kind, "attach://"+field
+		media["media"] = "attach://" + field
 		input = append(input, media)
 		files = append(files, r.externalPart(field, a))
 	}
 	args := map[string]any{"chat_id": b.Rule.TargetChat, "media": input}
 	var raw []json.RawMessage
-	if err := r.api.CallMultipartOnce(ctx, r.token, "sendMediaGroup", args, files, &raw); err != nil {
+	var err error
+	if len(files) == 0 {
+		err = r.api.CallMethodOnce(ctx, r.token, "sendMediaGroup", args, &raw)
+	} else {
+		err = r.api.CallMultipartOnce(ctx, r.token, "sendMediaGroup", args, files, &raw)
+	}
+	if err != nil {
 		return distError(err, true, b.Items[0].Attempts)
 	}
 	return externalMediaReceipts(b, raw)
 }
 
-func (r *Runtime) editExternalMedia(ctx context.Context, b distribution.Batch, assets map[int64]mediaassets.Asset) distribution.Outcome {
+func (r *Runtime) editExternalMedia(ctx context.Context, b distribution.Batch, assets map[int64]mediaassets.Asset, uploaded map[int64]string) distribution.Outcome {
 	m := b.Items[0]
 	c := m.Desired
 	same := distribution.SameSourceMedia(c, m.Applied)
@@ -197,6 +218,9 @@ func (r *Runtime) editExternalMedia(ctx context.Context, b distribution.Batch, a
 	var err error
 	if same {
 		input["media"] = c.Media.File
+		err = r.api.CallMethodOnce(ctx, r.token, "editMessageMedia", args, &raw)
+	} else if file := uploaded[m.SourceID]; file != "" {
+		input["media"] = file
 		err = r.api.CallMethodOnce(ctx, r.token, "editMessageMedia", args, &raw)
 	} else if asset := assets[m.SourceID]; asset.ID != "" {
 		input["media"] = "attach://attachment"

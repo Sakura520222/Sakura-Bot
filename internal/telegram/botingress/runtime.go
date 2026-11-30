@@ -46,6 +46,7 @@ type Runtime struct {
 	smartRewrite                      distribution.Rewrite
 	targetReader                      channelMessageReader
 	richPublisher                     nativeRichPublisher
+	originalMedia                     originalMediaPrepare
 	forwardingMedia                   *mediaassets.Store
 	pollingAssistant                  bool
 	qaWebhookKeys                     *crypto.KeyRing

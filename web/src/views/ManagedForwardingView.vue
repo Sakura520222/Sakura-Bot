@@ -125,7 +125,7 @@
       <n-list v-else><n-list-item v-for="m in items" :key="m.id">
         <n-space align="center"><strong>#{{ m.source_message_id }} → {{ m.target_message_id ? '#'+m.target_message_id : '—' }}</strong><n-tag size="small">{{ t('dist.state.'+m.status) }}</n-tag></n-space>
         <n-text v-if="m.reason" depth="3">{{ t('dist.reason.'+m.reason) }}</n-text>
-        <n-button v-if="m.rule_id === selected?.id && ['blocked','failed'].includes(m.status) && !['protected_content','external_media_unsupported','external_media_too_large','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid','native_edit_unsupported'].includes(m.reason) && selected?.enabled" size="tiny" secondary :disabled="busy" @click="retry(m)">{{ t("webhook.retry") }}</n-button>
+        <n-button v-if="m.rule_id === selected?.id && ['blocked','failed'].includes(m.status) && !['protected_content','external_media_unsupported','album_already_dispatched','smart_result_unconfirmed','smart_output_invalid','native_edit_unsupported'].includes(m.reason) && selected?.enabled" size="tiny" secondary :disabled="busy" @click="retry(m)">{{ t("webhook.retry") }}</n-button>
       </n-list-item></n-list>
     </n-modal>
   </div>

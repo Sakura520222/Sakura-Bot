@@ -214,14 +214,15 @@ type PollSendOptions struct {
 
 // MediaUpload 描述待上传发送的单个媒体项（用于转发重传、投稿发布等）。
 type MediaUpload struct {
-	Data          []byte // 内存数据（与 FilePath 二选一）
-	FilePath      string // 本地文件路径
-	FileName      string
-	MimeType      string
-	ForceDocument bool
-	Spoiler       bool // media itself is covered until the recipient opens it
-	Caption       string
-	ParseMode     string
+	Data               []byte // 内存数据（与 FilePath 二选一）
+	FilePath           string // 本地文件路径
+	FileName           string
+	MimeType           string
+	ForceDocument      bool
+	Spoiler            bool // media itself is covered until the recipient opens it
+	Caption            string
+	ParseMode          string
+	DocumentAttributes []tg.DocumentAttributeClass
 }
 
 // ChannelInfo 描述频道/超级群的解析详情。

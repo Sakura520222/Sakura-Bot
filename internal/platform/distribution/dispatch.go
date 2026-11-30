@@ -36,7 +36,7 @@ func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batc
 		}
 		stale = paging
 	}
-	if !stale && b.Publish && b.needsReview() && b.Items[0].Album != "" {
+	if !stale && b.Publish && (b.needsReview() || b.UsesOriginalMediaRelay()) && b.Items[0].Album != "" {
 		first := b.Items[0]
 		row, err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_message_mappings
  WHERE tenant_id=? AND community_id=? AND rule_id=? AND source_grouped_id=? AND bot_id=? AND source_deleted=FALSE`,
@@ -77,6 +77,28 @@ func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batc
 		return false, err
 	}
 	return true, nil
+}
+
+// RenewMediaPreparation keeps the working lease alive while the source file
+// moves through MTProto. The send fence is acquired only after preparation.
+func (s *Store) RenewMediaPreparation(ctx context.Context, b Batch) (bool, error) {
+	if !b.UsesOriginalMediaRelay() {
+		return false, ErrRule
+	}
+	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: b.Rule.Tenant, CommunityID: b.Rule.Community})
+	var valid bool
+	err := s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		var err error
+		valid, err = s.validateBatch(ctx, tx, b, "working")
+		if err != nil || !valid {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET due_at=?
+ WHERE tenant_id=? AND community_id=? AND rule_id=? AND lease_id=? AND sync_status='working'`,
+			s.now().Add(4*time.Minute).UnixMilli(), b.Rule.Tenant, b.Rule.Community, b.Rule.ID, b.Lease)
+		return err
+	})
+	return valid, err
 }
 
 func (s *Store) Dispatch(ctx context.Context, b Batch, pre Outcome, deliver Deliver) error {
