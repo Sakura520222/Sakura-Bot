@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `894c8f3`（V65，含 §5.63 控制台响应热修和 §5.64 智能助手频道标签修复）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `5cce466`（V69，见 §5.80）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 生产升级和回滚点见 §5.58、§5.59、§5.63、§5.64。下一次 Webhook 交接候选为 §5.67 的 `362d8c4`，按 §5.37 的条件在原实例切换。
+> 本次升级的回滚点见 §5.80。下次 Webhook 交接需基于本次修订构建，按 §5.37 的条件切换。
 
 ---
 
@@ -953,6 +953,95 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 两轮隔离 MySQL 与模拟 Telegram 验收通过，覆盖权限隔离、幂等创建、版本冲突、取消、两个 Worker、权限撤销、回执中断和发件前租约失效。桌面和移动端通过格式工具、预览、计划保存、编辑定位和取消。全量 Go、59 项 WebUI 和租户 SQL 门禁通过。
 - 累计候选 `362d8c4` 已在 `server` 核验三个程序、246 个 WebUI 文件和启动配置，保留原 8081 的 98 个旧静态资源。镜像为 `sakura-bot:saas-inplace-362d8c4`，ID 为 `sha256:3702ff1cbf1e13fea21c3709fda417b836bd30b598a710512a6ed343f6f4c77f`。发布清单位于 `D:\Sakura-Bot-releases\saas-inplace-362d8c4\release.txt`。
 - 原 Compose 的只读预检返回 2。Telegram 待投递 1,081 条，连续回执 47,284 秒。原 8081 就绪 HTTP 200。
+
+## 5.68 原 8081 的周报、转发与 UserBot 更新
+
+- 周报复用频道历史与联网搜索，并默认使用新总结提示词。周报、转发和助手发送保留原生遮罩。转发底栏支持 Markdown、`{source_link}` 和 `{target_channel}`，样例预演使用实际投递的渲染逻辑。
+- 第三方公开来源走已授权的 UserBot，单个受管目标就可新建规则。「Telegram 账号」新增平台管理员部署开关，保存应用时原主 Bot 重启。原 8081 已启用云端 UserBot。上线后核对到零个已授权云端账户和零条 SaaS 转发规则，15 条迁移规则待账号授权与目标绑定。
+- `1660003` 通过 68 个 Go 包、59 项 WebUI 测试和浏览器流程验证。原 8081、公网就绪与登录、主 Bot 心跳和助手 Webhook 均已复核。镜像为 `sakura-bot:saas-inplace-1660003`，回滚镜像为 `894c8f3`，配置回滚点在 `/root/Sakura-Bot/backups/original-userbot-1660003-opivndqa/`。
+
+## 5.69 原实例 UserBot 与平台管理员转发
+
+- 原实例管理员在现有「Telegram 账号」页查看当前 UserBot。在现有「内容分发与转发」页，默认租户和默认社区可选择这条已经授权的连接。消息、编辑、断线补采和附件复用现有采集与投递流程。主 Bot 继续执行频道发布。
+- 原地托管模式的默认租户平台所有者可创建自己的转发规则，继续核验租户状态和目标归属。普通租户按现有套餐准入。Go 权限回归覆盖普通租户、普通租户管理员及已停用租户。沿用原 WebUI 的四语种、样式与表单，浏览器验证了旧管理员会话选用原 UserBot。
+- 已核对原 8081 与公网就绪、原 UserBot 重新连接及助手消费。镜像为 `sakura-bot:saas-inplace-87dc088`，ID 为 `sha256:e51532e207539802ebaa76bc7503b8de3f2fceb923b5b56f966787a285f42ed7`。回滚镜像为 `f2f91c3`，配置备份在 `/root/Sakura-Bot/backups/forwarding-admin-87dc088-1uyorr4h/`。
+- 已验证三个目标频道的管理员和发布权限并绑定。14 条迁移规则已保存为停用，真实新投递为 0。`@Firefly520423` 仍待授权。旧机 `tg-forward-bot` 保持运行，等待确定切换范围。
+
+## 5.70 转发规则编辑
+
+- 在现有转发页选择 UserBot 已加入的公开频道，按 `@用户名 · 频道名称` 显示，可搜索。来源、读取账号、目标和转发方式可编辑。列表可直接启用或停用规则。底栏恢复原模板选择，选中即填。
+- 附件类型和大小留空均显示「不限」。筛选和底栏直接显示，编辑时保存按钮保持可见。V69 在改动转发路线时保留已发送消息的记录和原来的规则名额。
+- 70 个 Go 包、租户 SQL 检查、59 项 WebUI 测试和五项隔离 MySQL 8.4.13 测试通过。桌面与 390 像素宽的浏览器验收覆盖选择来源和目标、底栏填入、保存和启用。本次一并部署运营分析、定时发布和投稿审核。
+- 原 8081 已升级到 `2bb6afa`。原端口、程序校验和、V69 迁移、主 Bot 收件、助手 Webhook 和公网转发页资源已核对。镜像为 `sakura-bot:saas-inplace-2bb6afa`，ID 为 `sha256:b630cd16e308ca35a01c6715064a42957c4a37c9a1c3667662816ac3213d2baf`。原镜像 `87dc088` 与回滚备份 `/root/Sakura-Bot/backups/original-v69-forwarding.y8ehumil/` 可用于恢复。发布清单位于 `D:\\Sakura-Bot-releases\\saas-inplace-2bb6afa\\release.txt`。
+- 上线后有 14 条规则，其中 1 条已启用。暂未产生转发记录。旧 `tg-forward-bot` 仍在运行。它能发往 `@Firefly520423`，原 8081 的主 Bot 仍缺该频道的发帖权限。
+- 随后启用了原 8081 的全部 14 条规则，沿用各规则已保存的设置。旧容器重载后只启用 `@jffnekjdnfn → @Firefly520423`。原旧配置备份在旧机 `/root/TG-Forwarder/config/.sakura-cutover-uLth8P58.rollback`。旧 Bot 无权给新主 Bot 授予该目标的发帖权限。
+- 切换后 12 条来源状态正常。`@HoYoMusicLeak` 的两条规则遇到来源内容保护，暂未产生转发回执。
+- 主 Bot 获得 `@Firefly520423` 的发帖权限后，已迁入 `@jffnekjdnfn → @Firefly520423`，并停止旧 `tg-forward-bot`。原 8081 的 15 条规则均已启用，13 条来源核对完成，另两条仍受 Telegram 内容保护。复核时尚无实际投递回执。
+
+## 5.71 平台运维导航
+
+- `/admin` 单独挂载导航，复用现有布局和主题。工作台从「平台运维」进入，运维页从「返回工作台」回去。菜单和直达地址使用同一套会话权限。运维页停止轮询租户账单角标与注销通知。
+- 本地提交 `0da8907` 的构建与 60 项 WebUI 测试通过。桌面和手机浏览器验收了入口切换和平台财务对账，另逐一验证原平台管理员、托管平台管理员、映射审核员、支持操作员、普通租户和未登录访问。已将转发提示改为「已提交核对」。
+- 候选 `0da8907` 已在 `server` 核对三个程序、452 个前端文件及原 Compose 配置。镜像 ID 为 `sha256:0c2d6473006ed4b5d36facf06a4e156c2f5506d2f073eb305cd0b5d91568fc19`。该导航待合入下一次累计升级。
+
+## 5.72 转发、助手遮罩与入群资料
+
+- AI 改写移除每日次数与旧的 512 字限制。旧规则里保存的次数已停止生效，旧客户端仍可提交该字段。现有计量、确认和用量提醒继续执行。
+- 原 UserBot 的复制与改写任务由持有连接的进程领取。暂时断线进入等待并重试。原生模式使用同一账号和已有的 MTProto 发送流程，发送前核对源频道与目标权限，按原生回执记录结果。普通 Worker 可回收过期的发送记录。
+- 助手提示词明确使用 `||…||`。独立的遮罩演示请求直接走既有富文本发送。入群卡片的资料按钮优先使用公开用户名或 MTProto 原生资料按钮。无法取得成员引用时，成员本人或有权的管理员可在弹窗查看本次验证的成员资料。[Telegram 原生资料按钮](https://core.telegram.org/constructor/inputKeyboardButtonUserProfile)
+- 桌面和手机宽度浏览器验证了原生模式保存、删除每日次数字段和长提示词保存。隔离 MySQL 验证了原账号任务领取、断线后继续、原生回执和改写计量。助手遮罩及守护的原生资料和回退按钮测试通过。
+- `c9cd7ee` 已在原 8081 原地更新，镜像 ID 为 `sha256:ce46725abcd38ee7a13f416344ddf3f0d398896505970c36b59649f74daa294f`。原端口、程序校验和、V69、主 Bot 接收、助手消费、15 条启用规则已核对。原 `tg-forward-bot` 处于停止状态。配置回滚点在 `/root/Sakura-Bot/backups/original-forwarding-recovery.u3u8zbom/`。发布包位于 `D:\Sakura-Bot-releases\saas-inplace-c9cd7ee`。
+- 仅重试了确认为发送前误拦的 `@jffnekjdnfn` #2271。已收到 `@Firefly520423` #990 的发送回执。
+
+## 5.73 转发模型选择和未定价改写
+
+- 改写规则从「模型与提示词」选择具体厂商和模型，BYOK 选项读取当前凭据的模型列表。转发表单移除了次数、Token 提醒和手填模型 ID。
+- 租户所有者可直接保存并启用使用未定价模型的规则。该规则记录实际用量，平台钱包扣款为零。选择已定价模型时，保存所见的价格版本，价格变更后重新确认才能按新价调用。
+- 通过桌面与手机浏览器保存未定价、已定价和 BYOK 模型。SQLite 与隔离 MySQL 核对未定价模型可保存、调中所选厂商与模型、记下实际 Token 和零扣款，以及后续发布价格时旧授权不会触发付费请求。
+- 原 8081 已升级至 `6687183`，镜像 `sha256:4d939ab619b7eddff056ee490bafad0e8df4ebb699170bc462cf0da21e907cf4`。公网 HTML 与转发脚本、主 Bot 和助手接收、V69 与 15 条启用规则已核对。现网有效平台价格仍为零项。回滚配置在 `/root/Sakura-Bot/backups/original-smart-models.giq9hzwa/`，发布包在 `D:\Sakura-Bot-releases\saas-inplace-6687183`。SaaS 分支包含同一修复 `06e494c`。
+
+## 5.74 原管理员改写与默认底栏
+
+- 全局默认底栏用 `@{target_channel}` 显示目标频道。助推路径用裸用户名。旧版同款底栏在读取与渲染时补齐 `@`，现网核到了 7 条。
+- 原实例默认社区的已认证管理员可保存已启用的改写规则。第三方来源的改写用量记在目标频道和对应规则下。SQLite 与隔离 MySQL 已通过同一管理员会话的保存、所选模型调用、零扣款和底栏渲染。普通租户权限回归通过。
+- 原 8081 运行 `8de75e6`，镜像 ID 为 `sha256:4b9e40e00aa2a9f0d58e24f60d23c5c255ed7579677b72ded332eb5957a5f1c7`。公网入口与转发底栏资源、V69、原主 Bot 与助手接收、15 条已启用规则均已核对。现网管理员预览确认了目标提及和助推地址，并查到未定价的 `xing4.1-preview`。回滚配置在 `/root/Sakura-Bot/backups/original-smart-admin-footer.glmtt5g2/`。SaaS 分支对应提交为 `4eccc3d`。
+
+## 5.75 AI 转发保留 Telegram 格式
+
+- 改写请求随正文提交原消息的格式位置和链接。发送前按原实体恢复加粗、链接和遮罩。遮罩正文作为占位符传给模型，恢复时沿用原文。格式标记不完整时沿用原消息格式。无格式源可以用 Markdown 生成 Telegram 实体。
+- 新的改写结果以 `ready_rich` 保存正文与 UTF-16 实体。重试读取同一份结果。旧改写缓存沿用纯文本结构。SQLite 和隔离 MySQL 用模拟模型与 Telegram 发送验证了链接、加粗和遮罩，包含 429 后重试与原 UserBot 路径。
+- 原 8081 已升级到 `5bc5284`，镜像 `sha256:9e896d8cb56f9b54b571d61f9ac5fc5954effb98d39c35b6bbfbcdfe575fb3a2`。V69、原主 Bot、助手收件和 15 条启用规则已核对。回滚配置在 `/root/Sakura-Bot/backups/original-smart-rich.9grrh6ru/`。SaaS 分支对应提交为 `bc2fa27`，发布包在 `D:\Sakura-Bot-releases\saas-inplace-5bc5284`。
+
+## 5.76 原生 Rich 复制
+
+- 原 UserBot 采集投递保留 MTProto Rich 块。部分正文通过同一个已授权会话补读。主 Bot 走现有原生发送接口，复制正文块并追加底栏。对目标核对时比较块结构，忽略会刷新的文件引用。原生 Rich 的 AI 改写当前沿用源文档。
+- `@FireflyLeak` #10301 发布前，`@FireflyMC` 的复制规则已经启用。原 UserBot 后来核对至最新，旧采集器未写入这条原生 Rich 消息。目标发帖权限与来源内容保护状态已核对。该消息的目标回执仍为空。
+- Go、租户 SQL 审计与三项隔离 MySQL 验收通过。验证了 Rich 部分正文补读与内容保护、完整标题块与链接及遮罩、底栏、原 UserBot 锁与断线重试、回执保存、撤回标记及人工修改块类型的冲突保护。
+- 原 8081 运行 `a747eab`，镜像 `sha256:5315f5bcacc3ce9faa9ff55a1b85ca82bcf73e382f0cb74af7b9fdf8683f2214`。核对了 V69、主 Bot 和助手接收及 16 条启用规则。回滚点为 `/root/Sakura-Bot/backups/original-native-rich.26x6gyc5/`。SaaS 分支对应提交为 `dcc0de7`。
+
+## 5.77 成员与名单及原实例封禁申诉
+
+- 成员页支持群内成员查找、名单、按群清理和封禁申诉。原实例审核者可查看材料与附件、提交决定并查看回执。桌面和手机验收覆盖范围切换、请求被拒后的草稿保留及状态回读。
+- 旧 Guard 的 4 个启用群通过常规社区绑定所需的主 Bot 权限和配置管理员归属检查。迁移命令按已核对的计划在同一个事务中接入默认社区。写入结果保存在 `/root/Sakura-Bot/backups/original-guard-group-adoption.CougsT7B/`。现网可列出 4 个群，4 个申诉入口都通过了有作用域的读取。
+- 隔离 MySQL 验证了既有绑定的冲突回滚、重复核对、同群材料下载、超级群审核、通过解封、驳回、等待补材料、执行前撤权和断线后恢复。托管群的申诉执行链路仍待接入。
+
+## 5.78 Rich 底栏频道链接
+
+- 转发底栏渲染公开目标的 `@{target_channel}` 时写入显式频道链接。原生 Rich 发送沿用该实体。代码内的用户名按原模板渲染，已经嵌入链接的文字沿用其目标。助推路径使用裸用户名。
+- 单测覆盖 UTF-16 偏移、预置链接与原生 Rich 投递。现网 `@FireflyLeak → @FireflyMC` 的规则预览确认 `@fireflymc` 对应频道地址，助推也解析到同一频道。现网入口引用了验收过的成员页资源。
+- 原 8081 运行 `5cf1cca`，镜像 `sha256:2eb7fe739bb04d1def6a9badb27b2f5de41e95370626dd5d1109d5420a7c6668`。复核了 V69、主 Bot 与助手接收及 16 条启用规则。原配置回滚点在 `/root/Sakura-Bot/backups/original-members-footer.am7_5mae/`，发布包在 `D:\Sakura-Bot-releases\saas-inplace-5cf1cca`。
+
+## 5.79 WebUI 首屏与原 UserBot 转发
+
+- 原 UserBot 的成功轮询曾把 Telegram 建议的 300 秒间隔写成了最早可采集时间。自 `2418793` 起，实时通知可在下次定时轮询前唤醒采集。隔离 MySQL 验证了旧状态的立即领取、原游标保留及失败后的重试等待。生产已记录 14 次符合新逻辑的原 UserBot 来源核对，待发记录为 0，复核期间尚无新原帖完成投递的样本。
+- `dffc817` 让加载和失败卡片复用登录页的样式及用户选用的深浅色。启动逻辑随 HTML 返回，公共控件一起打包，会话验证通过后加载相应页面。限速 Chrome 测试中，案件审核页脚本请求从 26 个降到 7 个，转发页从 18 个降到 7 个。普通刷新重新下载了 0 个脚本。公开 Wiki 测试正常，限速冷启动比 `2418793` 多用约 0.5 秒。
+- 登录态 Chrome 已打开公网案件审核页和转发页，确认新版入口及 16 条启用规则。原 8081 的现行镜像为 `sha256:142bf52db2b6960c806d82253ddf4e2ce27404baa7eef7bac2d478280c740c76`。回滚点在 `/root/Sakura-Bot/backups/original-webui-theme.48ez06sz/`，对应 `2418793`。发布包在 `D:\Sakura-Bot-releases\saas-inplace-dffc817`。
+
+## 5.80 原实例大附件转发
+
+- 外部来源在下载附件前执行原帖、关键词、正则和规则媒体筛选。相册按整组说明匹配。超出 Bot API multipart 上限的原实例附件由主 Bot 的 MTProto 会话暂存，再以同一 Bot 的文件引用发布。发送前重新确认源和目标权限，暂存期间续租，实际发布使用既有发送防重机制。
+- Go 及隔离 MySQL 验证了旧超限记录重入队、大小检查顺序、相册中较晚一项的说明和上传续租。公网重入队 `@Seele_Leaks` #40549 的三条记录后，`@zzz_leak` 收到 #3924，回执为 83,836,544 字节。`@nahida_leak` 和 `@fireflyleak` 均因关键词未命中而停下。
+- 原 8081 的现行镜像为 `sha256:f340989afe6fbae73ec29e8e7d849459c433d3d4ff2e6dc999d1931db829f844`。原配置回滚点在 `/root/Sakura-Bot/backups/original-forwarding-media-40549.2b1u5vzj/`，对应 `dffc817`。发布包在 `D:\Sakura-Bot-releases\saas-inplace-5cce466`。
 
 ## 6. 验证命令速查（供接手者复核）
 
