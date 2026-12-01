@@ -33,6 +33,8 @@ const (
 	maxCompleteBodyBytes         = 32 << 20 // 32MiB 响应上限
 )
 
+var ErrIncompleteCompletion = errors.New("非流式模型响应不完整")
+
 // ResponseFormat 控制输出格式（如 {"type":"json_object"}）。
 type ResponseFormat struct {
 	Type       string          `json:"type"`
@@ -44,7 +46,9 @@ type ResponseFormat struct {
 // 显式传 0（如 Float64(0)）时原样编码为 0，对齐 summary_pipeline.py 与 JSON 分类器调用语义。
 type CompleteRequest struct {
 	// SingleAttempt disables compatibility resubmission for durable autonomous jobs.
-	SingleAttempt   bool            `json:"-"`
+	SingleAttempt bool `json:"-"`
+	// NonStreaming requests a single JSON completion for compatible recoveries.
+	NonStreaming    bool            `json:"-"`
 	ClientRequestID string          `json:"-"`
 	Model           string          `json:"model,omitempty"`
 	Messages        []Message       `json:"messages"`
@@ -126,11 +130,14 @@ type streamOptions struct {
 	IncludeUsage bool `json:"include_usage"`
 }
 
-// CompleteChat collects a chat completion from the shared SSE client.
+// CompleteChat collects a chat completion from the shared client.
 // It returns no partial response when the stream breaks or omits its terminal metadata.
 func (c *Client) CompleteChat(ctx context.Context, req CompleteRequest) (*CompleteResponse, error) {
 	if _, pinned := PinnedConfig(ctx); !pinned {
 		ctx = WithConfig(ctx, c.provider.EffectiveAIConfig())
+	}
+	if req.NonStreaming {
+		return c.completeChatJSON(ctx, req)
 	}
 	stream, err := c.openChatStream(ctx, req, true, maxCompleteBodyBytes)
 	var apiErr *APIError
@@ -181,6 +188,59 @@ func (c *Client) CompleteChat(ctx context.Context, req CompleteRequest) (*Comple
 		result.ToolCalls = MaterializeToolCalls(toolCalls)
 	}
 	return &result, nil
+}
+
+func (c *Client) completeChatJSON(ctx context.Context, req CompleteRequest) (*CompleteResponse, error) {
+	resp, model, promptBytes, err := c.openChatResponse(ctx, req, false, false)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCompleteBodyBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrIncompleteCompletion, err)
+	}
+	if len(body) > maxCompleteBodyBytes {
+		return nil, fmt.Errorf("%w: 响应超过大小上限", ErrIncompleteCompletion)
+	}
+	var response struct {
+		ID      string `json:"id"`
+		Model   string `json:"model"`
+		Usage   Usage  `json:"usage"`
+		Choices []struct {
+			Index        int    `json:"index"`
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content   string     `json:"content"`
+				Reasoning string     `json:"reasoning_content"`
+				ToolCalls []ToolCall `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return nil, fmt.Errorf("%w: JSON 未完整返回", ErrIncompleteCompletion)
+	}
+	if response.Model != "" {
+		model = response.Model
+	}
+	for _, choice := range response.Choices {
+		if choice.Index != 0 {
+			continue
+		}
+		reason := strings.TrimSpace(choice.FinishReason)
+		if reason == "" || reason == "unknown" {
+			break
+		}
+		usage := response.Usage
+		if !usage.HasReportedTokens() {
+			usage = EstimateUsageFromCounts(promptBytes, utf8.RuneCountInString(choice.Message.Content), utf8.RuneCountInString(choice.Message.Reasoning))
+		}
+		return &CompleteResponse{
+			ID: response.ID, Model: model, Content: choice.Message.Content, ToolCalls: choice.Message.ToolCalls,
+			FinishReason: reason, Usage: usage,
+		}, nil
+	}
+	return nil, fmt.Errorf("%w: 缺少可用结果或结束原因", ErrIncompleteCompletion)
 }
 
 // ListModels 请求 GET {baseURL}/models（15s 超时），返回去重且升序排列的合法模型 ID 列表

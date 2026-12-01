@@ -408,6 +408,7 @@ func jobFailure(cause error, attempts int) (detail, code string, delay int) {
 		flood    *mtproto.FloodWaitError
 		api      *llm.APIError
 		dbErr    *mysql.MySQLError
+		stream   *llm.IncompleteStreamError
 	)
 	delay = min(10, 2<<min(3, max(0, attempts)))
 	switch {
@@ -427,6 +428,13 @@ func jobFailure(cause error, attempts int) (detail, code string, delay int) {
 	case errors.Is(cause, ErrBudgetExceeded), errors.Is(cause, ErrPublicationAccessUnverified),
 		errors.Is(cause, ErrPageEditConflict):
 		return cause.Error(), "WikiError", 1
+	case errors.Is(cause, llm.ErrIncompleteCompletion):
+		return "模型的非流式响应未完整返回，已保留当前进度", "IncompleteModelResponse", delay
+	case errors.As(cause, &stream):
+		if stream.Unconfirmed {
+			return "模型请求未收到可确认的响应，已保留当前进度", "ModelResponseUnconfirmed", delay
+		}
+		return "模型流式响应中途结束，已保留当前进度", "IncompleteStreamError", delay
 	case errors.Is(cause, errPublicationEvidence):
 		return "修订引用的来源已失效", "ValueError", 1
 	case errors.Is(cause, errPublicationReview), errors.Is(cause, errPublicationReviewReenabled):

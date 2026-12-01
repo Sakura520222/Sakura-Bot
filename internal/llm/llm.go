@@ -88,6 +88,19 @@ func WithLogger(l *slog.Logger) Option { return func(c *Client) { c.logger = l }
 // 仅测试注入小值用，生产保持默认对齐设计）。
 func WithIdleReadTimeout(d time.Duration) Option { return func(c *Client) { c.idle = d } }
 
+// WithResponseHeaderTimeout overrides the header wait on a cloned transport.
+func WithResponseHeaderTimeout(d time.Duration) Option {
+	return func(c *Client) {
+		if transport, ok := c.http.Transport.(*http.Transport); ok {
+			cloned := transport.Clone()
+			cloned.ResponseHeaderTimeout = d
+			client := *c.http
+			client.Transport = cloned
+			c.http = &client
+		}
+	}
+}
+
 // NewClient 构造客户端。provider 不可为 nil。
 func NewClient(provider AIConfigProvider, opts ...Option) *Client {
 	transport := &http.Transport{
@@ -131,6 +144,28 @@ func (c *Client) StreamChat(ctx context.Context, req ChatRequest) (*Stream, erro
 }
 
 func (c *Client) openChatStream(ctx context.Context, req CompleteRequest, includeUsage bool, maxBodyBytes int64) (*Stream, error) {
+	// The stream owns a cancellable context so an idle response cannot stick
+	// inside a blocking body read.
+	reqCtx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(c.idle, cancel)
+	resp, model, promptBytes, err := c.openChatResponse(reqCtx, req, true, includeUsage)
+	if err != nil {
+		timer.Stop()
+		cancel()
+		return nil, err
+	}
+	var bodyReader io.Reader = resp.Body
+	if maxBodyBytes > 0 {
+		bodyReader = io.LimitReader(bodyReader, maxBodyBytes)
+	}
+	return &Stream{
+		ctx: reqCtx, cancel: cancel, timer: timer, idle: c.idle, resp: resp,
+		scanner: bufioScanner(&idleReader{r: bodyReader, timer: timer, idle: c.idle}),
+		result:  CompleteResponse{Model: model}, promptBytes: promptBytes,
+	}, nil
+}
+
+func (c *Client) openChatResponse(ctx context.Context, req CompleteRequest, stream, includeUsage bool) (*http.Response, string, int, error) {
 	cfg, pinned := PinnedConfig(ctx)
 	if !pinned {
 		cfg = c.provider.EffectiveAIConfig()
@@ -138,20 +173,20 @@ func (c *Client) openChatStream(ctx context.Context, req CompleteRequest, includ
 	for _, message := range req.Messages {
 		for _, part := range message.Parts {
 			if part.Type == "image_url" && !cfg.SupportsVision {
-				return nil, fmt.Errorf("assistant model does not support images")
+				return nil, "", 0, fmt.Errorf("assistant model does not support images")
 			}
 		}
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if baseURL == "" {
-		return nil, fmt.Errorf("LLM base_url 未配置")
+		return nil, "", 0, fmt.Errorf("LLM base_url 未配置")
 	}
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
 		model = strings.TrimSpace(cfg.Model)
 	}
 	var options *streamOptions
-	if includeUsage {
+	if stream && includeUsage {
 		options = &streamOptions{IncludeUsage: true}
 	}
 
@@ -164,30 +199,25 @@ func (c *Client) openChatStream(ctx context.Context, req CompleteRequest, includ
 		MaxTokens:       req.MaxTokens,
 		ResponseFormat:  req.ResponseFormat,
 		ReasoningEffort: cfg.ReasoningEffort,
-		Stream:          true,
+		Stream:          stream,
 		StreamOptions:   options,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("编码 LLM 请求失败: %w", err)
+		return nil, "", 0, fmt.Errorf("编码 LLM 请求失败: %w", err)
 	}
 
-	// 请求级派生上下文：空闲读超时（120s 无任何数据）经定时器触发取消，
-	// 中断阻塞中的响应体读取；每次成功读取都会重置定时器。
-	// 注意：必须先派生再构造请求（NewRequestWithContext 挂 reqCtx），
-	// 否则取消无法中断已建立的响应体读取（idle 超时会永久挂死）。
-	reqCtx, cancel := context.WithCancel(ctx)
-	timer := time.AfterFunc(c.idle, cancel)
-
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost,
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		baseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		timer.Stop()
-		cancel()
-		return nil, fmt.Errorf("构造 LLM 请求失败: %w", err)
+		return nil, "", 0, fmt.Errorf("构造 LLM 请求失败: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+cfg.APIKey)
-	httpReq.Header.Set("Accept", "text/event-stream")
+	if stream {
+		httpReq.Header.Set("Accept", "text/event-stream")
+	} else {
+		httpReq.Header.Set("Accept", "application/json")
+	}
 	if req.ClientRequestID != "" {
 		httpReq.Header.Set("X-Client-Request-Id", req.ClientRequestID)
 	}
@@ -202,35 +232,17 @@ func (c *Client) openChatStream(ctx context.Context, req CompleteRequest, includ
 		},
 	}))
 	resp, err := c.http.Do(httpReq)
+	promptBytes := promptEstimateBytes(len(body), req.Messages)
 	if err != nil {
-		timer.Stop()
-		cancel()
 		if written.Load() {
-			return nil, &IncompleteStreamError{Cause: err, Unconfirmed: true, Usage: EstimateUsageFromCounts(promptEstimateBytes(len(body), req.Messages), 0, 0)}
+			return nil, "", 0, &IncompleteStreamError{Cause: err, Unconfirmed: true, Usage: EstimateUsageFromCounts(promptBytes, 0, 0)}
 		}
-		return nil, fmt.Errorf("LLM 请求失败: %w", err)
+		return nil, "", 0, fmt.Errorf("LLM 请求失败: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
-		defer cancel()
-		defer timer.Stop()
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, &APIError{StatusCode: resp.StatusCode, Body: redactSecret(string(snippet), cfg.APIKey)}
+		return nil, "", 0, &APIError{StatusCode: resp.StatusCode, Body: redactSecret(string(snippet), cfg.APIKey)}
 	}
-
-	var bodyReader io.Reader = resp.Body
-	if maxBodyBytes > 0 {
-		bodyReader = io.LimitReader(bodyReader, maxBodyBytes)
-	}
-	s := &Stream{
-		ctx:         reqCtx,
-		cancel:      cancel,
-		timer:       timer,
-		idle:        c.idle,
-		resp:        resp,
-		scanner:     bufioScanner(&idleReader{r: bodyReader, timer: timer, idle: c.idle}),
-		result:      CompleteResponse{Model: model},
-		promptBytes: promptEstimateBytes(len(body), req.Messages),
-	}
-	return s, nil
+	return resp, model, promptBytes, nil
 }

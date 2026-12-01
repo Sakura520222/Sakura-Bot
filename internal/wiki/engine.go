@@ -91,6 +91,7 @@ type LLMCallRequest struct {
 	MaxOutputTokens int
 	Timeout         time.Duration
 	OnProgress      func(context.Context, llm.CompletionProgress) error
+	NonStreaming    bool
 }
 
 // LLMCallResult 描述模型补全结果及精确 Token 用量。
@@ -129,9 +130,15 @@ func (c *configLLMCaller) Call(ctx context.Context, req LLMCallRequest) (*LLMCal
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	client := llm.NewClient(llm.AIConfigFunc(func() llm.AIConfig { return c.aiCfg }), llm.WithIdleReadTimeout(timeout))
+	options := []llm.Option{llm.WithIdleReadTimeout(timeout)}
+	if req.NonStreaming {
+		// A complete JSON response may take the configured request time to
+		// generate before sending its headers.
+		options = append(options, llm.WithResponseHeaderTimeout(timeout))
+	}
+	client := llm.NewClient(llm.AIConfigFunc(func() llm.AIConfig { return c.aiCfg }), options...)
 	compReq := llm.CompleteRequest{
-		Model: c.aiCfg.Model,
+		Model: c.aiCfg.Model, NonStreaming: req.NonStreaming,
 		Messages: []llm.Message{
 			{Role: "system", Content: llm.Str(req.System)},
 			{Role: "user", Content: llm.Str(req.User)},
@@ -144,6 +151,12 @@ func (c *configLLMCaller) Call(ctx context.Context, req LLMCallRequest) (*LLMCal
 	}
 	resp, err := client.CompleteChat(callCtx, compReq)
 	if err != nil {
+		var partial *llm.IncompleteStreamError
+		if errors.As(err, &partial) && !partial.Unconfirmed {
+			return &LLMCallResult{
+				PromptTokens: partial.Usage.PromptTokens, CompletionTokens: partial.Usage.CompletionTokens,
+			}, err
+		}
 		return nil, err
 	}
 	finish := resp.FinishReason
@@ -259,6 +272,20 @@ func NewEngine(store *Store, llmProvider LLMRouteProvider, research *ResearchSer
 
 // Request 执行带 Token 预算预留、实时进度追踪与成本估算的模型调用（对齐 core/wiki/engine.py:request）。
 func (e *Engine) Request(ctx context.Context, job *JobRecord, cfg WikiConfig, route LLMRoute, system string, payload any, stage string, count int) (string, error) {
+	return e.request(ctx, job, cfg, route, system, payload, stage, count, false)
+}
+
+func (e *Engine) requestAlbum(ctx context.Context, job *JobRecord, cfg WikiConfig, route LLMRoute, system string, payload any, stage string, count int) (string, error) {
+	text, err := e.Request(ctx, job, cfg, route, system, payload, stage, count)
+	var partial *llm.IncompleteStreamError
+	if !errors.As(err, &partial) || partial.Unconfirmed || ctx.Err() != nil || errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrLeaseLost) || isContentRefusedError(err) {
+		return text, err
+	}
+	return e.request(ctx, job, cfg, route, system, payload, stage, count, true)
+}
+
+func (e *Engine) request(ctx context.Context, job *JobRecord, cfg WikiConfig, route LLMRoute, system string, payload any, stage string, count int, nonStreaming bool) (string, error) {
 	if route.Caller == nil {
 		return "", &WikiResponseError{Message: "Wiki AI 模型未配置"}
 	}
@@ -282,6 +309,9 @@ func (e *Engine) Request(ctx context.Context, job *JobRecord, cfg WikiConfig, ro
 		"state":           "等待模型响应",
 		"output_limit":    outputLimit,
 	}
+	if nonStreaming {
+		meta["stage"] = stage + "（非流式重试）"
+	}
 
 	job.Mu.Lock()
 	used := mapInt64(job.Progress, "reserved_tokens") + mapInt64(job.Progress, "input_tokens") + mapInt64(job.Progress, "output_tokens")
@@ -301,8 +331,11 @@ func (e *Engine) Request(ctx context.Context, job *JobRecord, cfg WikiConfig, ro
 	job.Mu.Unlock()
 
 	reportStage := phaseVal
-	if stage == "整理总结主题" {
+	switch stage {
+	case "整理总结主题":
 		reportStage = "planning"
+	case "整理 Telegram 相册", "整理 Telegram 图文":
+		reportStage = "albums"
 	}
 	if err := e.Store.ReportJob(ctx, job, "正在"+stage, true, map[string]any{"stage": reportStage}); err != nil {
 		return "", err
@@ -319,6 +352,7 @@ func (e *Engine) Request(ctx context.Context, job *JobRecord, cfg WikiConfig, ro
 		Temperature:     cfg.Temperature,
 		MaxOutputTokens: outputLimit,
 		Timeout:         time.Duration(cfg.TimeoutSeconds) * time.Second,
+		NonStreaming:    nonStreaming,
 		OnProgress: func(ctx context.Context, progress llm.CompletionProgress) error {
 			return e.recordModelProgress(ctx, job, meta, started, progress)
 		},
@@ -348,6 +382,10 @@ func (e *Engine) Request(ctx context.Context, job *JobRecord, cfg WikiConfig, ro
 		meta["state"] = "中断"
 	} else {
 		meta["state"] = "失败"
+		var partial *llm.IncompleteStreamError
+		if !nonStreaming && errors.As(callErr, &partial) && !errors.Is(callErr, context.DeadlineExceeded) {
+			meta["state"] = "流式中断"
+		}
 	}
 
 	prevAISec, _ := job.Progress["ai_seconds"].(float64)
@@ -1230,27 +1268,63 @@ func (e *Engine) GenerateAlbums(ctx context.Context, job *JobRecord, channel *Ch
 			return err
 		}
 
-		g, gCtx := errgroup.WithContext(ctx)
-		g.SetLimit(max(1, channel.Config.Concurrency))
-		for _, grp := range groups {
-			grp := grp
-			g.Go(func() error {
-				return e.GenerateAlbum(gCtx, job, channel.Config, route, grp)
-			})
+		completed, prefix, batchErr := runAlbumBatch(ctx, groups, channel.Config.Concurrency, func(ctx context.Context, group string) error {
+			return e.GenerateAlbum(ctx, job, channel.Config, route, group)
+		})
+		if !incrementalJobKinds[job.Kind] {
+			// Full rebuilds query all groups on retry, so only advance their
+			// counter through the contiguous successful prefix.
+			completed = prefix
 		}
-		if err := g.Wait(); err != nil {
-			return err
+		if prefix > 0 {
+			after = groups[prefix-1]
 		}
-
-		after = groups[len(groups)-1]
 		job.Mu.Lock()
-		job.Progress["processed_albums"] = mapInt(job.Progress, "processed_albums") + len(groups)
+		job.Progress["processed_albums"] = mapInt(job.Progress, "processed_albums") + completed
 		job.Cursor["album_after"] = after
 		job.Mu.Unlock()
-		if err := e.Store.CheckpointJob(ctx, job, "", false); err != nil {
-			return err
+		if completed > 0 {
+			if err := e.Store.CheckpointJob(ctx, job, "", false); err != nil {
+				return err
+			}
+		}
+		if batchErr != nil {
+			return batchErr
 		}
 	}
+}
+
+// A failure stops admission into the current window while in-flight albums
+// finish under the job context and save independent results.
+func runAlbumBatch(ctx context.Context, groups []string, concurrency int, generate func(context.Context, string) error) (completed, prefix int, err error) {
+	g, admission := errgroup.WithContext(ctx)
+	g.SetLimit(max(1, concurrency))
+	done := make([]bool, len(groups))
+	for i, group := range groups {
+		g.Go(func() error {
+			if admission.Err() != nil {
+				return nil
+			}
+			if err := generate(ctx, group); err != nil {
+				return err
+			}
+			done[i] = true
+			return nil
+		})
+	}
+	err = g.Wait()
+	if err == nil {
+		err = ctx.Err()
+	}
+	for i, succeeded := range done {
+		if succeeded {
+			completed++
+			if i == prefix {
+				prefix++
+			}
+		}
+	}
+	return completed, prefix, err
 }
 
 // GenerateAlbum 合成单个图文消息或相册分组（对齐 engine.py:generate_album）。
@@ -1331,7 +1405,7 @@ func (e *Engine) GenerateAlbum(ctx context.Context, job *JobRecord, cfg WikiConf
 			}
 			if text == "" {
 				var reqErr error
-				text, reqErr = e.Request(ctx, job, cfg, route,
+				text, reqErr = e.requestAlbum(ctx, job, cfg, route,
 					wikiSystemPrompt+fmt.Sprintf("\n这些配文和图片识别结果属于%s。以配文为主，结合图片内容和顺序写成一篇完整词条。标题依据整篇内容，避免按图片拆分。第一行使用 ## [0] 分类 / 词条名称，分类不明时填“频道资料”，随后直接写 Markdown 正文。", ctxLabel),
 					map[string]any{"language": cfg.Language, "album": albumPayload},
 					stageLabel, len(parts))

@@ -2,13 +2,13 @@
 
 > **权威架构总纲：** [Sakura-Bot 3.0 Architecture RFC.md](./Sakura-Bot%203.0%20Architecture%20RFC.md)（Draft 2.2）  
 > **实施分支：** `feat/saas-3.0`（基于 `main` v2.6.4 `8610ce0` 切出）  
-> **最后更新：** 2026-11-29
+> **最后更新：** 2026-12-01
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `5cce466`（V69，见 §5.80）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `34a0384`（V69，见 §5.81）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 本次升级的回滚点见 §5.80。下次 Webhook 交接需基于本次修订构建，按 §5.37 的条件切换。
+> 本次升级的回滚点见 §5.81。下次 Webhook 交接需基于本次修订构建，按 §5.37 的条件切换。
 
 ---
 
@@ -1042,6 +1042,12 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 外部来源在下载附件前执行原帖、关键词、正则和规则媒体筛选。相册按整组说明匹配。超出 Bot API multipart 上限的原实例附件由主 Bot 的 MTProto 会话暂存，再以同一 Bot 的文件引用发布。发送前重新确认源和目标权限，暂存期间续租，实际发布使用既有发送防重机制。
 - Go 及隔离 MySQL 验证了旧超限记录重入队、大小检查顺序、相册中较晚一项的说明和上传续租。公网重入队 `@Seele_Leaks` #40549 的三条记录后，`@zzz_leak` 收到 #3924，回执为 83,836,544 字节。`@nahida_leak` 和 `@fireflyleak` 均因关键词未命中而停下。
 - 原 8081 的现行镜像为 `sha256:f340989afe6fbae73ec29e8e7d849459c433d3d4ff2e6dc999d1931db829f844`。原配置回滚点在 `/root/Sakura-Bot/backups/original-forwarding-media-40549.2b1u5vzj/`，对应 `dffc817`。发布包在 `D:\Sakura-Bot-releases\saas-inplace-5cce466`。
+
+## 5.81 Wiki 相册断流恢复
+
+- 相册生成遇到已确认的流式中断时，用同一个模型补跑一次非流式请求。已发出的其他相册请求可完成并保存结果。任务页显示模型响应中断的具体类型。
+- 隔离 MySQL 和模拟模型验证了断流恢复及用量记录。并发测试确认失败的请求不会取消已发出的其他请求。公网 `/wiki/admin`、MySQL、Redis 及两个接收器均已复核。`@FireflyLeak` 原增量任务仍为失败状态，保留 1,056 组处理进度及 `message:1905` 断点。
+- 现行镜像为 `sha256:ecd7449a5bb92997f768f799cfc2349ab4081a35b2c1d735be045b8255f752eb`。回滚点在 `/root/Sakura-Bot/backups/original-wiki-album-recovery.sdivg96q/`，对应 `5cce466`。发布包在 `D:\Sakura-Bot-releases\saas-inplace-34a0384`。
 
 ## 6. 验证命令速查（供接手者复核）
 
