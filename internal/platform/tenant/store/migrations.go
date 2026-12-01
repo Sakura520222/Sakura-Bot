@@ -641,6 +641,7 @@ func P0Migrations() []database.Migration {
 		scheduledPublicationMigration(),
 		submissionReviewMigration(),
 		distributionRuleEditMigration(),
+		managedAppealMigration(),
 	}
 }
 

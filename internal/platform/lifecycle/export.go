@@ -55,6 +55,8 @@ var exportFields = map[string]string{
 	"private_channel_ai_settings": "community_id managed_chat_id enabled model billing_mode", "private_archive_indexes": "id community_id managed_chat_id model_id dimension cursor_revision",
 	"shared_knowledge_grants": "id community_id managed_chat_id public_name state updated_at", "managed_guard_policies": "community_id managed_chat_id revision mode rules_json",
 	"managed_guard_cases": "id community_id managed_chat_id message_id rule_id target evidence status reviewed updated_at", "managed_guard_audit": "id community_id managed_chat_id actor event case_id policy_revision occurred_at",
+	"managed_guard_appeals": "id community_id managed_chat_id user_id ban_until status revision evidence_json opened_at updated_at",
+	"managed_guard_appeal_reviews": "id community_id managed_chat_id appeal_id actor_id telegram_actor revision action reason status result_code created_at updated_at",
 	"managed_guard_reports":    "community_id asset_id command_id target_id reporter_id created_at",
 	"workflow_signals":         "community_id asset_id kind sample created_at",
 	"external_source_chats":    "id community_id telegram_chat_id username source_ref title",
