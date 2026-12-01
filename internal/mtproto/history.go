@@ -51,7 +51,7 @@ func (c *Client) GetMessages(ctx context.Context, target any, messageIDs []int) 
 
 	peer, err := c.Peers().ResolveInputPeer(ctx, api, target)
 	if err != nil {
-		return nil, err
+		return nil, normalizeCallError(err)
 	}
 
 	inputIDs := make([]tg.InputMessageClass, len(messageIDs))
@@ -72,7 +72,7 @@ func (c *Client) GetMessages(ctx context.Context, target any, messageIDs []int) 
 		res, err = api.MessagesGetMessages(ctx, inputIDs)
 	}
 	if err != nil {
-		return nil, err
+		return nil, normalizeCallError(err)
 	}
 
 	msgs, users, chats := unpackMessagesClass(res)

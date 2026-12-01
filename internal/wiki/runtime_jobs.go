@@ -129,6 +129,9 @@ func (r *Runtime) advanceJob(ctx context.Context, job *JobRecord) error {
 func (r *Runtime) collectJob(ctx context.Context, job *JobRecord, channel *ChannelRecord) error {
 	switch job.Kind {
 	case "backfill", "reconcile":
+		if mapString(job.Progress, "stage") == "reconcile" {
+			return r.Collector.Reconcile(ctx, job, channel)
+		}
 		if err := r.Collector.ImportLocal(ctx, job, channel); err != nil {
 			return err
 		}
@@ -244,6 +247,12 @@ func (r *Runtime) handleJobError(ctx context.Context, job *JobRecord, cause erro
 	job.Progress["active_requests"] = map[string]any{}
 	job.Progress["reserved_tokens"] = 0
 	switch {
+	case job.Phase == "collect" && mapString(job.Progress, "stage") == "reconcile" && code == "FloodWaitError":
+		if err := r.Collector.UpdateCoverage(ctx, job, "partial", code); err != nil {
+			return err
+		}
+		r.logger.Info("Wiki 历史核对等待 Telegram 限流结束", "job", job.ID, "retry_after_seconds", delay)
+		return r.Store.FinishJob(ctx, job, "partial", "", delay)
 	case errors.Is(cause, ErrBudgetExceeded):
 		job.Progress["activity"] = "任务预算不足，已保留当前进度"
 		return r.Store.FinishJob(ctx, job, "paused", "token_budget_reached", 0)

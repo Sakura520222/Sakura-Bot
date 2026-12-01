@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `34a0384`（V69，见 §5.81）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `281c30d`（V69，见 §5.82）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 本次升级的回滚点见 §5.81。下次 Webhook 交接需基于本次修订构建，按 §5.37 的条件切换。
+> 本次升级的回滚点见 §5.82。下次 Webhook 交接需基于本次修订构建，按 §5.37 的条件切换。
 
 ---
 
@@ -1048,6 +1048,12 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 相册生成遇到已确认的流式中断时，用同一个模型补跑一次非流式请求。已发出的其他相册请求可完成并保存结果。任务页显示模型响应中断的具体类型。
 - 隔离 MySQL 和模拟模型验证了断流恢复及用量记录。并发测试确认失败的请求不会取消已发出的其他请求。公网 `/wiki/admin`、MySQL、Redis 及两个接收器均已复核。`@FireflyLeak` 原增量任务仍为失败状态，保留 1,056 组处理进度及 `message:1905` 断点。
 - 现行镜像为 `sha256:ecd7449a5bb92997f768f799cfc2349ab4081a35b2c1d735be045b8255f752eb`。回滚点在 `/root/Sakura-Bot/backups/original-wiki-album-recovery.sdivg96q/`，对应 `5cce466`。发布包在 `D:\Sakura-Bot-releases\saas-inplace-34a0384`。
+
+## 5.82 Wiki 历史核对限流续跑
+
+- `@zaihuapd` 的历史核对失败与 Telegram UserBot 限流记录对应。读取消息时识别 Telegram 返回的等待时间，等到指定时间再继续核对。已经确认的计数、查询断点和普通失败重试额度均保留。
+- 隔离 MySQL 验证了 `FLOOD_WAIT_73` 场景中的等待时间、任务领取条件和下一批消息 ID。生产原任务状态为失败，保留 `#2752` 续跑断点。原 8081 WebUI、MySQL、Redis 和两个接收器均已复核。
+- 现行镜像为 `sha256:0648fedc38fd2b39db095f4636c1115f56c5185edfa52f43a719e262499ca59f`。回滚点在 `/root/Sakura-Bot/backups/original-wiki-history-recovery.38fc1t6s/`，对应 `34a0384`。发布包在 `D:\Sakura-Bot-releases\saas-inplace-281c30d`。
 
 ## 6. 验证命令速查（供接手者复核）
 

@@ -876,19 +876,22 @@ func (c *Collector) Reconcile(ctx context.Context, job *JobRecord, channel *Chan
 	cutoff := db.MysqlDatetime6(job.CreatedAt)
 	job.Mu.Lock()
 	recAfter := mapInt64(job.Cursor, "reconcile_id")
+	confirmed := mapInt(job.Progress, "reconciled")
 	job.Mu.Unlock()
 
-	var total int
-	_ = c.store.DB.QueryRowContext(ctx, `
+	var remaining int
+	if err := c.store.DB.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM wiki_sources
 		WHERE channel_id=? AND source_type='message' AND deleted=FALSE AND message_id > ?
 		  AND (verified=FALSE OR observed_at < ?)
-	`, channel.ID, recAfter, cutoff).Scan(&total)
+	`, channel.ID, recAfter, cutoff).Scan(&remaining); err != nil {
+		return err
+	}
 
 	if err := c.store.ReportJob(ctx, job, "正在核对未确认的历史记录", false, map[string]any{
 		"stage":           "reconcile",
-		"reconcile_total": total,
-		"reconciled":      0,
+		"reconcile_total": confirmed + remaining,
+		"error_detail":    "",
 	}); err != nil {
 		return err
 	}
@@ -915,12 +918,18 @@ func (c *Collector) Reconcile(ctx context.Context, job *JobRecord, channel *Chan
 		var intIDs []int
 		for rows.Next() {
 			var mid int64
-			if err := rows.Scan(&mid); err == nil && mid > 0 {
+			if err := rows.Scan(&mid); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if mid > 0 {
 				batchIDs = append(batchIDs, mid)
 				intIDs = append(intIDs, int(mid))
 			}
 		}
-		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
 		if len(batchIDs) == 0 {
 			break
 		}
