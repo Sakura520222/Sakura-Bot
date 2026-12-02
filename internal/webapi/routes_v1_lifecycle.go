@@ -43,12 +43,7 @@ func OpenTenantLifecycle(cfg *config.Config, db *database.PlatformDB, index *pri
 	}
 	service := lifecycle.New(db, database.DialectMySQL, objects, id, eraser, vid)
 	if cache != nil {
-		var sharedBots []int64
-		for _, token := range []string{cfg.TelegramBotToken(), cfg.QABotToken()} {
-			if botID, ok := tg.BotIDFromToken(token); ok {
-				sharedBots = append(sharedBots, botID)
-			}
-		}
+		sharedBots := tenantLifecycleSharedBotIDs(cfg)
 		service.UseTelegramCacheEraser(func(ctx context.Context, tid string, customBots []int64) error {
 			return sharedcache.EraseTelegramRouting(ctx, cache.Client(), tid, sharedBots, customBots)
 		})
@@ -62,6 +57,17 @@ func OpenTenantLifecycle(cfg *config.Config, db *database.PlatformDB, index *pri
 	}
 	return service, nil
 }
+
+func tenantLifecycleSharedBotIDs(cfg *config.Config) []int64 {
+	var botIDs []int64
+	for _, token := range []string{cfg.TelegramBotToken(), cfg.QABotToken(), cfg.Env.Get("HOSTED_ASSISTANT_BOT_TOKEN")} {
+		if id, ok := tg.BotIDFromToken(token); ok {
+			botIDs = append(botIDs, id)
+		}
+	}
+	return botIDs
+}
+
 func (s *Server) registerLifecycle(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/admin/tenant-lifecycle", s.handleLifecycleQueue)
 	const base = "/api/v1/tenant/lifecycle"
