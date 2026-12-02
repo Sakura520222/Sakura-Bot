@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `dfe1f07e9e63`（V72，见 §5.92）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `b393be13afbd`（V73，见 §5.94）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 本次升级的回滚点见 §5.92。Webhook 交接按 §5.37 核对连续观察和 Telegram 积压。
+> 本次升级的回滚点见 §5.94。Webhook 交接按 §5.37 核对连续观察和 Telegram 积压。
 
 ---
 
@@ -1123,7 +1123,7 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 
 ## 5.93 V73 候选与验收记录
 
-下列构建和验收均在 `server` 完成。原 8081 仍运行 §5.92 的 V72 镜像。
+下列构建和验收均在 `server` 完成。当时原 8081 运行 §5.92 的 V72 镜像。
 
 | 提交 | 已验收范围 | 服务器记录 |
 | --- | --- | --- |
@@ -1136,6 +1136,14 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 累计候选 `sakura-bot:saas-inplace-next-ce998bb8314c` 的镜像 ID 为 `sha256:4ff58a7457c726313d4db9e65b6c7a3ae97861dcf24a974a1a8e0403c4fffa15`，源码归档 SHA-256 为 `bacea9c8152baffae381a371f2482842385024ee764ec0556003f911aba1f0ef`。同目录保存 `release-status.json`、WebUI 入口校验和及 Windows AMD64 便携包。测试容器和构建任务已退出。
 - 该次生产预检确认助手 Webhook 活跃，主 Bot 仍通过 MTProto 接收。实测 683 条上游待投递更新和 16,884 秒连续观察。正式交接前需按 §5.37 复核当前积压和观察窗口。
 - RFC §17.9 的真实 2.6.4 快照恢复仍缺源文件。在授权的 `server` 上核对过交接记录中的快照名称和备份目录。真实 Edge 扫码、多页设备续跑及真实商户验收也需要各自的真实回执。隔离回归使用测试账号及模拟支付事件。
+
+## 5.94 原服务上线 V73
+
+- 在 `server` 用已验收的 `0bec1af` 候选替换原 `sakura-summary-bot`。生产镜像为 `sakura-bot:saas-inplace-next-0bec1afd20ca`，ID 为 `sha256:80b96f0eaf0e6aee6b6b438c77d4e814ca598ccf27b59b743f01e30694cd8a4e`，源码归档 SHA-256 为 `b393be13afbd426d31f95dae9838ca226c99b21dee91974a70c72604d54be80d`。应用保留原端口、挂载、运行配置和依赖容器。部署任务已退出。
+- 定向回归覆盖 Stripe 入账与 PaymentIntent 同事务提交、关联写入失败的回滚，以及隔离 MySQL V72 样本在 V73 上重复迁移和旧订单结算。生产迁移记录已应用 `73 stripe_checkout_claims`。运行镜像与验证记录保存在 `/root/sakura-stripe-settle.4mJlbyWm/run/`，其中 `native-deploy.json` 记录本次替换。
+- 公网和原 8081 的就绪状态及源码版本一致，`/login`、`/wiki/admin`、`/forwarding` 的入口 JS 和 CSS 字节一致。Cloudflare 为公网 HTML 注入挑战代码。支付配置接口的匿名请求返回 401。
+- 主 Bot 的 MTProto 心跳和助手 Webhook 消费连接均已复核。替换后重新累计原接收器的观察时间。复核时 Telegram 上游有 668 条待投递更新、551 秒连续观察，未出现可验证的新增受管收件样本。Webhook 正式交接仍按 §5.37 核对。
+- 替换前保存了 354,148,677 字节的单事务 MySQL 压缩备份，完成压缩完整性和 SHA-256 校验。回切目录为 `/root/Sakura-Bot/backups/v73-native-release.iokc6yih/`。回切镜像时保留 V73 表和已发生的账务记录。
 
 ## 6. 验证命令速查（供接手者复核）
 
