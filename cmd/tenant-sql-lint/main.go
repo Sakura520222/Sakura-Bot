@@ -110,6 +110,7 @@ var tenantScopedTables = map[string]struct{}{
 	"billing_wallet_renewals":         {},
 	"billing_renewal_versions":        {},
 	"billing_stripe_links":            {},
+	"billing_stripe_checkouts":        {},
 	"billing_stripe_adjustments":      {},
 	"billing_stars_checkouts":         {},
 	"billing_stars_history_refunds":   {},

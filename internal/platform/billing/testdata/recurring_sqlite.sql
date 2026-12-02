@@ -3,6 +3,15 @@ CREATE TABLE billing_auto_charges(order_id TEXT PRIMARY KEY,tenant_id TEXT NOT N
 CREATE TABLE billing_wallet_renewals(tenant_id TEXT PRIMARY KEY,actor_id TEXT NOT NULL,version INTEGER NOT NULL,state TEXT NOT NULL,plan_code TEXT NOT NULL,months INTEGER NOT NULL,cap_cents INTEGER NOT NULL,remaining INTEGER NOT NULL,term_end INTEGER NOT NULL,next_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
 CREATE TABLE billing_renewal_versions(tenant_id TEXT NOT NULL,version INTEGER NOT NULL,actor_id TEXT NOT NULL,enabled INTEGER NOT NULL,plan_code TEXT NOT NULL,months INTEGER NOT NULL,cap_cents INTEGER NOT NULL,cycles INTEGER NOT NULL,accepted_at INTEGER NOT NULL,PRIMARY KEY(tenant_id,version));
 CREATE TABLE billing_stripe_links(order_id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,intent_id TEXT NOT NULL UNIQUE,loss_micros INTEGER NOT NULL DEFAULT 0,wallet_debit INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 0,term_state TEXT NOT NULL DEFAULT '',reviewer TEXT NOT NULL DEFAULT '',evidence TEXT NOT NULL DEFAULT '');
+CREATE TABLE billing_stripe_checkouts(
+    tenant_id TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE, amount_micros INTEGER NOT NULL,
+    plan_code TEXT NOT NULL DEFAULT '', months INTEGER NOT NULL DEFAULT 0,
+    monthly_grant_micros INTEGER NOT NULL DEFAULT 0, grace_days INTEGER NOT NULL DEFAULT 0,
+    config_digest TEXT NOT NULL, first_attempt_ms INTEGER NOT NULL,
+    lease_id TEXT NOT NULL DEFAULT '', lease_until_ms INTEGER NOT NULL DEFAULT 0,
+    order_id TEXT NOT NULL DEFAULT '', session_id TEXT UNIQUE, checkout_url TEXT NOT NULL,
+    PRIMARY KEY(tenant_id,request_key)
+);
 CREATE TABLE billing_paddle_adjustments(order_id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,transaction_id TEXT NOT NULL UNIQUE,refund_micros INTEGER NOT NULL DEFAULT 0,dispute_micros INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 0,term_state TEXT NOT NULL DEFAULT '',reviewer TEXT NOT NULL DEFAULT '',evidence TEXT NOT NULL DEFAULT '',last_event TEXT NOT NULL,observed_object TEXT NOT NULL,observed_at_us INTEGER NOT NULL,serial INTEGER NOT NULL,state TEXT NOT NULL,lease_id TEXT NOT NULL DEFAULT '',next_at INTEGER NOT NULL,failures INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE billing_stars_checkouts(order_id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,bot_id INTEGER NOT NULL,invoice_payload TEXT NOT NULL,checkout_url TEXT NOT NULL DEFAULT '',link_claim TEXT NOT NULL DEFAULT '',link_until INTEGER NOT NULL DEFAULT 0,query_id TEXT NOT NULL DEFAULT '',payer_id INTEGER NOT NULL DEFAULT 0,charge_id TEXT,refunded_charge_id TEXT,refund_micros INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 0,term_state TEXT NOT NULL DEFAULT '',reviewer TEXT NOT NULL DEFAULT '',evidence TEXT NOT NULL DEFAULT '',UNIQUE(bot_id,invoice_payload),UNIQUE(bot_id,charge_id));
 CREATE TABLE billing_stars_history_refunds(tenant_id TEXT NOT NULL,bot_id INTEGER NOT NULL,receipt_key TEXT NOT NULL,PRIMARY KEY(tenant_id,bot_id,receipt_key));

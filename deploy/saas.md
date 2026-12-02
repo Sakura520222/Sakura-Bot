@@ -57,13 +57,15 @@ docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d --no-deps
 | 租户自有 Bot | `CUSTOM_BOT_WEBHOOK_ORIGIN` 指向本实例的公开 HTTPS 来源。租户管理员在 Telegram 账号页接入、轮换或停用自己的 Bot |
 | 租户 BYOK | 用稳定的 32 字节 `SAKURA_MASTER_KEK` 加密保存。保留密钥及其版本用于恢复备份 |
 | 平台 AI | 在「模型与提示词」保存厂商、模型和用途绑定。平台所有者在已添加模型旁选择「定价」，修改每百万 Token 单价后保存。请求自动沿用受理时的价格 |
-| Stripe 钱包充值 | `STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET` 和 `STRIPE_RETURN_URL=https://<域名>/billing`。在 Stripe 配置 `/api/v1/payments/webhook/stripe`，订阅 `checkout.session.completed` 和 `checkout.session.async_payment_succeeded` |
+| Stripe 钱包充值 | `STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET` 和 `STRIPE_RETURN_URL=https://<域名>/billing`。在 Stripe 配置 `/api/v1/payments/webhook/stripe`，订阅 `checkout.session.completed`、`checkout.session.async_payment_succeeded`、`checkout.session.async_payment_failed` 和 `checkout.session.expired` |
 | Paddle 预付套餐 | `PADDLE_API_KEY`、`PADDLE_WEBHOOK_SECRET`、`PADDLE_PRODUCT_ID`、`PADDLE_CHECKOUT_URL` 和 `PADDLE_ENVIRONMENT`。在 Paddle 配置 `/api/v1/payments/webhook/paddle`，订阅 `transaction.created`、`transaction.completed`、`adjustment.created` 和 `adjustment.updated`。在账单页购买现有月付或年付套餐 |
 | Telegram Stars 预付套餐 | 配置 `TELEGRAM_STARS_PLAN_PRICES` 与 `TELEGRAM_STARS_SUPPORT_TEXT`，启用主 Bot Webhook。在账单页选现有套餐与时长，通过 Telegram 发票使用 XTR 付款 |
 
 `PADDLE_CHECKOUT_URL` 填写在 Paddle 获批的 HTTPS 默认付款链接，页面需已初始化 Paddle.js。`PADDLE_ENVIRONMENT` 使用 `sandbox` 或 `live`，省略时连接正式环境。套餐的 USD 报价和权益来自 Sakura-Bot 的现有套餐配置。[默认付款链接](https://developer.paddle.com/build/transactions/default-payment-link)
 
 Paddle API 密钥需要 `transaction.write` 和 `transaction.read` 权限。退款和拒付回调会触发交易核对。在「支付核对队列」决定保留或终止受影响的预付套餐。[交易与调整读取](https://developer.paddle.com/api-reference/transactions/get-transaction)
+
+原生 Stripe 在请求上游前登记本地结账请求和报价。同一请求键重试沿用已绑定的会话。结果不明时，仅在首次尝试后的安全窗口内以原参数重试，超过窗口后等待已验证的回执确认。升级前的旧会话仍可通过原会话 ID 核销。[Stripe 幂等请求](https://docs.stripe.com/api/idempotent_requests)
 
 `TELEGRAM_STARS_PLAN_PRICES` 使用按套餐代码和时长组织的整数 XTR 报价，例如 `{"pro":{"1":600,"12":6000}}`。实际报价由运营者填写。`TELEGRAM_STARS_SUPPORT_TEXT` 是 Bot 对 `/paysupport` 的回复。暂停新发票时可清空报价并保留支持说明。主 Bot 继续按本地订单核销已发行发票的付款及退款回执。[Telegram Stars 支付流程](https://core.telegram.org/bots/payments-stars)
 

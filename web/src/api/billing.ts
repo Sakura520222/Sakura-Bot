@@ -170,22 +170,27 @@ export function formatPaymentMicros(micros: number, currency = "USD"): string {
 }
 
 export type CheckoutProvider = "stripe" | "paddle" | "telegram_stars";
+type CheckoutTerminalStatus = "paid" | "failed" | "cancelled";
+type CheckoutResult = { status: "open"; url: string } | { status: CheckoutTerminalStatus };
 
-export async function startBillingCheckout(provider: CheckoutProvider, amountCents: number, requestKey: string, term?: { plan_code: string; months: number }, amountStars?: number): Promise<string> {
-  const res = await apiClient.post<V1Envelope<{ checkout_url: string; external_order_id: string }>>(
+export async function startBillingCheckout(provider: CheckoutProvider, amountCents: number, requestKey: string, term?: { plan_code: string; months: number }, amountStars?: number): Promise<CheckoutResult> {
+  const res = await apiClient.post<V1Envelope<{ checkout_url?: string; external_order_id?: string; status?: CheckoutTerminalStatus }>>(
     "/v1/billing/checkout",
     { provider, amount_cents: amountCents, amount_stars: amountStars, ...term },
     { headers: { "Idempotency-Key": requestKey } },
   );
   const data = res.data.data;
+  if (provider === "stripe" && (data?.status === "paid" || data?.status === "failed" || data?.status === "cancelled")) {
+    return { status: data.status };
+  }
   if (!data?.checkout_url) throw new Error("Missing checkout URL");
   const url = new URL(data.checkout_url);
   let valid: boolean;
   if (provider === "stripe") valid = url.origin === "https://checkout.stripe.com";
-  else if (provider === "paddle") valid = /^txn_[a-z0-9]{26}$/.test(data.external_order_id) && url.searchParams.get("_ptxn") === data.external_order_id;
+  else if (provider === "paddle") valid = /^txn_[a-z0-9]{26}$/.test(data.external_order_id ?? "") && url.searchParams.get("_ptxn") === data.external_order_id;
   else valid = url.origin === "https://t.me" && !url.search && !url.hash && /^\/(?:\$|invoice\/)[^/]+$/.test(url.pathname);
   if (!valid || url.protocol !== "https:" || url.username || url.password) throw new Error("Invalid checkout URL");
-  return url.toString();
+  return { status: "open", url: url.toString() };
 }
 
 export async function redeemCredits(payload: {

@@ -1172,6 +1172,8 @@
   "billing.checkout.pay": "{provider} で支払う",
   "billing.checkout.provider": "決済サービス",
   "billing.checkout.error": "決済を開始できませんでした。もう一度お試しください。",
+  "billing.checkout.paid": "Stripe のお支払いを確認しました。",
+  "billing.checkout.ended": "前回の Stripe 決済は終了しました。新しい決済を開始してください。",
   "ai.pricing.configured_rates": "プラットフォームモデル料金",
   "ai.pricing.select_model": "設定済みモデルを選択",
   "ai.pricing.edit": "料金を設定",

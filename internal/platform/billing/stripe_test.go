@@ -24,6 +24,12 @@ func (f stripeTransport) RoundTrip(r *http.Request) (*http.Response, error) { re
 
 func TestStripeCheckoutSettlement(t *testing.T) {
 	pdb, svc := openBillingTestDB(t)
+	if _, err := pdb.Raw().Exec("CREATE TABLE tenants(id TEXT PRIMARY KEY,status TEXT NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pdb.Raw().Exec("INSERT INTO tenants VALUES(?,'active')", regressTenant); err != nil {
+		t.Fatal(err)
+	}
 	p, err := NewStripeCheckout("sk_test", "whsec_test", "https://app.example/billing")
 	if err != nil {
 		t.Fatal(err)

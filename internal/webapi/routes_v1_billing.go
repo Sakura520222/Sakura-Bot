@@ -243,7 +243,7 @@ func (s *Server) handleV1BillingCheckout(w http.ResponseWriter, r *http.Request)
 	case errors.Is(err, billing.ErrPlanQuote), errors.Is(err, billing.ErrInvalidQuote), errors.Is(err, billing.ErrUnknownPaymentProvider), errors.Is(err, billing.ErrPaymentOrderMismatch):
 		writeV1Error(w, 400, "INVALID_CHECKOUT", err.Error(), nil)
 	case errors.Is(err, billing.ErrCheckoutPending):
-		writeV1Error(w, 409, "CHECKOUT_PENDING", err.Error(), nil)
+		writeV1Error(w, 409, "CHECKOUT_PENDING", billing.ErrCheckoutPending.Error(), nil)
 	case err != nil:
 		writeV1Error(w, 503, "CHECKOUT_UNAVAILABLE", "暂时无法创建支付订单，请重试", nil)
 	default:

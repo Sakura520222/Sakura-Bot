@@ -1172,6 +1172,8 @@
   "billing.checkout.pay": "前往 {provider} 支付",
   "billing.checkout.provider": "支付渠道",
   "billing.checkout.error": "无法创建支付订单，请重试。",
+  "billing.checkout.paid": "Stripe 付款已确认。",
+  "billing.checkout.ended": "上一次 Stripe 结账已结束，请重新发起支付。",
   "ai.pricing.configured_rates": "平台模型售价",
   "ai.pricing.select_model": "选择已配置的模型",
   "ai.pricing.edit": "设置售价",

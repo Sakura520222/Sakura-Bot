@@ -30,6 +30,22 @@ var ErrPlanQuote = errors.New("订阅报价已失效或套餐不可购买")
 // CreatePlanCheckout fixes the price, monthly grant and grace period before the
 // provider's checkout URL is disclosed. A prepaid term never renews itself.
 func (r *PaymentRouter) CreatePlanCheckout(ctx context.Context, provider, key, code string, months int, expectedCents int64) (*CheckoutOrder, error) {
+	if provider == PaymentProviderStripe && len(key) >= 16 && len(key) <= 64 && expectedCents >= 100 && expectedCents <= 1_000_000 {
+		tid, err := tenant.RequireTenantID(ctx)
+		if err != nil {
+			return nil, err
+		}
+		claim, err := readStripeCheckout(ctx, r.billing.scoped, tid, checkoutRequestDigest(tid, provider, key), "")
+		if err == nil {
+			if !claim.matches(expectedCents*10_000, &planQuote{Code: code, Months: months}) {
+				return nil, ErrPaymentOrderMismatch
+			}
+			return r.createCheckout(ctx, provider, key, expectedCents, &claim.plan)
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+	}
 	quote, err := r.quotePlan(ctx, code, months, expectedCents)
 	if err != nil {
 		return nil, err

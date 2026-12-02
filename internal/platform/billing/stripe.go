@@ -18,6 +18,7 @@ import (
 )
 
 var stripeRelayOrderID = regexp.MustCompile(`^[a-f0-9]{64}$`)
+var errStripeCreateNoRetry = errors.New("Stripe Checkout request cannot be retried")
 
 // StripeCheckout uses hosted Checkout for one-time USD wallet payments.
 type StripeCheckout struct {
@@ -79,6 +80,7 @@ func (r *PaymentRouter) HandleStripeWebhook(ctx context.Context, payload []byte,
 func (p *StripeCheckout) create(ctx context.Context, cents int64, key, label, product string) (string, string, error) {
 	form := url.Values{
 		"mode": {"payment"}, "success_url": {p.returnURL}, "cancel_url": {p.returnURL},
+		"client_reference_id":     {stripeCheckoutClaimPrefix + key},
 		"line_items[0][quantity]": {"1"}, "line_items[0][price_data][currency]": {"usd"},
 		"line_items[0][price_data][unit_amount]":        {strconv.FormatInt(cents, 10)},
 		"line_items[0][price_data][product_data][name]": {label},
@@ -97,17 +99,30 @@ func (p *StripeCheckout) create(ctx context.Context, cents int64, key, label, pr
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return "", "", fmt.Errorf("Stripe Checkout 响应 HTTP %d", res.StatusCode)
+		failure := fmt.Errorf("Stripe Checkout 响应 HTTP %d", res.StatusCode)
+		retry := res.Header.Get("Stripe-Should-Retry")
+		switch {
+		case retry == "false", res.Header.Get("Idempotent-Replayed") == "true":
+			return "", "", errors.Join(failure, errStripeCreateNoRetry)
+		case retry == "true", res.StatusCode == http.StatusConflict, res.StatusCode == http.StatusTooManyRequests, res.StatusCode >= 500:
+			return "", "", failure
+		default:
+			return "", "", errors.Join(failure, errStripeCreateNoRetry)
+		}
 	}
 	var session struct{ ID, URL string }
 	if err = json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&session); err != nil {
 		return "", "", err
 	}
-	link, err := url.Parse(session.URL)
-	if err != nil || link.Scheme != "https" || link.Host != "checkout.stripe.com" || link.User != nil || !strings.HasPrefix(session.ID, "cs_") {
+	if !validStripeCheckoutURL(session.URL) || !validStripeID(session.ID, "cs_") {
 		return "", "", errors.New("无效的 Stripe Checkout 会话")
 	}
 	return session.ID, session.URL, nil
+}
+
+func validStripeCheckoutURL(value string) bool {
+	link, err := url.Parse(value)
+	return err == nil && link.Scheme == "https" && link.Host == "checkout.stripe.com" && link.User == nil
 }
 
 func (p *StripeCheckout) VerifyWebhook(payload []byte, header string) (*PaymentWebhookEvent, error) {
@@ -147,6 +162,7 @@ func (p *StripeCheckout) VerifyWebhook(payload []byte, header string) (*PaymentW
 		Data     struct {
 			Object struct {
 				ID, Mode, Currency string
+				ClientReferenceID  string    `json:"client_reference_id"`
 				PaymentIntent      stripeRef `json:"payment_intent"`
 				PaymentStatus      string    `json:"payment_status"`
 				AmountTotal        int64     `json:"amount_total"`
@@ -184,7 +200,17 @@ func (p *StripeCheckout) VerifyWebhook(payload []byte, header string) (*PaymentW
 		if (!validStripeID(session.ID, prefix) && !(kind == "dispute" && validStripeID(session.ID, "du_"))) || !validStripeID(ev.ID, "evt_") {
 			return nil, ErrPaymentOrderMismatch
 		}
-		return &PaymentWebhookEvent{Provider: p.Name(), ExternalOrderID: session.ID, ExternalEventID: ev.ID, nativeKind: kind}, nil
+		event := &PaymentWebhookEvent{Provider: p.Name(), ExternalOrderID: session.ID, ExternalEventID: ev.ID, nativeKind: kind}
+		if kind == "closed_checkout" && strings.HasPrefix(session.ClientReferenceID, stripeCheckoutClaimPrefix) {
+			if session.Currency != "usd" || session.AmountTotal < 100 || session.AmountTotal > 1_000_000 {
+				return nil, ErrPaymentOrderMismatch
+			}
+			event.checkoutClaim = session.ClientReferenceID
+			event.checkoutProduct = session.Metadata.Product
+			event.Currency = "USD"
+			event.AmountMicros = session.AmountTotal * 10_000
+		}
+		return event, nil
 	}
 	if ev.Type != "checkout.session.completed" && ev.Type != "checkout.session.async_payment_succeeded" {
 		return nil, nil
@@ -198,5 +224,10 @@ func (p *StripeCheckout) VerifyWebhook(payload []byte, header string) (*PaymentW
 	if session.PaymentIntent != "" && !validStripeID(string(session.PaymentIntent), "pi_") {
 		return nil, ErrPaymentOrderMismatch
 	}
-	return &PaymentWebhookEvent{Provider: p.Name(), ExternalOrderID: session.ID, ExternalEventID: ev.ID, AmountMicros: session.AmountTotal * 10_000, Currency: "USD", intentID: string(session.PaymentIntent)}, nil
+	event := &PaymentWebhookEvent{Provider: p.Name(), ExternalOrderID: session.ID, ExternalEventID: ev.ID, AmountMicros: session.AmountTotal * 10_000, Currency: "USD", intentID: string(session.PaymentIntent)}
+	if strings.HasPrefix(session.ClientReferenceID, stripeCheckoutClaimPrefix) {
+		event.checkoutClaim = session.ClientReferenceID
+		event.checkoutProduct = session.Metadata.Product
+	}
+	return event, nil
 }

@@ -644,6 +644,7 @@ func P0Migrations() []database.Migration {
 		managedAppealMigration(),
 		chatTakeoverMigration(),
 		detachTakeoverNoticesMigration(),
+		stripeCheckoutMigration(),
 	}
 }
 

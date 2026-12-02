@@ -180,7 +180,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref, watch } from "vue";
+import { computed, h, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { NTag, useMessage, type DataTableColumns } from "naive-ui";
 import { useAuthSession } from "@/api/auth";
 import { useI18n } from "@/i18n";
@@ -242,6 +242,18 @@ const termOptions = computed(() => [
   { label: t("billing.term.year"), value: 12 },
 ].filter(term => usdCheckout.value || overview.value?.stars_prices?.[checkoutProduct.value]?.[String(term.value)]));
 let checkoutAttempt: { cents: number; selection: string; key: string } | undefined;
+const stripeAttempts = new Map<string, string>();
+let stripeStorageAvailable = true;
+let stripeScopeVersion = 0;
+const stripeScope = computed(() => {
+  const account = session.value;
+  return account?.authenticated && account.tenant_id && account.user_id
+    ? JSON.stringify([account.tenant_id, account.user_id]) : "";
+});
+watch([stripeScope, () => session.value?.authenticated], () => {
+  stripeScopeVersion++;
+}, { flush: "sync" });
+onBeforeUnmount(() => { stripeScopeVersion++; });
 
 const overview = ref<BillingOverview | null>(null);
 const plans = ref<PlanInfo[]>([]);
@@ -348,6 +360,44 @@ async function saveAlertSettings() {
   }
 }
 
+function newCheckoutRequestKey() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+function stripeRequestKey(slot: string, persist: boolean) {
+  let key = stripeAttempts.get(slot);
+  if (key) return key;
+
+  if (persist && stripeStorageAvailable) {
+    try {
+      const saved = sessionStorage.getItem(slot);
+      if (saved && /^[a-f0-9]{32}$/.test(saved)) {
+        key = saved;
+      } else {
+        key = newCheckoutRequestKey();
+        sessionStorage.setItem(slot, key);
+      }
+    } catch {
+      stripeStorageAvailable = false;
+    }
+  }
+  key ??= newCheckoutRequestKey();
+  stripeAttempts.set(slot, key);
+  return key;
+}
+
+function clearStripeRequestKey(slot: string, key: string, persist: boolean) {
+  if (stripeAttempts.get(slot) === key) stripeAttempts.delete(slot);
+  if (persist && stripeStorageAvailable) {
+    try {
+      if (sessionStorage.getItem(slot) === key) sessionStorage.removeItem(slot);
+    } catch {
+      stripeStorageAvailable = false;
+    }
+  }
+}
+
 async function handleCheckout() {
   const provider = activeCheckoutProvider.value;
   const plan = selectedPlan.value;
@@ -356,17 +406,39 @@ async function handleCheckout() {
   const selection = provider + (term ? "/" + term.plan_code + "/" + term.months : "/wallet") + (amountStars ? "/" + amountStars : "");
   const cents = plan ? (plan.monthly_price_micros / 10_000) * termMonths.value : Math.round((checkoutUSD.value ?? 0) * 100);
   if (!provider || checkingOut.value || cents < 100 || cents > 1_000_000) return;
+  const scope = stripeScope.value;
+  const scopeVersion = stripeScopeVersion;
+  const stripeSlot = provider === "stripe" ? "sakura-billing-stripe-checkout:" + JSON.stringify([scope || scopeVersion, cents, selection]) : "";
   checkingOut.value = true;
   try {
-    if (!checkoutAttempt || checkoutAttempt.cents !== cents || checkoutAttempt.selection !== selection) {
-      const bytes = crypto.getRandomValues(new Uint8Array(16));
-      checkoutAttempt = { cents, selection, key: Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("") };
+    let requestKey: string;
+    if (stripeSlot) {
+      checkoutAttempt = undefined;
+      requestKey = stripeRequestKey(stripeSlot, !!scope);
+    } else {
+      if (!checkoutAttempt || checkoutAttempt.cents !== cents || checkoutAttempt.selection !== selection) {
+        checkoutAttempt = { cents, selection, key: newCheckoutRequestKey() };
+      }
+      requestKey = checkoutAttempt.key;
     }
-    const url = await startBillingCheckout(provider, cents, checkoutAttempt.key, term, amountStars);
-    checkoutAttempt = undefined;
-    window.location.assign(url);
+    const result = await startBillingCheckout(provider, cents, requestKey, term, amountStars);
+    if (stripeSlot) {
+      if (scopeVersion !== stripeScopeVersion) return;
+      if (result.status !== "open") clearStripeRequestKey(stripeSlot, requestKey, !!scope);
+    }
+    if (result.status === "open") {
+      checkoutAttempt = undefined;
+      window.location.assign(result.url);
+    } else if (result.status === "paid") {
+      message.success(t("billing.checkout.paid"));
+      await loadAll();
+    } else {
+      message.info(t("billing.checkout.ended"));
+    }
   } catch (problem) {
-    message.error(saveError(problem) || t("billing.checkout.error"));
+    if (!stripeSlot || scopeVersion === stripeScopeVersion) {
+      message.error(saveError(problem) || t("billing.checkout.error"));
+    }
   } finally {
     checkingOut.value = false;
   }

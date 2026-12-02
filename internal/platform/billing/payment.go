@@ -45,6 +45,7 @@ type PaymentWebhookEvent struct {
 	nativeKind      string
 	intentID        string
 	checkoutClaim   string
+	checkoutProduct string
 	checkoutURL     string
 	adjustmentID    string
 	adjustmentAt    int64
@@ -156,6 +157,7 @@ type CheckoutOrder struct {
 	ID         string `json:"order_id"`
 	ExternalID string `json:"external_order_id"`
 	URL        string `json:"checkout_url,omitempty"`
+	Status     string `json:"status,omitempty"`
 }
 
 var ErrInvalidQuote = errors.New("充值金额须为 1 至 10,000 美元，订单请求标识须为 16 至 64 字节")
@@ -172,12 +174,17 @@ func (r *PaymentRouter) createCheckout(ctx context.Context, provider, requestKey
 	if cents < 100 || cents > 1_000_000 || len(requestKey) < 16 || len(requestKey) > 64 {
 		return nil, ErrInvalidQuote
 	}
+	key := checkoutRequestDigest(tc.TenantID, provider, requestKey)
 	p, ok := r.hasProvider(provider)
+	if provider == PaymentProviderStripe {
+		if stripe, native := p.(*StripeCheckout); native {
+			return r.createStripeCheckout(ctx, stripe, key, cents, plan)
+		}
+		return r.stripeRelayCheckout(ctx, tc.TenantID, key, cents*10_000, plan, ok)
+	}
 	if !ok || provider == PaymentProviderRedeemCode {
 		return nil, ErrUnknownPaymentProvider
 	}
-	sum := sha256.Sum256([]byte(tc.TenantID + "\\x00" + provider + "\\x00" + requestKey))
-	key := hex.EncodeToString(sum[:])
 	if paddle, ok := p.(*PaddleCheckout); ok {
 		if plan != nil {
 			return r.createPaddleCheckout(ctx, paddle, key, cents, plan)
@@ -189,23 +196,16 @@ func (r *PaymentRouter) createCheckout(ctx context.Context, provider, requestKey
 	if stars, ok := p.(*StarsCheckout); ok && stars.relay == nil {
 		return nil, ErrUnknownPaymentProvider
 	}
-	externalID := key
-	var checkoutURL string
-	if stripe, ok := p.(*StripeCheckout); ok {
-		label, product := "Sakura-Bot Credits", "wallet"
-		if plan != nil {
-			label, product = fmt.Sprintf("Sakura-Bot %s (%d months)", plan.Code, plan.Months), "subscription_term"
-		}
-		externalID, checkoutURL, err = stripe.create(ctx, cents, key, label, product)
-		if err != nil {
-			return nil, err
-		}
-	}
-	id, err := r.recordQuote(ctx, provider, externalID, cents*10_000, plan)
+	id, err := r.recordQuote(ctx, provider, key, cents*10_000, plan)
 	if err != nil {
 		return nil, err
 	}
-	return &CheckoutOrder{ID: id, ExternalID: externalID, URL: checkoutURL}, nil
+	return &CheckoutOrder{ID: id, ExternalID: key}, nil
+}
+
+func checkoutRequestDigest(tenantID, provider, requestKey string) string {
+	sum := sha256.Sum256([]byte(tenantID + "\\x00" + provider + "\\x00" + requestKey))
+	return hex.EncodeToString(sum[:])
 }
 
 // PaymentProcessResult 返回支付回调幂等处理结果。
@@ -234,8 +234,15 @@ func (r *PaymentRouter) handleProviderWebhook(ctx context.Context, prov PaymentP
 	if ev == nil { // An authenticated provider event unrelated to a completed payment.
 		return nil, nil
 	}
-	if stripe, ok := prov.(*StripeCheckout); ok && ev.nativeKind != "" {
-		return r.nativeEvent(ctx, stripe, ev)
+	if stripe, ok := prov.(*StripeCheckout); ok {
+		if ev.checkoutClaim != "" {
+			if err := r.bindStripeWebhookClaim(ctx, ev); err != nil {
+				return nil, err
+			}
+		}
+		if ev.nativeKind != "" {
+			return r.nativeEvent(ctx, stripe, ev)
+		}
 	}
 	if paddle, ok := prov.(*PaddleCheckout); ok && ev.nativeKind != "" {
 		return r.handlePaddleEvent(ctx, paddle, ev)
