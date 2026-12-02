@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -320,21 +321,63 @@ func TestMySQLEncryptedRuntimeConfig(t *testing.T) {
 	if err := Maintain(context.Background(), a, pdb, out); err == nil {
 		t.Fatal("rollback export replaced an existing file")
 	}
-	const oldState = `{"channel":"2026-01-01T03:00:00Z"}`
+	const oldState = `{"@channel":"2026-01-01T03:00:00Z","@keep_channel":"2026-01-01T03:00:00","42":{
+		"time":"2026-01-02 04:05:06","report_message_ids":[31,32],
+		"poll_message_ids":[33],"button_message_ids":[34]
+	}}`
+	const oldPollState = `{"https://t.me/legacy_channel":{"31":{
+		"poll_message_id":33,"button_message_id":34,"summary_text":"Imported summary","channel_name":"Legacy channel",
+		"timestamp":"2026-01-02T04:05:06+00:00","vote_count":2,"voters":[101,102],"discussion_forward_msg_id":35
+	}}}`
 	seedPath := filepath.Join(a.DataDirectory(), ".last_summary_time.json")
 	if err := os.WriteFile(seedPath, []byte(oldState), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pollSeedPath := filepath.Join(a.DataDirectory(), ".poll_regenerations.json")
+	if err := os.WriteFile(pollSeedPath, []byte(oldPollState), 0600); err != nil {
 		t.Fatal(err)
 	}
 	ss, ps, err := StateDocuments(t.Context(), a, pdb, database.DialectMySQL)
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkProjected := func(key, want string) {
+		t.Helper()
+		var projected string
+		if err := db.QueryRow(`SELECT DATE_FORMAT(last_summary_at,'%Y-%m-%d %H:%i:%s')
+			FROM summary_watermarks WHERE tenant_id=? AND channel_key=?`, tenant.DefaultTenantID, key).
+			Scan(&projected); err != nil || projected != want {
+			t.Fatalf("legacy summary watermark %s: %q, want %q, error %v", key, projected, want, err)
+		}
+	}
+	checkProjected("42", "2026-01-02 04:05:06")
+	checkProjected("@keep_channel", "2026-01-01 03:00:00")
+	if _, err := db.Exec("DELETE FROM summary_watermarks WHERE tenant_id=? AND channel_key=?", tenant.DefaultTenantID, "42"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE summary_watermarks SET last_summary_at=? WHERE tenant_id=? AND channel_key=?",
+		"2026-01-03 03:00:00", tenant.DefaultTenantID, "@keep_channel"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b.DataDirectory(), ".last_summary_time.json"),
+		[]byte(`{"42":"2026-01-01 00:00:00"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	ss2, ps2, err := StateDocuments(t.Context(), b, pdb, database.DialectMySQL)
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkProjected("42", "2026-01-02 04:05:06")
+	checkProjected("@keep_channel", "2026-01-03 03:00:00")
 	times := summary.NewTimeManager(seedPath).WithSharedState(ss)
 	mirror := summary.NewTimeManager(filepath.Join(b.DataDirectory(), "unused")).WithSharedState(ss2)
+	imported, found, err := mirror.LoadChannel("42")
+	importedAt := time.Date(2026, 1, 2, 4, 5, 6, 0, time.UTC)
+	if err != nil || !found || !imported.Time.Equal(importedAt) ||
+		!slices.Equal(imported.SummaryMessageIDs, []int{31, 32}) ||
+		!slices.Equal(imported.PollMessageIDs, []int{33}) || !slices.Equal(imported.ButtonMessageIDs, []int{34}) {
+		t.Fatalf("legacy summary state: %+v, %t, %v", imported, found, err)
+	}
 	saved := time.Date(2026, 11, 12, 4, 0, 0, 0, time.UTC)
 	if err := times.SaveChannel("@testchannel", summary.ChannelSummaryState{Time: saved, SummaryMessageIDs: []int{1, 2}}); err != nil {
 		t.Fatal(err)
@@ -347,6 +390,16 @@ func TestMySQLEncryptedRuntimeConfig(t *testing.T) {
 		t.Fatal("old state file changed")
 	}
 	one, two := poll.NewRegenStore("").WithSharedState(ps), poll.NewRegenStore("").WithSharedState(ps2)
+	checkImportedPoll := func(store *poll.RegenStore) {
+		t.Helper()
+		record, ok := store.Get("https://t.me/legacy_channel", 31)
+		if !ok || record.PollMessageID != 33 || record.ButtonMessageID == nil || *record.ButtonMessageID != 34 ||
+			record.DiscussionForwardMsgID == nil || *record.DiscussionForwardMsgID != 35 ||
+			record.VoteCount != 2 || !slices.Equal(record.Voters, []int64{101, 102}) {
+			t.Fatalf("legacy poll regeneration state: %+v, %t", record, ok)
+		}
+	}
+	checkImportedPoll(two)
 	if err := one.Add("@testchannel", 9, poll.RegenRecord{}); err != nil {
 		t.Fatal(err)
 	}
@@ -379,6 +432,10 @@ func TestMySQLEncryptedRuntimeConfig(t *testing.T) {
 	recovered, ok := poll.NewRegenStore(filepath.Join(exportDir, ".poll_regenerations.json")).Get("@testchannel", 9)
 	if !ok || recovered.VoteCount != 12 {
 		t.Fatal("old file reader could not recover votes")
+	}
+	checkImportedPoll(poll.NewRegenStore(filepath.Join(exportDir, ".poll_regenerations.json")))
+	if old, err := os.ReadFile(pollSeedPath); err != nil || string(old) != oldPollState {
+		t.Fatal("old poll state file changed", err)
 	}
 	if _, err := times.ClearAll(); err != nil {
 		t.Fatal(err)

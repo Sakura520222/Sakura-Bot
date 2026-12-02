@@ -246,7 +246,7 @@ func decodeSummaryState(rawBytes []byte) (map[string]ChannelSummaryState, error)
 				return nil, err
 			}
 		}
-		ts, err := parseSummaryTimestamp(raw.Time)
+		ts, err := ParseStateTimestamp(raw.Time)
 		if err != nil {
 			continue
 		}
@@ -346,7 +346,8 @@ func (m *TimeManager) writeAllLocked(all map[string]ChannelSummaryState) error {
 	return fmt.Errorf("保存上次总结时间文件 %s 失败: %w", m.path, lastErr)
 }
 
-func parseSummaryTimestamp(s string) (time.Time, error) {
+// ParseStateTimestamp accepts the timestamps supported by the legacy summary reader.
+func ParseStateTimestamp(s string) (time.Time, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return time.Time{}, fmt.Errorf("empty timestamp")
