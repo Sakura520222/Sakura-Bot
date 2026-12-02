@@ -44,15 +44,18 @@ func TestPublishableEvidenceSQLMirrorsRevisionEvidenceGate(t *testing.T) {
 	}
 }
 
-func TestDropEvidenceChunksKeepsOnlyPublishableCitations(t *testing.T) {
+func TestFilterFactEvidenceKeepsOnlyPublishableCitations(t *testing.T) {
 	cite := func(chunk string) map[string]any {
-		return map[string]any{"chunk_id": chunk, "start": 0, "end": 3}
+		return map[string]any{"chunk_id": chunk, "source_id": "source", "start": 0, "end": 3}
 	}
 	twoSources := map[string]any{"key": "a", "text": "同时引用两个来源", "evidence": []any{cite("revoked"), cite("kept")}}
 	onlyRevoked := map[string]any{"key": "b", "text": "只引用被撤销的来源", "evidence": []any{cite("revoked")}}
 	untouched := map[string]any{"key": "c", "text": "引用仍然有效", "evidence": []any{cite("kept")}}
 	noCitation := map[string]any{"key": "d", "text": "本来就没有引证"}
-	facts := []map[string]any{twoSources, onlyRevoked, untouched, noCitation}
+	mismatch := cite("kept")
+	mismatch["source_id"] = "foreign"
+	wrongSource := map[string]any{"key": "e", "text": "分块属于不同来源", "evidence": []any{mismatch, cite("missing")}}
+	facts := []map[string]any{twoSources, onlyRevoked, untouched, noCitation, wrongSource}
 	// outline 返回事实的骨架：键与各自保留的引证分块，例如 "a[kept]"。
 	outline := func(list []map[string]any) string {
 		var parts []string
@@ -67,12 +70,14 @@ func TestDropEvidenceChunksKeepsOnlyPublishableCitations(t *testing.T) {
 		}
 		return strings.Join(parts, ",")
 	}
-	const intact = "a[revoked kept],b[revoked],c[kept],d[]"
+	const intact = "a[revoked kept],b[revoked],c[kept],d[],e[kept missing]"
 	if outline(facts) != intact {
 		t.Fatalf("unexpected fixture: %s", outline(facts))
 	}
 
-	got := dropEvidenceChunks(facts, map[string]bool{"revoked": true})
+	got := filterFactEvidence(facts, func(evidence map[string]any) bool {
+		return mapString(evidence, "chunk_id") == "kept" && mapString(evidence, "source_id") == "source"
+	})
 
 	if outline(got) != "a[kept],c[kept],d[]" {
 		t.Fatalf("失效引证应被剔除、失去全部引证的断言应被丢弃、其余原样保留：%s", outline(got))
@@ -80,7 +85,7 @@ func TestDropEvidenceChunksKeepsOnlyPublishableCitations(t *testing.T) {
 	if outline(facts) != intact {
 		t.Fatalf("传入的事实被修改：%s", outline(facts))
 	}
-	if again := dropEvidenceChunks(facts, nil); outline(again) != intact {
+	if again := filterFactEvidence(facts, func(map[string]any) bool { return true }); outline(again) != intact {
 		t.Fatalf("没有失效引证时应保留全部事实：%s", outline(again))
 	}
 }
@@ -367,6 +372,13 @@ func TestStaleEvidenceFailureStopsTheJobWithoutSpendingRetries(t *testing.T) {
 	store, ctx := f.store, t.Context()
 	runtime := NewRuntime(store, nil, nil)
 	current := f.generation(t)
+	otherPage := NewID()
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO wiki_pages (id,channel_id,entity_key,title,slug,kind,topic,updated_at)
+		VALUES (?,?,?,?,?,'Topic','活动',UTC_TIMESTAMP(6))
+	`, otherPage, f.channel, otherPage, "不受影响的词条", otherPage); err != nil {
+		t.Fatal(err)
+	}
 
 	state := func(jobID string) (status string, attempts int, errCode sql.NullString, phase string) {
 		t.Helper()
@@ -418,8 +430,8 @@ func TestStaleEvidenceFailureStopsTheJobWithoutSpendingRetries(t *testing.T) {
 	if text := detail(job.ID); !strings.Contains(text, "卡住的词条") || !strings.Contains(text, "已停止重试") {
 		t.Fatalf("failure should name the page: %q", text)
 	}
-	if dirtyPages() != 0 {
-		t.Fatalf("a deterministic failure must not mark every page dirty: %d", dirtyPages())
+	if dirtyPages() != 1 {
+		t.Fatalf("a deterministic failure should mark only its page dirty for manual repair: %d", dirtyPages())
 	}
 	if channel, _ := store.GetChannel(ctx, f.channel); channel == nil || channel.ActiveJob != "" {
 		t.Fatalf("failed job should release the channel: %+v", channel)
@@ -445,7 +457,7 @@ func TestStaleEvidenceFailureStopsTheJobWithoutSpendingRetries(t *testing.T) {
 
 	// 装配之后来源确实变了：刷新一次。这是恢复步骤，不记错误码，也不占用重试次数。
 	job = ready(f.claimJob(t), current-1, 0)
-	job.Cursor["revisions"] = map[string]any{f.page: "stale"}
+	job.Cursor["revisions"] = map[string]any{f.page: "stale", otherPage: "keep"}
 	if err := runtime.handleJobError(ctx, job, &staleEvidenceError{PageID: f.page, RevisionID: "stale"}); err != nil {
 		t.Fatal(err)
 	}
@@ -460,8 +472,10 @@ func TestStaleEvidenceFailureStopsTheJobWithoutSpendingRetries(t *testing.T) {
 	if refreshes := mapInt(after.Cursor, "evidence_refreshes"); refreshes != 1 {
 		t.Fatalf("refresh should be counted: %d", refreshes)
 	}
-	if len(extractRevisionMap(after.Cursor)) != 0 || dirtyPages() != 1 {
-		t.Fatalf("refresh should clear staged revisions and queue only visible pages: revisions=%d dirty=%d",
-			len(extractRevisionMap(after.Cursor)), dirtyPages())
+	revisions := extractRevisionMap(after.Cursor)
+	if len(revisions) != 1 || revisions[otherPage] != "keep" || dirtyPages() != 1 ||
+		mapString(after.Progress, "stale_evidence_status") != "repairing" {
+		t.Fatalf("refresh should replace only stale work: revisions=%v dirty=%d progress=%v",
+			revisions, dirtyPages(), after.Progress)
 	}
 }

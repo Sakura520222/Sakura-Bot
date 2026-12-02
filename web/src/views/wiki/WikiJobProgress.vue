@@ -64,12 +64,12 @@
       >Token 用量在每次模型请求结束后结算，接收进度实时更新。</n-text
     >
     <n-alert
-      v-if="job.error_code || p.error_detail"
+      v-if="(job.error_code || p.error_detail) && !repairingEvidence"
       :type="job.status === 'paused' ? 'warning' : 'error'"
       :show-icon="false"
     >
       {{ p.error_detail || errorNames[job.error_code || ""] || job.error_code }}
-      <span v-if="job.attempts"> · 已重试 {{ job.attempts }} 次</span>
+      <span v-if="job.attempts && p.stale_evidence_status !== 'blocked'"> · 已重试 {{ job.attempts }} 次</span>
       <span v-if="job.status === 'partial' && job.next_attempt">
         · {{ retryCountdown }} 秒后继续</span
       >
@@ -129,6 +129,11 @@ onMounted(() => {
 });
 onUnmounted(() => clearInterval(timer));
 const p = computed(() => props.job.progress);
+const repairingEvidence = computed(() =>
+  !props.job.error_code &&
+  ["partial", "running"].includes(props.job.status) &&
+  p.value.stale_evidence_status === "repairing",
+);
 const phaseNames: Record<string, string> = {
   collect: "采集历史",
   extract: "生成知识",
@@ -145,6 +150,7 @@ const activity = computed(() => {
   if (props.job.status === "paused")
     return p.value.error_detail || "已暂停，进度已保存";
   if (props.job.status === "pending") return "等待后台执行";
+  if (props.job.status === "failed" && p.value.stale_evidence_status === "blocked") return "来源引用需要处理";
   return p.value.activity || phaseNames[props.job.phase] || "正在处理";
 });
 const requests = computed<WikiRequestProgress[]>(() =>

@@ -105,7 +105,11 @@ func (r *Runtime) advanceJob(ctx context.Context, job *JobRecord) error {
 		}
 	}
 	if job.Phase == "assemble" {
-		if err := r.Store.ReportJob(ctx, job, "正在整理文章与知识地图", false, map[string]any{"stage": "assemble"}); err != nil {
+		activity := map[string]any{"stage": "assemble"}
+		if mapString(job.Progress, "stale_evidence_status") == "blocked" {
+			activity["stale_evidence_status"] = "repairing"
+		}
+		if err := r.Store.ReportJob(ctx, job, "正在整理文章与知识地图", false, activity); err != nil {
 			return err
 		}
 		if err := r.markAssembledGeneration(ctx, job, channel.ID); err != nil {
@@ -216,6 +220,7 @@ func (r *Runtime) completeJob(ctx context.Context, job *JobRecord, channel *Chan
 	job.Progress["activity"] = activity
 	job.Progress["stage"] = "done"
 	job.Progress["active_requests"] = map[string]any{}
+	delete(job.Progress, "stale_evidence_status")
 	if !pageEdit {
 		if err := r.Store.WithTx(ctx, func(tx *sql.Tx) error {
 			if err := r.Store.FenceJob(ctx, tx, job); err != nil {
@@ -262,14 +267,16 @@ func (r *Runtime) handleJobError(ctx context.Context, job *JobRecord, cause erro
 		(job.Kind == "page_edit" && errors.Is(cause, errPublicationEvidence)):
 		return r.Store.FinishJob(ctx, job, "failed", "page_edit_conflict", 0)
 	case errors.Is(cause, errPublicationEvidence):
-		refresh, err := r.evidenceRefreshAllowed(ctx, job)
+		var stale *staleEvidenceError
+		errors.As(cause, &stale)
+		refresh, err := r.evidenceRefreshAllowed(ctx, job, stale)
 		if err != nil {
 			return err
 		}
 		if refresh {
-			return r.refreshStaleEvidence(ctx, job, detail)
+			return r.refreshStaleEvidence(ctx, job, stale, detail)
 		}
-		return r.failStaleEvidence(ctx, job, cause, code)
+		return r.failStaleEvidence(ctx, job, stale, code)
 	case errors.Is(cause, errPublicationReview), errors.Is(cause, errPublicationReviewReenabled):
 		job.Progress["review_complete"] = false
 		if err := r.Store.CheckpointJob(ctx, job, "review", false); err != nil {
@@ -296,7 +303,7 @@ func (r *Runtime) handleJobError(ctx context.Context, job *JobRecord, cause erro
 	return r.Store.FinishJob(ctx, job, status, code, delay)
 }
 
-// maxEvidenceRefreshes 是单个任务内因“来源在装配后发生变化”而整体刷新的上限。
+// maxEvidenceRefreshes 是单个任务内来源修复的上限。
 const maxEvidenceRefreshes = 2
 
 // markAssembledGeneration 记录本次装配开始时的来源版本。发布阶段若因证据失效被拒，
@@ -316,8 +323,9 @@ func (r *Runtime) markAssembledGeneration(ctx context.Context, job *JobRecord, c
 	return nil
 }
 
-// evidenceRefreshAllowed 判断发布校验拒绝后是否值得把全部词条重新整理一遍，值得时登记一次刷新。
-func (r *Runtime) evidenceRefreshAllowed(ctx context.Context, job *JobRecord) (bool, error) {
+// evidenceRefreshAllowed also permits a repair of a persisted candidate that
+// was already stale when the assembly generation was recorded.
+func (r *Runtime) evidenceRefreshAllowed(ctx context.Context, job *JobRecord, stale *staleEvidenceError) (bool, error) {
 	channel, err := r.Store.GetChannel(ctx, job.ChannelID)
 	if err != nil {
 		return false, err
@@ -327,10 +335,25 @@ func (r *Runtime) evidenceRefreshAllowed(ctx context.Context, job *JobRecord) (b
 	}
 	job.Mu.Lock()
 	defer job.Mu.Unlock()
-	if !evidenceRefreshWorthwhile(job.Cursor, job.Progress, channel.SourceGeneration) {
+	refreshes := mapInt(job.Cursor, "evidence_refreshes")
+	if refreshes >= maxEvidenceRefreshes {
 		return false, nil
 	}
-	job.Cursor["evidence_refreshes"] = mapInt(job.Cursor, "evidence_refreshes") + 1
+	if !evidenceRefreshWorthwhile(job.Cursor, job.Progress, channel.SourceGeneration) {
+		if stale == nil || stale.PageID == "" || mapString(job.Cursor, "evidence_repair_page") == stale.PageID {
+			return false, nil
+		}
+		staged := extractRevisionMap(job.Cursor)[stale.PageID]
+		isStaged := staged != "" && staged == stale.RevisionID
+		isInherited := staged == "" && incrementalJobKinds[job.Kind] && channel.PublishedRevision != ""
+		if !isStaged && !isInherited {
+			return false, nil
+		}
+	}
+	job.Cursor["evidence_refreshes"] = refreshes + 1
+	if stale != nil && stale.PageID != "" {
+		job.Cursor["evidence_repair_page"] = stale.PageID
+	}
 	return true, nil
 }
 
@@ -345,31 +368,21 @@ func evidenceRefreshWorthwhile(cursor, progress map[string]any, sourceGeneration
 	return !recorded || mapInt64(progress, "assembled_generation") != sourceGeneration
 }
 
-// refreshStaleEvidence 在装配完成后来源发生变化时重新整理全部词条：把所有未隐藏词条登记进失效队列，
-// 清空修订清单并退回装配阶段。这是恢复步骤而不是失败重试，不记错误码，因此不占用频道的重试次数。
-func (r *Runtime) refreshStaleEvidence(ctx context.Context, job *JobRecord, detail string) error {
+// refreshStaleEvidence stages repair without consuming a failure attempt.
+func (r *Runtime) refreshStaleEvidence(ctx context.Context, job *JobRecord, stale *staleEvidenceError, detail string) error {
 	const activity = "来源有更新，正在刷新文章"
-	err := r.Store.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := r.Store.FenceJob(ctx, tx, job); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `
-			INSERT IGNORE INTO wiki_dirty_pages SELECT ?, id
-			FROM wiki_pages WHERE channel_id=? AND hidden=FALSE
-		`, job.ChannelID, job.ChannelID)
-		return err
-	})
-	if err != nil {
+	pageID := ""
+	if stale != nil {
+		pageID = stale.PageID
+	}
+	if err := r.queueStaleEvidencePages(ctx, job, pageID); err != nil {
 		return err
 	}
 	job.Mu.Lock()
-	delete(job.Cursor, "page_after")
-	job.Cursor["revisions"] = map[string]any{}
-	delete(job.Cursor, "dropped_pages")
-	job.Progress["assembled_pages"] = 0
-	job.Progress["pages"] = 0
+	resetStaleEvidenceAssembly(job, pageID)
 	job.Progress["activity"] = activity
 	job.Progress["error_detail"] = activity
+	job.Progress["stale_evidence_status"] = "repairing"
 	refreshes := mapInt(job.Cursor, "evidence_refreshes")
 	job.Mu.Unlock()
 	if err := r.Store.CheckpointJob(ctx, job, "assemble", false); err != nil {
@@ -379,12 +392,10 @@ func (r *Runtime) refreshStaleEvidence(ctx context.Context, job *JobRecord, deta
 	return r.Store.FinishJob(ctx, job, "partial", "", 1)
 }
 
-// failStaleEvidence 结束一个重新整理也无法恢复的任务：不进入重试队列，并在进度中指出仍引用失效来源的词条。
-// 任务退回整理阶段并清空修订清单，排查处理后点「立即重试」会先重新整理再发布。
-func (r *Runtime) failStaleEvidence(ctx context.Context, job *JobRecord, cause error, code string) error {
+// failStaleEvidence preserves the affected page in the dirty queue for a manual retry.
+func (r *Runtime) failStaleEvidence(ctx context.Context, job *JobRecord, stale *staleEvidenceError, code string) error {
 	pageID, detail := "", "部分修订引用了已失效的来源，重新整理也无法修复，已停止重试"
-	var stale *staleEvidenceError
-	if errors.As(cause, &stale) {
+	if stale != nil && stale.PageID != "" {
 		pageID = stale.PageID
 		var title string
 		err := r.Store.DB.QueryRowContext(ctx, "SELECT title FROM wiki_pages WHERE id=? AND channel_id=?", pageID, job.ChannelID).Scan(&title)
@@ -394,14 +405,17 @@ func (r *Runtime) failStaleEvidence(ctx context.Context, job *JobRecord, cause e
 		case err != nil && !errors.Is(err, sql.ErrNoRows):
 			return err
 		}
+		if err := r.queueStaleEvidencePages(ctx, job, pageID); err != nil {
+			return err
+		}
 	}
 	job.Mu.Lock()
-	delete(job.Cursor, "page_after")
-	job.Cursor["revisions"] = map[string]any{}
-	delete(job.Cursor, "dropped_pages")
+	resetStaleEvidenceAssembly(job, pageID)
 	delete(job.Cursor, "evidence_refreshes")
+	delete(job.Cursor, "evidence_repair_page")
 	job.Progress["error_detail"] = detail
 	job.Progress["activity"] = detail
+	job.Progress["stale_evidence_status"] = "blocked"
 	job.Mu.Unlock()
 	if err := r.Store.CheckpointJob(ctx, job, "assemble", false); err != nil {
 		return err
@@ -409,6 +423,57 @@ func (r *Runtime) failStaleEvidence(ctx context.Context, job *JobRecord, cause e
 	r.logger.Warn("Wiki 任务失败", "job", job.ID, "phase", job.Phase, "status", "failed", "code", code,
 		"page", pageID, "detail", detail)
 	return r.Store.FinishJob(ctx, job, "failed", code, 0)
+}
+
+func (r *Runtime) queueStaleEvidencePages(ctx context.Context, job *JobRecord, pageID string) error {
+	return r.Store.WithTx(ctx, func(tx *sql.Tx) error {
+		var channelID string
+		if err := tx.QueryRowContext(ctx, "SELECT id FROM wiki_channels WHERE id=? FOR UPDATE", job.ChannelID).Scan(&channelID); err != nil {
+			return err
+		}
+		if err := r.Store.FenceJob(ctx, tx, job); err != nil {
+			return err
+		}
+		query := `INSERT IGNORE INTO wiki_dirty_pages (channel_id, page_id)
+			SELECT channel_id, id FROM wiki_pages WHERE channel_id=? AND hidden=FALSE`
+		args := []any{job.ChannelID}
+		if pageID != "" {
+			query += " AND id=?"
+			args = append(args, pageID)
+		}
+		_, err := tx.ExecContext(ctx, query, args...)
+		return err
+	})
+}
+
+// resetStaleEvidenceAssembly keeps unaffected staged revisions on incremental
+// repairs. Their review receipts remain in the database and are validated again.
+// The caller holds job.Mu.
+func resetStaleEvidenceAssembly(job *JobRecord, pageID string) {
+	revisions := map[string]any{}
+	if pageID != "" && incrementalJobKinds[job.Kind] {
+		for id, revision := range extractRevisionMap(job.Cursor) {
+			if id != pageID {
+				revisions[id] = revision
+			}
+		}
+	} else {
+		delete(job.Cursor, "dropped_pages")
+	}
+	delete(job.Cursor, "page_after")
+	delete(job.Cursor, "review_policy")
+	delete(job.Cursor, "review_revisions")
+	delete(job.Cursor, "review_rejected_revisions")
+	delete(job.Cursor, "profile_narrative")
+	delete(job.Cursor, "profile_generation")
+	job.Cursor["revisions"] = revisions
+	job.Progress["review_complete"] = false
+	job.Progress["review_skipped"] = false
+	job.Progress["review_rejections"] = 0
+	job.Progress["reviewed_pages"] = 0
+	job.Progress["review_total"] = 0
+	job.Progress["assembled_pages"] = len(revisions)
+	job.Progress["pages"] = len(revisions)
 }
 
 func jobFailure(cause error, attempts int) (detail, code string, delay int) {

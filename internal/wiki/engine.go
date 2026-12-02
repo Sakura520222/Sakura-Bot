@@ -1568,34 +1568,73 @@ func (e *Engine) AssembleIncremental(ctx context.Context, job *JobRecord, channe
 		}
 	}
 
-	dRows, err := e.Store.DB.QueryContext(ctx, "SELECT page_id FROM wiki_dirty_pages WHERE channel_id=?", channel.ID)
+	dirtyQuery := "SELECT page_id FROM wiki_dirty_pages WHERE channel_id=?"
+	dirtyArgs := []any{channel.ID}
+	if channel.PublishedRevision != "" {
+		// A source can become unavailable without a dirty-page marker, and a
+		// reference can originate from a non-anchor chunk. Rebuild these pages
+		// from remaining evidence before inheriting the filtered baseline.
+		dirtyQuery += fmt.Sprintf(`
+			UNION
+			SELECT p.id FROM wiki_publication_pages pp
+			JOIN wiki_pages p ON p.id=pp.page_id
+			JOIN wiki_page_revisions r ON r.id=pp.revision_id AND r.page_id=p.id AND r.channel_id=p.channel_id
+			WHERE pp.publication_id=? AND p.channel_id=? AND p.hidden=FALSE
+			  AND r.approved=TRUE AND r.rejected=FALSE AND NOT (%s)
+		`, RevisionEvidenceSQL("r", "p"))
+		dirtyArgs = append(dirtyArgs, channel.PublishedRevision, channel.ID)
+	}
+	dRows, err := e.Store.DB.QueryContext(ctx, dirtyQuery+" ORDER BY page_id", dirtyArgs...)
 	if err != nil {
 		return err
 	}
-	var dirtyIDs []string
+	dirty := map[string]bool{}
 	for dRows.Next() {
 		var pid string
-		if err := dRows.Scan(&pid); err == nil {
-			dirtyIDs = append(dirtyIDs, pid)
+		if err := dRows.Scan(&pid); err != nil {
+			_ = dRows.Close()
+			return err
 		}
+		dirty[pid] = true
 	}
-	_ = dRows.Close()
+	if err := dRows.Err(); err != nil {
+		_ = dRows.Close()
+		return err
+	}
+	if err := dRows.Close(); err != nil {
+		return err
+	}
 
 	job.Mu.Lock()
+	checkpoint := extractRevisionMap(job.Cursor)
 	revs := map[string]any{}
-	if existing, ok := job.Cursor["revisions"].(map[string]any); ok {
-		for k, v := range existing {
-			revs[k] = v
-		}
+	for k, v := range checkpoint {
+		revs[k] = v
 	}
 	droppedSet := map[string]bool{}
 	for _, pid := range mapStringSlice(job.Cursor["dropped_pages"]) {
 		droppedSet[pid] = true
 	}
-	job.Progress["page_total"] = len(base) + len(dirtyIDs)
 	job.Mu.Unlock()
 
-	for _, pid := range dirtyIDs {
+	invalid, err := invalidStagedPages(ctx, e.Store.DB, channel.ID, checkpoint)
+	if err != nil {
+		return err
+	}
+	for _, pageID := range invalid {
+		dirty[pageID] = true
+	}
+	pageTotal := len(base)
+	for pageID := range dirty {
+		if base[pageID] == "" {
+			pageTotal++
+		}
+	}
+	job.Mu.Lock()
+	job.Progress["page_total"] = pageTotal
+	job.Mu.Unlock()
+
+	for _, pid := range SortedKeys(dirty) {
 		page, pErr := e.getPageByID(ctx, channel.ID, pid)
 		if pErr != nil {
 			return pErr

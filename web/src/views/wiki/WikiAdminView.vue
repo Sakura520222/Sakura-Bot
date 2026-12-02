@@ -390,7 +390,11 @@
                       ? 'warning'
                       : 'info'
               "
-              >{{ stateLabels[job.status] || job.status }}</n-tag
+              >{{
+                job.status === "partial" && !job.error_code && job.progress.stale_evidence_status === "repairing"
+                  ? "等待修复引用"
+                  : stateLabels[job.status] || job.status
+              }}</n-tag
             ></template
           >
           <WikiJobProgress :job="job" @review-failures="openFailedDrafts(job.id)" />
@@ -415,7 +419,13 @@
               ><n-button
                 v-if="['failed', 'partial'].includes(job.status)"
                 @click="jobControl(job.id, 'retry')"
-                >立即重试</n-button
+                >{{
+                  job.progress.stale_evidence_status === "blocked"
+                    ? "重新整理"
+                    : !job.error_code && job.progress.stale_evidence_status === "repairing"
+                      ? "立即续跑"
+                      : "立即重试"
+                }}</n-button
               ><n-button
                 v-if="
                   job.status === 'completed' && job.progress.review_version &&

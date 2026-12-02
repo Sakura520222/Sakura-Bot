@@ -773,7 +773,27 @@ func MergeFacts(facts []map[string]any) []map[string]any {
 // BuildPage 聚合词条全部有效事实并生成或复用 wiki_page_revisions（对齐 knowledge.py:build_page）。
 // 只有发布校验会放行的引用才会进入修订：带着失效引用的修订无法发布，重试多少次结果都一样。
 func (k *Knowledge) BuildPage(ctx context.Context, job *JobRecord, page PageRecord, minSources int) (string, error) {
-	rows, err := k.store.DB.QueryContext(ctx, fmt.Sprintf(`
+	var revisionID string
+	err := k.store.WithTx(ctx, func(tx *sql.Tx) error {
+		var channelID string
+		if err := tx.QueryRowContext(ctx, "SELECT id FROM wiki_channels WHERE id=? FOR UPDATE", job.ChannelID).Scan(&channelID); err != nil {
+			return err
+		}
+		if err := k.store.FenceJob(ctx, tx, job); err != nil {
+			return err
+		}
+		var err error
+		revisionID, err = k.buildPageTx(ctx, tx, job, page, minSources)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return revisionID, nil
+}
+
+func (k *Knowledge) buildPageTx(ctx context.Context, tx *sql.Tx, job *JobRecord, page PageRecord, minSources int) (string, error) {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
 		SELECT f.fact FROM wiki_facts f
 		JOIN wiki_chunks ch ON ch.id=f.chunk_id
 		JOIN wiki_sources s ON s.id=ch.source_id
@@ -786,21 +806,30 @@ func (k *Knowledge) BuildPage(ctx context.Context, job *JobRecord, page PageReco
 	var rawFacts []map[string]any
 	for rows.Next() {
 		var b []byte
-		if err := rows.Scan(&b); err == nil {
-			rawFacts = append(rawFacts, decodeMapJSON(b))
+		if err := rows.Scan(&b); err != nil {
+			_ = rows.Close()
+			return "", err
 		}
+		rawFacts = append(rawFacts, decodeMapJSON(b))
 	}
-	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return "", err
+	}
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
 
-	facts := MergeFacts(rawFacts)
-	// 合并后的一条断言可能同时引用多个来源，锚点分块有效并不代表每条引证都能通过发布校验。
-	facts, err = k.pruneRevokedEvidence(ctx, job.ChannelID, facts)
+	// Filter before deduplication so a stale citation cannot shadow a live
+	// citation with the same source and coordinates.
+	rawFacts, err = pruneRevokedEvidence(ctx, tx, job.ChannelID, rawFacts)
 	if err != nil {
 		return "", err
 	}
-	if len(facts) == 0 {
+	if len(rawFacts) == 0 {
 		return "", nil
 	}
+	facts := MergeFacts(rawFacts)
 
 	if minSources > 1 && !page.Locked {
 		srcSet := map[string]bool{}
@@ -822,13 +851,13 @@ func (k *Knowledge) BuildPage(ctx context.Context, job *JobRecord, page PageReco
 	var oldID, oldHash string
 	var oldRejected bool
 	hasOld := false
-	err = k.store.DB.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT r.id, r.content_hash, r.rejected
 		FROM wiki_page_revisions r
 		JOIN wiki_channels c ON c.id=r.channel_id
 		LEFT JOIN wiki_publication_pages pp
 		  ON pp.publication_id=c.published_revision AND pp.page_id=r.page_id AND pp.revision_id=r.id
-		WHERE r.page_id=? AND (
+		WHERE r.page_id=? AND r.channel_id=? AND (
 			NOT COALESCE(JSON_EXTRACT(r.document,'$.standalone_edit')=TRUE, FALSE)
 			OR pp.revision_id IS NOT NULL
 		)
@@ -836,21 +865,22 @@ func (k *Knowledge) BuildPage(ctx context.Context, job *JobRecord, page PageReco
 			AND COALESCE(JSON_EXTRACT(r.document,'$.standalone_edit')=TRUE, FALSE)) DESC,
 			r.created_at DESC, r.id DESC
 		LIMIT 1
-	`, page.ID, page.Locked).Scan(&oldID, &oldHash, &oldRejected)
+	`, page.ID, job.ChannelID, page.Locked).Scan(&oldID, &oldHash, &oldRejected)
 	if err == nil {
 		hasOld = true
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
 	}
 
 	if page.Locked {
 		if !hasOld {
 			return "", nil
 		}
-		var validID string
-		vErr := k.store.DB.QueryRowContext(ctx, "SELECT r.id FROM wiki_page_revisions r JOIN wiki_pages p ON p.id=r.page_id WHERE r.id=? AND "+RevisionEvidenceSQL("r", "p"), oldID).Scan(&validID)
-		if vErr == nil && validID != "" {
+		valid, err := revisionEvidenceValid(ctx, tx, job.ChannelID, page.ID, oldID)
+		if valid {
 			return oldID, nil
 		}
-		return "", nil
+		return "", err
 	}
 
 	title := page.Title
@@ -867,7 +897,7 @@ func (k *Knowledge) BuildPage(ctx context.Context, job *JobRecord, page PageReco
 	contentHash := documentContentHash(document)
 	if hasOld && oldHash == contentHash && !oldRejected {
 		// 文档没变不代表证据还有效：旧修订可能带着此后被撤销的引用，沿用它只会被发布校验反复拒绝。
-		publishable, err := k.revisionEvidenceValid(ctx, job.ChannelID, page.ID, oldID)
+		publishable, err := revisionEvidenceValid(ctx, tx, job.ChannelID, page.ID, oldID)
 		if err != nil {
 			return "", err
 		}
@@ -883,62 +913,56 @@ func (k *Knowledge) BuildPage(ctx context.Context, job *JobRecord, page PageReco
 	}
 	searchText := strings.Join(searchLines, "\n")
 
-	err = k.store.WithTx(ctx, func(tx *sql.Tx) error {
-		var cid string
-		if err := tx.QueryRowContext(ctx, "SELECT id FROM wiki_channels WHERE id=? FOR UPDATE", job.ChannelID).Scan(&cid); err != nil {
-			return err
-		}
-		if err := k.store.FenceJob(ctx, tx, job); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `
+	if err := insertBuiltRevision(ctx, tx, job, page.ID, revisionID, document, contentHash, searchText, facts); err != nil {
+		return "", err
+	}
+	return revisionID, nil
+}
+
+func insertBuiltRevision(ctx context.Context, tx *sql.Tx, job *JobRecord, pageID, revisionID string, document map[string]any, contentHash, searchText string, facts []map[string]any) error {
+	if _, err := tx.ExecContext(ctx, `
 			INSERT INTO wiki_page_revisions
 			(id, channel_id, page_id, job_id, document, content_hash, search_text, approved, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, FALSE, UTC_TIMESTAMP(6))
-		`, revisionID, job.ChannelID, page.ID, job.ID, EncodeJSON(document), contentHash, searchText); err != nil {
+		`, revisionID, job.ChannelID, pageID, job.ID, EncodeJSON(document), contentHash, searchText); err != nil {
+		return err
+	}
+
+	for ordinal, f := range facts {
+		var occArg any
+		if occStr := mapString(f, "occurred_at"); occStr != "" {
+			if t, pErr := ParseUTCTime(occStr); pErr == nil {
+				occArg = db.MysqlDatetime6(t)
+			}
+		}
+		srcCreated := NowUTC()
+		if scStr := mapString(f, "source_created_at"); scStr != "" {
+			if t, pErr := ParseUTCTime(scStr); pErr == nil {
+				srcCreated = t
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_revision_claims (revision_id, ordinal, occurred_at, source_created_at, payload) VALUES (?, ?, ?, ?, ?)",
+			revisionID, ordinal, occArg, db.MysqlDatetime6(srcCreated), EncodeJSON(f)); err != nil {
 			return err
 		}
-
-		for ordinal, f := range facts {
-			var occArg any
-			if occStr := mapString(f, "occurred_at"); occStr != "" {
-				if t, pErr := ParseUTCTime(occStr); pErr == nil {
-					occArg = db.MysqlDatetime6(t)
-				}
+		evArr, _ := f["evidence"].([]any)
+		for _, rawEv := range evArr {
+			em, ok := rawEv.(map[string]any)
+			if !ok {
+				continue
 			}
-			srcCreated := NowUTC()
-			if scStr := mapString(f, "source_created_at"); scStr != "" {
-				if t, pErr := ParseUTCTime(scStr); pErr == nil {
-					srcCreated = t
-				}
-			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_revision_claims (revision_id, ordinal, occurred_at, source_created_at, payload) VALUES (?, ?, ?, ?, ?)",
-				revisionID, ordinal, occArg, db.MysqlDatetime6(srcCreated), EncodeJSON(f)); err != nil {
-				return err
-			}
-			evArr, _ := f["evidence"].([]any)
-			for _, rawEv := range evArr {
-				em, ok := rawEv.(map[string]any)
-				if !ok {
-					continue
-				}
-				if _, err := tx.ExecContext(ctx, `
-					INSERT IGNORE INTO wiki_evidence
+			if _, err := tx.ExecContext(ctx, `
+					INSERT IGNORE INTO wiki_evidence (revision_id, source_id, source_hash, chunk_id, start_offset, end_offset)
 					SELECT ?, s.id, ch.content_hash, ch.id, ?, ?
 					FROM wiki_chunks ch
 					JOIN wiki_sources s ON s.id=ch.source_id
 					WHERE ch.id=? AND s.channel_id=?
 				`, revisionID, mapInt(em, "start"), mapInt(em, "end"), mapString(em, "chunk_id"), job.ChannelID); err != nil {
-					return err
-				}
+				return err
 			}
 		}
-		return nil
-	})
-	if err != nil {
-		return "", err
 	}
-	return revisionID, nil
+	return nil
 }
 
 // revokedEvidenceBatch 是逐批核对引证时单条 SQL 涉及的分块数量上限。
@@ -947,7 +971,7 @@ const revokedEvidenceBatch = 500
 // pruneRevokedEvidence 逐条核对事实引用的分块，剔除发布校验不会放行的引证（来源被删除、隐藏、排除，
 // 内容已变更，或父帖已失效的图片）。合并后的事实可能同时引用多个来源，仅凭锚点分块无法判定；
 // 引证被全部剔除的断言随之丢弃，原本就没有引证的断言保持原样。
-func (k *Knowledge) pruneRevokedEvidence(ctx context.Context, channelID string, facts []map[string]any) ([]map[string]any, error) {
+func pruneRevokedEvidence(ctx context.Context, exec sqlExecutor, channelID string, facts []map[string]any) ([]map[string]any, error) {
 	cited := map[string]bool{}
 	for _, fact := range facts {
 		if evArr, ok := fact["evidence"].([]any); ok {
@@ -960,48 +984,46 @@ func (k *Knowledge) pruneRevokedEvidence(ctx context.Context, channelID string, 
 			}
 		}
 	}
-	if len(cited) == 0 {
-		return facts, nil
-	}
 	ids := SortedKeys(cited)
-	revoked := map[string]bool{}
+	validSources := make(map[string]string, len(ids))
 	for start := 0; start < len(ids); start += revokedEvidenceBatch {
 		batch := ids[start:min(len(ids), start+revokedEvidenceBatch)]
-		if err := k.collectRevokedChunks(ctx, channelID, batch, revoked); err != nil {
+		if err := collectValidCitationChunks(ctx, exec, channelID, batch, validSources); err != nil {
 			return nil, err
 		}
 	}
-	if len(revoked) == 0 {
-		return facts, nil
-	}
-	return dropEvidenceChunks(facts, revoked), nil
+	return filterFactEvidence(facts, func(evidence map[string]any) bool {
+		source, ok := validSources[mapString(evidence, "chunk_id")]
+		return ok && source == mapString(evidence, "source_id")
+	}), nil
 }
 
-// collectRevokedChunks 查出 batch 中此刻不能作为公开证据的分块，并入 revoked。
-func (k *Knowledge) collectRevokedChunks(ctx context.Context, channelID string, batch []string, revoked map[string]bool) error {
+// collectValidCitationChunks lists the live source of each matching chunk.
+// Missing and foreign chunks must never be accepted by a negative-only check.
+func collectValidCitationChunks(ctx context.Context, exec sqlExecutor, channelID string, batch []string, validSources map[string]string) error {
 	marks, args := stringPlaceholders(batch)
-	rows, err := k.store.DB.QueryContext(ctx, fmt.Sprintf(`
-		SELECT ch.id FROM wiki_chunks ch
+	rows, err := exec.QueryContext(ctx, fmt.Sprintf(`
+		SELECT ch.id,s.id FROM wiki_chunks ch
 		JOIN wiki_sources s ON s.id=ch.source_id
-		WHERE ch.id IN (%s) AND s.channel_id=? AND NOT (%s)
+		WHERE ch.id IN (%s) AND s.channel_id=? AND %s
 	`, marks, publishableEvidenceSQL()), append(args, channelID)...)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var id, source string
+		if err := rows.Scan(&id, &source); err != nil {
 			return err
 		}
-		revoked[id] = true
+		validSources[id] = source
 	}
 	return rows.Err()
 }
 
-// dropEvidenceChunks 返回剔除 revoked 中分块引证后的事实：引证被全部剔除的断言整条丢弃，
+// filterFactEvidence 返回剔除不合格分块引证后的事实：引证被全部剔除的断言整条丢弃，
 // 原本就没有引证的断言保持原样。不修改传入的事实。
-func dropEvidenceChunks(facts []map[string]any, revoked map[string]bool) []map[string]any {
+func filterFactEvidence(facts []map[string]any, keep func(map[string]any) bool) []map[string]any {
 	out := make([]map[string]any, 0, len(facts))
 	for _, fact := range facts {
 		evArr, ok := fact["evidence"].([]any)
@@ -1011,10 +1033,9 @@ func dropEvidenceChunks(facts []map[string]any, revoked map[string]bool) []map[s
 		}
 		kept := make([]any, 0, len(evArr))
 		for _, raw := range evArr {
-			if em, ok := raw.(map[string]any); ok && revoked[mapString(em, "chunk_id")] {
-				continue
+			if em, ok := raw.(map[string]any); ok && keep(em) {
+				kept = append(kept, raw)
 			}
-			kept = append(kept, raw)
 		}
 		switch len(kept) {
 		case 0:
@@ -1032,9 +1053,9 @@ func dropEvidenceChunks(facts []map[string]any, revoked map[string]bool) []map[s
 
 // revisionEvidenceValid 判断修订现有的全部证据是否仍满足发布校验，
 // 与跳过 AI 审校发布时的放行条件一致。
-func (k *Knowledge) revisionEvidenceValid(ctx context.Context, channelID, pageID, revisionID string) (bool, error) {
+func revisionEvidenceValid(ctx context.Context, exec sqlExecutor, channelID, pageID, revisionID string) (bool, error) {
 	var id string
-	err := k.store.DB.QueryRowContext(ctx, fmt.Sprintf(`
+	err := exec.QueryRowContext(ctx, fmt.Sprintf(`
 		SELECT r.id FROM wiki_page_revisions r
 		JOIN wiki_pages p ON p.id=r.page_id
 		WHERE r.id=? AND r.channel_id=? AND p.id=? AND %s
@@ -1046,6 +1067,49 @@ func (k *Knowledge) revisionEvidenceValid(ctx context.Context, channelID, pageID
 		return false, err
 	}
 	return id != "", nil
+}
+
+// invalidStagedPages validates every saved candidate, including checkpoints
+// created before revocation reliably marked pages dirty.
+func invalidStagedPages(ctx context.Context, exec sqlExecutor, channelID string, revisions map[string]string) ([]string, error) {
+	pages := SortedKeys(revisions)
+	var invalid []string
+	for start := 0; start < len(pages); start += revokedEvidenceBatch {
+		batch := pages[start:min(len(pages), start+revokedEvidenceBatch)]
+		ids := make([]string, 0, len(batch))
+		for _, pageID := range batch {
+			ids = append(ids, revisions[pageID])
+		}
+		marks, args := stringPlaceholders(ids)
+		rows, err := exec.QueryContext(ctx, fmt.Sprintf(`
+			SELECT r.page_id,r.id FROM wiki_page_revisions r
+			JOIN wiki_pages p ON p.id=r.page_id AND p.channel_id=r.channel_id
+			WHERE r.channel_id=? AND r.id IN (%s) AND %s
+		`, marks, RevisionEvidenceSQL("r", "p")), append([]any{channelID}, args...)...)
+		if err != nil {
+			return nil, err
+		}
+		valid := make(map[string]string, len(batch))
+		for rows.Next() {
+			var pageID, revisionID string
+			if err := rows.Scan(&pageID, &revisionID); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			valid[pageID] = revisionID
+		}
+		err = rows.Err()
+		_ = rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, pageID := range batch {
+			if valid[pageID] != revisions[pageID] {
+				invalid = append(invalid, pageID)
+			}
+		}
+	}
+	return invalid, nil
 }
 
 // Profile 实时统计频道可见消息规模、UTC 小时分布、月度节奏与最近 24 个月主题趋势（对齐 knowledge.py:profile）。
@@ -1127,19 +1191,20 @@ func (k *Knowledge) RevisionSeed(ctx context.Context, exec sqlExecutor, ch *Chan
 		err  error
 	)
 	if ch.PublishedRevision != "" {
-		rows, err = exec.QueryContext(ctx, `
+		rows, err = exec.QueryContext(ctx, fmt.Sprintf(`
 			SELECT pp.page_id, pp.revision_id, p.topic
 			FROM wiki_publication_pages pp
 			JOIN wiki_pages p ON p.id=pp.page_id
-			WHERE pp.publication_id=? AND p.hidden=FALSE
-		`, ch.PublishedRevision)
+			JOIN wiki_page_revisions r ON r.id=pp.revision_id AND r.page_id=p.id AND r.channel_id=p.channel_id
+			WHERE pp.publication_id=? AND p.channel_id=? AND %s
+		`, RevisionVisibleSQL("r", "p")), ch.PublishedRevision, ch.ID)
 	} else {
 		rows, err = exec.QueryContext(ctx, fmt.Sprintf(`
 			SELECT page_id, revision_id, topic FROM (
 				SELECT p.id AS page_id, r.id AS revision_id, p.topic,
 				       ROW_NUMBER() OVER (PARTITION BY p.id ORDER BY r.created_at DESC, r.id DESC) AS position_
 				FROM wiki_pages p
-				JOIN wiki_page_revisions r ON r.page_id=p.id
+				JOIN wiki_page_revisions r ON r.page_id=p.id AND r.channel_id=p.channel_id
 				WHERE p.channel_id=? AND p.hidden=FALSE AND %s
 			) ranked WHERE position_=1
 		`, RevisionVisibleSQL("r", "p")), ch.ID)
@@ -1208,7 +1273,7 @@ func (k *Knowledge) ReviewSubject(ctx context.Context, exec sqlExecutor, channel
 	`, RevisionEvidenceSQL("r", "p")), channelID, pageID, revisionID).Scan(&docRaw)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, "", nil, errPublicationEvidence
+			return nil, "", nil, &staleEvidenceError{PageID: pageID, RevisionID: revisionID}
 		}
 		return nil, "", nil, err
 	}
@@ -1282,12 +1347,11 @@ func (k *Knowledge) PublishedPage(ctx context.Context, exec sqlExecutor, publica
 // ApproveRevision 核验候选修订已通过当前审校策略（或人工放行）且证据有效，随后将其标为 approved=TRUE。
 func (k *Knowledge) ApproveRevision(ctx context.Context, tx *sql.Tx, channelID, pageID, revisionID, policy string) error {
 	if policy == SkippedAIReview {
-		var id string
-		err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-			SELECT r.id FROM wiki_page_revisions r JOIN wiki_pages p ON p.id=r.page_id
-			WHERE r.id=? AND r.channel_id=? AND p.id=? AND %s
-		`, RevisionEvidenceSQL("r", "p")), revisionID, channelID, pageID).Scan(&id)
+		valid, err := revisionEvidenceValid(ctx, tx, channelID, pageID, revisionID)
 		if err != nil {
+			return err
+		}
+		if !valid {
 			return errPublicationEvidence
 		}
 	} else {
@@ -1301,8 +1365,11 @@ func (k *Knowledge) ApproveRevision(ctx context.Context, tx *sql.Tx, channelID, 
 			WHERE revision_id=? AND policy_key IN (?, ?) AND subject_hash=? AND approved=TRUE
 			LIMIT 1
 		`, revisionID, policy, ManualReviewPolicy, subjectHash).Scan(&one)
-		if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			return errPublicationReview
+		}
+		if err != nil {
+			return err
 		}
 	}
 	_, err := tx.ExecContext(ctx, "UPDATE wiki_page_revisions SET approved=TRUE WHERE id=? AND approved=FALSE", revisionID)
@@ -1648,6 +1715,8 @@ func (k *Knowledge) Publish(ctx context.Context, channelID, jobID, actor string,
 	return publicationID, nil
 }
 
+var errPageEditHidden = errors.New("该词条已隐藏，无法发布修订")
+
 func (k *Knowledge) publishPageEditTx(ctx context.Context, tx *sql.Tx, ch *ChannelRecord, job *JobRecord, manifest, progress map[string]any, publicationID, actor string) (string, error) {
 	channelID := ch.ID
 	previous := ch.PublishedRevision
@@ -1665,11 +1734,13 @@ func (k *Knowledge) publishPageEditTx(ctx context.Context, tx *sql.Tx, ch *Chann
 	}
 
 	var topic string
-	if err := tx.QueryRowContext(ctx, "SELECT topic FROM wiki_pages WHERE id=?", pageID).Scan(&topic); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT topic FROM wiki_pages WHERE id=? AND channel_id=?", pageID, channelID).Scan(&topic); errors.Is(err, sql.ErrNoRows) {
 		return "", ErrPageEditConflict
+	} else if err != nil {
+		return "", err
 	}
 	if slices.Contains(ch.Config.HiddenTopics, topic) {
-		return "", errors.New("该词条已隐藏，无法发布修订")
+		return "", errPageEditHidden
 	}
 
 	if err := k.ApproveRevision(ctx, tx, channelID, pageID, revisionID, mapString(manifest, "review_policy")); err != nil {
@@ -1677,7 +1748,11 @@ func (k *Knowledge) publishPageEditTx(ctx context.Context, tx *sql.Tx, ch *Chann
 	}
 
 	var profRaw, covRaw []byte
-	_ = tx.QueryRowContext(ctx, "SELECT profile, coverage FROM wiki_publications WHERE id=?", previous).Scan(&profRaw, &covRaw)
+	if previous != "" {
+		if err := tx.QueryRowContext(ctx, "SELECT profile, coverage FROM wiki_publications WHERE id=? AND channel_id=?", previous, channelID).Scan(&profRaw, &covRaw); err != nil {
+			return "", err
+		}
+	}
 	profile := decodeMapJSON(profRaw)
 	covJSON := EncodeJSON(ch.Coverage)
 	if len(covRaw) > 0 {
@@ -1690,25 +1765,51 @@ func (k *Knowledge) publishPageEditTx(ctx context.Context, tx *sql.Tx, ch *Chann
 	`, publicationID, channelID, job.ID, EncodeJSON(profile), covJSON); err != nil {
 		return "", err
 	}
+	const siblingRows = `
+		FROM wiki_publication_pages pp
+		JOIN wiki_pages p ON p.id=pp.page_id
+		JOIN wiki_page_revisions r ON r.id=pp.revision_id AND r.page_id=p.id AND r.channel_id=p.channel_id
+		WHERE pp.publication_id=? AND p.channel_id=? AND p.id<>?
+		  AND NOT COALESCE(JSON_CONTAINS(?, JSON_QUOTE(p.topic)), FALSE)`
+	hiddenTopics := EncodeJSON(ch.Config.HiddenTopics)
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO wiki_publication_pages
-		SELECT ?, page_id, revision_id FROM wiki_publication_pages
-		WHERE publication_id=? AND page_id<>?
-	`, publicationID, previous, pageID); err != nil {
+		INSERT INTO wiki_publication_pages (publication_id, page_id, revision_id)
+		SELECT ?, p.id, r.id`+siblingRows+" AND "+RevisionVisibleSQL("r", "p"),
+		publicationID, previous, channelID, pageID, hiddenTopics); err != nil {
+		return "", err
+	}
+	// The next build no longer sees these revisions in its published baseline.
+	// Keep their pages discoverable for regeneration from surviving evidence.
+	queued, err := tx.ExecContext(ctx, `
+		INSERT IGNORE INTO wiki_dirty_pages (channel_id, page_id)
+		SELECT p.channel_id, p.id`+siblingRows+fmt.Sprintf(`
+		AND p.hidden=FALSE AND r.approved=TRUE AND r.rejected=FALSE AND NOT (%s)`, RevisionEvidenceSQL("r", "p")),
+		previous, channelID, pageID, hiddenTopics)
+	if err != nil {
+		return "", err
+	}
+	dirty, err := queued.RowsAffected()
+	if err != nil {
 		return "", err
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO wiki_publication_pages (publication_id, page_id, revision_id) VALUES (?, ?, ?)", publicationID, pageID, revisionID); err != nil {
 		return "", err
 	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO wiki_publication_edges
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		INSERT INTO wiki_publication_edges (publication_id, edge_id)
 		SELECT ?, pe.edge_id FROM wiki_publication_edges pe
 		JOIN wiki_edges e ON e.id=pe.edge_id
-		WHERE pe.publication_id=? AND (e.source_page<>? OR EXISTS (
+		JOIN wiki_chunks ch ON ch.id=e.chunk_id
+		JOIN wiki_sources s ON s.id=ch.source_id
+		JOIN wiki_publication_pages a ON a.publication_id=? AND a.page_id=e.source_page
+		JOIN wiki_publication_pages b ON b.publication_id=? AND b.page_id=e.target_page
+		WHERE pe.publication_id=? AND e.channel_id=? AND s.channel_id=e.channel_id
+		  AND e.source_hash=s.content_hash AND %s AND EXISTS (
 			SELECT 1 FROM wiki_evidence ev
-			WHERE ev.revision_id=? AND ev.chunk_id=e.chunk_id AND ev.source_hash=e.source_hash
-		))
-	`, publicationID, previous, pageID, revisionID); err != nil {
+			WHERE ev.revision_id=a.revision_id AND ev.source_id=s.id
+			  AND ev.chunk_id=e.chunk_id AND ev.source_hash=e.source_hash
+		)
+	`, publishableEvidenceSQL()), publicationID, publicationID, publicationID, previous, channelID); err != nil {
 		return "", err
 	}
 
@@ -1719,11 +1820,19 @@ func (k *Knowledge) publishPageEditTx(ctx context.Context, tx *sql.Tx, ch *Chann
 	var cands []RevisionSeedItem
 	for pRows.Next() {
 		var it RevisionSeedItem
-		if err := pRows.Scan(&it.PageID, &it.RevisionID); err == nil {
-			cands = append(cands, it)
+		if err := pRows.Scan(&it.PageID, &it.RevisionID); err != nil {
+			_ = pRows.Close()
+			return "", err
 		}
+		cands = append(cands, it)
 	}
-	_ = pRows.Close()
+	if err := pRows.Err(); err != nil {
+		_ = pRows.Close()
+		return "", err
+	}
+	if err := pRows.Close(); err != nil {
+		return "", err
+	}
 	fp := PublicationFingerprint(cands, profile)
 	if _, err := tx.ExecContext(ctx, "UPDATE wiki_publications SET content_hash=? WHERE id=?", fp, publicationID); err != nil {
 		return "", err
@@ -1745,6 +1854,11 @@ func (k *Knowledge) publishPageEditTx(ctx context.Context, tx *sql.Tx, ch *Chann
 
 	if _, err := tx.ExecContext(ctx, "UPDATE wiki_channels SET published_revision=?, updated_at=UTC_TIMESTAMP(6) WHERE id=?", publicationID, channelID); err != nil {
 		return "", err
+	}
+	if dirty > 0 {
+		if _, err := tx.ExecContext(ctx, "UPDATE wiki_channels SET source_generation=source_generation+1, dirty_at=UTC_TIMESTAMP(6) WHERE id=?", channelID); err != nil {
+			return "", err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT IGNORE INTO wiki_contributions
@@ -2202,9 +2316,22 @@ func (k *Knowledge) ReviewRevision(ctx context.Context, channelID, revisionID st
 					} else {
 						manifest := cloneMap(editJob.Cursor)
 						manifest["review_policy"] = ManualReviewPolicy
+						// Keep the approval even if its optional publication fails.
+						if _, err := tx.ExecContext(ctx, "SAVEPOINT wiki_page_edit_publish"); err != nil {
+							return err
+						}
 						pub, pubErr := k.publishPageEditTx(ctx, tx, ch, editJob, manifest, editJob.Progress, NewID(), actor)
 						if pubErr != nil {
-							publicationError = "当前词条状态或发布版本已变化，请刷新词条后重试。"
+							if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT wiki_page_edit_publish"); err != nil {
+								return errors.Join(pubErr, err)
+							}
+							switch {
+							case errors.Is(pubErr, ErrPageEditConflict), errors.Is(pubErr, errPageEditHidden),
+								errors.Is(pubErr, errPublicationEvidence), errors.Is(pubErr, errPublicationReview):
+								publicationError = "当前词条状态或发布版本已变化，请刷新词条后重试。"
+							default:
+								publicationError = "审校结果已保留，自动发布暂未完成，请稍后重试。"
+							}
 						} else {
 							publicationID = pub
 						}

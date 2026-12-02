@@ -26,6 +26,7 @@ export interface WikiJob {
     activity?: string;
     stage?: string;
     error_detail?: string;
+    stale_evidence_status?: "repairing" | "blocked";
     review_complete?: boolean;
     review_skipped?: boolean;
     processed_albums?: number;
