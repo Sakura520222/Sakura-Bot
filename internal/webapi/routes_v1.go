@@ -102,6 +102,7 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	s.registerBreakGlass(mux)
 	s.registerAssistantGrants(mux)
 	s.registerLifecycle(mux)
+	mux.HandleFunc("GET /api/v1/admin/telegram/main-transport", s.handleMainTransportStatus)
 	mux.HandleFunc("GET /api/v1/admin/telegram/webhooks/{account_id}", s.handleWebhookQueue)
 	mux.HandleFunc("POST /api/v1/admin/telegram/webhooks/{account_id}/{update_id}/retry", s.handleWebhookRetry)
 	mux.HandleFunc("GET "+hostedUserBotSettingsPath, s.handleHostedUserBotSettings)

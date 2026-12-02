@@ -38,6 +38,28 @@ func (o nativeObservation) coveredBacklog(now int64) bool {
 	return o.live(now) && o.last-o.since >= telegramRetention.Milliseconds()
 }
 
+const (
+	upstreamWebhookActive      = "upstream_webhook_active"
+	nativeReceiverInactive     = "native_receiver_inactive"
+	nativeObservationStale     = "native_observation_stale"
+	backlogRequiresObservation = "backlog_requires_observation"
+)
+
+func handoverBlockReason(o nativeObservation, state RemoteReceiver, now int64) string {
+	switch {
+	case state.URL != "":
+		return upstreamWebhookActive
+	case o.mode != "mtproto":
+		return nativeReceiverInactive
+	case !o.live(now):
+		return nativeObservationStale
+	case state.Pending > 0 && !o.coveredBacklog(now):
+		return backlogRequiresObservation
+	default:
+		return ""
+	}
+}
+
 // PrepareWebhook records the live cutover check before the original runtime
 // stops. Native reception continues until the replacement takes the fence.
 func (q *Queue) PrepareWebhook(ctx context.Context, endpoint string, remote func(context.Context) (RemoteReceiver, error)) error {
@@ -62,14 +84,13 @@ func (q *Queue) PrepareWebhook(ctx context.Context, endpoint string, remote func
 	if err != nil {
 		return err
 	}
-	if o.mode != "mtproto" {
-		return errors.New("main Bot is not using the original MTProto receiver")
-	}
 	now := time.Now()
-	if !o.live(now.UnixMilli()) {
+	switch handoverBlockReason(o, state, now.UnixMilli()) {
+	case nativeReceiverInactive:
+		return errors.New("main Bot is not using the original MTProto receiver")
+	case nativeObservationStale:
 		return errors.New("main Bot's MTProto receive observation is not current")
-	}
-	if state.Pending > 0 && !o.coveredBacklog(now.UnixMilli()) {
+	case backlogRequiresObservation:
 		return fmt.Errorf("main Bot has %d pending updates and lacks 24 hours of continuous native receipts", state.Pending)
 	}
 	hash := sha256.Sum256([]byte(endpoint))
@@ -95,6 +116,9 @@ func (q *Queue) matchesHandover(ctx context.Context, tx *sql.Tx, o nativeObserva
 		return false, err
 	}
 	expected := sha256.Sum256([]byte(endpoint))
+	// A preparation made with no backlog may only prove a short observation.
+	// Once Telegram reports a backlog, its saved coverage must span retention.
 	return bytes.Equal(hash, expected[:]) && generation == o.generation && since == o.since &&
+		since > 0 && heartbeat >= since && heartbeat-since >= telegramRetention.Milliseconds() &&
 		heartbeat <= o.last && o.last <= now && now <= expires, nil
 }

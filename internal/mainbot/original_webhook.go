@@ -136,17 +136,9 @@ func prepareOriginalReceiver(ctx context.Context, cfg *config.Config, db *databa
 }
 
 func originalReceiverInfo(ctx context.Context, api *tg.DirectBotAPI, token string) (originalwebhook.RemoteReceiver, error) {
-	var info struct {
-		URL     *string `json:"url"`
-		Pending *int64  `json:"pending_update_count"`
-	}
 	call, done := context.WithTimeout(ctx, 10*time.Second)
 	defer done()
-	if err := api.CallMethod(call, token, "getWebhookInfo", nil, &info); err != nil ||
-		info.URL == nil || info.Pending == nil || *info.Pending < 0 {
-		return originalwebhook.RemoteReceiver{}, errors.New("could not verify original main Bot transport with Telegram")
-	}
-	return originalwebhook.RemoteReceiver{URL: *info.URL, Pending: *info.Pending}, nil
+	return originalwebhook.QueryReceiver(call, api, token)
 }
 func originalDelivery(bot *mtproto.Client, disp *mtproto.Dispatcher, api *tg.DirectBotAPI, token string) originalwebhook.Deliver {
 	return func(ctx context.Context, e mtproto.WebhookEvent) error {

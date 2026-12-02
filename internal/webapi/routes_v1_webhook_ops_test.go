@@ -4,11 +4,13 @@ package webapi
 
 import (
 	"context"
-	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
-	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
 )
 
 type fakeWebhookQueue struct{ replayed int64 }
@@ -53,5 +55,23 @@ func TestWebhookQueueOperatorPermissions(t *testing.T) {
 	}
 	if req("POST", "main", "-1", true) != 400 || req("POST", "main", "17", true) != 409 || req("POST", "main", "16", true) != 200 || q.replayed != 16 {
 		t.Fatal("retry status")
+	}
+}
+
+func TestMainTransportStatusPlatformOwnerOnly(t *testing.T) {
+	s := &Server{}
+	request := func(owner bool) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/admin/telegram/main-transport", nil)
+		ctx := tenant.WithContext(r.Context(), tenant.Context{TenantID: "tenant", ActorID: "actor", Roles: []string{tenant.RoleTenantOwner}})
+		r = r.WithContext(ContextWithUser(ctx, WebUIUser{UserID: "actor", IsPlatformOwner: owner}))
+		w := httptest.NewRecorder()
+		s.handleMainTransportStatus(w, r)
+		return w
+	}
+	if w := request(false); w.Code != http.StatusForbidden || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("tenant transport response: %d %s", w.Code, w.Body)
+	}
+	if w := request(true); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"supported":false`) {
+		t.Fatalf("platform transport response for a non-original instance: %d %s", w.Code, w.Body)
 	}
 }

@@ -257,6 +257,17 @@ func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
 		t.Fatal("native receipt was not stored", allow, e)
 	}
 	stamp := time.Now().UnixMilli()
+	exec("UPDATE main_bot_transport SET observed_since_ms=?,heartbeat_ms=? WHERE bot_id=?", stamp-time.Hour.Milliseconds(), stamp, botID)
+	if e = q.PrepareWebhook(ctx, endpoint, func(context.Context) (originalwebhook.RemoteReceiver, error) {
+		return originalwebhook.RemoteReceiver{}, nil
+	}); e != nil {
+		t.Fatal("an empty backlog with live native receipts should be ready", e)
+	}
+	if e = q.ActivateWebhook(ctx, endpoint, pending); e == nil {
+		t.Fatal("a preparation for an empty backlog authorized a later backlog without retention coverage")
+	}
+	count(1, "SELECT COUNT(*) FROM main_bot_transport WHERE bot_id=? AND mode='mtproto'", botID)
+
 	since := stamp - (25 * time.Hour).Milliseconds()
 	exec("UPDATE main_bot_transport SET observed_since_ms=?,heartbeat_ms=? WHERE bot_id=?", since, stamp, botID)
 	checking, respond := make(chan struct{}), make(chan struct{})

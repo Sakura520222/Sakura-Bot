@@ -136,11 +136,21 @@ def environment(container):
     return dict(entry.split("=", 1) for entry in container["Config"]["Env"] if "=" in entry)
 
 
+def image_revision(labels, description):
+    if "org.sakura.source.sha256" in labels:
+        digest = labels["org.sakura.source.sha256"]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise CutoverError(f"the {description} image has an invalid source SHA-256")
+        return digest
+    revision = labels.get("org.opencontainers.image.revision", "")
+    if not isinstance(revision, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision):
+        raise CutoverError(f"the {description} image does not identify its source revision")
+    return revision
+
+
 def image_and_compose(container):
     labels = container["Config"]["Labels"]
-    revision = labels.get("org.opencontainers.image.revision", "")
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise CutoverError("the running image does not identify its source revision")
+    revision = image_revision(labels, "running")
     if compose("config", "--hash", SERVICE).decode().split() != [SERVICE, labels.get("com.docker.compose.config-hash")]:
         raise CutoverError("the current Compose definition differs from the running service")
     require_image(container["Image"])
@@ -254,9 +264,7 @@ def inspect_candidate(plan, image, expected_id):
     target, original = json.loads(run("docker", "image", "inspect", image, plan.container["Image"]))
     if target["Id"] != expected_id or original["Id"] != plan.container["Image"]:
         raise CutoverError("the local candidate image ID differs from the approved image")
-    revision = (target["Config"].get("Labels") or {}).get("org.opencontainers.image.revision", "")
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise CutoverError("the candidate image does not identify its source revision")
+    revision = image_revision(target["Config"].get("Labels") or {}, "candidate")
     for key in ("Os", "Architecture"):
         if target.get(key) != original.get(key):
             raise CutoverError("the candidate platform differs from the running image")
@@ -324,8 +332,11 @@ def inspect_plan(settings):
         raise CutoverError("the main Bot is outside the original native receive mode")
     since, last, now = map(int, (since, last, now))
     observed = (last - since) // 1000 if since > 0 and last >= since else -1
-    return Plan(current, revision, database, int(bot.group(1)), main, qa, qa_url, settings[MAIN_URL],
+    plan = Plan(current, revision, database, int(bot.group(1)), main, qa, qa_url, settings[MAIN_URL],
                 original, updated_config(original, settings), Observation(mode, observed, now - last, pending))
+    if not qa_consumer_active(plan):
+        raise CutoverError("the original QA Webhook has no active local consumer")
+    return plan
 
 
 def replace_config(before, after, path=Path("data/.env")):
@@ -415,7 +426,9 @@ def wait_for_receivers(plan, expected_mode):
     # Allow one provider retry after the worker's one-minute retry delay.
     deadline = time.monotonic() + (90 if expected_mode == "webhook" else 45)
     upstream = "unavailable"
+    awaiting_delivery = None
     while time.monotonic() < deadline:
+        awaiting_delivery = None
         try:
             main, pending = receiver(plan.main_token)
         except CutoverError:
@@ -429,13 +442,24 @@ def wait_for_receivers(plan, expected_mode):
                 qa, _ = receiver(plan.qa_token)
                 mode = mysql(f"SELECT mode FROM main_bot_transport WHERE bot_id={plan.bot}", plan.database)
                 active = qa == plan.qa_url and mode == expected_mode and qa_consumer_active(plan)
+                delivered = active and expected_mode == "webhook" and webhook_delivery_received(plan)
             except CutoverError:
                 time.sleep(2)
                 continue
             if active:
-                print(f"main={mode} pending={pending} qa=webhook qa_worker=active")
-                return
+                if expected_mode == "mtproto":
+                    print(f"main={mode} pending={pending} qa=webhook qa_worker=active")
+                    return True
+                if delivered:
+                    print(f"main={mode} pending={pending} qa=webhook qa_worker=active main_delivery=received")
+                    return True
+                awaiting_delivery = pending
+                if pending == 0:
+                    break
         time.sleep(2)
+    if awaiting_delivery is not None:
+        print(f"main=webhook pending={awaiting_delivery} qa=webhook qa_worker=active main_delivery=awaiting_receipt")
+        return False
     try:
         mode = mysql(f"SELECT mode FROM main_bot_transport WHERE bot_id={plan.bot}", plan.database)
     except CutoverError:
@@ -444,6 +468,16 @@ def wait_for_receivers(plan, expected_mode):
         mode = "unavailable"
     raise CutoverError(f"the original receivers did not confirm {expected_mode} mode "
                        f"(main database mode={mode}, Telegram receiver={upstream})")
+
+
+def webhook_delivery_received(plan):
+    # Capture follows Webhook token validation, including metadata-only receipts.
+    # Compare with the active receiver's epoch so an earlier attempt cannot prove delivery.
+    return mysql(
+        "SELECT EXISTS(SELECT 1 FROM main_bot_transport t JOIN original_main_updates u ON u.bot_id=t.bot_id "
+        f"WHERE t.bot_id={plan.bot} AND t.mode='webhook' AND u.created_ms>=t.changed_ms)",
+        plan.database,
+    ) == "1"
 
 
 def qa_consumer_active(plan):
@@ -581,13 +615,18 @@ def apply(settings, image=None, image_id=None):
         try:
             recreate(plan, candidate)
             current = wait_for_health(plan, candidate)
-            wait_for_receivers(plan, "webhook")
+            delivered = wait_for_receivers(plan, "webhook")
             if candidate:
                 verify_webui(current)
         except (Exception, KeyboardInterrupt):
             recover(plan, candidate, backup)
             raise
-        print(f"Cutover verified on the original :8081 image {candidate.revision if candidate else plan.revision}")
+        revision = candidate.revision if candidate else plan.revision
+        if delivered:
+            print(f"Cutover verified on the original :8081 image {revision}")
+            return 0
+        print(f"Webhook registered on the original :8081 image {revision}; awaiting its first authenticated receipt")
+        return 2
 
 
 def main():
@@ -610,8 +649,10 @@ def main():
         if check.mode == "webhook":
             if candidate and candidate.image_id != plan.container["Image"]:
                 raise CutoverError("the main receiver already uses Webhook; upgrade the image through the original Compose service")
-            print(f"revision={plan.revision} main=webhook pending={check.pending} qa=webhook")
-            return 0
+            delivered = webhook_delivery_received(plan)
+            print(f"revision={plan.revision} main=webhook pending={check.pending} qa=webhook "
+                  f"main_delivery={'received' if delivered else 'awaiting_receipt'}")
+            return 0 if delivered else 2
         print(f"revision={plan.revision} mode={check.mode} pending={check.pending} "
               f"observed_seconds={check.observed_seconds} heartbeat_lag_ms={check.lag_ms} ready={check.ready}",
               flush=True)
@@ -620,7 +661,7 @@ def main():
         if not check.ready:
             return 2
         if args.apply:
-            apply(settings, args.candidate_image, args.candidate_id)
+            return apply(settings, args.candidate_image, args.candidate_id)
         return 0
     except CutoverError as exc:
         print(str(exc), file=sys.stderr)

@@ -4,10 +4,15 @@
 package webapi
 
 import (
-	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
-	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
+	"context"
 	"net/http"
 	"strconv"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/originalwebhook"
+	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 )
 
 func (s *Server) webhookQueue(account string) botapi.QueueOperations {
@@ -19,10 +24,16 @@ func (s *Server) webhookQueue(account string) botapi.QueueOperations {
 	}
 	return nil
 }
-func (s *Server) authorizeWebhookOps(w http.ResponseWriter, r *http.Request) bool {
+func (s *Server) authorizeTelegramOps(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Cache-Control", "no-store")
 	if err := rbac.Authorize(s.rbacSubject(r), rbac.PermPlatformAdmin, rbac.Resource{}); err != nil {
 		writeV1Error(w, http.StatusForbidden, "PLATFORM_ADMIN_REQUIRED", "队列运维需要平台所有者权限", nil)
+		return false
+	}
+	return true
+}
+func (s *Server) authorizeWebhookOps(w http.ResponseWriter, r *http.Request) bool {
+	if !s.authorizeTelegramOps(w, r) {
 		return false
 	}
 	if s.webhookQueue(r.PathValue("account_id")) == nil {
@@ -30,6 +41,32 @@ func (s *Server) authorizeWebhookOps(w http.ResponseWriter, r *http.Request) boo
 		return false
 	}
 	return true
+}
+func (s *Server) handleMainTransportStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeTelegramOps(w, r) {
+		return
+	}
+	if !s.deps.Config.InPlaceSaaS() {
+		writeV1OK(w, http.StatusOK, originalwebhook.HandoverStatus{Mode: "unknown", Reason: "native_inactive"}, "")
+		return
+	}
+	token := s.botToken()
+	bot, ok := tg.BotIDFromToken(token)
+	if !ok || s.deps.DB == nil || s.deps.DB.DB == nil || s.deps.DirectBotAPI == nil {
+		writeV1Error(w, http.StatusServiceUnavailable, "MAIN_TRANSPORT_UNAVAILABLE", "主 Bot 接收状态暂时不可用", nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+	queue := originalwebhook.New(s.deps.DB.PlatformDB(), bot, nil, originalwebhook.Policy{})
+	status, err := queue.ReadHandoverStatus(ctx, func(ctx context.Context) (originalwebhook.RemoteReceiver, error) {
+		return originalwebhook.QueryReceiver(ctx, s.deps.DirectBotAPI, token)
+	})
+	if err != nil {
+		writeV1Error(w, http.StatusServiceUnavailable, "MAIN_TRANSPORT_UNAVAILABLE", "主 Bot 接收状态暂时不可用", nil)
+		return
+	}
+	writeV1OK(w, http.StatusOK, status, "")
 }
 func (s *Server) handleWebhookQueue(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeWebhookOps(w, r) {

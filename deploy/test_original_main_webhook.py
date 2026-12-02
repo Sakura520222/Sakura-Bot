@@ -47,6 +47,45 @@ class OriginalMainWebhookTest(unittest.TestCase):
             with self.assertRaisesRegex(cutover.CutoverError, "different image"):
                 cutover.require_image("sha256:other")
 
+    def test_running_snapshot_revision_matches_current_image_when_git_base_is_short(self):
+        digest = "a" * 64
+        container = {"Image": "sha256:" + "b" * 64, "Config": {"Labels": {
+            "org.opencontainers.image.revision": "1234abcd",
+            "org.sakura.source.sha256": digest,
+            "com.docker.compose.config-hash": "fixture-hash",
+        }}}
+        with patch.object(cutover, "compose", return_value=f"{cutover.SERVICE} fixture-hash".encode()), \
+                patch.object(cutover, "require_image") as require:
+            self.assertEqual(cutover.image_and_compose(container), digest)
+        require.assert_called_once_with(container["Image"])
+
+    def test_revision_identity_rejects_malformed_explicit_source_label(self):
+        for length in (40, 64):
+            revision = "c" * length
+            self.assertEqual(cutover.image_revision({"org.opencontainers.image.revision": revision}, "running"), revision)
+            with self.assertRaisesRegex(cutover.CutoverError, "invalid source SHA-256"):
+                cutover.image_revision({"org.opencontainers.image.revision": revision,
+                                        "org.sakura.source.sha256": "d" * 40}, "running")
+
+    def test_candidate_snapshot_revision_is_used_for_post_switch_verification(self):
+        plan, candidate = self.plan(), self.candidate()
+        digest = "c" * 64
+        old = {"Id": plan.container["Image"], "Architecture": "amd64", "Os": "linux", "Config": {}}
+        target = {**old, "Id": candidate.image_id, "Config": {"Labels": {
+            "org.opencontainers.image.revision": "1234abcd",
+            "org.sakura.source.sha256": digest,
+        }}}
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(cutover, "run", return_value=json.dumps([target, old]).encode()), \
+                patch.object(cutover.Path, "is_file", return_value=True), \
+                patch.object(cutover.Path, "is_symlink", return_value=False), \
+                patch.object(cutover.Path, "read_bytes", return_value=candidate.original), \
+                patch.object(cutover, "compose_config", side_effect=[self.compose_config("sakura-bot:original"),
+                                                                     self.compose_config("sakura-bot:candidate")]):
+            inspected = cutover.inspect_candidate(plan, "sakura-bot:candidate", candidate.image_id)
+        self.assertEqual(inspected.revision, digest)
+        self.assertEqual(inspected.image_id, candidate.image_id)
+
     def test_restore_rechecks_upstream_after_stopping_the_worker(self):
         plan = self.plan()
         with patch.object(cutover, "receiver", side_effect=[("", 0), (plan.main_url, 2)]), \
@@ -159,22 +198,34 @@ class OriginalMainWebhookTest(unittest.TestCase):
     def test_receiver_check_requires_a_live_qa_consumer(self):
         plan = self.plan()
         with patch.object(cutover, "receiver", side_effect=[(plan.main_url, 0), (plan.qa_url, 0)] * 2), \
-                patch.object(cutover, "mysql", side_effect=["webhook", "0", "webhook", "1"]) as mysql, \
+                patch.object(cutover, "mysql", side_effect=["webhook", "0", "webhook", "1", "1"]) as mysql, \
                 patch.object(cutover.time, "monotonic", side_effect=[0, 1, 2]), \
                 patch.object(cutover.time, "sleep") as sleep:
-            cutover.wait_for_receivers(plan, "webhook")
+            self.assertTrue(cutover.wait_for_receivers(plan, "webhook"))
         sleep.assert_called_once_with(2)
         for call in mysql.call_args_list[1::2]:
             self.assertIn("telegram_qa_consumers WHERE bot_id=456", call.args[0])
             self.assertIn("IS_USED_LOCK", call.args[0])
+        self.assertIn("u.created_ms>=t.changed_ms", mysql.call_args.args[0])
 
     def test_webhook_confirmation_allows_a_provider_retry(self):
         plan = self.plan()
         with patch.object(cutover, "receiver", side_effect=[("", 7), (plan.main_url, 7), (plan.qa_url, 0)]), \
-                patch.object(cutover, "mysql", side_effect=["webhook", "1"]), \
+                patch.object(cutover, "mysql", side_effect=["webhook", "1", "1"]), \
                 patch.object(cutover.time, "monotonic", side_effect=[0, 1, 65]), \
                 patch.object(cutover.time, "sleep"):
-            cutover.wait_for_receivers(plan, "webhook")
+            self.assertTrue(cutover.wait_for_receivers(plan, "webhook"))
+
+    def test_registered_webhook_without_current_receipt_reports_unverified(self):
+        plan = self.plan()
+        with patch.object(cutover, "receiver", side_effect=[(plan.main_url, 0), (plan.qa_url, 0)]), \
+                patch.object(cutover, "mysql", side_effect=["webhook", "1", "0"]), \
+                patch.object(cutover.time, "monotonic", side_effect=[0, 1]), \
+                patch.object(cutover.time, "sleep") as sleep, \
+                patch("builtins.print") as display:
+            self.assertFalse(cutover.wait_for_receivers(plan, "webhook"))
+        sleep.assert_not_called()
+        self.assertIn("main_delivery=awaiting_receipt", display.call_args.args[0])
 
     def test_candidate_configuration_write_rolls_back_a_partial_update(self):
         plan, candidate = self.plan(), self.candidate()
@@ -290,9 +341,9 @@ class OriginalMainWebhookTest(unittest.TestCase):
                         patch.object(cutover, "require_image", side_effect=lambda image: events.append(image)), \
                         patch.object(cutover, "compose", side_effect=lambda *args, **kwargs: events.append(args)), \
                         patch.object(cutover, "wait_for_health", return_value=current) as health, \
-                        patch.object(cutover, "wait_for_receivers") as receivers, \
+                        patch.object(cutover, "wait_for_receivers", return_value=True) as receivers, \
                         patch.object(cutover, "verify_webui") as verify:
-                    cutover.apply({}, "sakura-bot:candidate", candidate.image_id)
+                    self.assertEqual(cutover.apply({}, "sakura-bot:candidate", candidate.image_id), 0)
             finally:
                 os.chdir(cwd)
         self.assertEqual(events, ["backup", "prepare", (plan, candidate), candidate.image_id, candidate.image_id,
