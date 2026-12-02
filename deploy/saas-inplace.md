@@ -29,6 +29,8 @@ docker exec sakura-bot sakura-main --migrate-deployment-env="$plan_sha256"
 
 从第一条命令的 JSON 结果取得 `plan_sha256`。执行命令以私有文件备份原 `.env`，再移出核对通过的键。输出包含键名与备份路径。回切到本功能上线前的镜像时，先恢复这份完整 `.env`。
 
+原地 SaaS 的「平台运维 → 系统运维 → 部署配置 → 支付渠道」使用独立的加密配置文档保存 Stripe、Paddle 和 Telegram Stars 参数。首次启动导入现有商户参数；之后按后台的草稿、应用版本和原进程组重启生效。通用 `.env` 清理命令不移出商户键，原文件可用于旧镜像回切。Telegram Stars 还要求主 Bot 已接入 Webhook。
+
 回切至统一模型配置上线前的镜像时，恢复该次部署备份中的两份加密配置 `runtime_config_v1` 和 `deployment_environment_v1`。这两份配置分别保存旧模型定义和旧部署参数。
 
 ### 接入原 Guard 群组
@@ -58,7 +60,7 @@ python3 deploy/original-main-webhook.py --check /path/to/main-webhook.env
 python3 deploy/original-main-webhook.py --apply /path/to/main-webhook.env
 ```
 
-`--check` 只读取当前接收状态，返回码 2 表示仍在等待交接条件。通过后运行 `--apply` 会备份原 `data/.env`，用当前镜像替换原 Compose 服务，并核对原端口、主 Bot 与 QA 的 Telegram 接收状态及 QA 消费连接。
+`--check` 读取当前接收状态。通过后运行 `--apply` 会备份原 `data/.env`，用当前镜像替换原 Compose 服务，并核对原端口、主 Bot 与 QA 的 Telegram 接收状态及 QA 消费连接。返回码 2 表示交接条件仍待满足，或 Webhook 已注册、当前接收器尚未留下经过鉴权的入库回执。后一种情况会显示 `main_delivery=awaiting_receipt`，等正常更新到达后可用 `--check` 再核对。
 
 要在同一次重建中部署已验收的本地候选镜像，在 `--check` 和 `--apply` 命令中都加入 `--candidate-image <镜像标签> --candidate-id <完整的 sha256 镜像 ID>`。预检核对镜像 ID、运行配置及 Compose 所选的服务镜像。执行时备份两份环境配置、MySQL 和当前实际提供的 WebUI 文件，在原接收器在线时申请交接许可，再用候选镜像重建原服务。
 

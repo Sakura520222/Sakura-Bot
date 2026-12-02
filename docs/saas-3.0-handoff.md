@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `72c6053`（V69，见 §5.84）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `dfe1f07e9e63`（V72，见 §5.92）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 本次升级的回滚点见 §5.84。下次 Webhook 交接需基于本次修订构建，按 §5.37 的条件切换。
+> 本次升级的回滚点见 §5.92。Webhook 交接按 §5.37 核对连续观察和 Telegram 积压。
 
 ---
 
@@ -1067,6 +1067,59 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 「模型与提示词」的厂商配置同时为默认推理、用途绑定、嵌入和重排服务提供凭据。服务配置随厂商和用途统一保存。保存检索参数后，可在原页申请重启原进程组。助手配额由「AI 助手」维护。旧的 AI 环境字段从部署配置移出，旧草稿保存在加密历史中。原先未参与重排请求的候选条数参数已退役。
 - 隔离 V69 MySQL 验证了迁移、旧设置拒写、未应用草稿保留及两份配置文档的事务回滚。桌面和手机宽度验证了统一保存和检索重启请求。现网只读核验比对了 8 个用途的原业务与平台路由、嵌入、重排和助手配额。实际使用的模型、凭据与参数完全一致。
 - `72c6053` 已部署到原 8081，V69、主 Bot MTProto 与助手 Webhook 接收器通过核验。镜像为 `sha256:cadd148eb7f24121923075328e3881a499ddc105d3e2708f4114f60978713e32`。原文件、两份加密配置和数据库备份保存在 `/root/Sakura-Bot/backups/original-unified-ai.7smj1to5/`，对应 `df9a19c`。发布包在 `D:\Sakura-Bot-releases\saas-inplace-72c6053`。
+
+## 5.85 托管申诉、会话接管申请和 Wiki 引用修复
+
+- 托管群申诉按 Bot、申请人与群组隔离。审核前重核平台身份、Telegram 权限与当前封禁。解封结果不明时保留待核实回执。会话接管申请实时核验 Telegram 创建者，并给原租户管理员留通知及审计记录。原管理员释放会话后，申请方重新核验绑定。
+- Wiki 增量整理只继承仍有效的修订。来源编辑、删除或失去核实后，系统会重新整理受影响词条，继续使用仍有效的证据。发布和历史回滚继续核对证据。五项定向验收覆盖迁移、申诉、接管、Wiki 组装及引用恢复。
+- `@zaihuapd` 的 15:17 增量任务已从原断点续跑并发布。新出版记录 `714e0ea87696cb26610b959be8bb9151` 包含 738 篇，717 篇沿用原修订，失效引用为 0。原帖 #45487 编辑后，依赖旧内容的词条找不到可用支撑，暂不进入新出版记录。
+- 原 8081 已升级至 V71，已确认公网、WebUI 资源、主 Bot MTProto 和助手 Webhook 消费。镜像 `sha256:187697df696a30833f82160412e184485cc3519e277c6abf90dbdcdd3a704ac2`，源码快照 SHA-256 为 `d91ceb1a10cdaaf1bb13c178d0bb1c80b10da790b9974527a37f8316665ebce3`。回滚备份在 `/root/Sakura-Bot/backups/original-v71-wiki.4w4033_1/`。构建与定向验收在 `server` 串行限额运行，对 `github.com/gotd/td/tg` 使用 `-N -l`。
+
+## 5.86 接管通知的租户隔离与主 Bot 收件公平性
+
+- V72 回填原租户自有的接管通知，然后移除通知到另一租户申请的外键。生产核对到两个本地归属外键、零个跨租户外键。接管通知支持分页，资产页按当前社区权限显示接入、解绑、Bot 权限与接管入口。
+- 原主 Bot 的 MTProto 收件沿用 Webhook 的四个普通消费者和一个高优先级预留消费者，保留账号隔离与同分区顺序。原生 `/guard_review` 通过现有 Telegram 权限校验。三项定向 MySQL 用例通过，包含 V71→V72 兼容迁移、接管权限与分页、两种收件模式下的租户隔离。
+- 原 8081 的源码快照 SHA-256 为 `b6083415218047fdf1a8ebf7ff9106666bf8eaa0e19aad50534af3187e058d6a`，镜像为 `sha256:2bcebc38f47fdbe3aeb19b2620553c135c68291de30378304a0a243aa4566ccd`。公网版本与就绪状态、原主 Bot 心跳、助手消费及接管列表未登录 `401` 已复核。回滚点 `/root/Sakura-Bot/backups/original-v72-tenant-notices.vm8sshkw/` 保留 V71 配置、原镜像和受影响表。构建和临时 MySQL 均已退出。
+
+## 5.87 主 Bot 交接诊断与托管助手注销清理
+
+- 「平台运维 → Telegram 投递」显示主 Bot 当前接收方式、心跳、连续观察以及 Telegram 上游待投递量。此诊断仅供平台所有者读取，可手动重新核对。真实浏览器于北京时间 16:30 核对到 MTProto、1,023 条上游待投递、165 秒连续观察，页面显示仍需满足 24 小时观察条件。公网匿名请求返回 `401`。
+- 交接脚本校验 Git 修订或完整源码 SHA-256、镜像 ID 和在线版本，并核对助手 Webhook 本地消费。预检时无积压、激活时出现积压的交接，必须有覆盖 24 小时的原接收凭据。生产只读预检识别了上述两份镜像。20 项脚本回归、三项定向 Go 检查及 MySQL 交接回归通过。交接脚本在 `/root/sakura-transport-release.P5nZ98Vw/src/deploy/original-main-webhook.py`。
+- 使用独立托管助手的租户在注销时会清除对应 Bot 的租户限流状态，并设置防止旧任务重新写入的标记。已验证收集主 Bot、原 QA 和独立助手的账号标识，复用现有 Redis 注销机制。
+- 生产源码快照为 `e05c61eb6920271184c926dc9bcff3d799c2d93553214675c81997c37eed1f0f`，镜像为 `sha256:11378c2c6e3cd37f471c8e9b078a76eca69b00b71397580f35c6635c642c65c8`。数据库仍为 V72；原 8081、主 Bot 与助手接收均通过复核。回滚点在 `/root/Sakura-Bot/backups/original-main-transport-status.lgzz1oy8/`。构建和临时 MySQL 已退出。
+
+## 5.88 计费恢复、共享向量清理与接入引导候选
+
+- 模型已确认接收但尚无输出时，断流或取消按本地估算的输入用量结算。来源标签由客户端按实际来源写入。定向回归验证账务写入失败后重启只落一次账、释放预占、BYOK 零平台费用，以及 200 个低余额并发申请的敞口准入。
+- 共享索引遇到嵌入错误或配额阻塞时，受租约保护的清理会删除已失效的向量和引用，并保留有效资料及原分页位置。私有归档界面显示实时采集起点，可按当前权限跳到同一频道的历史回填配置。
+- 交接脚本区分 Webhook 注册成功与当前接收器已留下经过鉴权的入库回执。接收器已注册但尚无回执时返回 2，可用 `--check` 再核对。候选源码完整 SQL 门禁零告警，21 项脚本回归与五项定向 Go 检查通过。
+- 候选保存在 `/root/sakura-saas-candidate.RmtfDUql/`，镜像为 `sakura-bot:saas-inplace-next-28fadc8e46f1`，ID `sha256:675e355fbe6c10f713687acafb83b2f541ad40194a47e72f62d2a2a0db95613c`。已验收的源码归档为 `source-verified.zip`，SHA-256 为 `28fadc8e46f11b6642f90509d86a1fbdd2744e8c1a41a8cadf456be45fa77576`。只读预检识别候选，读取到 1,010 条上游积压、1,284 秒连续观察，返回 2。生产继续运行 §5.87 所列快照以累积 MTProto 观察。
+
+## 5.89 Agent 公平调度、Edge Relay 回填与共享检索候选
+
+- Agent 每进程的两个工作位最多给同一租户一个模型规划位。已有工具步骤、审批及到期恢复继续按数据库租约领取。定向用例让一个租户的模型调用停住，验证另一租户仍能完成规划、取消后可领取原租户的下一步。
+- Edge Relay 控制请求断线或 Telegram 权限核验暂时不可用时，历史回填在当前租约释放或到期后按原游标和剩余次数恢复。真实读取失败及明确拒绝仍按原策略处理。客户端故障用例和隔离 MySQL 的实际 HTTPS 签名协议回归通过。共享检索遇到来源撤回或证据变化时清除旧回答、刷新目录并移除失效选项。
+- 候选源码归档在 `/root/sakura-relay-agent-candidate.5KfHVyYO/source.zip`，SHA-256 为 `8a9b9745f91f298b2e8fdaf713f86a3db4902963e91d456ef6a1774e50044019`，镜像 `sakura-bot:saas-inplace-next-8a9b9745f91f`，ID `sha256:0d47c71fd034466a8b50d27da7742720e84e3e421c73d98d5c6cfaea7e67e4d6`。全仓租户 SQL 门禁零告警、21 项脚本回归和三项定向 Go 检查通过。构建与临时 MySQL 均已退出。
+- 候选只读交接预检核对到 1,011 条 Telegram 上游积压、2,102 秒连续观察，返回 2。原实例继续运行 §5.87 的快照。生产运行环境尚未配齐 Stripe、Paddle 原生支付参数及 Stars 套餐价格，真实设备授权和真实支付仍待验收。
+
+## 5.90 后台支付渠道与旧配置快照清洗候选
+
+- 原地 SaaS 的部署配置新增「支付渠道」。Stripe、Paddle 和 Stars 使用独立的加密文档 `merchant_environment_v1`。现有商户参数在首次启动时导入。平台所有者可保存掩码配置草稿，应用时校验同一支付渠道的必填项，重启原进程组后读取已生效版本。原 `.env` 可供旧镜像回切使用。Stars 仍要求主 Bot 通过 Webhook 接收。
+- 旧配置导入在读取本地文件前清洗该租户的导入器快照，即使旧配置文件缺失。仅导入配置时跳过旧总结水位和投票数据。生产只读查询在原租户的 5 份导入快照中未发现所抽查字段的非空 AI 密钥。
+- 全仓租户 SQL 门禁零告警。四项定向 Go 检查通过，其中隔离 MySQL 验证独立加密空间、凭据掩码、完整版本应用、重启读取和原部署配置。构建与临时 MySQL 已退出。真实商户支付和新版页面的生产验收待后续执行。
+- 候选源码归档在 `/root/sakura-merchant-candidate.UNzUW4q1/source.zip`，SHA-256 为 `709d329884f09e8e9069969062ec65a26b48f63772149fc1ba97a2cc9dc3f00b`。镜像 `sakura-bot:saas-inplace-next-709d329884f0`，ID `sha256:f077d3c7044dda600257623fa7404c5a3f41e497c5911bc0babc95fdce26c78f`。只读交接预检为 1,031 条 Telegram 上游积压、3,014 秒连续观察。原实例继续运行 §5.87 的快照。
+
+## 5.91 Windows Edge Relay 便携包
+
+- 在 `server` 限额交叉构建 §5.90 源码快照的 `cmd/sakura-worker`，包含 §5.89 验证过的断线续跑代码。Windows AMD64 PE32+ 包在 `/root/sakura-merchant-candidate.UNzUW4q1/windows-amd64/sakura-edge-relay-windows-amd64-709d329884f0.zip`，SHA-256 为 `53b5bc642987b02ba5287dfa4caddc7e9062253831b6a06bbf69dda2980d6ece`。
+- 下载后在 Windows 核对了包哈希，并在临时解包目录执行 `--version`、`edge --help` 和指定不存在的状态、口令文件的 `edge run --once --help`。版本输出 `2.6.4`，三条命令退出码均为 0，未创建会话文件。包内 README 包含从解包目录运行的 PowerShell 命令和配对、验证指纹及扫码说明。
+- 生产 8081 就绪，Windows 构建进程已退出。此次只读核对生产的 Edge Relay 启动开关为关闭。真实设备验收需使用启用 Edge Relay 的 HTTPS 实例，并由已关联的 Telegram 账号本人完成扫码，随后核对签名回执及多页任务的断点续跑。
+
+## 5.92 Wiki 增量任务引用修复
+
+- `@zaihuapd` 的 Telegram 原帖 #45487 被编辑后，旧词条「OpenAI 200亿美元融资遇阻」唯一的引用失效。12 月 2 日 15:17 开始的任务在 §5.85 修复上线后，于 15:52 用原任务 ID 完成发布。新版依据修订后的原帖发布「OpenAI 融资传闻」，旧修订保留在历史记录。
+- 增量续跑核对所有暂存修订的证据，集中重建失效词条并保留有效修订。单页发布过滤失效的继承项。数据库故障按原重试策略处理。人工审校后的自动发布失败时，保留审批并回滚发布写入。五项定向 MySQL 回归通过，构建和临时数据库均已退出。
+- 生产镜像 `sakura-bot:saas-wiki-evidence-dfe1f07e9e63-verified` 的 ID 为 `sha256:b3f594561588a88378bad3658ede171a10990bb479c0fbd77d36b99e879b3f58`。源码包在 `/root/sakura-wiki-evidence.Om9L80RZ/source.zip`，SHA-256 为 `dfe1f07e9e634a120486e26e858d5b84d168cf126977efb110b01a904dc9c383`。补丁只替换原实例的 `sakura-main`，沿用 §5.87 的 WebUI、Worker 和 QA 程序。已核对就绪状态、原 WebUI、V72、MTProto 心跳和助手接收。回滚至补丁前程序的配置备份在 `/root/Sakura-Bot/backups/wiki-evidence-release.mtqsnt99/`。
 
 ## 6. 验证命令速查（供接手者复核）
 
