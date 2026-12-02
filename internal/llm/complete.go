@@ -234,6 +234,8 @@ func (c *Client) completeChatJSON(ctx context.Context, req CompleteRequest) (*Co
 		usage := response.Usage
 		if !usage.HasReportedTokens() {
 			usage = EstimateUsageFromCounts(promptBytes, utf8.RuneCountInString(choice.Message.Content), utf8.RuneCountInString(choice.Message.Reasoning))
+		} else {
+			usage.Source = UsageSourceProvider
 		}
 		return &CompleteResponse{
 			ID: response.ID, Model: model, Content: choice.Message.Content, ToolCalls: choice.Message.ToolCalls,

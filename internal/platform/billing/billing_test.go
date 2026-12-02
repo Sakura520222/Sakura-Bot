@@ -116,6 +116,14 @@ func openBillingTestDB(t *testing.T) (*database.PlatformDB, *Service) {
 			auto_topup_threshold_micros INTEGER NOT NULL, auto_topup_amount_micros INTEGER NOT NULL,
 			low_balance_alert_micros INTEGER NOT NULL, updated_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE model_prices (
+			id TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, price_version TEXT NOT NULL,
+			input_micros_per_1m INTEGER NOT NULL, output_micros_per_1m INTEGER NOT NULL,
+			cache_read_micros_per_1m INTEGER NOT NULL, cache_write_micros_per_1m INTEGER NOT NULL,
+			reasoning_micros_per_1m INTEGER NOT NULL, min_reserve_micros INTEGER NOT NULL,
+			context_window INTEGER NOT NULL, active BOOLEAN NOT NULL, created_at TEXT NOT NULL,
+			UNIQUE(provider, model, price_version)
+		)`,
 		`CREATE TABLE billing_inference_calls (
 			feature_code TEXT NOT NULL DEFAULT 'ai_completion',community_id TEXT NOT NULL DEFAULT '',managed_chat_id TEXT NOT NULL DEFAULT '',
 			id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor_id TEXT NOT NULL, billing_mode TEXT NOT NULL,

@@ -3,11 +3,17 @@ package billing
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
+	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
@@ -140,5 +146,95 @@ func TestInferenceJournalRecoversAcrossCrashBoundaries(t *testing.T) {
 	}
 	if c, err := svc.readCall(ctx, waived); err != nil || c.state != "voided" {
 		t.Fatal(c, err)
+	}
+}
+
+func TestConfirmedRoleOnlyInferenceRecoverySettlesOnceAndBYOKIsFree(t *testing.T) {
+	pdb, svc := openBillingTestDB(t)
+	ctx := tenant.WithContext(t.Context(), tenant.DefaultSelfHostedContext("fixture-owner", "en-US"))
+	enabled := true
+	if _, err := svc.UpdateAccountSettings(ctx, AccountSettingsPatch{AIEnabled: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	const initial int64 = 100_000
+	if _, _, err := svc.CreditTopUp(ctx, initial, LedgerTypeTopUp, "seed", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	price := ModelPrice{Model: "fixture-model", Provider: "platform", PriceVersion: "v1",
+		InputMicrosPer1M: MicrosPerUSD, OutputMicrosPer1M: 2 * MicrosPerUSD, MinReserveMicros: DefaultMinReserveMicros}
+	if err := svc.PublishModelPrice(ctx, price); err != nil {
+		t.Fatal(err)
+	}
+	var dispatched atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		dispatched.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, `data: {"id":"chatcmpl-accepted","choices":[{"index":0,"delta":{"role":"assistant"}}]}`)
+	}))
+	defer provider.Close()
+	model := llm.AIConfig{BaseURL: provider.URL, Model: price.Model, APIKey: "fixture-platform"}
+	platform := CompletionRequest{Prompt: "measure accepted input without output", PriceVersion: price.PriceVersion}
+	db := pdb.Raw()
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER hold_role_only_settlement BEFORE INSERT ON ai_usage_records
+		WHEN NEW.idempotency_key='completion:platform-role' BEGIN SELECT RAISE(FAIL,'fixture'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Complete(ctx, nil, model, platform, "platform-role"); !errors.Is(err, ErrInferenceAccounting) {
+		t.Fatalf("confirmed interruption did not stage estimated usage before settlement failure: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DROP TRIGGER hold_role_only_settlement`); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewService(pdb, database.DialectSQLite)
+	for range 2 {
+		if err := restarted.RecoverInference(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := restarted.Complete(ctx, nil, model, platform, "platform-role"); !errors.Is(err, ErrCallAlreadyClaimed) {
+		t.Fatalf("recovery authorized a repeated upstream dispatch: %v", err)
+	}
+	keys, err := crypto.NewKeyRing("v1", map[string][32]byte{"v1": {1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault := NewBYOKStore(pdb.Scoped(), keys, netpolicy.DeployModeSelfHosted)
+	credential, err := vault.SaveCredential(ctx, "fixture", "openai", provider.URL, "fixture-byok", 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byok := CompletionRequest{Prompt: platform.Prompt, CredentialID: credential.ID, Model: price.Model}
+	if _, err := restarted.Complete(ctx, vault, llm.AIConfig{}, byok, "byok-role"); !errors.Is(err, ErrInferenceProvider) {
+		t.Fatalf("confirmed BYOK interruption did not settle: %v", err)
+	}
+	records, err := restarted.ListUsageRecords(ctx, 10)
+	if err != nil || len(records) != 2 || dispatched.Load() != 2 {
+		t.Fatalf("expected exactly two settled responses and provider dispatches: %+v %v calls=%d", records, err, dispatched.Load())
+	}
+	var charged int64
+	for _, record := range records {
+		if record.UsageSource != llm.UsageSourceEstimated || record.InputTokens <= 0 || record.OutputTokens != 0 {
+			t.Fatalf("incorrect confirmed input-only usage: %+v", record)
+		}
+		switch record.BillingMode {
+		case BillingModePlatform:
+			charged = record.TotalCostMicros
+			if charged != int64(record.InputTokens) {
+				t.Fatalf("incorrect input-only wallet debit: %+v", record)
+			}
+		case BillingModeBYOK:
+			if record.TotalCostMicros != 0 {
+				t.Fatalf("platform charged BYOK usage: %+v", record)
+			}
+		default:
+			t.Fatalf("unexpected billing mode: %+v", record)
+		}
+	}
+	account, err := restarted.GetAccount(ctx)
+	var debits int
+	countErr := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_ledger WHERE tenant_id=? AND entry_type=?`,
+		tenant.DefaultTenantID, LedgerTypeAIUsage).Scan(&debits)
+	if err != nil || countErr != nil || charged <= 0 || debits != 1 || account.ReservedExposureMicros != 0 || account.AvailableBalanceMicros != initial-charged {
+		t.Fatalf("incorrect post-recovery account: %+v debits=%d errors=%v %v", account, debits, err, countErr)
 	}
 }

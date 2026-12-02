@@ -352,6 +352,83 @@ func TestCompleteChatRejectsIncompleteSSE(t *testing.T) {
 	}
 }
 
+func TestStreamAssistantRoleConfirmsBeforeOutputOnCancellation(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-confirmed\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer provider.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	prompt := "measure the accepted input"
+	stream, err := newTestClient(t, provider.URL).StreamChat(ctx, ChatRequest{Messages: []Message{{Role: "user", Content: &prompt}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if delta, err := stream.Next(); err != nil || delta.Content != "" {
+		t.Fatalf("expected a role-only provider chunk: %+v %v", delta, err)
+	}
+	cancel()
+	if _, err = stream.Next(); err == nil {
+		t.Fatal("cancelled stream kept reading")
+	}
+	interrupted := stream.interruption(err)
+	if interrupted.Unconfirmed || interrupted.Usage.Source != UsageSourceEstimated ||
+		interrupted.Usage.PromptTokens == 0 || interrupted.Usage.CompletionTokens != 0 {
+		t.Fatalf("confirmed input-only cancellation was misclassified: %+v", interrupted.Usage)
+	}
+}
+
+func TestCompleteChatRequiresValidProviderConfirmation(t *testing.T) {
+	for _, tt := range []struct {
+		name, chunk string
+		unconfirmed bool
+	}{
+		{"role without id", `{"choices":[{"index":0,"delta":{"role":"assistant"}}]}`, true},
+		{"id without role", `{"id":"chatcmpl-metadata"}`, true},
+		{"non-primary role", `{"id":"chatcmpl-alt","choices":[{"index":1,"delta":{"role":"assistant"}}]}`, true},
+		{"malformed data", `{invalid`, true},
+		{"unknown finish reason", `{"choices":[{"index":0,"finish_reason":"unknown"}]}`, true},
+		{"known finish reason", `{"choices":[{"index":0,"finish_reason":"content_filter"}]}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "data: %s\n\n", tt.chunk)
+			}))
+			defer provider.Close()
+			_, err := newTestClient(t, provider.URL).CompleteChat(t.Context(), CompleteRequest{})
+			var interrupted *IncompleteStreamError
+			if !errors.As(err, &interrupted) || interrupted.Unconfirmed != tt.unconfirmed {
+				t.Fatalf("expected unconfirmed=%t, got %+v (%v)", tt.unconfirmed, interrupted, err)
+			}
+		})
+	}
+}
+
+func TestCompleteChatLabelsReportedUsageAtProviderBoundary(t *testing.T) {
+	const usage = `{"prompt_tokens":12,"completion_tokens":7,"usage_source":"arbitrary provider-controlled metadata that is not a journal provenance"}`
+	for _, nonStreaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("nonStreaming=%t", nonStreaming), func(t *testing.T) {
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if nonStreaming {
+					fmt.Fprintf(w, `{"choices":[{"index":0,"message":{"content":"result"},"finish_reason":"stop"}],"usage":%s}`, usage)
+					return
+				}
+				writeCompletionStream(w, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":"result"},"finish_reason":"stop"}],"usage":%s}`, usage))
+			}))
+			defer provider.Close()
+			resp, err := newTestClient(t, provider.URL).CompleteChat(t.Context(), CompleteRequest{NonStreaming: nonStreaming})
+			if err != nil || resp == nil || resp.Usage.Source != UsageSourceProvider || resp.Usage.PromptTokens != 12 || resp.Usage.CompletionTokens != 7 {
+				t.Fatalf("untrusted wire provenance changed measured usage: %+v %v", resp, err)
+			}
+		})
+	}
+}
+
 func TestCompleteChatRetainsSSEAndReasoningAcrossUsageFallback(t *testing.T) {
 	var reqs = make(chan map[string]any, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

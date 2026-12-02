@@ -123,6 +123,7 @@ type streamChunk struct {
 // deltaWire 与 Delta 分离：JSON 缺失 content 字段时 Unmarshal 得到零值空串，
 // 正是消费端所需的 falsy 语义；缺失 tool_calls 时为 nil。
 type deltaWire struct {
+	Role             string          `json:"role"`
 	Content          string          `json:"content"`
 	ReasoningContent string          `json:"reasoning_content"`
 	ToolCalls        []ToolCallDelta `json:"tool_calls"`

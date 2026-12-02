@@ -37,6 +37,7 @@ type Stream struct {
 	promptBytes            int
 	receivedOutputChars    int
 	receivedReasoningChars int
+	providerConfirmed      bool
 }
 
 // Next 返回下一个增量分片。
@@ -113,10 +114,14 @@ func (s *Stream) Next() (Delta, error) {
 			if choice.Index != 0 {
 				continue
 			}
+			if choice.Delta.Role == "assistant" && strings.TrimSpace(chunk.ID) != "" {
+				s.providerConfirmed = true
+			}
 			if reason := choice.FinishReason; reason != "" {
 				switch reason {
 				case "stop", "length", "tool_calls", "content_filter", "function_call":
 					s.diagnostics.FinishReason = reason
+					s.providerConfirmed = true
 				default:
 					s.diagnostics.FinishReason = "unknown"
 				}
@@ -205,7 +210,7 @@ func (s *Stream) Diagnostics() StreamDiagnostics { return s.diagnostics }
 
 func (s *Stream) interruption(err error) *IncompleteStreamError {
 	return &IncompleteStreamError{Cause: err, Usage: s.EffectiveUsage(),
-		Unconfirmed: !s.result.Usage.HasReportedTokens() && s.receivedOutputChars == 0 && s.receivedReasoningChars == 0}
+		Unconfirmed: !s.providerConfirmed && !s.result.Usage.HasReportedTokens() && s.receivedOutputChars == 0 && s.receivedReasoningChars == 0}
 }
 
 // EffectiveUsage 返回本次流式调用的最终可落账 Token 用量：
@@ -217,9 +222,7 @@ func (s *Stream) EffectiveUsage() Usage {
 	}
 	if s.result.Usage.HasReportedTokens() {
 		u := s.result.Usage
-		if u.Source == "" {
-			u.Source = UsageSourceProvider
-		}
+		u.Source = UsageSourceProvider
 		return u
 	}
 	return EstimateUsageFromCounts(s.promptBytes, s.receivedOutputChars, s.receivedReasoningChars)
