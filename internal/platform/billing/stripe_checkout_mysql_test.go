@@ -20,6 +20,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 )
 
 const stripeDurabilitySecret = "whsec_checkout_fixture"
@@ -40,7 +41,56 @@ func stripeCheckoutFixtureRouter(t *testing.T, pdb *database.PlatformDB, now fun
 }
 
 func TestMySQLStripeCheckoutDurability(t *testing.T) {
-	withBillingMySQL(t, func(pdb *database.PlatformDB) {
+	const legacySession = "cs_test_checkout_before_v73"
+	const legacyIntent = "pi_test_checkout_before_v73"
+	legacyPaidAt := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	var legacyTenant, legacyOrder string
+	seedV72 := func(pdb *database.PlatformDB) {
+		t.Helper()
+		ctx := t.Context()
+		tenantRecord, _, err := tenantstore.NewRepository(pdb).CreateTenant(ctx, "stripe-before-v73", "Stripe before V73", "en-US", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyTenant = tenantRecord.ID
+		scope := tenant.WithContext(ctx, tenant.Context{TenantID: legacyTenant})
+		service := NewService(pdb, database.DialectMySQL)
+		service.nowFn = func() time.Time { return legacyPaidAt.Add(-time.Hour) }
+		router := NewPaymentRouter(service)
+		legacyOrder, err = router.RecordOrder(scope, PaymentProviderStripe, legacySession, 3_700_000)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	withBillingMySQLMigration(t, 72, seedV72, func(pdb *database.PlatformDB) {
+		t.Run("pre-V73 native checkout settles without a claim", func(t *testing.T) {
+			router := stripeCheckoutFixtureRouter(t, pdb, func() time.Time { return legacyPaidAt }, func(req *http.Request) (*http.Response, error) {
+				t.Errorf("historical checkout unexpectedly called Stripe: %s", req.URL.Path)
+				return nil, errors.New("unexpected Stripe request")
+			})
+			body := []byte(fmt.Sprintf(`{"type":"checkout.session.completed","id":"evt_checkout_before_v73","data":{"object":{
+				"id":%q,"mode":"payment","currency":"usd","payment_status":"paid","amount_total":370,
+				"payment_intent":%q,"metadata":{"sakura_product":"wallet"}
+			}}}`, legacySession, legacyIntent))
+			signature := stripeDurabilitySignature(legacyPaidAt, body)
+			for _, replay := range []bool{false, true} {
+				result, err := router.HandleStripeWebhook(t.Context(), body, signature, true)
+				if err != nil || result == nil || result.OrderID != legacyOrder || result.BalanceAfterMicros != 3_700_000 ||
+					result.AlreadyProcessed != replay {
+					t.Fatalf("V72 callback after upgrade, replay=%t: %+v %v", replay, result, err)
+				}
+			}
+			var status, intent string
+			var claims int
+			err := pdb.Raw().QueryRowContext(t.Context(), `SELECT o.status,l.intent_id,
+				(SELECT COUNT(*) FROM billing_stripe_checkouts c WHERE c.tenant_id=o.tenant_id)
+				FROM payment_orders o JOIN billing_stripe_links l ON l.order_id=o.id AND l.tenant_id=o.tenant_id
+				WHERE o.tenant_id=? AND o.id=?`, legacyTenant, legacyOrder).Scan(&status, &intent, &claims)
+			if err != nil || status != "paid" || intent != legacyIntent || claims != 0 {
+				t.Fatalf("historical checkout changed after V73: %q %q claims=%d %v", status, intent, claims, err)
+			}
+		})
+
 		t.Run("concurrent replay uses one persisted order", func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(tenant.WithContext(t.Context(), tenant.Context{TenantID: tenant.DefaultTenantID}), 12*time.Second)
 			defer cancel()
@@ -177,10 +227,7 @@ func TestMySQLStripeCheckoutDurability(t *testing.T) {
 					"id":%q,"mode":"payment","currency":"usd","payment_status":"paid","amount_total":%d,
 					"client_reference_id":%q,"metadata":{"sakura_product":"wallet"}
 				}}}`, event, session, cents, ref))
-				h := hmac.New(sha256.New, []byte(stripeDurabilitySecret))
-				fmt.Fprintf(h, "%d.", clock.Unix())
-				h.Write(body)
-				return router.HandleWebhook(ctx, PaymentProviderStripe, body, fmt.Sprintf("t=%d,v1=%x", clock.Unix(), h.Sum(nil)))
+				return router.HandleWebhook(ctx, PaymentProviderStripe, body, stripeDurabilitySignature(clock, body))
 			}
 			const session = "cs_test_recovered_durable_checkout"
 			if _, err := deliver("evt_durable_wrong_amount", session, 501); !errors.Is(err, ErrPaymentOrderMismatch) {
@@ -211,4 +258,11 @@ func TestMySQLStripeCheckoutDurability(t *testing.T) {
 			}
 		})
 	})
+}
+
+func stripeDurabilitySignature(at time.Time, body []byte) string {
+	h := hmac.New(sha256.New, []byte(stripeDurabilitySecret))
+	fmt.Fprintf(h, "%d.", at.Unix())
+	h.Write(body)
+	return fmt.Sprintf("t=%d,v1=%x", at.Unix(), h.Sum(nil))
 }

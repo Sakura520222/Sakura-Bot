@@ -1121,6 +1121,22 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 增量续跑核对所有暂存修订的证据，集中重建失效词条并保留有效修订。单页发布过滤失效的继承项。数据库故障按原重试策略处理。人工审校后的自动发布失败时，保留审批并回滚发布写入。五项定向 MySQL 回归通过，构建和临时数据库均已退出。
 - 生产镜像 `sakura-bot:saas-wiki-evidence-dfe1f07e9e63-verified` 的 ID 为 `sha256:b3f594561588a88378bad3658ede171a10990bb479c0fbd77d36b99e879b3f58`。源码包在 `/root/sakura-wiki-evidence.Om9L80RZ/source.zip`，SHA-256 为 `dfe1f07e9e634a120486e26e858d5b84d168cf126977efb110b01a904dc9c383`。补丁只替换原实例的 `sakura-main`，沿用 §5.87 的 WebUI、Worker 和 QA 程序。已核对就绪状态、原 WebUI、V72、MTProto 心跳和助手接收。回滚至补丁前程序的配置备份在 `/root/Sakura-Bot/backups/wiki-evidence-release.mtqsnt99/`。
 
+## 5.93 V73 候选与验收记录
+
+下列构建和验收均在 `server` 完成。原 8081 仍运行 §5.92 的 V72 镜像。
+
+| 提交 | 已验收范围 | 服务器记录 |
+| --- | --- | --- |
+| `14d8395` | 补齐旧时间格式的总结水位，保留已有水位及投票记录。All-in-One 在隔离 MySQL、模拟 Telegram 和 512 MiB 限额下完成本地密码登录及助手启停，应用峰值约 209 MiB。 | `/root/sakura-legacy-watermark.QkgNsuIx/` |
+| `40ba670` | 注销后的迟到收件与路由写入被挡住。旧接管通知归属另一租户时仍可查看。隔离 MySQL、Redis、S3 和 Qdrant 回归及对象版本、删除标记、未完成上传和向量残留核查通过。 | `/root/sakura-tenant-erase.qHb4CbCb/` |
+| `13daed1` | Stripe 切换兼容旧中转订单，Stars 停售后仍处理已有订单及退款，Edge 回填按创建时间校验范围。六项定向检查和独立 SaaS Compose 支付字段检查通过。 | `/root/sakura-payments-edge.99ZnAR1a/run/` |
+| `ce998bb` | V73 Stripe 结账申请、并发及跨重启重试、已验签迟到回执恢复。Edge 常驻启动重连、改动包 SQL 检查、四语与路由门禁和 WebUI 构建通过。 | `/root/sakura-stripe-durable.LduGdNdb/run/` |
+
+- V73 增加租户隔离的 `billing_stripe_checkouts`，保存原报价、请求租约及 Stripe 会话关联。真实商户启用前，HTTP 回调和下单进程需要运行支持该表的版本。升级前已发出的会话仍按原会话 ID 核销。
+- 累计候选 `sakura-bot:saas-inplace-next-ce998bb8314c` 的镜像 ID 为 `sha256:4ff58a7457c726313d4db9e65b6c7a3ae97861dcf24a974a1a8e0403c4fffa15`，源码归档 SHA-256 为 `bacea9c8152baffae381a371f2482842385024ee764ec0556003f911aba1f0ef`。同目录保存 `release-status.json`、WebUI 入口校验和及 Windows AMD64 便携包。测试容器和构建任务已退出。
+- 该次生产预检确认助手 Webhook 活跃，主 Bot 仍通过 MTProto 接收。实测 683 条上游待投递更新和 16,884 秒连续观察。正式交接前需按 §5.37 复核当前积压和观察窗口。
+- RFC §17.9 的真实 2.6.4 快照恢复仍缺源文件。在授权的 `server` 上核对过交接记录中的快照名称和备份目录。真实 Edge 扫码、多页设备续跑及真实商户验收也需要各自的真实回执。隔离回归使用测试账号及模拟支付事件。
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash

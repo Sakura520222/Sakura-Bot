@@ -243,15 +243,14 @@ func (r *PaymentRouter) handleProviderWebhook(ctx context.Context, prov PaymentP
 		if ev.nativeKind != "" {
 			return r.nativeEvent(ctx, stripe, ev)
 		}
+		if ev.intentID != "" {
+			return r.settleOrderWithIntent(ctx, prov.Name(), ev.ExternalOrderID, ev.ExternalEventID, ev.AmountMicros, ev.Currency, "", ev.intentID)
+		}
 	}
 	if paddle, ok := prov.(*PaddleCheckout); ok && ev.nativeKind != "" {
 		return r.handlePaddleEvent(ctx, paddle, ev)
 	}
-	result, err := r.settleOrder(ctx, prov.Name(), ev.ExternalOrderID, ev.ExternalEventID, ev.AmountMicros, ev.Currency, "")
-	if err == nil && ev.intentID != "" {
-		err = r.linkStripePayment(ctx, result.OrderID, ev.intentID)
-	}
-	return result, err
+	return r.settleOrder(ctx, prov.Name(), ev.ExternalOrderID, ev.ExternalEventID, ev.AmountMicros, ev.Currency, "")
 }
 
 var (
@@ -362,7 +361,14 @@ func (r *PaymentRouter) ApplyPaidEvent(ctx context.Context, ev PaymentWebhookEve
 }
 
 func (r *PaymentRouter) settleOrder(ctx context.Context, provider, externalID, eventID string, paid int64, currency, note string) (*PaymentProcessResult, error) {
+	return r.settleOrderWithIntent(ctx, provider, externalID, eventID, paid, currency, note, "")
+}
+
+func (r *PaymentRouter) settleOrderWithIntent(ctx context.Context, provider, externalID, eventID string, paid int64, currency, note, intent string) (*PaymentProcessResult, error) {
 	if externalID == "" || len(externalID) > 128 || eventID == "" || len(eventID) > 128 || paid <= 0 {
+		return nil, ErrPaymentOrderMismatch
+	}
+	if intent != "" && (provider != PaymentProviderStripe || !validStripeID(intent, "pi_")) {
 		return nil, ErrPaymentOrderMismatch
 	}
 	var tid string
@@ -392,6 +398,13 @@ func (r *PaymentRouter) settleOrder(ctx context.Context, provider, externalID, e
 	result, err := r.settleOrderInTx(ctx, tx, tid, provider, externalID, eventID, paid, currency, note, false)
 	if err != nil {
 		return nil, err
+	}
+	if intent != "" {
+		if err = r.linkStripePaymentInTx(ctx, tx, tid, result.OrderID, intent); errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrPaymentOrderMismatch
+		} else if err != nil {
+			return nil, err
+		}
 	}
 	return result, tx.Commit()
 }

@@ -23,27 +23,32 @@ func (r *PaymentRouter) linkStripePayment(ctx context.Context, order, pi string)
 	}
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid})
 	return s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
-		conflict := " ON DUPLICATE KEY UPDATE order_id=order_id"
-		if s.dialect == database.DialectSQLite {
-			conflict = " ON CONFLICT DO NOTHING"
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO billing_stripe_links(order_id,tenant_id,intent_id) VALUES(?,?,?)`+conflict, order, tid, pi); err != nil {
-			return err
-		}
-		row, err := tx.QueryRowContext(ctx, `SELECT intent_id FROM billing_stripe_links WHERE tenant_id=? AND order_id=?`, tid, order)
-		if err != nil {
-			return err
-		}
-		var saved string
-		if err = row.Scan(&saved); err != nil {
-			return err
-		}
-		if saved != pi {
-			return ErrPaymentOrderMismatch
-		}
-		return nil
+		return r.linkStripePaymentInTx(ctx, tx, tid, order, pi)
 	})
 }
+
+func (r *PaymentRouter) linkStripePaymentInTx(ctx context.Context, tx *database.TenantTx, tid, order, pi string) error {
+	conflict := " ON DUPLICATE KEY UPDATE order_id=order_id"
+	if r.billing.dialect == database.DialectSQLite {
+		conflict = " ON CONFLICT DO NOTHING"
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO billing_stripe_links(order_id,tenant_id,intent_id) VALUES(?,?,?)`+conflict, order, tid, pi); err != nil {
+		return err
+	}
+	row, err := tx.QueryRowContext(ctx, `SELECT intent_id FROM billing_stripe_links WHERE tenant_id=? AND order_id=?`, tid, order)
+	if err != nil {
+		return err
+	}
+	var saved string
+	if err = row.Scan(&saved); err != nil {
+		return err
+	}
+	if saved != pi {
+		return ErrPaymentOrderMismatch
+	}
+	return nil
+}
+
 func (r *PaymentRouter) enqueueAdjustment(ctx context.Context, e *PaymentWebhookEvent) error {
 	now := r.billing.nowFn().Unix()
 	// This inbox has no tenant until Stripe's authoritative payment reference maps it
@@ -113,10 +118,10 @@ func (r *PaymentRouter) adjustmentOrder(ctx context.Context, p *StripeCheckout, 
 		if cs.Paid != "paid" || cs.Currency != "usd" || cs.Total < 100 || cs.Total > 1_000_000 {
 			return "", "", ErrPaymentOrderMismatch
 		}
-		if _, err = r.settleOrder(ctx, "stripe", cs.ID, "cs_reconcile_"+order, cs.Total*10_000, "USD", ""); err != nil {
+		if _, err = r.settleOrderWithIntent(ctx, PaymentProviderStripe, cs.ID, "cs_reconcile_"+order, cs.Total*10_000, "USD", "", pi); err != nil {
 			return "", "", err
 		}
-		return tid, order, r.linkStripePayment(ctx, order, pi)
+		return tid, order, nil
 	}
 	return "", "", nil // Not a Sakura payment on this Stripe account.
 }

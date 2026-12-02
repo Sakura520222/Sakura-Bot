@@ -144,6 +144,11 @@ func TestRecurringWalletSQLite(t *testing.T) {
 }
 func withBillingMySQL(t *testing.T, exercise func(*database.PlatformDB)) {
 	t.Helper()
+	withBillingMySQLMigration(t, 0, nil, exercise)
+}
+
+func withBillingMySQLMigration(t *testing.T, predecessor int, seed, exercise func(*database.PlatformDB)) {
+	t.Helper()
 	dsn := os.Getenv("MYSQL_TEST_DSN")
 	if dsn == "" {
 		t.Skip("MYSQL_TEST_DSN not configured")
@@ -174,15 +179,43 @@ func withBillingMySQL(t *testing.T, exercise func(*database.PlatformDB)) {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(8)
-	runner, err := database.NewMigrationRunner(tenantstore.P0Migrations()...)
-	if err != nil {
-		t.Fatal(err)
+	pdb := database.NewPlatformDB(db)
+	migrations := tenantstore.P0Migrations()
+	apply := func(steps []database.Migration) *database.MigrationReport {
+		t.Helper()
+		runner, err := database.NewMigrationRunner(steps...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runner.LockName = name
+		report, err := runner.Apply(t.Context(), db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return report
 	}
-	runner.LockName = name
-	if _, err = runner.Apply(t.Context(), db); err != nil {
-		t.Fatal(err)
+	if seed != nil {
+		var prior []database.Migration
+		for _, migration := range migrations {
+			if migration.Version <= predecessor {
+				prior = append(prior, migration)
+			}
+		}
+		applied := apply(prior).Applied
+		if len(applied) == 0 || applied[len(applied)-1] != predecessor || len(prior) == len(migrations) {
+			t.Fatalf("fixture has no upgrade after predecessor V%d: %v", predecessor, applied)
+		}
+		seed(pdb)
+		if upgraded := apply(migrations).Applied; len(upgraded) != len(migrations)-len(prior) {
+			t.Fatalf("unexpected migrations applied after predecessor V%d: %v", predecessor, upgraded)
+		}
+		if repeated := apply(migrations).Applied; len(repeated) != 0 {
+			t.Fatalf("migration replay reapplied versions: %v", repeated)
+		}
+	} else {
+		apply(migrations)
 	}
-	exercise(database.NewPlatformDB(db))
+	exercise(pdb)
 }
 
 func TestMySQLRecurringWallet(t *testing.T) {
