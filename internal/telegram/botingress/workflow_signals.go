@@ -20,9 +20,10 @@ type signalUser struct {
 	Bot bool  `json:"is_bot"`
 }
 type memberState struct {
-	Status string     `json:"status"`
-	User   signalUser `json:"user"`
-	Member bool       `json:"is_member"`
+	Status    string     `json:"status"`
+	User      signalUser `json:"user"`
+	Member    bool       `json:"is_member"`
+	UntilDate int64      `json:"until_date"`
 }
 
 func (s memberState) present() bool {
@@ -150,6 +151,15 @@ func (r *Runtime) consumeSignal(ctx, parent context.Context, e entry) error {
 				return r.retry(parent, e)
 			}
 		}
+		if e.body.AppealMemberID > 0 && r.guard != nil {
+			bound, err := r.appealBound(ctx, chat)
+			if err == nil && bound {
+				err = r.guard.EndAppealForBanChange(ctx, *chat, r.botID, e.body.AppealMemberID, e.body.Occurred)
+			}
+			if err != nil {
+				return r.retry(parent, e)
+			}
+		}
 	} else {
 		p, check := r.guard.Policy(ctx, *chat)
 		if errors.Is(check, managedguard.ErrAsset) || check == nil && (p.Mode == "off" || p.EnabledSince > e.body.Occurred) {
@@ -185,7 +195,13 @@ func (r *Runtime) consumeSignal(ctx, parent context.Context, e entry) error {
 	return r.finish(parent, e, "done")
 }
 func (r *Runtime) NativeMember(ctx context.Context, v mtproto.ParticipantEvent) error {
-	if r.account != "main-native" || r.flows == nil || v.WasPresent || !v.IsPresent || v.UserID <= 0 || v.UserID == r.botID || v.User.IsBot || v.ChatID >= 0 || v.Date.Unix() <= 0 || (v.Kind != "join" && v.Kind != "add") {
+	if r.account != "main-native" {
+		return nil
+	}
+	if err := r.nativeAppealBanChange(ctx, v); err != nil {
+		return err
+	}
+	if r.flows == nil || v.WasPresent || !v.IsPresent || v.UserID <= 0 || v.UserID == r.botID || v.User.IsBot || v.ChatID >= 0 || v.Date.Unix() <= 0 || (v.Kind != "join" && v.Kind != "add") {
 		return nil
 	}
 	chat, e := r.repo.ResolveChatOwner(ctx, v.ChatID)

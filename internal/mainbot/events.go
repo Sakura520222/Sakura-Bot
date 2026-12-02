@@ -87,6 +87,7 @@ func bindMessages(
 	router *botcmd.Router, ragHandler *rag.Handler, forward *forwarding.Service,
 	polls *poll.Service, welcomes *welcome.Handler, wikiRuntime *wiki.Runtime, onboarding *chatOnboarding,
 	knowledge channelKnowledgeEvents,
+	managedPrivate func(context.Context, *mtproto.IncomingMessage) bool,
 ) {
 	if onboarding != nil {
 		bot.OnChatShared(func(ctx context.Context, ev mtproto.ChatSharedEvent) {
@@ -110,6 +111,9 @@ func bindMessages(
 		}
 		queue.submit(ctx, msg.ChatID, func(ctx context.Context) {
 			if knowledge.saas && botingress.IsNativeAgentStart(msg) {
+				return
+			}
+			if managedPrivate != nil && managedPrivate(ctx, msg) {
 				return
 			}
 			if onboarding != nil && onboarding.handleStart(ctx, msg) {

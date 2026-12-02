@@ -26,6 +26,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
@@ -43,14 +44,15 @@ var (
 )
 
 type CustomAccount struct {
-	LastError   string `json:"last_error,omitempty"`
-	NextRetry   int64  `json:"next_retry,omitempty"`
-	ID          string `json:"id"`
-	BotID       int64  `json:"bot_id"`
-	Username    string `json:"username"`
-	DisplayName string `json:"display_name"`
-	Status      string `json:"status"`
-	Generation  int64  `json:"generation"`
+	AppealUpdatesVersion int    `json:"-"`
+	LastError            string `json:"last_error,omitempty"`
+	NextRetry            int64  `json:"next_retry,omitempty"`
+	ID                   string `json:"id"`
+	BotID                int64  `json:"bot_id"`
+	Username             string `json:"username"`
+	DisplayName          string `json:"display_name"`
+	Status               string `json:"status"`
+	Generation           int64  `json:"generation"`
 }
 
 type customRecord struct {
@@ -66,15 +68,16 @@ type credentials struct {
 }
 
 type CustomAccounts struct {
-	redisClient *redis.Client
-	db          *database.PlatformDB
-	dialect     database.Dialect
-	keys        *crypto.KeyRing
-	api         *tg.DirectBotAPI
-	billing     *billing.Service
-	origin      string
-	reserved    map[int64]bool
-	logger      *slog.Logger
+	appealLegacyDefault bool
+	redisClient         *redis.Client
+	db                  *database.PlatformDB
+	dialect             database.Dialect
+	keys                *crypto.KeyRing
+	api                 *tg.DirectBotAPI
+	billing             *billing.Service
+	origin              string
+	reserved            map[int64]bool
+	logger              *slog.Logger
 }
 
 // OpenCustomAccounts uses an explicit deployment KEK. An unconfigured instance keeps
@@ -114,14 +117,14 @@ func OpenCustomAccounts(cfg *config.Config, db *database.PlatformDB, dialect dat
 			reserved[id] = true
 		}
 	}
-	return &CustomAccounts{db: db, dialect: dialect, keys: keys, api: api.ForAccount(opmetrics.Custom), billing: bill, origin: u.Scheme + "://" + u.Host, reserved: reserved, logger: logger}, nil
+	return &CustomAccounts{db: db, dialect: dialect, keys: keys, api: api.ForAccount(opmetrics.Custom), billing: bill, origin: u.Scheme + "://" + u.Host, reserved: reserved, logger: logger, appealLegacyDefault: cfg.InPlaceSaaS()}, nil
 }
 
-const customColumns = "c.id,c.bot_id,c.username,c.display_name,c.status,c.generation,c.tenant_id,c.credential,c.registered_url"
+const customColumns = "c.id,c.bot_id,c.username,c.display_name,c.status,c.generation,c.tenant_id,c.credential,c.registered_url,c.appeal_updates_v"
 
 func readCustom(row *sql.Row) (customRecord, error) {
 	var record customRecord
-	err := row.Scan(&record.ID, &record.BotID, &record.Username, &record.DisplayName, &record.Status, &record.Generation, &record.tenantID, &record.sealed, &record.registeredURL)
+	err := row.Scan(&record.ID, &record.BotID, &record.Username, &record.DisplayName, &record.Status, &record.Generation, &record.tenantID, &record.sealed, &record.registeredURL, &record.AppealUpdatesVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrCustomInactive
 	}
@@ -169,7 +172,7 @@ func (m *CustomAccounts) List(ctx context.Context, activeOnly bool) ([]CustomAcc
 	if err != nil {
 		return nil, err
 	}
-	q := `SELECT id,bot_id,username,display_name,status,generation,last_error,next_retry FROM tenant_custom_bots WHERE tenant_id=?`
+	q := `SELECT id,bot_id,username,display_name,status,generation,last_error,next_retry,appeal_updates_v FROM tenant_custom_bots WHERE tenant_id=?`
 	if activeOnly {
 		if err := m.allowed(ctx, tc.TenantID); err != nil {
 			if planEnded(err) {
@@ -187,7 +190,7 @@ func (m *CustomAccounts) List(ctx context.Context, activeOnly bool) ([]CustomAcc
 	result := []CustomAccount{}
 	for rows.Next() {
 		var a CustomAccount
-		if err := rows.Scan(&a.ID, &a.BotID, &a.Username, &a.DisplayName, &a.Status, &a.Generation, &a.LastError, &a.NextRetry); err != nil {
+		if err := rows.Scan(&a.ID, &a.BotID, &a.Username, &a.DisplayName, &a.Status, &a.Generation, &a.LastError, &a.NextRetry, &a.AppealUpdatesVersion); err != nil {
 			return nil, err
 		}
 		result = append(result, a)
@@ -278,7 +281,7 @@ func (m *CustomAccounts) Configure(ctx context.Context, id, token string, expect
 	if create {
 		_, err = tx.ExecContext(ctx, `INSERT INTO tenant_custom_bots (id,tenant_id,bot_id,username,display_name,generation,status,credential,next_retry,updated_at) VALUES(?,?,?,?,?,?,'pending',?,0,?)`, r.ID, tc.TenantID, botID, me.Username, me.FirstName, r.Generation, string(sealed), now)
 	} else {
-		_, err = tx.ExecContext(ctx, `UPDATE tenant_custom_bots SET username=?,display_name=?,generation=?,status='pending',credential=?,next_retry=0,last_error='',updated_at=? WHERE tenant_id=? AND id=? AND bot_id=?`, me.Username, me.FirstName, r.Generation, string(sealed), now, tc.TenantID, id, botID)
+		_, err = tx.ExecContext(ctx, `UPDATE tenant_custom_bots SET username=?,display_name=?,generation=?,status='pending',credential=?,next_retry=0,last_error='',updated_at=?,appeal_updates_v=0 WHERE tenant_id=? AND id=? AND bot_id=?`, me.Username, me.FirstName, r.Generation, string(sealed), now, tc.TenantID, id, botID)
 	}
 	if err != nil {
 		var duplicate *mysql.MySQLError
@@ -365,7 +368,9 @@ func (m *CustomAccounts) Attach(a CustomAccount) func(context.Context, *database
 func (m *CustomAccounts) runtime(rec customRecord, v credentials) *Runtime {
 	repo := tenantstore.NewRepository(m.db)
 	return &Runtime{redisClient: m.redisClient, customOwner: rec.tenantID, customGeneration: rec.Generation, account: rec.queueKey(), token: v.Token, botID: rec.BotID, secret: v.Secret, db: m.db, dialect: m.dialect,
-		repo: repo, onboarding: tenantstore.NewOnboardingService(repo), api: m.api, logger: m.logger, now: time.Now, wake: make(chan struct{}, 1)}
+		guard: managedguard.New(m.db.Scoped(), m.dialect), appealLegacyDefault: m.appealLegacyDefault,
+		customAppealReady: rec.Status == "active" && rec.AppealUpdatesVersion >= 1,
+		repo:              repo, onboarding: tenantstore.NewOnboardingService(repo), api: m.api, logger: m.logger, now: time.Now, wake: make(chan struct{}, 1)}
 }
 
 func (m *CustomAccounts) ServeHTTP(w http.ResponseWriter, r *http.Request) {

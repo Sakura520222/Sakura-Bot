@@ -90,24 +90,40 @@ func (s *Server) handleV1ManagedChatPermissions(w http.ResponseWriter, r *http.R
 }
 
 func (s *Server) managedChatBot(ctx context.Context, assetID string) (int64, string, string, error) {
-	if s.deps.ControlPlane || (s.deps.Config != nil && s.deps.Config.InPlaceSaaS()) || s.deps.CustomBots != nil {
+	checkCustom := s.deps.ControlPlane || (s.deps.Config != nil && s.deps.Config.InPlaceSaaS()) || s.deps.CustomBots != nil
+	binding, err := s.managedChatBotBinding(ctx, assetID, checkCustom)
+	return binding.id, binding.username, binding.token, err
+}
+
+type managedBotBinding struct {
+	id                         int64
+	username, token, accountID string
+	generation                 int64
+	appealUpdatesVersion       int
+}
+
+func (s *Server) managedChatBotBinding(ctx context.Context, assetID string, checkCustom bool) (managedBotBinding, error) {
+	if checkCustom {
 		accountID, err := s.tenantRepo.BoundCustomBot(ctx, assetID)
 		if err != nil {
-			return 0, "", "", err
+			return managedBotBinding{}, err
 		}
 		if accountID != "" {
 			if s.deps.CustomBots == nil {
-				return 0, "", "", botingress.ErrCustomUnavailable
+				return managedBotBinding{}, botingress.ErrCustomUnavailable
 			}
 			account, token, err := s.deps.CustomBots.Binding(ctx, accountID)
 			if err != nil {
-				return 0, "", "", err
+				return managedBotBinding{}, err
 			}
-			return account.BotID, account.Username, token, nil
+			return managedBotBinding{
+				id: account.BotID, username: account.Username, token: token, accountID: account.ID,
+				generation: account.Generation, appealUpdatesVersion: account.AppealUpdatesVersion,
+			}, nil
 		}
 	}
 	id, username := s.bindingBot(ctx)
-	return id, username, s.botToken(), nil
+	return managedBotBinding{id: id, username: username, token: s.botToken()}, nil
 }
 
 func telegramAdminGrantURL(username string, channel bool, missing []string) string {

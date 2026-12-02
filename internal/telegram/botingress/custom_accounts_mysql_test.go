@@ -81,6 +81,8 @@ func TestMySQLCustomBotTenantLifecycle(t *testing.T) {
 		t.Fatalf("repeated migration %+v %v", again, err)
 	}
 	var endpoint, secret string
+	var registeredUpdates []string
+	var registrations int
 	var pickerID int32
 	sent := 0
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -97,14 +99,17 @@ func TestMySQLCustomBotTenantLifecycle(t *testing.T) {
 				URL     string   `json:"url"`
 				Secret  string   `json:"secret_token"`
 				Allowed []string `json:"allowed_updates"`
+				Drop    bool     `json:"drop_pending_updates"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input.Secret) < 32 || len(input.Allowed) != 1 || input.Allowed[0] != "message" {
+			if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input.Secret) < 32 || len(input.Allowed) != 2 || input.Allowed[0] != "message" || input.Allowed[1] != "chat_member" || input.Drop {
 				t.Error("invalid custom registration")
 			}
 			endpoint, secret = input.URL, input.Secret
+			registeredUpdates = input.Allowed
+			registrations++
 			fmt.Fprint(w, `{"ok":true,"result":true}`)
 		case "getWebhookInfo":
-			json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]string{"url": endpoint}})
+			json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"url": endpoint, "allowed_updates": registeredUpdates}})
 		case "deleteWebhook":
 			endpoint = ""
 			fmt.Fprint(w, `{"ok":true,"result":true}`)
@@ -211,12 +216,34 @@ func TestMySQLCustomBotTenantLifecycle(t *testing.T) {
 	if secret == "" || !strings.Contains(endpoint, acc.ID) {
 		t.Fatal("no custom webhook configured")
 	}
+	// Reconcile a before-V70 active account using the same owned webhook
+	// and retry identity once, without replacing an independently moved one.
+	if _, err := db.ExecContext(ctx, "UPDATE tenant_custom_bots SET appeal_updates_v=0 WHERE id=?", acc.ID); err != nil {
+		t.Fatal(err)
+	}
+	savedEndpoint, savedSecret := endpoint, secret
+	endpoint, registeredUpdates = "https://external.test/webhook", []string{"message"}
+	if err := manager.reconcile(ctx, acc.ID); err != nil || registrations != 1 || endpoint != "https://external.test/webhook" {
+		t.Fatalf("migration modified externally registered webhook: %d %q %v", registrations, endpoint, err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE tenant_custom_bots SET next_retry=0 WHERE id=?", acc.ID); err != nil {
+		t.Fatal(err)
+	}
+	endpoint = savedEndpoint
+	for range 2 {
+		if err := manager.reconcile(ctx, acc.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if registrations != 2 || endpoint != savedEndpoint || secret != savedSecret {
+		t.Fatalf("failed to reconcile Custom Bot exactly once: %d %q", registrations, endpoint)
+	}
 	var ciphertext string
 	if err := db.QueryRow(`SELECT credential FROM tenant_custom_bots WHERE id=?`, acc.ID).Scan(&ciphertext); err != nil || strings.Contains(ciphertext, token) || strings.Contains(ciphertext, secret) {
 		t.Fatal("custom credentials not sealed")
 	}
 	ac, cred, err := manager.Binding(a, acc.ID)
-	if err != nil || cred != token {
+	if err != nil || cred != token || ac.AppealUpdatesVersion != 1 {
 		t.Fatalf("owner binding %v", err)
 	}
 	if _, _, err := manager.Binding(b, acc.ID); !errors.Is(err, ErrCustomInactive) {

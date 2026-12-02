@@ -17,21 +17,22 @@ import (
 )
 
 type AppealReview struct {
-	ID, AppealID   string
-	Actor          string
-	TelegramActor  int64
-	Bot, Revision  int64
-	Action, Reason string
-	Status, Result string
-	Lease          string
+	ID, AppealID        string
+	Actor               string
+	TelegramActor       int64
+	Bot, Revision       int64
+	Action, Reason      string
+	Status, Result      string
+	Lease               string
+	DispatchUnconfirmed bool
 }
 
-const appealReviewFields = "id,appeal_id,actor_id,telegram_actor,bot_id,revision,action,reason,status,result_code,lease_id"
+const appealReviewFields = "id,appeal_id,actor_id,telegram_actor,bot_id,revision,action,reason,status,result_code,lease_id,unban_armed"
 
 func scanAppealReview(row scanner) (AppealReview, error) {
 	var d AppealReview
 	err := row.Scan(&d.ID, &d.AppealID, &d.Actor, &d.TelegramActor, &d.Bot, &d.Revision,
-		&d.Action, &d.Reason, &d.Status, &d.Result, &d.Lease)
+		&d.Action, &d.Reason, &d.Status, &d.Result, &d.Lease, &d.DispatchUnconfirmed)
 	return d, err
 }
 
@@ -114,15 +115,40 @@ func (s *Store) AppealReviewStatus(ctx context.Context, c tenant.ManagedChat, id
 		return guard.MemberAppealRequest{}, err
 	}
 	var out guard.MemberAppealRequest
-	row, err := s.db.QueryRowContext(ctx, `SELECT r.id,r.status,r.result_code,a.status FROM managed_guard_appeal_reviews r
+	row, err := s.db.QueryRowContext(ctx, `SELECT r.id,r.status,r.result_code,a.status,IF(r.status='done',r.reason,'') FROM managed_guard_appeal_reviews r
         JOIN managed_guard_appeals a ON a.tenant_id=r.tenant_id AND a.community_id=r.community_id AND a.managed_chat_id=r.managed_chat_id AND a.id=r.appeal_id
         WHERE r.tenant_id=? AND r.community_id=? AND r.managed_chat_id=? AND r.appeal_id=? AND r.id=?`,
 		c.TenantID, c.CommunityID, c.ID, id, review)
 	if err != nil {
 		return out, err
 	}
-	err = row.Scan(&out.ID, &out.Status, &out.Error, &out.AppealStatus)
+	err = row.Scan(&out.ID, &out.Status, &out.Error, &out.AppealStatus, &out.DecisionReason)
 	return out, err
+}
+
+// ArmAppealUnban records a durable dispatch boundary. A recovered worker must
+// treat the previous attempt as unconfirmed even if Telegram still reports a ban.
+func (s *Store) ArmAppealUnban(ctx context.Context, c tenant.ManagedChat, claim AppealReview) error {
+	return s.setAppealUnbanArmed(ctx, c, claim, true)
+}
+
+// DisarmAppealUnban is used only when the attempt is known not to have changed Telegram.
+func (s *Store) DisarmAppealUnban(ctx context.Context, c tenant.ManagedChat, claim AppealReview) error {
+	return s.setAppealUnbanArmed(ctx, c, claim, false)
+}
+
+func (s *Store) setAppealUnbanArmed(ctx context.Context, c tenant.ManagedChat, claim AppealReview, armed bool) error {
+	if err := scope(ctx, c); err != nil {
+		return err
+	}
+	if claim.Lease == "" || claim.Action != "approve" {
+		return ErrAppealState
+	}
+	write, err := s.db.ExecContext(ctx, `UPDATE managed_guard_appeal_reviews SET unban_armed=?
+        WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND appeal_id=? AND id=?
+        AND status='pending' AND action='approve' AND lease_id=? AND available_at>? AND unban_armed=?`, armed,
+		c.TenantID, c.CommunityID, c.ID, claim.AppealID, claim.ID, claim.Lease, s.now().UnixMilli(), !armed)
+	return checkAppealWrite(write, err)
 }
 
 func (s *Store) ClaimAppealReview(ctx context.Context, c tenant.ManagedChat, id, review string, bot int64) (AppealReview, error) {
@@ -133,6 +159,9 @@ func (s *Store) ClaimAppealReview(ctx context.Context, c tenant.ManagedChat, id,
 	lease := database.NewUUIDv7Hex()
 	now := s.now()
 	err := s.db.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		if err := s.lock(ctx, tx, c); err != nil {
+			return err
+		}
 		r, err := tx.ExecContext(ctx, `UPDATE managed_guard_appeal_reviews SET lease_id=?,available_at=?
         WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND appeal_id=? AND id=? AND bot_id=? AND status='pending' AND available_at<=?`,
 			lease, now.Add(time.Minute).UnixMilli(), c.TenantID, c.CommunityID, c.ID, id, review, bot, now.UnixMilli())
@@ -203,7 +232,15 @@ func (s *Store) ApplyAppealReview(ctx context.Context, c tenant.ManagedChat, cla
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE managed_guard_appeal_reviews SET status=?,result_code=?,lease_id='',updated_at=?
+		if status == "done" {
+			_, err := tx.ExecContext(ctx, `UPDATE managed_guard_appeals SET decision_reason=?
+        WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND id=?`,
+				current.Reason, c.TenantID, c.CommunityID, c.ID, a.ID)
+			if err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE managed_guard_appeal_reviews SET status=?,result_code=?,lease_id='',unban_armed=FALSE,updated_at=?
         WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND appeal_id=? AND id=?`,
 			status, code, now, c.TenantID, c.CommunityID, c.ID, a.ID, current.ID)
 		return err

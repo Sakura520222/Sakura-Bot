@@ -146,6 +146,7 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 func (a hostedAccounts) start(ctx context.Context, g *errgroup.Group, deps webapi.Deps, server *webapi.Server) {
 	g.Go(func() error { return server.RunWikiBuilds(ctx) })
 	g.Go(func() error { return server.RunWikiDomainChecks(ctx) })
+	g.Go(func() error { return server.RunManagedAppeals(ctx) })
 	if deps.TenantLifecycle != nil {
 		g.Go(func() error { return deps.TenantLifecycle.Run(ctx, deps.Logger) })
 	}
@@ -172,6 +173,30 @@ func (a hostedAccounts) start(ctx context.Context, g *errgroup.Group, deps webap
 			}
 		}
 	}
+}
+
+// acceptNativeManagedAppeal runs before legacy handling on the same peer lane.
+// Classification failures keep the event private and have a bounded retry budget.
+func acceptNativeManagedAppeal(ctx context.Context, r *botingress.Runtime, m *mtproto.IncomingMessage, logger *slog.Logger) bool {
+	for attempt := 0; attempt < 3 && ctx.Err() == nil; attempt++ {
+		work, cancel := context.WithTimeout(ctx, 2*time.Second)
+		claimed, err := r.AcceptNativeManagedAppeal(work, m)
+		cancel()
+		if err == nil {
+			return claimed
+		}
+		if attempt == 2 {
+			logger.WarnContext(ctx, "主 Bot 私聊申诉归属暂时无法确认")
+			break
+		}
+		timer := time.NewTimer(time.Duration(attempt+1) * 200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	return true
 }
 
 // bindNative listens on the existing, authenticated Main MTProto dispatcher. No
@@ -217,7 +242,10 @@ func bindNative(q *eventQueue, d *mtproto.Dispatcher, bot *mtproto.Client, r *bo
 		}
 	}
 	handle := func(c context.Context, m *mtproto.IncomingMessage, edit bool) {
-		if m == nil || (m.ChatID > 0 && !botingress.IsNativeAgentStart(m)) {
+		if m == nil {
+			return
+		}
+		if m.ChatID > 0 && !botingress.IsNativeAgentStart(m) {
 			return
 		}
 		if !edit && m.ChatID < 0 && m.ReplyToMsgID > 0 && (m.Text == "/report" || strings.HasPrefix(m.Text, "/report@")) {

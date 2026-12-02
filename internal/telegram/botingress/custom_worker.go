@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,7 +38,7 @@ func (m *CustomAccounts) reconcile(ctx context.Context, id string) error {
 	}
 	defer tx.Rollback()
 	now := time.Now()
-	record, err := readCustom(tx.QueryRowContext(ctx, "SELECT "+customColumns+" FROM tenant_custom_bots c WHERE c.id=? AND c.status IN ('pending','disabling') AND c.next_retry<=?"+m.lockSuffix(), id, now.UnixMilli()))
+	record, err := readCustom(tx.QueryRowContext(ctx, "SELECT "+customColumns+" FROM tenant_custom_bots c WHERE c.id=? AND "+customReconcileDue+m.lockSuffix(), id, now.UnixMilli()))
 	if errors.Is(err, ErrCustomInactive) {
 		return nil
 	}
@@ -61,13 +62,22 @@ func (m *CustomAccounts) reconcile(ctx context.Context, id string) error {
 	endpoint := m.origin + "/webhooks/telegram/bot/" + record.route()
 	if workErr == nil {
 		call, cancel := context.WithTimeout(ctx, 12*time.Second)
-		if record.Status == "pending" {
-			var ok bool
-			workErr = m.api.CallMethod(call, v.Token, "setWebhook", map[string]any{"url": endpoint, "secret_token": v.Secret, "allowed_updates": []string{"message"}, "drop_pending_updates": false}, &ok)
-			if workErr == nil && !ok {
-				workErr = ErrCustomUnavailable
+		switch record.Status {
+		case "pending":
+			workErr = m.setCustomWebhook(call, v, endpoint, []string{"message", "chat_member"})
+		case "active":
+			matched, upgradeErr := m.upgradeAppealWebhook(call, record, v, endpoint)
+			workErr = upgradeErr
+			if !matched && workErr == nil {
+				cancel()
+				// A Bot owner may move their webhook elsewhere. Check again
+				// later without modifying the remote endpoint or credentials.
+				if _, err := tx.ExecContext(ctx, `UPDATE tenant_custom_bots SET next_retry=? WHERE id=? AND tenant_id=?`, now.Add(15*time.Minute).UnixMilli(), id, record.tenantID); err != nil {
+					return err
+				}
+				return tx.Commit()
 			}
-		} else {
+		case "disabling":
 			// Leave webhooks that the bot owner has already moved to another installation alone.
 			var info struct {
 				URL string `json:"url"`
@@ -100,8 +110,8 @@ func (m *CustomAccounts) reconcile(ctx context.Context, id string) error {
 			delay = max(delay, time.Duration(min(flood.RetryAfter, 86400)*float64(time.Second)))
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE tenant_custom_bots SET next_retry=?,last_error=? WHERE id=? AND tenant_id=?`, now.Add(delay).UnixMilli(), reason, id, record.tenantID)
-	} else if record.Status == "pending" {
-		_, err = tx.ExecContext(ctx, `UPDATE tenant_custom_bots SET status='active',registered_url=?,next_retry=0,last_error='' WHERE id=? AND tenant_id=?`, endpoint, id, record.tenantID)
+	} else if record.Status == "pending" || record.Status == "active" {
+		_, err = tx.ExecContext(ctx, `UPDATE tenant_custom_bots SET status='active',registered_url=?,next_retry=0,last_error='',appeal_updates_v=1 WHERE id=? AND tenant_id=?`, endpoint, id, record.tenantID)
 	} else {
 		_, err = tx.ExecContext(ctx, `UPDATE tenant_custom_bots SET status='disabled',registered_url='',credential=NULL,next_retry=0,last_error='' WHERE id=? AND tenant_id=?`, id, record.tenantID)
 	}
@@ -109,6 +119,45 @@ func (m *CustomAccounts) reconcile(ctx context.Context, id string) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+const customReconcileDue = "c.next_retry<=? AND (c.status IN ('pending','disabling') OR (c.status='active' AND c.appeal_updates_v=0))"
+
+func (m *CustomAccounts) setCustomWebhook(ctx context.Context, v credentials, endpoint string, allowed []string) error {
+	var ok bool
+	err := m.api.CallMethod(ctx, v.Token, "setWebhook", map[string]any{
+		"url": endpoint, "secret_token": v.Secret, "allowed_updates": allowed, "drop_pending_updates": false,
+	}, &ok)
+	if err == nil && !ok {
+		err = ErrCustomUnavailable
+	}
+	return err
+}
+
+func (m *CustomAccounts) upgradeAppealWebhook(ctx context.Context, record customRecord, v credentials, endpoint string) (bool, error) {
+	if record.registeredURL != endpoint {
+		return false, nil
+	}
+	var info struct {
+		URL     string   `json:"url"`
+		Allowed []string `json:"allowed_updates"`
+	}
+	if err := m.api.CallMethod(ctx, v.Token, "getWebhookInfo", nil, &info); err != nil {
+		return false, err
+	}
+	if info.URL != endpoint {
+		return false, nil
+	}
+	allowed := info.Allowed
+	for _, update := range []string{"message", "chat_member"} {
+		if !slices.Contains(allowed, update) {
+			allowed = append(allowed, update)
+		}
+	}
+	if len(allowed) == len(info.Allowed) {
+		return true, nil
+	}
+	return true, m.setCustomWebhook(ctx, v, endpoint, allowed)
 }
 
 func (m *CustomAccounts) process(ctx context.Context, id string) error {
@@ -155,7 +204,7 @@ func (m *CustomAccounts) dueIDs(ctx context.Context, q string) ([]string, error)
 func (m *CustomAccounts) cycle(ctx context.Context) (bool, error) {
 	//nolint:tenantsql // Platform scheduler discovers due account IDs; reconciliation locks the concrete account and scopes each write to its tenant.
 	operations, err := m.dueIDs(ctx, `SELECT c.id FROM tenant_custom_bots c JOIN tenants t ON t.id=c.tenant_id AND t.status='active'
-		WHERE c.status IN ('pending','disabling') AND c.next_retry<=? ORDER BY c.next_retry,c.id LIMIT 32`)
+		WHERE `+customReconcileDue+` ORDER BY c.next_retry,c.id LIMIT 32`)
 	if err != nil {
 		return false, err
 	}

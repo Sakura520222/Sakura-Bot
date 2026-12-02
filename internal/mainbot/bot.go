@@ -48,6 +48,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/scheduler"
 	"github.com/Sakura520222/Sakura-Bot/internal/submission"
 	"github.com/Sakura520222/Sakura-Bot/internal/summary"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/originalwebhook"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/Sakura520222/Sakura-Bot/internal/vectors"
@@ -481,7 +482,14 @@ func runBot(
 			}
 		}
 	}
-	bindMessages(events, botOpts.Dispatcher, userOpts.Dispatcher, userClient, router, ragHandler, forward, polls, welcomeHandler, wikiRuntime, onboarding, channelKnowledge)
+	var nativeIngress atomic.Pointer[botingress.Runtime]
+	bindMessages(events, botOpts.Dispatcher, userOpts.Dispatcher, userClient, router, ragHandler, forward, polls, welcomeHandler, wikiRuntime, onboarding, channelKnowledge,
+		func(ctx context.Context, m *mtproto.IncomingMessage) bool {
+			if ingress := nativeIngress.Load(); ingress != nil && !mtproto.IsWebhookDelivery(ctx) && botingress.IsNativeManagedAppealMessage(m) {
+				return acceptNativeManagedAppeal(ctx, ingress, m, logger)
+			}
+			return false
+		})
 	bindCallbacks(events, botOpts.Dispatcher, legacy.wrap(bot), router, welcomeHandler, polls, requests, reviews, wikiRuntime, legacy)
 	group.Go(func() error {
 		wikiRuntime.Run(runCtx)
@@ -539,6 +547,7 @@ func runBot(
 				return err
 			}
 			if !cfg.MainWebhookTransport() {
+				nativeIngress.Store(accounts.main)
 				bindNative(events, botOpts.Dispatcher, bot, accounts.main, func(chat int64) bool { return guardService.Group(chat).Enabled }, logger)
 			}
 			if accounts.main != nil {

@@ -29,11 +29,12 @@ type MemberAppealEvidence struct {
 }
 
 type MemberAppeal struct {
-	ID       string                 `json:"id"`
-	UserID   string                 `json:"user_id"`
-	Status   string                 `json:"status"`
-	Revision int64                  `json:"revision"`
-	Evidence []MemberAppealEvidence `json:"evidence"`
+	ID             string                 `json:"id"`
+	UserID         string                 `json:"user_id"`
+	Status         string                 `json:"status"`
+	Revision       int64                  `json:"revision"`
+	Evidence       []MemberAppealEvidence `json:"evidence"`
+	DecisionReason string                 `json:"decision_reason,omitempty"`
 }
 
 type MemberAppealPage struct {
@@ -50,10 +51,11 @@ type MemberAppealDecision struct {
 }
 
 type MemberAppealRequest struct {
-	ID           string `json:"id"`
-	Status       string `json:"status"`
-	AppealStatus string `json:"appeal_status"`
-	Error        string `json:"error,omitempty"`
+	ID             string `json:"id"`
+	Status         string `json:"status"`
+	AppealStatus   string `json:"appeal_status"`
+	Error          string `json:"error,omitempty"`
+	DecisionReason string `json:"decision_reason,omitempty"`
 }
 
 // MemberAppeals reads submitted appeals in the selected group. Telegram file

@@ -25,8 +25,8 @@ import (
 
 const (
 	maxAttempts           = 10
-	safetyInboxKind       = "i.kind='guard'"
-	interactiveInboxKinds = "i.kind IN ('picker','selection','agent_preview','agent_decision','guard_review','payment_support')"
+	safetyInboxKind       = "i.kind IN ('guard','appeal_ban_change')"
+	interactiveInboxKinds = "i.kind IN ('picker','selection','agent_preview','agent_decision','guard_review','payment_support','appeal_start','appeal_submit')"
 )
 
 type entry struct {
@@ -41,7 +41,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 	if r.qaWebhookKeys != nil {
 		return ErrQATransport
 	}
-	if r.account == "main" {
+	if r.mainInbox != nil {
 		return r.runConcurrentInbox(ctx)
 	}
 	return r.consumeInbox(ctx, true)
@@ -205,7 +205,7 @@ func (r *Runtime) processOne(ctx context.Context, kindFilter string, filterArgs 
 		}
 	}
 	if r.customOwner != "" {
-		if e.tenant != r.customOwner || (e.kind != "picker" && e.kind != "selection") {
+		if e.tenant != r.customOwner || (e.kind != "picker" && e.kind != "selection" && e.kind != appealStart && e.kind != appealSubmit && e.kind != appealBanChange) {
 			return true, r.finish(ctx, e, "invalid")
 		}
 		work = tenant.WithContext(work, tenant.Context{TenantID: r.customOwner})
@@ -222,7 +222,7 @@ func (r *Runtime) processOne(ctx context.Context, kindFilter string, filterArgs 
 	if r.account == "assistant" && e.kind == "qa_legacy" {
 		return true, r.dispatchLegacyQA(ctx, e)
 	}
-	if e.kind == "guard_review" && (r.account == "main" || r.pollingAssistant) {
+	if e.kind == "guard_review" && (r.account == "main" || r.account == "main-native" || r.pollingAssistant) {
 		return true, r.reviewInChat(work, ctx, e)
 	}
 	if e.kind == "agent_preview" || e.kind == "agent_decision" {
@@ -230,6 +230,12 @@ func (r *Runtime) processOne(ctx context.Context, kindFilter string, filterArgs 
 	}
 	if e.kind == "guard" {
 		return true, r.moderate(work, ctx, e)
+	}
+	if e.kind == appealStart || e.kind == appealSubmit || e.kind == appealBanChange {
+		if r.guard == nil {
+			return true, r.finish(ctx, e, "invalid")
+		}
+		return true, r.consumeManagedAppeal(work, ctx, e)
 	}
 	if (e.kind == "workflow_join" || e.kind == "guard_report") && r.flows != nil {
 		return true, r.consumeSignal(work, ctx, e)
@@ -281,6 +287,9 @@ func (r *Runtime) sendPrivateReply(ctx context.Context, e entry, params tg.Direc
 	return r.sendInteractiveReply(ctx, e, e.body.User, params)
 }
 func (r *Runtime) sendInteractiveReply(ctx context.Context, e entry, chatID int64, params tg.DirectSendMessageParams) error {
+	return r.sendInteractiveReplyWithReceipt(ctx, e, chatID, params, nil)
+}
+func (r *Runtime) sendInteractiveReplyWithReceipt(ctx context.Context, e entry, chatID int64, params tg.DirectSendMessageParams, record func(context.Context, int64) error) error {
 	wait, err := r.reserveSend(ctx, e.tenant, chatID, ratelimit.PriorityInteractive, 1)
 	if err != nil {
 		return r.retry(ctx, e)
@@ -307,6 +316,13 @@ func (r *Runtime) sendInteractiveReply(ctx context.Context, e entry, chatID int6
 	if err == nil {
 		if messageID <= 0 {
 			return r.finish(ctx, e, "unknown")
+		}
+		if record != nil {
+			// On a lost receipt the inbox retains 'sending'. Reclaiming it must
+			// never repeat a send that Telegram may already have delivered.
+			if err := record(ctx, messageID); err != nil {
+				return err
+			}
 		}
 		return r.finish(ctx, e, "done")
 	}

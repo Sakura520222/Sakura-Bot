@@ -15,6 +15,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 )
@@ -26,6 +27,71 @@ func IsNativeAgentStart(m *mtproto.IncomingMessage) bool {
 	parts := strings.Fields(m.Text)
 	return len(parts) == 2 && parts[0] == "/start" && strings.HasPrefix(parts[1], "ag_")
 }
+
+func IsNativeManagedAppealMessage(m *mtproto.IncomingMessage) bool {
+	return m != nil && m.IsPrivate && !m.IsOut && m.ChatID > 0 && m.ChatID == m.SenderID &&
+		!m.Sender.IsBot && !IsNativeAgentStart(m) &&
+		(managedAppealStartAsset(m.Text) != "" || m.ReplyToMsgID > 0)
+}
+
+func nativeAppealMessage(m *mtproto.IncomingMessage) *message {
+	msg := nativeMessage(m)
+	if m.Media != nil {
+		kind := m.Media.Kind
+		if kind == "gif" {
+			kind = "animation"
+		}
+		msg.nativeAppealMedia = managedguard.AppealAttachment{Kind: kind, File: m.Media.BotFileID()}
+	}
+	return msg
+}
+
+// ClaimsNativeManagedAppeal keeps managed applicant DMs out of legacy private
+// consumers. If the prompt was already used, the native receipt still pins the
+// message to the managed flow.
+func (r *Runtime) ClaimsNativeManagedAppeal(ctx context.Context, m *mtproto.IncomingMessage) (bool, error) {
+	if r.account != "main-native" || !IsNativeManagedAppealMessage(m) {
+		return false, nil
+	}
+	claimed, _, _, _, err := r.routeManagedAppeal(ctx, nativeAppealMessage(m))
+	if err != nil || claimed {
+		return claimed, err
+	}
+	return r.hasNativeAppealReceipt(ctx, m)
+}
+
+func (r *Runtime) hasNativeAppealReceipt(ctx context.Context, m *mtproto.IncomingMessage) (bool, error) {
+	key := nativeMessageDigest(m, false)
+	var found int
+	//nolint:tenantsql // Resolve only a Bot-bound receipt's existence before its tenant is known. The digest binds the private peer and message ID.
+	err := r.db.Raw().QueryRowContext(ctx, `SELECT 1 FROM mtproto_ingress_receipts WHERE bot_id=? AND event_hash=? AND asset_id<>''`, r.botID, key[:]).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// AcceptNativeManagedAppeal classifies a private event and persists its tenant
+// receipt and inbox entry before the caller can pass it to legacy handlers.
+func (r *Runtime) AcceptNativeManagedAppeal(ctx context.Context, m *mtproto.IncomingMessage) (bool, error) {
+	if r.account != "main-native" || !IsNativeManagedAppealMessage(m) {
+		return false, nil
+	}
+	claimed, kind, tid, job, err := r.routeManagedAppeal(ctx, nativeAppealMessage(m))
+	if err != nil {
+		return claimed, err
+	}
+	if !claimed {
+		return r.hasNativeAppealReceipt(ctx, m)
+	}
+	if kind == "" || m.Date.IsZero() {
+		return true, nil
+	}
+	return true, r.nativeEvent(ctx, tid, job.Asset, nativeMessageDigest(m, false), func(id int64) error {
+		return r.enqueueTask(ctx, r.account, id, kind, tid, job)
+	})
+}
+
 func nativeMessage(m *mtproto.IncomingMessage) *message {
 	replyPeer, thread, business := m.BotReplyContext()
 	out := &message{ID: int64(m.ID), Date: m.Date.Unix(), Text: m.Text, Thread: thread, Protected: m.ProtectedContent}
@@ -144,6 +210,10 @@ func (r *Runtime) NativeMessage(ctx context.Context, m *mtproto.IncomingMessage,
 		return nil
 	}
 	if m.IsPrivate {
+		if !edited && IsNativeManagedAppealMessage(m) {
+			_, err := r.AcceptNativeManagedAppeal(ctx, m)
+			return err
+		}
 		if !edited && IsNativeAgentStart(m) {
 			return r.agentEvent(ctx, update{Message: nativeMessage(m)}, nativeMessageDigest(m, false))
 		}

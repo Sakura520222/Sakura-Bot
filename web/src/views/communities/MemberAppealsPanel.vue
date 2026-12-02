@@ -7,6 +7,18 @@
       </n-radio-group>
       <n-button secondary size="small" :loading="loading" @click="load">{{ t("mguard.reload") }}</n-button>
     </n-space>
+    <n-card v-if="appealLink && !listError" size="small" class="mt-md">
+      <n-space vertical size="small">
+        <n-text strong>{{ t("members.appeal.link") }}</n-text>
+        <n-input :value="appealLink" :input-props="{ 'aria-label': t('members.appeal.link') }" readonly />
+        <n-space size="small">
+          <n-button size="small" secondary @click="copyAppealLink">{{ t("members.appeal.copy_link") }}</n-button>
+          <n-button size="small" secondary tag="a" :href="appealLink" target="_blank" rel="noopener noreferrer">
+            {{ t("onboarding.open_telegram") }}
+          </n-button>
+        </n-space>
+      </n-space>
+    </n-card>
     <n-alert v-if="listError" type="error" class="mt-md">{{ t(listError) }}</n-alert>
     <n-spin v-else :show="loading" class="mt-md">
       <n-list v-if="page?.items.length">
@@ -31,7 +43,10 @@
       <template v-if="selected">
         <n-descriptions :column="1" label-placement="left">
           <n-descriptions-item :label="t('members.user_id')">{{ selected.user_id }}</n-descriptions-item>
-          <n-descriptions-item :label="t('members.appeal.status')">{{ statusLabel(selected.status) }}</n-descriptions-item>
+          <n-descriptions-item :label="t('members.appeal.status')">{{ statusLabel(processing ? "executing" : selected.status) }}</n-descriptions-item>
+          <n-descriptions-item v-if="selected.decision_reason" :label="t('members.appeal.reason')">
+            <span class="appeal-statement">{{ selected.decision_reason }}</span>
+          </n-descriptions-item>
         </n-descriptions>
         <n-list class="mt-md">
           <template #header>{{ t("members.appeal.evidence") }}</template>
@@ -83,6 +98,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref } from "vue";
 import { isAxiosError } from "axios";
+import { useMessage } from "naive-ui";
 import { useAuthSession } from "@/api/auth";
 import api from "@/api/client";
 import { useI18n } from "@/i18n";
@@ -92,13 +108,14 @@ interface Evidence {
   at: string;
   files?: { index: number; kind: string }[];
 }
-interface Appeal { id: string; user_id: string; status: string; revision: number; evidence: Evidence[] }
-interface AppealPage { items: Appeal[]; has_more: boolean; linked_telegram: boolean }
-interface Receipt { id: string; status: string; appeal_status: string; error?: string }
+interface Appeal { id: string; user_id: string; status: string; revision: number; evidence: Evidence[]; decision_reason?: string }
+interface AppealPage { items: Appeal[]; has_more: boolean; linked_telegram: boolean; appeal_url?: string }
+interface Receipt { id: string; status: string; appeal_status: string; decision_reason?: string; error?: string }
 
 const props = defineProps<{ base: string }>();
 const { t } = useI18n();
 const { session } = useAuthSession();
+const message = useMessage();
 const queue = ref("open");
 const offset = ref(0);
 const page = ref<AppealPage>();
@@ -116,10 +133,35 @@ const processing = computed(() => !!selected.value && processingIDs.has(selected
 const decisionError = computed(() => decisionErrors.get(selected.value?.id ?? "") ?? "");
 const reviewable = computed(() => !!selected.value && ["submitted", "pending", "need_info"].includes(selected.value.status));
 const actions = computed(() => ["approve", "reject", "more"].map(value => ({ value, label: t("members.appeal." + value) })));
+const appealLink = computed(() => {
+  const address = page.value?.appeal_url;
+  if (!address) return "";
+  try {
+    const url = new URL(address);
+    const payload = url.searchParams.get("start");
+    if (url.origin === "https://t.me" && !url.username && !url.password && !url.hash
+      && /^\/[A-Za-z0-9_]{1,32}$/.test(url.pathname) && payload && /^[A-Za-z0-9_-]{1,64}$/.test(payload)
+      && url.search === "?start=" + payload) return url.href;
+  } catch {
+    return "";
+  }
+  return "";
+});
 const life = new AbortController();
 let listRequest: AbortController | undefined;
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 let requestKey = "";
+
+async function copyAppealLink() {
+  const url = appealLink.value;
+  if (!url) return;
+  try {
+    await navigator.clipboard.writeText(url);
+    if (!life.signal.aborted) message.success(t("members.appeal.link_copied"));
+  } catch {
+    if (!life.signal.aborted) message.warning(t("members.appeal.link_copy_unavailable"));
+  }
+}
 
 function statusLabel(status: string) {
   const key = "members.appeal.state." + status;
@@ -129,6 +171,7 @@ function statusLabel(status: string) {
 
 function errorText(error: unknown) {
   const code = isAxiosError(error) ? error.response?.data?.code : "";
+  if (code === "APPEAL_BOT_NOT_READY") return "members.appeal.bot_not_ready";
   if (code === "APPEAL_WORKER_UNAVAILABLE" || code === "MANAGED_GUARD_UNAVAILABLE") return "members.appeal.unavailable";
   if (code === "FORBIDDEN" || code === "APPEAL_REVIEW_FORBIDDEN") return "members.forbidden";
   if (code === "APPEAL_TELEGRAM_REQUIRED") return "members.appeal.link_required";
@@ -190,7 +233,7 @@ async function decide() {
   savingIDs.add(item.id);
   decisionErrors.delete(item.id);
   try {
-    const { data } = await api.post<{ data: Receipt }>(props.base + "/appeals/" + item.id + "/decision", {
+    const { data } = await api.post<{ data: { id: string } }>(props.base + "/appeals/" + item.id + "/decision", {
       action: action.value, revision: item.revision, reason: reason.value.trim(), request_key: requestKey,
     }, { signal: life.signal });
     if (!life.signal.aborted) {
@@ -210,19 +253,25 @@ async function readReceipt(appeal: string, id: string) {
     const { data } = await api.get<{ data: Receipt }>(props.base + "/appeals/" + appeal + "/requests/" + id, { signal: life.signal });
     if (life.signal.aborted) return;
     const receipt = data.data;
-    if (receipt.status === "pending" || receipt.appeal_status === "executing") {
+    if (receipt.status === "pending") {
       timers.set(appeal, setTimeout(() => { void readReceipt(appeal, id); }, 2500));
       return;
     }
     processingIDs.delete(appeal);
     if (selected.value && selected.value.id === appeal) {
-      selected.value = { ...selected.value, status: receipt.appeal_status };
+      selected.value = {
+        ...selected.value,
+        status: receipt.appeal_status,
+        decision_reason: receipt.decision_reason ?? selected.value.decision_reason,
+      };
       requestKey = newRequestKey();
     }
     decisionErrors.set(appeal, receipt.error || (receipt.status === "failed" ? t("mguard.error") : ""));
     await load();
     const updated = page.value?.items.find(item => item.id === appeal);
-    if (updated && selected.value?.id === appeal) selected.value = updated;
+    if (updated && selected.value?.id === appeal) {
+      selected.value = { ...updated, decision_reason: updated.decision_reason ?? selected.value.decision_reason };
+    }
   } catch (e) {
     if (life.signal.aborted) return;
     processingIDs.delete(appeal);

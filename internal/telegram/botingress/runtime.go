@@ -56,8 +56,10 @@ type Runtime struct {
 	distribution                      *distribution.Store
 	publications                      *publishing.Store
 	guard                             *managedguard.Store
+	appealLegacyDefault               bool
 	customOwner                       string
 	customGeneration                  int64
+	customAppealReady                 bool
 	stars                             *billing.PaymentRouter
 	Handler                           *botapi.WebhookHandler
 	account, token, secret, publicURL string
@@ -149,8 +151,8 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 	}
 	r := &Runtime{standaloneMain: account == "main" && cfg.IsSaaSMode() && dialect == database.DialectMySQL, account: account, token: token, botID: botID, secret: secret, publicURL: endpoint, db: db, dialect: dialect,
 		distribution: distribution.New(db, dialect, admitRule),
-		guard:        managedguard.New(db.Scoped(), dialect),
-		archive:      knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
+		guard:        managedguard.New(db.Scoped(), dialect), appealLegacyDefault: cfg.InPlaceSaaS(),
+		archive: knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
 		api: api.ForAccount(opmetrics.Main), logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
 	if cfg.InPlaceSaaS() {
 		r.distribution.AllowOriginalAdmin()
@@ -158,9 +160,7 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 	if dialect == database.DialectMySQL {
 		r.publications = publishing.New(db)
 	}
-	if account == "main" {
-		r.mainInbox = &mainInboxSlots{active: make(map[string]int)}
-	}
+	r.mainInbox = &mainInboxSlots{active: make(map[string]int)}
 	if secret != "" {
 		r.Handler = botapi.NewWebhookHandler(func(_ context.Context, id string) (string, bool, error) { return secret, id == r.account, nil }, r.enqueue)
 	}
@@ -169,6 +169,8 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 }
 
 type message struct {
+	appealMedia
+	nativeAppealMedia managedguard.AppealAttachment
 	SuccessfulPayment *billing.StarsReceipt `json:"successful_payment"`
 	RefundedPayment   *billing.StarsReceipt `json:"refunded_payment"`
 	NewMembers        []signalUser          `json:"new_chat_members"`
@@ -223,39 +225,54 @@ type update struct {
 // Only the fields used by the consumer enter storage. In particular, neither a
 // raw start token nor a full Telegram profile is retained.
 type task struct {
-	QAUpdate     *crypto.Envelope           `json:"qa_update,omitempty"`
-	Members      []int64                    `json:"members,omitempty"`
-	Occurred     int64                      `json:"occurred,omitempty"`
-	CommandID    int64                      `json:"command_id,omitempty"`
-	Command      string                     `json:"command,omitempty"`
-	Alias        string                     `json:"alias,omitempty"`
-	GrantVersion string                     `json:"grant_version,omitempty"`
-	Question     string                     `json:"question,omitempty"`
-	Destination  int64                      `json:"destination,omitempty"`
-	Topic        int                        `json:"topic,omitempty"`
-	AgentRef     string                     `json:"agent_ref,omitempty"`
-	AgentActor   string                     `json:"agent_actor,omitempty"`
-	AgentChoice  string                     `json:"agent_choice,omitempty"`
-	CallbackID   string                     `json:"callback_id,omitempty"`
-	GuardCase    string                     `json:"guard_case,omitempty"`
-	MessageID    int64                      `json:"message_id,omitempty"`
-	User         int64                      `json:"user,omitempty"`
-	ChatID       int64                      `json:"chat_id,omitempty"`
-	RequestID    int32                      `json:"request_id,omitempty"`
-	Picker       *tenantstore.BindPicker    `json:"picker,omitempty"`
-	Community    string                     `json:"community,omitempty"`
-	Asset        string                     `json:"asset,omitempty"`
-	Source       *knowledgearchive.Mutation `json:"source,omitempty"`
+	AppealID       string                       `json:"appeal_id,omitempty"`
+	AppealEvidence *managedguard.AppealEvidence `json:"appeal_evidence,omitempty"`
+	AppealMemberID int64                        `json:"appeal_member_id,omitempty"`
+	QAUpdate       *crypto.Envelope             `json:"qa_update,omitempty"`
+	Members        []int64                      `json:"members,omitempty"`
+	Occurred       int64                        `json:"occurred,omitempty"`
+	CommandID      int64                        `json:"command_id,omitempty"`
+	Command        string                       `json:"command,omitempty"`
+	Alias          string                       `json:"alias,omitempty"`
+	GrantVersion   string                       `json:"grant_version,omitempty"`
+	Question       string                       `json:"question,omitempty"`
+	Destination    int64                        `json:"destination,omitempty"`
+	Topic          int                          `json:"topic,omitempty"`
+	AgentRef       string                       `json:"agent_ref,omitempty"`
+	AgentActor     string                       `json:"agent_actor,omitempty"`
+	AgentChoice    string                       `json:"agent_choice,omitempty"`
+	CallbackID     string                       `json:"callback_id,omitempty"`
+	GuardCase      string                       `json:"guard_case,omitempty"`
+	MessageID      int64                        `json:"message_id,omitempty"`
+	User           int64                        `json:"user,omitempty"`
+	ChatID         int64                        `json:"chat_id,omitempty"`
+	RequestID      int32                        `json:"request_id,omitempty"`
+	Picker         *tenantstore.BindPicker      `json:"picker,omitempty"`
+	Community      string                       `json:"community,omitempty"`
+	Asset          string                       `json:"asset,omitempty"`
+	Source         *knowledgearchive.Mutation   `json:"source,omitempty"`
 }
 
 func (r *Runtime) route(ctx context.Context, u update) (string, string, task, error) {
 	if r.account == "assistant" {
 		return r.routeAssistant(ctx, u.Message)
 	}
+	banTenant, ban, err := r.routeWebhookAppealBanChange(ctx, u.ChatMember)
+	if err != nil {
+		return "", "", task{}, err
+	}
 	if r.flows != nil && r.customOwner == "" {
 		if matched, kind, tid, t, e := r.routeSignal(ctx, u, nil); matched {
-			return kind, tid, t, e
+			if kind != "" || e != nil || banTenant == "" {
+				if kind == "workflow_join" && tid == banTenant && t.Asset == ban.Asset {
+					t.AppealMemberID = ban.User
+				}
+				return kind, tid, t, e
+			}
 		}
+	}
+	if banTenant != "" {
+		return appealBanChange, banTenant, ban, nil
 	}
 	if r.agents != nil && r.customOwner == "" {
 		if matched, kind, tid, job, err := r.routeAgent(ctx, u); matched {
@@ -407,26 +424,44 @@ func (r *Runtime) acceptUpdate(ctx context.Context, account string, updateID int
 	if handled, err := r.acceptStars(ctx, account, updateID, u); handled {
 		return err
 	}
+	managedMessage := u.Message
+	if managedMessage == nil && u.EditedMessage != nil {
+		edited := *u.EditedMessage
+		edited.EditDate = max(edited.EditDate, 1)
+		managedMessage = &edited
+	}
+	claimed, kind, tenantID, job, err := r.routeManagedAppeal(ctx, managedMessage)
+	if err != nil {
+		return err
+	}
 	var pin originalwebhook.Pin
 	if r.original != nil {
+		original := raw
+		if claimed {
+			// Keep the cutover's authenticated delivery receipt without
+			// copying managed applicant evidence into the old receiver.
+			original = json.RawMessage(`{}`)
+		}
 		var e error
-		pin, e = r.original.Capture(ctx, updateID, raw)
+		pin, e = r.original.Capture(ctx, updateID, original)
 		if e != nil {
 			return e
 		}
 		u.pin = &pin
 	}
 	var present int
-	err := r.db.Raw().QueryRowContext(ctx, `SELECT 1 FROM telegram_webhook_inbox WHERE account_id=? AND bot_id=? AND update_id=?`, account, r.botID, updateID).Scan(&present)
+	err = r.db.Raw().QueryRowContext(ctx, `SELECT 1 FROM telegram_webhook_inbox WHERE account_id=? AND bot_id=? AND update_id=?`, account, r.botID, updateID).Scan(&present)
 	if err == nil {
 		return nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	kind, tenantID, job, err := r.route(ctx, u)
-	if err != nil {
-		return err
+	if !claimed {
+		kind, tenantID, job, err = r.route(ctx, u)
+		if err != nil {
+			return err
+		}
 	}
 	if r.original != nil && pin.Chat < 0 && kind != "" && (pin.Tenant != tenantID || pin.Asset == "" || job.Asset != pin.Asset || job.Community != pin.Community || pin.OldGuard && (kind == "guard" || kind == "guard_review" || kind == "guard_report")) {
 		kind, tenantID, job = "", "", task{}
@@ -451,7 +486,7 @@ func (r *Runtime) enqueueTask(ctx context.Context, account string, updateID int6
 	partition := ""
 	if kind == "qa_legacy" {
 		partition = "qa:" + strconv.FormatInt(job.ChatID, 10)
-	} else if kind == "archive" || kind == "guard" || kind == "workflow_join" || kind == "guard_report" {
+	} else if kind == "archive" || kind == "guard" || kind == "workflow_join" || kind == "guard_report" || kind == appealBanChange {
 		partition = "asset:" + job.Asset
 	} else if kind != "" {
 		partition = "user:" + strconv.FormatInt(job.User, 10)
@@ -501,7 +536,7 @@ func (r *Runtime) register(ctx context.Context) error {
 	}
 	var ok bool
 	allowed := []string{"message", "edited_message", "channel_post", "edited_channel_post"}
-	if r.flows != nil {
+	if r.flows != nil || r.guard != nil {
 		allowed = append(allowed, "chat_member")
 	}
 	if r.agents != nil {
