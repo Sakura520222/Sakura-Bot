@@ -35,11 +35,15 @@ func (a Agent) hello(ctx context.Context) error {
 	}
 	return nil
 }
-func (a Agent) Login(ctx context.Context, d userbotpool.Dialog) error {
+func (a Agent) connect(ctx context.Context) error {
 	if e := a.Wire.recoverKey(ctx, a.Vault); e != nil {
 		return e
 	}
-	if e := a.hello(ctx); e != nil {
+	return a.hello(ctx)
+}
+
+func (a Agent) Login(ctx context.Context, d userbotpool.Dialog) error {
+	if e := a.connect(ctx); e != nil {
 		return e
 	}
 	p := &a.Vault.Profile
@@ -220,11 +224,25 @@ func (a Agent) Step(ctx context.Context, instance string) (bool, error) {
 	return true, a.Wire.call(ctx, "page", out, nil, p.Key, p.Generation)
 }
 func (a Agent) Run(ctx context.Context, once bool) error {
-	if e := a.Wire.recoverKey(ctx, a.Vault); e != nil {
-		return e
-	}
-	if e := a.hello(ctx); e != nil {
-		return e
+	for delay := time.Second; ; delay = min(2*delay, 10*time.Second) {
+		err := a.connect(ctx)
+		if err == nil {
+			break
+		}
+		if !once && ctx.Err() != nil {
+			return nil
+		}
+		if once || !retryableRelayStartup(err) {
+			return err
+		}
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
 	}
 	instance := database.NewUUIDv7Hex()
 	if once {

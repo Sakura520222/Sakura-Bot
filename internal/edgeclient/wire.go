@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/edgerelay"
@@ -26,6 +28,56 @@ type Wire struct {
 type APIError struct {
 	Status int
 	Code   string
+}
+
+type relayTransportError struct {
+	message string
+	cause   error
+}
+
+func (e *relayTransportError) Error() string { return e.message }
+func (e *relayTransportError) Unwrap() error { return e.cause }
+
+func retryableRelayStartup(err error) bool {
+	var api *APIError
+	if errors.As(err, &api) {
+		switch api.Status {
+		case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
+	}
+	var transport *relayTransportError
+	if !errors.As(err, &transport) {
+		return false
+	}
+	cause := transport.cause
+	if errors.Is(cause, io.EOF) || errors.Is(cause, io.ErrUnexpectedEOF) || errors.Is(cause, net.ErrClosed) {
+		return true
+	}
+	var dns *net.DNSError
+	if errors.As(cause, &dns) {
+		return !dns.IsNotFound && (dns.Timeout() || dns.Temporary())
+	}
+	var network net.Error
+	if errors.As(cause, &network) && network.Timeout() {
+		return true
+	}
+	// Winsock and Unix use different errno values for broken connections.
+	var op *net.OpError
+	var errno syscall.Errno
+	if !errors.As(cause, &op) || !errors.As(op.Err, &errno) {
+		return false
+	}
+	switch errno {
+	case syscall.ECONNABORTED, syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.ENETDOWN, syscall.ENETRESET,
+		syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EPIPE:
+		return true
+	case 10050, 10051, 10052, 10053, 10054, 10060, 10061, 10065: // Winsock network and connection failures.
+		return true
+	}
+	return false
 }
 
 func (e *APIError) Error() string {
@@ -98,7 +150,7 @@ func (w *Wire) request(ctx context.Context, op, contentType string, body io.Read
 	}
 	resp, e := client.Do(req)
 	if e != nil {
-		return errors.New("cannot reach the configured HTTPS relay origin")
+		return &relayTransportError{message: "cannot reach the configured HTTPS relay origin", cause: e}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -114,7 +166,10 @@ func (w *Wire) request(ctx context.Context, op, contentType string, body io.Read
 		return &APIError{Status: resp.StatusCode, Code: failure.Code}
 	}
 	raw, e := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if e != nil || len(raw) >= 64<<10 {
+	if e != nil {
+		return &relayTransportError{message: "invalid relay response", cause: e}
+	}
+	if len(raw) >= 64<<10 {
 		return errors.New("invalid relay response")
 	}
 	var env struct {
