@@ -117,13 +117,21 @@ func (a Agent) Step(ctx context.Context, instance string) (bool, error) {
 	if usernamePattern.MatchString(w.Username) {
 		ch.Username = w.Username
 	}
+	call, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	guard := func(c context.Context) error {
 		var ack struct {
 			Until int64 `json:"lease_until"`
 		}
-		return a.Wire.call(c, "guard", l, &ack, p.Key, p.Generation)
+		err := a.Wire.call(c, "guard", l, &ack, p.Key, p.Generation)
+		if err != nil {
+			cancel(err)
+		}
+		return err
 	}
-	call, cancel := context.WithCancel(ctx)
+	if err := guard(call); err != nil {
+		return true, err
+	}
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
@@ -135,19 +143,20 @@ func (a Agent) Step(ctx context.Context, instance string) (bool, error) {
 				return
 			case <-timer.C:
 				if guard(call) != nil {
-					cancel()
 					return
 				}
 			}
 		}
 	}()
-	var page userbotpool.Page
-	var updated []byte
-	if e = guard(call); e == nil {
-		page, updated, e = a.Telegram.Read(call, userbotpool.Access{Session: p.Session, Expected: p.TelegramID, Guard: guard}, ch, allow.Peer, j)
-	}
-	cancel()
+	page, updated, e := a.Telegram.Read(call, userbotpool.Access{Session: p.Session, Expected: p.TelegramID, Guard: guard}, ch, allow.Peer, j)
+	guardFailure := context.Cause(call)
+	cancel(nil)
 	<-finished
+	if guardFailure != nil {
+		// An unavailable relay is not a Telegram source failure. The next
+		// poll can resume this lease and its unchanged history cursor.
+		return true, guardFailure
+	}
 	if e != nil {
 		if ctx.Err() != nil {
 			return true, ctx.Err()

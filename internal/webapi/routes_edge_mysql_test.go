@@ -214,10 +214,14 @@ func TestMySQLEdgeRelayHTTPSLifecycle(t *testing.T) {
 		t.Fatal(e)
 	}
 	assets := mediaassets.New(db, database.DialectMySQL, files, "local", bill)
-	var protected atomic.Bool
+	var protected, verificationUnavailable atomic.Bool
 	bot := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/bot123:fixture/getChat":
+			if verificationUnavailable.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"id": int64(-1001234567890), "type": "channel", "has_protected_content": protected.Load()}})
 		case "/bot123:fixture/getChatMember":
 			var req struct {
@@ -476,6 +480,36 @@ func TestMySQLEdgeRelayHTTPSLifecycle(t *testing.T) {
 		t.Fatal("rejected page entered archive")
 	}
 	request(token, "POST", start, input, 200, &job) // newly consented after the earlier job lost channel authorization
+	assertVerificationDeferred := func() {
+		t.Helper()
+		var state, fence string
+		var attempts, offset, until, next, now int64
+		if e := db.QueryRow(`SELECT j.state,j.attempts,j.offset_id,d.lease_until,d.fence,d.next_ms,
+			CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS UNSIGNED)
+			FROM edge_history_jobs j JOIN edge_relay_devices d ON d.tenant_id=j.tenant_id AND d.id=j.device_id
+			WHERE j.id=? AND d.id=?`, job.ID, pair.Device.ID).Scan(&state, &attempts, &offset, &until, &fence, &next, &now); e != nil {
+			t.Fatal(e)
+		}
+		if state != "queued" || attempts != 0 || offset != 0 || until != 0 || fence != "" || next <= now {
+			t.Fatalf("temporary verification outage spent the attempt or broke lease cooldown: %s %d %d %d %q %d", state, attempts, offset, until, fence, next)
+		}
+		if _, e := db.Exec(`UPDATE edge_relay_devices SET next_ms=0 WHERE id=?`, pair.Device.ID); e != nil {
+			t.Fatal(e)
+		}
+	}
+	verificationUnavailable.Store(true)
+	pollAgain, _ := json.Marshal(map[string]string{"instance": otherInstance})
+	proto("poll", pollAgain, localKey, 2, time.Now(), nil, 503)
+	assertVerificationDeferred()
+	verificationUnavailable.Store(false)
+	fake.after = func() { verificationUnavailable.Store(true) }
+	var verifyErr *edgeclient.APIError
+	if worked, e := agent.Step(ctx, otherInstance); !worked || !errors.As(e, &verifyErr) || verifyErr.Status != 503 {
+		t.Fatalf("expected the report verification outage to remain retryable: %v %v", worked, e)
+	}
+	assertVerificationDeferred()
+	fake.after = nil
+	verificationUnavailable.Store(false)
 	if _, e := agent.Step(ctx, otherInstance); e != nil {
 		t.Fatal(e)
 	}

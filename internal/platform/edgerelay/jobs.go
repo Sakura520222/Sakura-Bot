@@ -221,11 +221,7 @@ func (s *Store) Pull(ctx context.Context, p Principal, instance string, check Ch
 		return out, e
 	}
 	if e = check(c, out.chat(p.Tenant), p.TelegramID); e != nil {
-		reason := "unavailable"
-		if errors.Is(e, ErrDenied) {
-			reason = "access_denied"
-		}
-		_ = s.Fail(ctx, p, Lease{Job: out.ID, Instance: instance, Fence: out.Fence}, reason, 0)
+		_ = s.deferHistoryVerification(ctx, p, Lease{Job: out.ID, Instance: instance, Fence: out.Fence}, e)
 		return nil, e
 	}
 	return out, nil
@@ -300,11 +296,7 @@ func (s *Store) Report(ctx context.Context, p Principal, r Report, receipt strin
 		return e
 	}
 	if e = check(c, j.chat(p.Tenant), p.TelegramID); e != nil {
-		reason := "unavailable"
-		if errors.Is(e, ErrDenied) {
-			reason = "access_denied"
-		}
-		_ = s.Fail(ctx, p, r.Lease, reason, 0)
+		_ = s.deferHistoryVerification(ctx, p, r.Lease, e)
 		return e
 	}
 	items := make([]knowledgearchive.Mutation, 0, len(r.Messages))
@@ -340,6 +332,28 @@ func (s *Store) Report(ctx context.Context, p Principal, r Report, receipt strin
 		return e
 	})
 }
+
+const historyRetryDelay = 10 * time.Second
+
+// The channel verification service can be unavailable before any Telegram
+// history data is read or committed. Release that exact lease for retry,
+// leaving the job cursor and source failure count untouched.
+func (s *Store) deferHistoryVerification(ctx context.Context, p Principal, l Lease, cause error) error {
+	if errors.Is(cause, ErrDenied) {
+		return s.Fail(ctx, p, l, "access_denied", 0)
+	}
+	c := p.ctx(ctx)
+	return s.db.Scoped().WithTenantTx(c, nil, func(tx *database.TenantTx) error {
+		h, _, err := s.leased(c, tx, p, l)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(c, `UPDATE edge_relay_devices SET holder='',fence='',current_job='',lease_until=0,next_ms=?
+			WHERE tenant_id=? AND id=? AND generation=? AND fence=?`, h.now+historyRetryDelay.Milliseconds(), p.Tenant, p.ID, p.Generation, l.Fence)
+		return err
+	})
+}
+
 func (s *Store) Fail(ctx context.Context, p Principal, l Lease, reason string, waitSec int64) error {
 	terminal := false
 	switch reason {
@@ -347,7 +361,7 @@ func (s *Store) Fail(ctx context.Context, p Principal, l Lease, reason string, w
 		terminal = true
 		waitSec = 0
 	case "unavailable":
-		waitSec = 10
+		waitSec = int64(historyRetryDelay / time.Second)
 	case "flood_wait":
 		if waitSec > 365*86400 {
 			terminal = true
