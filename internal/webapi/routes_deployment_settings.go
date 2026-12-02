@@ -22,7 +22,20 @@ func (s *Server) handleDeploymentSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 	cfg := s.deps.Config
-	if !cfg.DeploymentEnvironmentEnabled() {
+	enabled := cfg.DeploymentEnvironmentEnabled()
+	read, save, activate := cfg.GetDeploymentSettings, cfg.SaveDeploymentSettings, cfg.ActivateDeploymentSettings
+	target := "deployment"
+	switch r.URL.Query().Get("scope") {
+	case "":
+	case "merchant":
+		enabled = cfg.MerchantEnvironmentEnabled()
+		read, save, activate = cfg.GetMerchantSettings, cfg.SaveMerchantSettings, cfg.ActivateMerchantSettings
+		target = "merchant"
+	default:
+		deploymentSettingsError(w, config.ErrDeploymentEnvironmentInput)
+		return
+	}
+	if !enabled {
 		writeV1Error(w, http.StatusNotFound, "DEPLOYMENT_SETTINGS_UNAVAILABLE", "此部署由启动环境提供配置", nil)
 		return
 	}
@@ -36,11 +49,11 @@ func (s *Server) handleDeploymentSettings(w http.ResponseWriter, r *http.Request
 			deploymentSettingsError(w, config.ErrDeploymentEnvironmentInput)
 			return
 		}
-		if err := cfg.SaveDeploymentSettings(ctx, input.Version, input.Changes); err != nil {
+		if err := save(ctx, input.Version, input.Changes); err != nil {
 			deploymentSettingsError(w, err)
 			return
 		}
-		s.recordAudit(r, "deployment.settings.save", "deployment", "version="+strconv.FormatInt(input.Version, 10), true, "已保存部署配置", 0)
+		s.recordAudit(r, "deployment.settings.save", target, "version="+strconv.FormatInt(input.Version, 10), true, "已保存部署配置", 0)
 	}
 	if r.Method == http.MethodPost {
 		if s.deps.TriggerRestart == nil {
@@ -54,17 +67,17 @@ func (s *Server) handleDeploymentSettings(w http.ResponseWriter, r *http.Request
 			deploymentSettingsError(w, config.ErrDeploymentEnvironmentInput)
 			return
 		}
-		activeVersion, err := cfg.ActivateDeploymentSettings(ctx, input.Version)
+		activeVersion, err := activate(ctx, input.Version)
 		if err != nil {
 			deploymentSettingsError(w, err)
 			return
 		}
-		s.recordAudit(r, "deployment.settings.apply", "deployment", "version="+strconv.FormatInt(input.Version, 10), true, "已申请应用部署配置", 0)
+		s.recordAudit(r, "deployment.settings.apply", target, "version="+strconv.FormatInt(input.Version, 10), true, "已申请应用部署配置", 0)
 		writeV1OK(w, http.StatusAccepted, map[string]int64{"active_version": activeVersion}, "")
 		s.deps.TriggerRestart(config.ApplyDeploymentEnvironment)
 		return
 	}
-	state, err := cfg.GetDeploymentSettings(ctx)
+	state, err := read(ctx)
 	if err != nil {
 		deploymentSettingsError(w, err)
 		return

@@ -158,6 +158,103 @@ func TestMySQLEncryptedRuntimeConfig(t *testing.T) {
 			t.Fatal("the approved deployment configuration was not reused on boot")
 		}
 	})
+	t.Run("merchant environment", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		envPath := filepath.Join(dir, ".env")
+		const originalKey = "synthetic-original-merchant-key"
+		const originalSigning = "synthetic-original-signing-key"
+		const newSigning = "synthetic-next-signing-key"
+		const legacy = "MYSQL_HOST=fixture-db\nSTRIPE_SECRET_KEY=" + originalKey + "\nSTRIPE_WEBHOOK_SECRET=" + originalSigning +
+			"\nSTRIPE_RETURN_URL=https://console.example/billing\n"
+		if err := os.WriteFile(envPath, []byte(legacy), 0600); err != nil {
+			t.Fatal(err)
+		}
+		keys, err := KeyRing(a, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyStore := NewDeploymentEnvironment(pdb.Scoped(), keys, database.DialectMySQL)
+		merchantStore := NewMerchantEnvironment(pdb.Scoped(), keys, database.DialectMySQL)
+		start := func(merchant bool) *config.Config {
+			t.Helper()
+			cfg := config.New(envPath, filepath.Join(dir, "config.json"))
+			detach, err := cfg.AttachDeploymentEnvironment(ctx, legacyStore)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(detach)
+			if merchant {
+				detach, err := cfg.AttachMerchantEnvironment(ctx, merchantStore)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(detach)
+			}
+			return cfg
+		}
+		cfg := start(true)
+		before, ok, err := legacyStore.ReadAfter(ctx, 0)
+		if err != nil || !ok {
+			t.Fatal("original deployment document is missing", err)
+		}
+		state, err := cfg.GetMerchantSettings(ctx)
+		if err != nil || state.Version != 1 || state.AppliedVersion != 1 || state.Pending || cfg.Env.Get("STRIPE_SECRET_KEY") != originalKey {
+			t.Fatal("existing merchant settings did not import into the active snapshot", err)
+		}
+		var masked bool
+		for _, item := range state.Settings {
+			if item.Key == "STRIPE_SECRET_KEY" {
+				masked = item.Secret && item.Set && item.Value == nil
+			}
+		}
+		if !masked {
+			t.Fatal("merchant key was not masked")
+		}
+		var encrypted string
+		if err := db.QueryRowContext(ctx, `SELECT payload FROM tenant_configs WHERE tenant_id=? AND namespace=?`, tenant.DefaultTenantID, merchantEnvironmentNamespace).Scan(&encrypted); err != nil || encrypted == "" || strings.Contains(encrypted, originalKey) {
+			t.Fatal("merchant document was not encrypted", err)
+		}
+		notMerchant, invalidMode, invalidStars := "some-host", "production", `{"free":{"1":1}}`
+		for key, val := range map[string]*string{"MYSQL_HOST": &notMerchant, "PADDLE_ENVIRONMENT": &invalidMode, "TELEGRAM_STARS_PLAN_PRICES": &invalidStars} {
+			if err := cfg.SaveMerchantSettings(ctx, 1, map[string]*string{key: val}); !errors.Is(err, config.ErrDeploymentEnvironmentInput) {
+				t.Fatalf("merchant edit should reject %s: %v", key, err)
+			}
+		}
+		if err := cfg.SaveMerchantSettings(ctx, 1, map[string]*string{"STRIPE_WEBHOOK_SECRET": nil}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cfg.ActivateMerchantSettings(ctx, 2); !errors.Is(err, config.ErrDeploymentEnvironmentInput) {
+			t.Fatalf("an incomplete Stripe group cannot become active: %v", err)
+		}
+		next := newSigning
+		if err := cfg.SaveMerchantSettings(ctx, 2, map[string]*string{"STRIPE_WEBHOOK_SECRET": &next}); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Env.Get("STRIPE_WEBHOOK_SECRET") != originalSigning || start(true).Env.Get("STRIPE_WEBHOOK_SECRET") != originalSigning {
+			t.Fatal("draft merchant settings leaked into the active snapshot")
+		}
+		if version, err := cfg.ActivateMerchantSettings(ctx, 3); err != nil || version != 2 {
+			t.Fatal("could not activate merchant settings", err)
+		}
+		if cfg.Env.Get("STRIPE_WEBHOOK_SECRET") != originalSigning || start(true).Env.Get("STRIPE_WEBHOOK_SECRET") != next || start(false).Env.Get("STRIPE_WEBHOOK_SECRET") != originalSigning {
+			t.Fatal("activation did not preserve per-process snapshots or rollback settings")
+		}
+		if err := cfg.SaveMerchantSettings(ctx, 4, map[string]*string{"STRIPE_SECRET_KEY": nil, "STRIPE_WEBHOOK_SECRET": nil, "STRIPE_RETURN_URL": nil}); err != nil {
+			t.Fatal(err)
+		}
+		if version, err := cfg.ActivateMerchantSettings(ctx, 5); err != nil || version != 3 {
+			t.Fatal("clearing all merchant fields should disable Stripe", err)
+		}
+		if val, ok := start(true).Env.Lookup("STRIPE_SECRET_KEY"); ok || val != "" {
+			t.Fatal("cleared merchant settings were imported again from the rollback file")
+		}
+		after, ok, err := legacyStore.ReadAfter(ctx, 0)
+		current, readErr := os.ReadFile(envPath)
+		if err != nil || !ok || after.Version != before.Version || !bytes.Equal(after.Payload, before.Payload) || readErr != nil || string(current) != legacy {
+			t.Fatal("merchant settings changed the original encrypted document or boot file")
+		}
+	})
 	if got := b.RawSnapshot()["integration_private_key"]; got != "synthetic-secret-value" {
 		t.Fatal("missing decrypted settings")
 	}

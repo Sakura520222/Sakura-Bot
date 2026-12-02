@@ -19,6 +19,7 @@ import (
 
 const runtimeNamespace = "runtime_config_v1"
 const deploymentEnvironmentNamespace = "deployment_environment_v1"
+const merchantEnvironmentNamespace = "merchant_environment_v1"
 
 type Document struct {
 	namespace string
@@ -34,6 +35,10 @@ func New(db *database.ScopedDB, ring *crypto.KeyRing, dialect database.Dialect, 
 
 func NewDeploymentEnvironment(db *database.ScopedDB, ring *crypto.KeyRing, dialect database.Dialect) *Document {
 	return &Document{namespace: deploymentEnvironmentNamespace, db: db, ring: ring, dialect: dialect}
+}
+
+func NewMerchantEnvironment(db *database.ScopedDB, ring *crypto.KeyRing, dialect database.Dialect) *Document {
+	return &Document{namespace: merchantEnvironmentNamespace, db: db, ring: ring, dialect: dialect}
 }
 
 // AttachExistingDeploymentEnvironment serves one-off commands, which can also
@@ -173,7 +178,7 @@ func (d *Document) change(ctx context.Context, expected int64, transform func([]
 			return err
 		}
 		now := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
-		history := d.namespace == runtimeNamespace || d.namespace == deploymentEnvironmentNamespace
+		history := d.namespace == runtimeNamespace || d.namespace == deploymentEnvironmentNamespace || d.namespace == merchantEnvironmentNamespace
 		if history {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO runtime_config_history (tenant_id,namespace,version,payload,changed_at) VALUES(?,?,?,?,?)`, tenant.DefaultTenantID, d.namespace, out.Version, old, now); err != nil {
 				return err
@@ -230,15 +235,23 @@ func Attach(ctx context.Context, cfg *config.Config, db *database.PlatformDB, di
 	}
 	store := New(db.Scoped(), keys, dialect, redis)
 	detachEnv := func() {}
+	detachMerchant := func() {}
 	if cfg.InPlaceSaaS() {
 		environment := NewDeploymentEnvironment(db.Scoped(), keys, dialect)
 		detachEnv, err = cfg.AttachDeploymentEnvironment(ctx, environment)
 		if err != nil {
 			return nil, err
 		}
+		merchant := NewMerchantEnvironment(db.Scoped(), keys, dialect)
+		detachMerchant, err = cfg.AttachMerchantEnvironment(ctx, merchant)
+		if err != nil {
+			detachEnv()
+			return nil, err
+		}
 	}
 	detach, err := cfg.AttachDocument(ctx, store)
 	if err != nil {
+		detachMerchant()
 		detachEnv()
 		return nil, err
 	}
@@ -249,6 +262,7 @@ func Attach(ctx context.Context, cfg *config.Config, db *database.PlatformDB, di
 		}
 		if err != nil {
 			detach()
+			detachMerchant()
 			detachEnv()
 			return nil, err
 		}
@@ -291,5 +305,12 @@ func Attach(ctx context.Context, cfg *config.Config, db *database.PlatformDB, di
 			}
 		}
 	}()
-	return func() { cancel(); <-done; <-subDone; detach(); detachEnv() }, nil
+	return func() {
+		cancel()
+		<-done
+		<-subDone
+		detach()
+		detachMerchant()
+		detachEnv()
+	}, nil
 }

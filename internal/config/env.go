@@ -142,6 +142,7 @@ const (
 type Env struct {
 	values     map[string]string
 	deployment atomic.Pointer[deploymentEnvironment]
+	merchant   atomic.Pointer[deploymentEnvironment]
 }
 
 // NewEnv 构建环境快照：先拷贝进程环境，再解析 dataEnvPath（存在时）覆盖同名键。
@@ -223,6 +224,12 @@ func stripPairedQuotes(v string) string {
 // Lookup 返回键值与是否存在；快照内“存在但为空”会以 ("", true) 返回，
 // 与 os.LookupEnv 语义一致（qa_bot.py:94 依赖该区分）。
 func (e *Env) Lookup(key string) (string, bool) {
+	if binding := e.merchant.Load(); binding != nil {
+		if _, managed := merchantFields[key]; managed {
+			v, ok := binding.applied[key]
+			return v, ok
+		}
+	}
 	if binding := e.deployment.Load(); binding != nil {
 		if _, managed := deploymentFields[key]; managed {
 			v, ok := binding.applied[key]

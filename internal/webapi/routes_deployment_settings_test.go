@@ -21,6 +21,7 @@ import (
 type deploymentFixture struct {
 	cfg          *config.Config
 	store        *runtimeconfig.Document
+	merchant     *runtimeconfig.Document
 	envPath      string
 	fileContents string
 }
@@ -55,7 +56,12 @@ func newDeploymentSettingsFixture(t *testing.T, legacy string) deploymentFixture
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := deploymentFixture{store: runtimeconfig.NewDeploymentEnvironment(database.NewScopedDB(raw), keys, database.DialectSQLite), envPath: path, fileContents: contents}
+	scoped := database.NewScopedDB(raw)
+	f := deploymentFixture{
+		store:    runtimeconfig.NewDeploymentEnvironment(scoped, keys, database.DialectSQLite),
+		merchant: runtimeconfig.NewMerchantEnvironment(scoped, keys, database.DialectSQLite),
+		envPath:  path, fileContents: contents,
+	}
 	f.cfg = f.reboot(t)
 	return f
 }
@@ -129,5 +135,41 @@ func TestDeploymentSettingsOwnerMigratesAndActivatesApprovedVersion(t *testing.T
 	call(http.MethodPut, deploymentSettingsPath, `{"version":3,"changes":{"LLM_MODEL":"next-draft"}}`, true, http.StatusOK)
 	if f.reboot(t).Env.Get(config.KeyLLMModel) != "approved-model" || f.reboot(t).EmbeddingDimension() != 1536 || restarts != 1 {
 		t.Fatal("service roles did not receive the approved version after reboot")
+	}
+}
+
+func TestMerchantSettingsOwnerMaskingAndScope(t *testing.T) {
+	f := newDeploymentSettingsFixture(t, "PADDLE_API_KEY=merchant-fixture-only\r\nPADDLE_ENVIRONMENT=live\r\nREPORT_ADMIN_IDS=1\r\n")
+	detach, err := f.cfg.AttachMerchantEnvironment(t.Context(), f.merchant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(detach)
+	s := Server{deps: Deps{Config: f.cfg}}
+	call := func(method, scope, body string, owner bool, want int) string {
+		t.Helper()
+		r := httptest.NewRequest(method, deploymentSettingsPath+scope, strings.NewReader(body))
+		r = r.WithContext(ContextWithUser(r.Context(), WebUIUser{IsPlatformOwner: owner}))
+		w := httptest.NewRecorder()
+		s.handleDeploymentSettings(w, r)
+		if w.Code != want || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), "merchant-fixture-only") {
+			t.Fatalf("unexpected response or cache policy for %s scope %q (status %d)", method, scope, w.Code)
+		}
+		return w.Body.String()
+	}
+	const merchant = "?scope=merchant"
+	call(http.MethodGet, merchant, "", false, http.StatusForbidden)
+	initial := call(http.MethodGet, merchant, "", true, http.StatusOK)
+	if !strings.Contains(initial, "PADDLE_API_KEY") || strings.Contains(initial, "REPORT_ADMIN_IDS") {
+		t.Fatal("merchant settings returned the wrong field catalog")
+	}
+	if general := call(http.MethodGet, "", "", true, http.StatusOK); strings.Contains(general, "PADDLE_API_KEY") {
+		t.Fatal("general settings returned merchant fields")
+	}
+	call(http.MethodPut, merchant, `{"version":1,"changes":{"REPORT_ADMIN_IDS":"2"}}`, true, http.StatusBadRequest)
+	call(http.MethodPut, merchant, `{"version":1,"changes":{"PADDLE_ENVIRONMENT":"sandbox"}}`, true, http.StatusOK)
+	call(http.MethodPut, "", `{"version":1,"changes":{"REPORT_ADMIN_IDS":"2"}}`, true, http.StatusOK)
+	if f.cfg.Env.Get("PADDLE_ENVIRONMENT") == "sandbox" {
+		t.Fatal("merchant draft was applied without activation and restart")
 	}
 }

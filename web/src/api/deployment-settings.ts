@@ -1,8 +1,10 @@
 import api from "./client";
 
+export type DeploymentSettingsScope = "general" | "merchant";
+
 export interface DeploymentSetting {
   key: string;
-  kind: "text" | "integer" | "url";
+  kind: "text" | "integer" | "url" | "enum" | "json";
   set: boolean;
   secret: boolean;
   value?: string;
@@ -19,14 +21,18 @@ export interface DeploymentSettings {
 
 const path = "/v1/admin/deployment-settings";
 
-export async function readDeploymentSettings() {
-  return (await api.get<{ data: DeploymentSettings }>(path)).data.data;
+function requestOptions(scope: DeploymentSettingsScope, signal?: AbortSignal) {
+  return { params: scope === "merchant" ? { scope } : undefined, signal };
 }
 
-export async function saveDeploymentSettings(version: number, changes: Record<string, string | null>) {
-  return (await api.put<{ data: DeploymentSettings }>(path, { version, changes })).data.data;
+export async function readDeploymentSettings(scope: DeploymentSettingsScope, signal?: AbortSignal) {
+  return (await api.get<{ data: DeploymentSettings }>(path, requestOptions(scope, signal))).data.data;
 }
 
-export async function applyDeploymentSettings(version: number) {
-  return (await api.post<{ data: { active_version: number } }>(path + "/apply", { version })).data.data.active_version;
+export async function saveDeploymentSettings(scope: DeploymentSettingsScope, version: number, changes: Record<string, string | null>, signal?: AbortSignal) {
+  return (await api.put<{ data: DeploymentSettings }>(path, { version, changes }, requestOptions(scope, signal))).data.data;
+}
+
+export async function applyDeploymentSettings(scope: DeploymentSettingsScope, version: number, signal?: AbortSignal) {
+  return (await api.post<{ data: { active_version: number } }>(path + "/apply", { version }, requestOptions(scope, signal))).data.data.active_version;
 }

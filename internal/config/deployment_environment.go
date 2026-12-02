@@ -28,6 +28,7 @@ type deploymentField struct {
 	secret    bool
 	dedicated bool
 	legacyAI  bool
+	validate  func(string) bool
 }
 
 // Each setting is read after the MySQL configuration has been attached. The
@@ -63,6 +64,7 @@ type deploymentEnvironment struct {
 	repo    DeploymentEnvironmentRepository
 	version int64
 	applied map[string]string
+	fields  map[string]deploymentField
 }
 
 type deploymentEnvironmentRecord struct {
@@ -88,14 +90,14 @@ type DeploymentSettings struct {
 	Settings       []DeploymentSetting `json:"settings"`
 }
 
-func decodeDeploymentEnvironment(payload []byte) (deploymentEnvironmentRecord, error) {
+func decodeDeploymentEnvironment(payload []byte, fields map[string]deploymentField) (deploymentEnvironmentRecord, error) {
 	var record deploymentEnvironmentRecord
 	if err := json.Unmarshal(payload, &record); err != nil || record.Settings == nil || record.Active == nil || record.ActiveVersion < 1 {
 		return record, ErrDeploymentEnvironmentInput
 	}
 	for _, values := range []map[string]string{record.Settings, record.Active} {
 		for key := range values {
-			if _, ok := deploymentFields[key]; !ok {
+			if _, ok := fields[key]; !ok {
 				return record, ErrDeploymentEnvironmentInput
 			}
 		}
@@ -104,9 +106,18 @@ func decodeDeploymentEnvironment(payload []byte) (deploymentEnvironmentRecord, e
 }
 
 func (c *Config) AttachDeploymentEnvironment(ctx context.Context, repo DeploymentEnvironmentRepository) (func(), error) {
+	binding, err := c.loadEnvironment(ctx, repo, deploymentFields)
+	if err != nil {
+		return nil, err
+	}
+	c.Env.deployment.Store(binding)
+	return func() { c.Env.deployment.CompareAndSwap(binding, nil) }, nil
+}
+
+func (c *Config) loadEnvironment(ctx context.Context, repo DeploymentEnvironmentRepository, fields map[string]deploymentField) (*deploymentEnvironment, error) {
 	doc, err := repo.Initialize(ctx, func() ([]byte, error) {
 		values := make(map[string]string)
-		for key := range deploymentFields {
+		for key := range fields {
 			if v, ok := c.Env.values[key]; ok {
 				values[key] = v
 			}
@@ -116,13 +127,11 @@ func (c *Config) AttachDeploymentEnvironment(ctx context.Context, repo Deploymen
 	if err != nil {
 		return nil, err
 	}
-	record, err := decodeDeploymentEnvironment(doc.Payload)
+	record, err := decodeDeploymentEnvironment(doc.Payload, fields)
 	if err != nil {
 		return nil, err
 	}
-	binding := &deploymentEnvironment{repo: repo, version: record.ActiveVersion, applied: record.Active}
-	c.Env.deployment.Store(binding)
-	return func() { c.Env.deployment.CompareAndSwap(binding, nil) }, nil
+	return &deploymentEnvironment{repo: repo, version: record.ActiveVersion, applied: record.Active, fields: fields}, nil
 }
 
 func (c *Config) DeploymentEnvironmentEnabled() bool {
@@ -144,26 +153,29 @@ func (d *deploymentEnvironment) read(ctx context.Context) (int64, deploymentEnvi
 	if !ok {
 		return 0, deploymentEnvironmentRecord{}, ErrDeploymentEnvironmentUnavailable
 	}
-	record, err := decodeDeploymentEnvironment(doc.Payload)
+	record, err := decodeDeploymentEnvironment(doc.Payload, d.fields)
 	return doc.Version, record, err
 }
 
 func (c *Config) GetDeploymentSettings(ctx context.Context) (DeploymentSettings, error) {
-	binding := c.deploymentEnvironment()
-	if binding == nil {
+	return c.deploymentEnvironment().settings(ctx)
+}
+
+func (d *deploymentEnvironment) settings(ctx context.Context) (DeploymentSettings, error) {
+	if d == nil {
 		return DeploymentSettings{}, ErrDeploymentEnvironmentUnavailable
 	}
-	version, record, err := binding.read(ctx)
+	version, record, err := d.read(ctx)
 	if err != nil {
 		return DeploymentSettings{}, err
 	}
 	out := DeploymentSettings{
-		Version: version, AppliedVersion: binding.version, ActiveVersion: record.ActiveVersion,
-		Pending:  !maps.Equal(record.Settings, record.Active) || binding.version != record.ActiveVersion,
-		Settings: make([]DeploymentSetting, 0, len(deploymentFields)),
+		Version: version, AppliedVersion: d.version, ActiveVersion: record.ActiveVersion,
+		Pending:  !maps.Equal(record.Settings, record.Active) || d.version != record.ActiveVersion,
+		Settings: make([]DeploymentSetting, 0, len(d.fields)),
 	}
-	for _, key := range slices.Sorted(maps.Keys(deploymentFields)) {
-		field := deploymentFields[key]
+	for _, key := range slices.Sorted(maps.Keys(d.fields)) {
+		field := d.fields[key]
 		if field.dedicated || field.legacyAI && record.RetiredAI != nil {
 			continue
 		}
@@ -183,18 +195,25 @@ func (c *Config) GetDeploymentSettings(ctx context.Context) (DeploymentSettings,
 }
 
 func (c *Config) SaveDeploymentSettings(ctx context.Context, version int64, changes map[string]*string) error {
+	return c.deploymentEnvironment().save(ctx, version, changes)
+}
+
+func (d *deploymentEnvironment) save(ctx context.Context, version int64, changes map[string]*string) error {
 	if version < 1 || len(changes) == 0 {
 		return ErrDeploymentEnvironmentInput
 	}
+	if d == nil {
+		return ErrDeploymentEnvironmentUnavailable
+	}
 	for key, value := range changes {
-		field, ok := deploymentFields[key]
+		field, ok := d.fields[key]
 		if !ok || field.dedicated || value != nil && !field.valid(*value) {
 			return ErrDeploymentEnvironmentInput
 		}
 	}
-	return c.changeDeploymentEnvironment(ctx, version, func(record *deploymentEnvironmentRecord) (bool, error) {
+	return d.change(ctx, version, func(record *deploymentEnvironmentRecord) (bool, error) {
 		for key := range changes {
-			if deploymentFields[key].legacyAI && record.RetiredAI != nil {
+			if d.fields[key].legacyAI && record.RetiredAI != nil {
 				return false, ErrDeploymentEnvironmentInput
 			}
 		}
@@ -211,14 +230,23 @@ func (c *Config) SaveDeploymentSettings(ctx context.Context, version int64, chan
 }
 
 func (c *Config) ActivateDeploymentSettings(ctx context.Context, version int64) (int64, error) {
+	return c.deploymentEnvironment().activate(ctx, version, nil)
+}
+
+func (d *deploymentEnvironment) activate(ctx context.Context, version int64, validate func(deploymentEnvironmentRecord) error) (int64, error) {
 	if version < 1 {
 		return 0, ErrDeploymentEnvironmentInput
 	}
 	var activeVersion int64
-	err := c.changeDeploymentEnvironment(ctx, version, func(record *deploymentEnvironmentRecord) (bool, error) {
+	err := d.change(ctx, version, func(record *deploymentEnvironmentRecord) (bool, error) {
 		activeVersion = record.ActiveVersion
 		if maps.Equal(record.Settings, record.Active) {
 			return false, nil
+		}
+		if validate != nil {
+			if err := validate(*record); err != nil {
+				return false, err
+			}
 		}
 		record.Active = maps.Clone(record.Settings)
 		record.ActiveVersion++
@@ -229,12 +257,15 @@ func (c *Config) ActivateDeploymentSettings(ctx context.Context, version int64) 
 }
 
 func (c *Config) changeDeploymentEnvironment(ctx context.Context, version int64, change func(*deploymentEnvironmentRecord) (bool, error)) error {
-	binding := c.deploymentEnvironment()
-	if binding == nil {
+	return c.deploymentEnvironment().change(ctx, version, change)
+}
+
+func (d *deploymentEnvironment) change(ctx context.Context, version int64, change func(*deploymentEnvironmentRecord) (bool, error)) error {
+	if d == nil {
 		return ErrDeploymentEnvironmentUnavailable
 	}
-	_, err := binding.repo.ChangeAt(ctx, version, func(payload []byte) ([]byte, bool, error) {
-		record, err := decodeDeploymentEnvironment(payload)
+	_, err := d.repo.ChangeAt(ctx, version, func(payload []byte) ([]byte, bool, error) {
+		record, err := decodeDeploymentEnvironment(payload, d.fields)
 		if err != nil {
 			return nil, false, err
 		}
@@ -276,6 +307,9 @@ func deploymentAssignmentDigest(key, value string) string {
 }
 
 func (f deploymentField) valid(value string) bool {
+	if f.validate != nil {
+		return f.validate(value)
+	}
 	if strings.ContainsAny(value, "\r\n\x00") {
 		return false
 	}
