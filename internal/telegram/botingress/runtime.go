@@ -503,20 +503,13 @@ func (r *Runtime) enqueueTask(ctx context.Context, account string, updateID int6
 		return r.enqueueAsk(ctx, updateID, tenantID, query, job, payload)
 	}
 	args := []any{account, r.botID, updateID, tenantID, partition, kind, payload, state, now, now}
-	if r.qaWebhookKeys != nil {
-		tx, e := r.db.Raw().BeginTx(ctx, nil)
-		if e != nil {
-			return e
-		}
-		defer tx.Rollback()
-		if e = r.lockQAReceiver(ctx, tx); e != nil {
-			return e
-		}
-		if _, e = tx.ExecContext(ctx, query, args...); e != nil {
-			return e
-		}
-		if e = tx.Commit(); e != nil {
-			return e
+	if tenantID != "" || r.qaWebhookKeys != nil {
+		stored, err := r.withReceiptWrite(ctx, tenantID, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, query, args...)
+			return err
+		})
+		if err != nil || !stored {
+			return err
 		}
 	} else if _, e := r.db.Raw().ExecContext(ctx, query, args...); e != nil {
 		return e
@@ -528,6 +521,48 @@ func (r *Runtime) enqueueTask(ctx context.Context, account string, updateID int6
 		}
 	}
 	return nil
+}
+
+func (r *Runtime) lockActiveInboxTenant(ctx context.Context, tx *sql.Tx, tenantID string, exclusive bool) (bool, error) {
+	query := "SELECT id FROM tenants WHERE id=? AND status='active'"
+	if r.dialect == database.DialectMySQL {
+		if exclusive {
+			query += " FOR UPDATE"
+		} else {
+			query += " FOR SHARE"
+		}
+	}
+	var id string
+	err := tx.QueryRowContext(ctx, query, tenantID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// withReceiptWrite holds the tenant lifecycle fence until the receipt has
+// committed. QA transport checks retain their existing lock order.
+func (r *Runtime) withReceiptWrite(ctx context.Context, tenantID string, write func(*sql.Tx) error) (bool, error) {
+	tx, err := r.db.Raw().BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if r.qaWebhookKeys != nil {
+		if err := r.lockQAReceiver(ctx, tx); err != nil {
+			return false, err
+		}
+	}
+	if tenantID != "" {
+		active, err := r.lockActiveInboxTenant(ctx, tx, tenantID, false)
+		if err != nil || !active {
+			return false, err
+		}
+	}
+	if err := write(tx); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 func (r *Runtime) register(ctx context.Context) error {

@@ -14,6 +14,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/sharedcache"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -31,13 +32,23 @@ func TestMySQLTenantErasureWaitsForRedisRouting(t *testing.T) {
 	defer cache.Close()
 
 	db := openLifecycleMySQL(t)
-	owner, retired, _ := lifecycleTenant(t, db, "retired-routing")
-	_, active, _ := lifecycleTenant(t, db, "active-routing")
-	s := New(database.NewPlatformDB(db), database.DialectMySQL, nil, "", nil, "")
+	owner, retired, retiredCommunity := lifecycleTenant(t, db, "retired-routing")
+	other, active, activeCommunity := lifecycleTenant(t, db, "active-routing")
+	base := database.NewPlatformDB(db)
+	repo := tenantstore.NewRepository(base)
+	s := New(base, database.DialectMySQL, nil, "", nil, "")
 	ctx := t.Context()
 	now := time.Now().UTC()
 	s.now = func() time.Time { return now }
 	sharedBot, retiredBot, activeBot := now.UnixNano(), now.UnixNano()+1, now.UnixNano()+2
+	retiredAsset, err := repo.BindManagedChat(owner, retiredCommunity, -1004234533333, tenant.ChatTypeSupergroup, "Retired chat", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeAsset, err := repo.BindManagedChat(other, activeCommunity, -1004234533334, tenant.ChatTypeSupergroup, "Active chat", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, route := range []struct {
 		tid string
 		bot int64
@@ -98,6 +109,28 @@ func TestMySQLTenantErasureWaitsForRedisRouting(t *testing.T) {
 		t.Fatalf("custom account mapping was released too early: phase=%s reason=%s mapping=%d", phase, reason, mapping)
 	}
 
+	// An older worker may have left tenant-owned partition rows after
+	// moving the erasure into SQL cleanup.
+	partitions := []struct {
+		account, key string
+		remove       bool
+	}{
+		{"assistant", "ai:" + retired, true},
+		{"assistant", "ai:" + active, false},
+		{"assistant", "qa:-9", false},
+		{"main", "asset:" + retiredAsset.ID, true},
+		{"main-native", "asset:" + retiredAsset.ID, true},
+		{"main", "asset:" + activeAsset.ID, false},
+		{"main", "user:53", false},
+	}
+	for _, part := range partitions {
+		if _, err := db.ExecContext(ctx, `INSERT INTO telegram_webhook_partitions
+			(account_id,bot_id,partition_key,lease_id,lease_until) VALUES(?,?,?,'stale',0)`,
+			part.account, sharedBot, part.key); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	unavailable = false
 	now = now.Add(time.Minute + time.Second)
 	for range 5 {
@@ -123,5 +156,13 @@ func TestMySQLTenantErasureWaitsForRedisRouting(t *testing.T) {
 	}
 	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tenant_custom_bots WHERE tenant_id=? AND bot_id=?", active, activeBot).Scan(&mapping); err != nil || mapping != 1 {
 		t.Fatalf("another tenant's Custom Bot mapping changed: %d, %v", mapping, err)
+	}
+	for _, part := range partitions {
+		var exists bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telegram_webhook_partitions
+			WHERE account_id=? AND bot_id=? AND partition_key=?)`, part.account, sharedBot, part.key).
+			Scan(&exists); err != nil || exists == part.remove {
+			t.Fatalf("partition %s retained=%v want=%v: %v", part.account, exists, !part.remove, err)
+		}
 	}
 }

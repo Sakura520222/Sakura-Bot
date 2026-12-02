@@ -4,26 +4,50 @@ package botingress
 
 import (
 	"context"
-	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"database/sql"
+	"strings"
 	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 )
 
 func (r *Runtime) acquirePartition(ctx context.Context, e entry, now int64) (bool, error) {
+	exec := r.db.Raw().ExecContext
+	var tx *sql.Tx
+	if e.tenant != "" && (strings.HasPrefix(e.partition, "asset:") || strings.HasPrefix(e.partition, "ai:")) {
+		var err error
+		tx, err = r.db.Raw().BeginTx(ctx, nil)
+		if err != nil {
+			return false, err
+		}
+		defer tx.Rollback()
+		active, err := r.lockActiveInboxTenant(ctx, tx, e.tenant, false)
+		if err != nil || !active {
+			return false, err
+		}
+		exec = tx.ExecContext
+	}
 	q := `INSERT INTO telegram_webhook_partitions (account_id,bot_id,partition_key) VALUES (?,?,?)`
 	if r.dialect == database.DialectMySQL {
 		q += " ON DUPLICATE KEY UPDATE partition_key=partition_key"
 	} else {
 		q += " ON CONFLICT(account_id,bot_id,partition_key) DO NOTHING"
 	}
-	if _, err := r.db.Raw().ExecContext(ctx, q, r.account, r.botID, e.partition); err != nil {
+	if _, err := exec(ctx, q, r.account, r.botID, e.partition); err != nil {
 		return false, err
 	}
-	result, err := r.db.Raw().ExecContext(ctx, `UPDATE telegram_webhook_partitions SET lease_id=?,lease_until=? WHERE account_id=? AND bot_id=? AND partition_key=? AND lease_until<=?`, e.lease, now+60000, r.account, r.botID, e.partition, now)
+	result, err := exec(ctx, `UPDATE telegram_webhook_partitions SET lease_id=?,lease_until=? WHERE account_id=? AND bot_id=? AND partition_key=? AND lease_until<=?`, e.lease, now+60000, r.account, r.botID, e.partition, now)
 	if err != nil {
 		return false, err
 	}
 	n, err := result.RowsAffected()
-	return n == 1, err
+	if err != nil || n != 1 {
+		return false, err
+	}
+	if tx != nil {
+		return true, tx.Commit()
+	}
+	return true, nil
 }
 
 func (r *Runtime) releasePartition(ctx context.Context, e entry) {

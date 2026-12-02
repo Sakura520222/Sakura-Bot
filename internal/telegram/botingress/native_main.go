@@ -174,18 +174,23 @@ func (r *Runtime) nativeEvent(ctx context.Context, tid, asset string, key [32]by
 	} else {
 		q += " ON CONFLICT(bot_id,event_hash) DO NOTHING"
 	}
-	if _, e := r.db.Raw().ExecContext(ctx, q, r.botID, key[:], tid, asset, r.now().UnixMilli()); e != nil {
-		return e
-	}
 	var number int64
 	var done bool
-	e := r.db.Raw().QueryRowContext(ctx, `SELECT id,routed FROM mtproto_ingress_receipts WHERE bot_id=? AND event_hash=? AND tenant_id=? AND asset_id=?`, r.botID, key[:], tid, asset).Scan(&number, &done)
-	if errors.Is(e, sql.ErrNoRows) || done {
+	stored, e := r.withReceiptWrite(ctx, tid, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, q, r.botID, key[:], tid, asset, r.now().UnixMilli()); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `SELECT id,routed FROM mtproto_ingress_receipts WHERE bot_id=? AND event_hash=? AND tenant_id=? AND asset_id=?`,
+			r.botID, key[:], tid, asset).Scan(&number, &done)
+	})
+	if errors.Is(e, sql.ErrNoRows) {
 		return nil
 	}
-	if e != nil {
+	if e != nil || !stored || done {
 		return e
 	}
+	// Delivery may acquire its own tenant and asset locks. The receipt is
+	// already fenced and delivery's inbox insert rechecks tenant status.
 	if e = deliver(number); e != nil {
 		return e
 	}

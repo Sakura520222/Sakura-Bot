@@ -191,14 +191,8 @@ func (r *Runtime) enqueueAsk(ctx context.Context, update int64, tid, query strin
 			return e
 		}
 	}
-	suffix := ""
-	if r.dialect == database.DialectMySQL {
-		suffix = " FOR UPDATE"
-	}
-	var id string
-	if err = tx.QueryRowContext(ctx, "SELECT id FROM tenants WHERE id=? AND status='active'"+suffix, tid).Scan(&id); errors.Is(err, sql.ErrNoRows) {
-		return nil
-	} else if err != nil {
+	activeTenant, err := r.lockActiveInboxTenant(ctx, tx, tid, true)
+	if err != nil || !activeTenant {
 		return err
 	}
 	var found int

@@ -294,6 +294,15 @@ func exerciseAssistant(t *testing.T, db *sql.DB, d database.Dialect) {
 	}
 	r.account = "stress"
 	r.botID = 445566
+	addLimiterTenant := func(id string) {
+		t.Helper()
+		if _, err := db.Exec("INSERT INTO tenants (id,slug,name,status) VALUES (?,?,?,'active')", id, "limiter-"+id, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"hot", "quiet", "quiet2"} {
+		addLimiterTenant(id)
+	}
 	allowed := 0
 	const attempts = 240
 	for j := 0; j < attempts; j++ {
@@ -309,7 +318,9 @@ func exerciseAssistant(t *testing.T, db *sql.DB, d database.Dialect) {
 		t.Fatalf("expected tenant burst 5; got %d", allowed)
 	}
 	for j := 0; j < 20; j++ {
-		_, err = r.reserveSend(ctx, fmt.Sprintf("noise-%d", j), int64(-10000-j), ratelimit.PriorityBackground, 1)
+		id := fmt.Sprintf("noise-%d", j)
+		addLimiterTenant(id)
+		_, err = r.reserveSend(ctx, id, int64(-10000-j), ratelimit.PriorityBackground, 1)
 		if err != nil {
 			t.Fatal(err)
 		}

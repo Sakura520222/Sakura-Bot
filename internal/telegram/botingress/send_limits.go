@@ -6,11 +6,13 @@ package botingress
 import (
 	"context"
 	"database/sql"
-	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
-	"github.com/Sakura520222/Sakura-Bot/internal/telegram/ratelimit"
 	"math"
 	"strconv"
 	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/sharedcache"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/ratelimit"
 )
 
 type sendBucket struct {
@@ -51,6 +53,15 @@ func (r *Runtime) reserveSend(ctx context.Context, tenantID string, chatID int64
 		return 0, err
 	}
 	defer tx.Rollback()
+	if tenantID != "" {
+		active, err := r.lockActiveInboxTenant(ctx, tx, tenantID, false)
+		if err != nil {
+			return 0, err
+		}
+		if !active {
+			return 0, sharedcache.ErrTenantRoutingCleared
+		}
+	}
 	insert := `INSERT INTO telegram_webhook_send_limits (account_id,bot_id,bucket_key) VALUES (?,?,?)`
 	read := `SELECT next_ms,cooldown_until FROM telegram_webhook_send_limits WHERE account_id=? AND bot_id=? AND bucket_key=?`
 	if r.dialect == database.DialectMySQL {
@@ -97,6 +108,12 @@ func (r *Runtime) floodWait(ctx context.Context, chatID int64, d time.Duration) 
 		return err
 	}
 	defer tx.Rollback()
+	if r.customOwner != "" {
+		active, err := r.lockActiveInboxTenant(ctx, tx, r.customOwner, false)
+		if err != nil || !active {
+			return err
+		}
+	}
 	keys := []string{key}
 	if chatID != 0 {
 		q := `INSERT INTO telegram_webhook_send_limits(account_id,bot_id,bucket_key,next_ms,cooldown_until) VALUES(?,?,'flood-observation',0,0)`

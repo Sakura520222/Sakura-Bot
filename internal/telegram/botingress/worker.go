@@ -118,6 +118,8 @@ func (r *Runtime) processOne(ctx context.Context, kindFilter string, filterArgs 
 	err = r.db.Raw().QueryRowContext(ctx, `SELECT i.update_id,i.status,i.partition_key,i.kind,i.tenant_id FROM telegram_webhook_inbox i
         LEFT JOIN telegram_dispatch_turns turn ON turn.account_id=i.account_id AND turn.bot_id=i.bot_id AND turn.tenant_id=i.tenant_id
         WHERE i.account_id=? AND i.bot_id=? AND i.status IN ('pending','working','sending') AND i.available_at<=?`+kindFilter+`
+        AND (i.tenant_id='' OR (i.partition_key NOT LIKE 'asset:%' AND i.partition_key NOT LIKE 'ai:%')
+           OR EXISTS (SELECT 1 FROM tenants t WHERE t.id=i.tenant_id AND t.status='active'))
         AND NOT EXISTS (SELECT 1 FROM telegram_webhook_partitions p WHERE p.account_id=i.account_id AND p.bot_id=i.bot_id AND p.partition_key=i.partition_key AND p.lease_until>?)
         AND NOT EXISTS (SELECT 1 FROM telegram_webhook_inbox prev WHERE prev.account_id=i.account_id AND prev.bot_id=i.bot_id
            AND prev.partition_key=i.partition_key AND prev.update_id<i.update_id AND prev.status IN ('pending','working','sending'))

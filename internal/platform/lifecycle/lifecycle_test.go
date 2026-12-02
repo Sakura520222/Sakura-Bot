@@ -232,6 +232,8 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	repo := tenantstore.NewRepository(base)
 	a, tid, cid := lifecycleTenant(t, db, "export-a")
 	b, bid, bcommunity := lifecycleTenant(t, db, "export-b")
+	var survivingNotice string
+	const takeoverChat = -1004234512341
 	if dialect == database.DialectSQLite {
 		if _, err := db.Exec(`CREATE TABLE workflow_runs (id TEXT PRIMARY KEY, tenant_id TEXT,workflow_id TEXT,version INT,state TEXT,created_at INT,updated_at INT);
 			CREATE TABLE workflow_event_archive (id TEXT PRIMARY KEY, tenant_id TEXT,workflow_id TEXT,version INT,state TEXT,created_at INT,updated_at INT)`); err != nil {
@@ -259,6 +261,23 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 			asset, e := repo.BindManagedChat(site.ctx, site.community, -1004234512340-int64(i), tenant.ChatTypeChannel, "Source", "")
 			if e != nil {
 				t.Fatal(e)
+			}
+			if i == 1 {
+				survivingNotice = database.NewUUIDv7Hex()
+				requester, err := tenant.RequireContext(a)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.Exec(`INSERT INTO managed_chat_takeover_requests
+					(id,tenant_id,community_id,actor_id,source_asset_id,telegram_chat_id,title,created_at_ms)
+					VALUES(?,?,?,?,?,?,'Verified chat',1700000000000)`,
+					survivingNotice, tid, cid, requester.ActorID, asset.ID, takeoverChat); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.Exec(`INSERT INTO managed_chat_takeover_notices
+					(request_id,tenant_id,community_id) VALUES(?,?,?)`, survivingNotice, bid, bcommunity); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if _, e = archive.SetEnabled(site.ctx, *asset, true); e != nil {
 				t.Fatal(e)
@@ -515,6 +534,18 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 		}
 		if err = db.QueryRow("SELECT COUNT(*) FROM "+tab+" WHERE "+k+"=?", tid).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("leftover %s: %d %v", tab, n, err)
+		}
+	}
+	if survivingNotice != "" {
+		var requests int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM managed_chat_takeover_requests WHERE tenant_id=?`, tid).Scan(&requests); err != nil || requests != 0 {
+			t.Fatalf("erased tenant's takeover requests survived: %d %v", requests, err)
+		}
+		notices, err := tenantstore.NewOnboardingService(repo).ListChatTakeovers(b, bcommunity)
+		if err != nil || len(notices) != 1 || notices[0].ID != survivingNotice ||
+			notices[0].Title != "Verified chat" || notices[0].TelegramChatID != "-1004234512341" ||
+			notices[0].Status != "superseded" || notices[0].CreatedAt.UnixMilli() != 1700000000000 {
+			t.Fatalf("other tenant's legacy-written takeover notice was lost: %+v %v", notices, err)
 		}
 	}
 	var closing int64

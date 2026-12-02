@@ -16,6 +16,9 @@ import (
 
 type eraseJob struct{ tid, receipt, phase, lease, objects, vectors string }
 
+const eraseSQLBatchSize = 256
+const takeoverEraseOrder = "community_id,actor_id,created_at_ms,id"
+
 func (s *Service) Step(ctx context.Context) (bool, error) {
 	done, err := s.stepErase(ctx)
 	if done || err != nil {
@@ -182,6 +185,10 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 		}
 		next = "sql"
 	case "sql":
+		// Jobs can resume here after running cooling on a previous binary.
+		if err = s.clearRouting(ctx, tx, cat, j.tid); err != nil {
+			return err
+		}
 		if err = checkBoundaries(ctx, tx, rels, j.tid); err != nil {
 			return err
 		}
@@ -192,7 +199,13 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 		for _, table := range order {
 			q := "DELETE FROM " + ident(table) + " WHERE tenant_id=?"
 			if s.dialect == database.DialectMySQL {
-				q += " LIMIT 256"
+				if table == "managed_chat_takeover_requests" && cat["managed_chat_takeover_notices"]["created_at_ms"] {
+					if err := preserveTakeoverNotices(ctx, tx, j.tid); err != nil {
+						return err
+					}
+					q += " ORDER BY " + takeoverEraseOrder
+				}
+				q += fmt.Sprintf(" LIMIT %d", eraseSQLBatchSize)
 			}
 			res, err := tx.ExecContext(ctx, q, j.tid)
 			if err != nil {
@@ -202,7 +215,7 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 			if err != nil {
 				return err
 			}
-			if s.dialect == database.DialectMySQL && count >= 256 {
+			if s.dialect == database.DialectMySQL && count >= eraseSQLBatchSize {
 				next = "sql"
 				break
 			}
@@ -265,6 +278,21 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 		return ErrState
 	}
 	return s.advanceErasure(ctx, tx, j, next)
+}
+
+// V71 writers can still create notices without a display projection after V72
+// is applied. Preserve the foreign tenant's notice before deleting the exact
+// same ordered batch of requests under the requesting tenant's erasure lock.
+func preserveTakeoverNotices(ctx context.Context, tx *sql.Tx, tid string) error {
+	//nolint:tenantsql // Copy verified chat display fields only to the notice already linked to the erased tenant's request.
+	_, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE managed_chat_takeover_notices n
+		JOIN (SELECT id,telegram_chat_id,title,created_at_ms FROM managed_chat_takeover_requests
+			WHERE tenant_id=? ORDER BY %s LIMIT %d) r ON r.id=n.request_id
+		SET n.telegram_chat_id=COALESCE(n.telegram_chat_id,r.telegram_chat_id),
+		    n.title=COALESCE(n.title,r.title),n.created_at_ms=COALESCE(n.created_at_ms,r.created_at_ms)
+		WHERE n.tenant_id<>? AND (n.telegram_chat_id IS NULL OR n.title IS NULL OR n.created_at_ms IS NULL)`,
+		takeoverEraseOrder, eraseSQLBatchSize), tid, tid)
+	return err
 }
 
 func (s *Service) advanceErasure(ctx context.Context, tx *sql.Tx, j eraseJob, next string) error {
@@ -552,6 +580,23 @@ func (s *Service) clearRouting(ctx context.Context, tx *sql.Tx, c catalogue, tid
 		_, err := tx.ExecContext(ctx, "DELETE FROM telegram_webhook_send_limits WHERE bucket_key=?", "tenant:"+tid)
 		if err != nil {
 			return err
+		}
+	}
+	if partitions := c["telegram_webhook_partitions"]; partitions["account_id"] && partitions["partition_key"] {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_webhook_partitions
+			WHERE account_id='assistant' AND partition_key=?`, "ai:"+tid); err != nil {
+			return err
+		}
+		if c["managed_chats"]["id"] && c["managed_chats"]["tenant_id"] {
+			prefix := "'asset:' || id"
+			if s.dialect == database.DialectMySQL {
+				prefix = "CONCAT('asset:',id)"
+			}
+			query := `DELETE FROM telegram_webhook_partitions WHERE account_id IN ('main','main-native')
+				AND partition_key IN (SELECT ` + prefix + ` FROM managed_chats WHERE tenant_id=?)`
+			if _, err := tx.ExecContext(ctx, query, tid); err != nil {
+				return err
+			}
 		}
 	}
 	if c["tenant_custom_bots"]["tenant_id"] {

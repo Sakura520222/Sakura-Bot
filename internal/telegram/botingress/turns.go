@@ -62,6 +62,10 @@ func (r *Runtime) recordTurn(ctx context.Context, tid string) error {
 		return err
 	}
 	defer tx.Rollback()
+	active, err := r.lockActiveInboxTenant(ctx, tx, tid, false)
+	if err != nil || !active {
+		return err
+	}
 	insert := `INSERT INTO telegram_dispatch_turns(account_id,bot_id,tenant_id,served_at) VALUES(?,?,?,?)`
 	suffix := ""
 	if r.dialect == database.DialectMySQL {
