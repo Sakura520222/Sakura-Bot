@@ -3,7 +3,7 @@
     <n-space vertical>
       <n-alert v-if="!enabled" type="info">{{ t("ai.completion.disabled") }}</n-alert>
       <n-alert v-if="error" type="error" role="alert">{{ error }}</n-alert>
-      <n-button v-if="loadFailed || error" secondary size="small" @click="load">{{ t("ai.completion.reload") }}</n-button>
+      <n-button v-if="loadFailed || error" secondary size="small" @click="reload">{{ t("ai.completion.reload") }}</n-button>
       <n-empty v-if="!loading && !loadFailed && !options.length" :description="t('ai.completion.empty')">
         <template #extra><router-link to="/ai/models">{{ t("ai.completion.credentials") }}</router-link></template>
       </n-empty>
@@ -48,7 +48,7 @@ import { completeTenantPrompt, formatMicrosUSD, getPlatformModelPrice, listBYOKC
 import { saveError } from "@/composables/autosave";
 
 const props = defineProps<{ enabled: boolean; sharedSources?:string[] }>();
-const emit = defineEmits<{ settled: [] }>();
+const emit = defineEmits<{ settled: []; "sources-changed": [] }>();
 const { t } = useI18n();
 const credentials = ref<BYOKCredentialItem[]>([]);
 const price = ref<PlatformModelPrice | null>(null);
@@ -59,21 +59,53 @@ const loading = ref(true);
 const loadFailed = ref(false);
 const busy = ref(false);
 const error = ref("");
+const sourcesChanged = ref(false);
 const result = ref<TenantCompletion | null>(null);
 const refs=ref<SharedRef[]>([]),excerpt=ref("");
+const sharedSelection = computed(() => props.sharedSources?.join(",") ?? null);
+let controller: AbortController | undefined;
 let citationController:AbortController | undefined;
-watch(()=>props.sharedSources,()=>{controller?.abort();citationController?.abort();result.value=null;refs.value=[];excerpt.value=""});
-async function openCitation(item:SharedRef){
-  citationController?.abort();const request=new AbortController();citationController=request;excerpt.value="";
-  try{const data=await citation(item,request.signal);if(!request.signal.aborted)excerpt.value=data.text || ""}catch(e){
-    if(!request.signal.aborted){
-      error.value=errorMessage(e);
-      const status=(e as {response?:{status?:number}})?.response?.status;
-      if(status===403 || status===404 || status===409){result.value=null;refs.value=[]}
-    }
+function clearMaterial() {
+  result.value = null;
+  refs.value = [];
+  excerpt.value = "";
+}
+watch(sharedSelection, () => {
+  controller?.abort();
+  citationController?.abort();
+  clearMaterial();
+});
+function report(problem: unknown) {
+  error.value = errorMessage(problem);
+  const code = (problem as { response?: { data?: { code?: string } } })?.response?.data?.code;
+  sourcesChanged.value = props.sharedSources !== undefined &&
+    (code === "SHARED_SOURCE_UNAVAILABLE" || code === "SHARED_EVIDENCE_CHANGED");
+  if (sourcesChanged.value) {
+    clearMaterial();
+    emit("sources-changed");
   }
 }
-let controller: AbortController | undefined;
+function reload() {
+  if (sourcesChanged.value) emit("sources-changed");
+  else void load();
+}
+async function openCitation(item: SharedRef) {
+  citationController?.abort();
+  const request = new AbortController();
+  const selection = sharedSelection.value;
+  citationController = request;
+  excerpt.value = "";
+  const current = () => !request.signal.aborted && sharedSelection.value === selection;
+  try {
+    const data = await citation(item, request.signal);
+    if (current()) excerpt.value = data.text || "";
+  } catch (problem) {
+    if (!current()) return;
+    report(problem);
+    const status = (problem as { response?: { status?: number } })?.response?.status;
+    if (status === 403 || status === 404 || status === 409) clearMaterial();
+  }
+}
 const options = computed(() => [
   ...(price.value ? [{ label: t("ai.completion.platform", { model: price.value.model }), value: "platform" }] : []),
   ...credentials.value.filter(c => c.enabled).map(c => ({ label: c.name, value: c.id })),
@@ -85,6 +117,7 @@ async function load() {
   loading.value = true;
   loadFailed.value = false;
   error.value = "";
+  sourcesChanged.value = false;
   const [p, list] = await Promise.allSettled([getPlatformModelPrice(), listBYOKCredentials()]);
   price.value = p.status === "fulfilled" ? p.value : null;
   credentials.value = list.status === "fulfilled" ? list.value.items : [];
@@ -108,20 +141,31 @@ async function send() {
   if (!canSend.value || !source.value) return;
   busy.value = true;
   error.value = "";
-  result.value = null;
-  citationController?.abort();excerpt.value="";refs.value=[];
-  controller = new AbortController();
+  sourcesChanged.value = false;
+  clearMaterial();
+  citationController?.abort();
+  const request = new AbortController();
+  const selection = sharedSelection.value;
+  const sources = props.sharedSources?.slice();
+  controller = request;
+  const current = () => !request.signal.aborted && sharedSelection.value === selection;
   try {
     const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
     const route = source.value === "platform" ? { model: price.value?.model, price_version: price.value?.price_version } : { credential_id: source.value, model: model.value.trim() };
-    if(props.sharedSources) {
-      const answer=await askShared({prompt:prompt.value,...route,sources:props.sharedSources},key,controller.signal);
-      if(!controller.signal.aborted){result.value=answer.completion;refs.value=answer.sources}
-    } else result.value = await completeTenantPrompt({ prompt: prompt.value, ...route }, key, controller.signal);
+    if (sources) {
+      const answer = await askShared({ prompt: prompt.value, ...route, sources }, key, request.signal);
+      if (current()) {
+        result.value = answer.completion;
+        refs.value = answer.sources;
+      }
+    } else {
+      const answer = await completeTenantPrompt({ prompt: prompt.value, ...route }, key, request.signal);
+      if (current()) result.value = answer;
+    }
   } catch (problem) {
-    if (!controller.signal.aborted) error.value = errorMessage(problem);
+    if (current()) report(problem);
   } finally {
-    if (!controller.signal.aborted) emit("settled");
+    if (current()) emit("settled");
     busy.value = false;
   }
 }

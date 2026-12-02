@@ -39,6 +39,10 @@ type sharedJob struct {
 	valid, enabled bool
 }
 
+type sharedEmbeddingBlocked struct{ error }
+
+func (e *sharedEmbeddingBlocked) Unwrap() error { return e.error }
+
 func (s *Sharing) Run(ctx context.Context, logger *slog.Logger) {
 	delay := time.Duration(0)
 	for {
@@ -109,11 +113,20 @@ func (s *Sharing) ProcessOne(ctx context.Context) (bool, error) {
 	if err == nil {
 		return true, nil
 	}
+	var cleanupErr error
+	var blocked *sharedEmbeddingBlocked
+	if errors.As(err, &blocked) && ctx.Err() == nil {
+		// A provider request can exhaust the indexing attempt's timeout. Give
+		// deletions a short independent window while the original lease is live.
+		cleanup, stop := context.WithTimeout(ctx, 8*time.Second)
+		cleanupErr = s.removeStaleSharedRefs(cleanup, j)
+		stop()
+	}
 	_, markErr := s.archive.db.ExecContext(ctx, `UPDATE shared_knowledge_indexes SET lease_id='',available_at=? WHERE tenant_id=? AND id=? AND lease_id=?`, s.archive.now().Add(30*time.Second).UnixMilli(), j.chat.TenantID, j.id, j.lease)
 	if errors.Is(err, ErrSharedQuota) || errors.Is(err, ErrSharedChanged) {
 		err = nil
 	}
-	return true, errors.Join(err, markErr)
+	return true, errors.Join(err, cleanupErr, markErr)
 }
 
 func (s *Sharing) syncShared(ctx context.Context, j sharedJob) error {
@@ -168,11 +181,14 @@ func (s *Sharing) syncShared(ctx context.Context, j sharedJob) error {
 					return s.reserveDaily(ctx, tx, j.chat.ID, int64(len(src.Text)), s.limits.DailyBytes, s.limits.DailyPosts)
 				})
 				if err != nil {
+					if errors.Is(err, ErrSharedQuota) {
+						return &sharedEmbeddingBlocked{err}
+					}
 					return err
 				}
 				vec, err = s.embed(ctx, src.Text)
 				if err != nil {
-					return err
+					return &sharedEmbeddingBlocked{err}
 				}
 			}
 		}
@@ -180,18 +196,8 @@ func (s *Sharing) syncShared(ctx context.Context, j sharedJob) error {
 	// Only the job row is locked across external vector storage. Consent/revocation
 	// changes the separate grant row and never waits for network I/O.
 	return s.archive.db.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
-		query := `SELECT id FROM shared_knowledge_indexes WHERE tenant_id=? AND id=? AND lease_id=?`
-		if s.archive.dialect == database.DialectMySQL {
-			query += " FOR UPDATE"
-		}
-		row, err := tx.QueryRowContext(ctx, query, j.chat.TenantID, j.id, j.lease)
-		if err != nil {
-			return err
-		}
-		var id string
-		if err = row.Scan(&id); errors.Is(err, sql.ErrNoRows) {
-			return nil
-		} else if err != nil {
+		current, err := s.lockSharedJob(ctx, tx, j)
+		if err != nil || !current {
 			return err
 		}
 		next := s.archive.now().Add(10 * time.Second)
@@ -234,5 +240,78 @@ func (s *Sharing) syncShared(ctx context.Context, j sharedJob) error {
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE shared_knowledge_indexes SET cursor_revision=?,cursor_message_id=?,lease_id='',available_at=?,skipped=skipped+? WHERE tenant_id=? AND id=? AND lease_id=?`, j.cursor.Revision, j.cursor.MessageID, next.UnixMilli(), delta, j.chat.TenantID, j.id, j.lease)
 		return err
+	})
+}
+
+func (s *Sharing) lockSharedJob(ctx context.Context, tx *database.TenantTx, j sharedJob) (bool, error) {
+	query := `SELECT id FROM shared_knowledge_indexes WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND id=?
+		AND lease_id=? AND available_at>? AND model_id=? AND dimension=? AND space_epoch=?`
+	if s.archive.dialect == database.DialectMySQL {
+		query += " FOR UPDATE"
+	}
+	row, err := tx.QueryRowContext(ctx, query, j.chat.TenantID, j.chat.CommunityID, j.chat.ID, j.id, j.lease,
+		s.archive.now().UnixMilli(), j.model.ID, j.model.Dimension, j.epoch)
+	if err != nil {
+		return false, err
+	}
+	var id string
+	err = row.Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// removeStaleSharedRefs frees invalid vectors even when an earlier revision
+// cannot be embedded. It leaves the index cursor untouched for normal retry.
+func (s *Sharing) removeStaleSharedRefs(ctx context.Context, j sharedJob) error {
+	scope, err := vectorstore.NewSharedScope(ctx, &j.chat, j.model, j.id)
+	if err != nil {
+		return err
+	}
+	return s.archive.db.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		current, err := s.lockSharedJob(ctx, tx, j)
+		if err != nil || !current {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT f.message_id,f.revision FROM shared_knowledge_refs f
+			WHERE f.tenant_id=? AND f.grant_id=? AND EXISTS(SELECT 1`+liveGrantJoin+`
+			  AND g.tenant_id=f.tenant_id AND g.id=f.grant_id AND g.community_id=? AND g.managed_chat_id=?)
+			AND NOT EXISTS(SELECT 1 FROM private_knowledge_sources s
+			  WHERE s.tenant_id=f.tenant_id AND s.community_id=? AND s.managed_chat_id=?
+			  AND s.telegram_message_id=f.message_id AND s.revision=f.revision AND s.deleted=FALSE
+			  AND s.content<>'' `+trustedSharedRevision+`)
+			ORDER BY f.message_id LIMIT 16`, j.chat.TenantID, j.id, j.chat.CommunityID, j.chat.ID, j.chat.CommunityID, j.chat.ID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var stale []struct{ message, revision int64 }
+		var ids []string
+		for rows.Next() {
+			var ref struct{ message, revision int64 }
+			if err := rows.Scan(&ref.message, &ref.revision); err != nil {
+				return err
+			}
+			stale = append(stale, ref)
+			ids = append(ids, strconv.FormatInt(ref.message, 10))
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if err := rows.Close(); err != nil || len(stale) == 0 {
+			return err
+		}
+		if err := s.vectors.Delete(ctx, scope, ids); err != nil {
+			return err
+		}
+		for _, ref := range stale {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM shared_knowledge_refs
+				WHERE tenant_id=? AND grant_id=? AND message_id=? AND revision=?`,
+				j.chat.TenantID, j.id, ref.message, ref.revision); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }

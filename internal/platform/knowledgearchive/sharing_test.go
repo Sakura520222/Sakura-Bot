@@ -64,6 +64,94 @@ func TestSharedKnowledgeStores(t *testing.T) {
 	}
 }
 
+func TestSharedWorkerClearsDeletedSourceWhileEmbeddingRetries(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "blocked-shared.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = db.Exec("PRAGMA foreign_keys=ON;" + fixtureDDL + sharedFixture + "CREATE TABLE tenants(id TEXT PRIMARY KEY,status TEXT);")
+	must(err)
+	c := tenant.ManagedChat{
+		ID: database.NewUUIDv7Hex(), TenantID: database.NewUUIDv7Hex(), CommunityID: database.NewUUIDv7Hex(),
+		Enabled: true, ChatType: tenant.ChatTypeChannel, TelegramChatID: -1001111111130,
+	}
+	_, err = db.Exec(`INSERT INTO tenants(id,status) VALUES(?,'active')`, c.TenantID)
+	must(err)
+	_, err = db.Exec(`INSERT INTO managed_chats(id,tenant_id,community_id,telegram_chat_id,enabled,chat_type) VALUES(?,?,?,?,TRUE,'channel')`, c.ID, c.TenantID, c.CommunityID, c.TelegramChatID)
+	must(err)
+	pdb := database.NewPlatformDB(db)
+	archive := NewStore(pdb.Scoped(), database.DialectSQLite)
+	now := time.Date(2027, 1, 1, 1, 0, 0, 0, time.UTC)
+	archive.now = func() time.Time { return now }
+	owner := tenant.WithContext(ctx, tenant.Context{TenantID: c.TenantID})
+	_, err = archive.SetEnabled(owner, c, true)
+	must(err)
+	vectors := vectorstore.NewLocal(t.TempDir())
+	defer vectors.Close()
+	model := vectorstore.Model{ID: "fixture", Dimension: 2}
+	providerDown := errors.New("fixture embedding provider unavailable")
+	blocked := true
+	s := NewSharing(archive, pdb, vectors, model, 1, func(_ context.Context, text string) ([]float32, error) {
+		if blocked && text == "Waiting to be embedded" {
+			return nil, providerDown
+		}
+		return []float32{1, 0}, nil
+	}, DefaultShareLimits())
+	must(archive.Apply(owner, c, 1, []Mutation{{MessageID: 1, PublishedAt: now.Unix() + 1, Text: "Will be deleted"},
+		{MessageID: 2, PublishedAt: now.Unix() + 1, Text: "Still live"}}))
+	must(s.Consent(owner, c, true, "Shared archive", ""))
+	state, err := s.OwnerState(owner, c)
+	must(err)
+	grant := state.ID
+	must(s.Review(ctx, grant, "reviewer", true))
+	for range 2 {
+		if worked, err := s.ProcessOne(ctx); !worked || err != nil {
+			t.Fatalf("failed to index the original sources: %v %v", worked, err)
+		}
+	}
+	must(archive.Apply(owner, c, 2, []Mutation{{MessageID: 3, PublishedAt: now.Unix() + 2, Text: "Waiting to be embedded"}}))
+	must(archive.Apply(owner, c, 3, []Mutation{{MessageID: 1, Deleted: true}}))
+	if worked, err := s.ProcessOne(ctx); !worked || !errors.Is(err, providerDown) {
+		t.Fatalf("embedding failure was not preserved: %v %v", worked, err)
+	}
+	var cursor Cursor
+	must(db.QueryRow(`SELECT cursor_revision,cursor_message_id FROM shared_knowledge_indexes WHERE tenant_id=? AND id=?`, c.TenantID, grant).
+		Scan(&cursor.Revision, &cursor.MessageID))
+	if cursor != (Cursor{Revision: 1, MessageID: 2}) {
+		t.Fatalf("cleanup changed the indexing cursor: %+v", cursor)
+	}
+	scope, err := vectorstore.NewSharedScope(owner, &c, model, grant)
+	must(err)
+	hits, err := vectors.Search(owner, scope, []float32{1, 0}, 4)
+	must(err)
+	state, err = s.OwnerState(owner, c)
+	must(err)
+	if state.Indexed != 1 || len(hits) != 1 || hits[0].ID != "2" {
+		t.Fatalf("deleted data remains or the live source was removed: %v %v", state.Indexed, hits)
+	}
+	blocked = false
+	now = now.Add(time.Minute)
+	for range 2 {
+		if worked, err := s.ProcessOne(ctx); !worked || err != nil {
+			t.Fatalf("failed to resume the original cursor: %v %v", worked, err)
+		}
+	}
+	state, err = s.OwnerState(owner, c)
+	must(err)
+	if state.Indexed != 2 {
+		t.Fatalf("ordinary indexing did not resume cleanly: %+v", state)
+	}
+}
+
 func exerciseShared(t *testing.T, db *sql.DB, dialect database.Dialect, vectors vectorstore.Store, chats []tenant.ManagedChat) {
 	t.Helper()
 	pdb := database.NewPlatformDB(db)
