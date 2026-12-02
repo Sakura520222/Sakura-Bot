@@ -48,6 +48,7 @@ type aiProfiles struct {
 	providers map[string]aiProvider
 	routing   map[string]aiRoute
 	vision    aiVision
+	services  *AIServices
 }
 
 var aiProfileIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
@@ -90,6 +91,15 @@ func parseAIProfiles(cfg map[string]any) (aiProfiles, error) {
 	}
 	if version == 1 && len(result.providers) > 0 {
 		return result, fmt.Errorf("ai_providers: 需要配置版本 2")
+	}
+	if raw, exists := cfg["ai_services"]; exists {
+		if version != 2 {
+			return result, fmt.Errorf("ai_services: 需要配置版本 2")
+		}
+		result.services, providerErr = parseAIServices(raw, result.providers)
+		if providerErr != nil {
+			return result, providerErr
+		}
 	}
 	profiles, err := aiObject(cfg, "ai_profiles")
 	if err != nil {

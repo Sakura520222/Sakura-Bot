@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `df9a19c`（V69，见 §5.83）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `72c6053`（V69，见 §5.84）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 本次升级的回滚点见 §5.83。下次 Webhook 交接需基于本次修订构建，按 §5.37 的条件切换。
+> 本次升级的回滚点见 §5.84。下次 Webhook 交接需基于本次修订构建，按 §5.37 的条件切换。
 
 ---
 
@@ -1061,6 +1061,12 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 隔离 MySQL 验证了加密入库、移出旧键后的启动回读、并发版本校验和敏感值遮罩。桌面与手机宽度验证了保存、应用和状态回读。应用配置会重载原进程组。外部助手由进程组管理，主进程只在持有本地助手时注册本地健康检查。
 - 第一次切换的校验将空键清单判为错误，已自动恢复旧镜像和原文件。修正校验后完成上线，逐项核对源值、备份及精简后的启动文件，原 8081 和两个接收器通过复核。
 - 镜像为 `sha256:fe7984ce40800acabb71ac61915ee6c08c89021d45a7f52b0104ac718c8e04e6`。回切文件、旧 WebUI 和数据库备份保存在 `/root/Sakura-Bot/backups/original-deployment-environment.zsz4npo3/`，对应 `281c30d`。发布包在 `D:\Sakura-Bot-releases\saas-inplace-df9a19c`。
+
+## 5.84 原实例统一模型配置
+
+- 「模型与提示词」的厂商配置同时为默认推理、用途绑定、嵌入和重排服务提供凭据。服务配置随厂商和用途统一保存。保存检索参数后，可在原页申请重启原进程组。助手配额由「AI 助手」维护。旧的 AI 环境字段从部署配置移出，旧草稿保存在加密历史中。原先未参与重排请求的候选条数参数已退役。
+- 隔离 V69 MySQL 验证了迁移、旧设置拒写、未应用草稿保留及两份配置文档的事务回滚。桌面和手机宽度验证了统一保存和检索重启请求。现网只读核验比对了 8 个用途的原业务与平台路由、嵌入、重排和助手配额。实际使用的模型、凭据与参数完全一致。
+- `72c6053` 已部署到原 8081，V69、主 Bot MTProto 与助手 Webhook 接收器通过核验。镜像为 `sha256:cadd148eb7f24121923075328e3881a499ddc105d3e2708f4114f60978713e32`。原文件、两份加密配置和数据库备份保存在 `/root/Sakura-Bot/backups/original-unified-ai.7smj1to5/`，对应 `df9a19c`。发布包在 `D:\Sakura-Bot-releases\saas-inplace-72c6053`。
 
 ## 6. 验证命令速查（供接手者复核）
 

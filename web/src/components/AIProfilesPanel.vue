@@ -67,6 +67,64 @@
           <n-alert v-if="testResult" :type="testResult.success ? 'success' : 'error'" class="gap">{{ testResult.message }}</n-alert>
         </template>
       </template>
+      <template v-if="draft.services">
+        <div class="heading"><h3>{{ t('ai.services.title') }}</h3></div>
+        <n-grid cols="1 820:2" :x-gap="16" :y-gap="16" responsive="self">
+          <n-gi>
+            <n-card size="small" :title="t('ai.services.default')">
+              <n-form label-placement="top" :disabled="busy">
+                <n-form-item :label="t('ai.services.provider')">
+                  <n-select :value="draft.services.default.provider_id" :options="serviceProviderOptions" @update:value="setServiceProvider('default', $event)" />
+                </n-form-item>
+                <n-form-item :label="t('ai.services.model')">
+                  <n-select :value="draft.services.default.model_id || null" :options="modelsForProvider(draft.services.default.provider_id)" :disabled="!draft.services.default.provider_id || busy" filterable @update:value="setDefaultServiceModel" />
+                </n-form-item>
+              </n-form>
+              <n-text depth="3">{{ t('ai.services.default_help') }}</n-text>
+            </n-card>
+          </n-gi>
+          <n-gi>
+            <n-card size="small" :title="t('ai.services.embedding')">
+              <n-form label-placement="top" :disabled="busy">
+                <n-form-item :label="t('ai.services.provider')">
+                  <n-select :value="draft.services.embedding.provider_id" :options="serviceProviderOptions" @update:value="setServiceProvider('embedding', $event)" />
+                </n-form-item>
+                <n-form-item :label="t('ai.services.model')">
+                  <n-input v-model:value="draft.services.embedding.model_id" :disabled="busy || !draft.services.embedding.provider_id" maxlength="256" />
+                </n-form-item>
+                <n-form-item :label="t('ai.services.dimension')">
+                  <n-input-number v-model:value="draft.services.embedding.dimension" :min="1" :precision="0" />
+                </n-form-item>
+              </n-form>
+            </n-card>
+          </n-gi>
+          <n-gi>
+            <n-card size="small" :title="t('ai.services.reranking')">
+              <n-form label-placement="top" :disabled="busy">
+                <n-form-item :label="t('ai.services.provider')">
+                  <n-select :value="draft.services.reranking.provider_id" :options="serviceProviderOptions" @update:value="setServiceProvider('reranking', $event)" />
+                </n-form-item>
+                <n-form-item :label="t('ai.services.model')">
+                  <n-input v-model:value="draft.services.reranking.model_id" :disabled="busy || !draft.services.reranking.provider_id" maxlength="256" />
+                </n-form-item>
+                <n-form-item :label="t('ai.services.endpoint')">
+                  <n-input v-model:value="draft.services.reranking.endpoint" :disabled="busy || !draft.services.reranking.provider_id" />
+                </n-form-item>
+                <n-form-item :label="t('ai.services.final_k')"><n-input-number v-model:value="draft.services.reranking.final_k" :precision="0" /></n-form-item>
+              </n-form>
+            </n-card>
+          </n-gi>
+        </n-grid>
+        <n-space v-if="saved?.services && pricingSession?.is_platform_owner" class="gap" align="center">
+          <n-text depth="3">{{ t('ai.services.reload_help') }}</n-text>
+          <n-popconfirm @positive-click="reloadRetrieval">
+            <template #trigger>
+              <n-button secondary :disabled="busy || dirty" :loading="applyingRetrieval">{{ t('ai.services.reload') }}</n-button>
+            </template>
+            {{ t('ai.services.reload_confirm') }}
+          </n-popconfirm>
+        </n-space>
+      </template>
       <div class="heading"><h3>用途绑定</h3></div>
       <n-grid cols="1 820:2" :x-gap="16" :y-gap="16" responsive="self">
         <n-gi v-for="purpose in aiPurposes" :key="purpose.key">
@@ -112,8 +170,8 @@ import { onBeforeRouteLeave, useRouter } from "vue-router";
 import { useAuthSession } from "@/api/auth";
 import { useI18n } from "@/i18n";
 import { useDialog, useMessage } from "naive-ui";
-import { getAIProviders, updateAIProviders, getAIProviderModels, testAIProvider } from "@/api/modules";
-import type { AIProvidersConfig, AIPurpose, AIReasoningEffort } from "@/api/modules";
+import { applyAIRetrieval, getAIProviders, updateAIProviders, getAIProviderModels, testAIProvider } from "@/api/modules";
+import type { AIProvidersConfig, AIPurpose, AIReasoningEffort, AIServicesConfig } from "@/api/modules";
 import { aiPurposes } from "@/composables/ai-profiles-form";
 import { addProviderModels, createProviderId, createProvidersDraft, modelAssignments, providersPayload, validateProviders } from "@/composables/ai-providers-form";
 import type { AIProvidersDraft } from "@/composables/ai-providers-form";
@@ -125,22 +183,24 @@ const {t}=useI18n();
 const props = defineProps<{ legacyRevision?: number }>();
 const message = useMessage(), dialog = useDialog();
 const loading = ref(false), saving = ref(false), modelLoading = ref(false), testLoading = ref("");
+const applyingRetrieval = ref(false);
 const error = ref(""), baseline = ref(""), selectedId = ref(""), legacyChanged = ref(false);
 const draft = ref<AIProvidersDraft | null>(null), saved = ref<AIProvidersConfig | null>(null);
 const manualId = ref(""), candidateIds = ref<string[]>([]);
 const discoveries = ref<Record<string, { baseUrl: string; models: string[]; syncedAt: string }>>({});
 const testResult = ref<{ success: boolean; message: string } | null>(null);
-const busy = computed(() => loading.value || saving.value || modelLoading.value || !!testLoading.value);
+const busy = computed(() => loading.value || saving.value || modelLoading.value || applyingRetrieval.value || !!testLoading.value);
 const dirty = computed(() => !!draft.value && JSON.stringify(providersPayload(draft.value)) !== baseline.value);
 const selected = computed(() => draft.value?.providers[selectedId.value]);
 const providerOptions = computed(() => Object.entries(draft.value?.providers || {}).map(([value, p]) => ({ value, label: p.name || "未命名厂商" })));
+const serviceProviderOptions = computed(() => [{ value: "", label: t("ai.services.disabled") }, ...providerOptions.value]);
 const routingFallbackLabels: Partial<Record<AIPurpose, string>> = {
   wiki_review: "沿用 Wiki 生成模型",
   guard: "沿用频道总结模型",
   guard_vision: "沿用图片识别模型",
 };
 function routingOptions(purpose: AIPurpose) {
-  return [{ value: "", label: routingFallbackLabels[purpose] || "旧版默认配置（回退）" }, ...providerOptions.value];
+  return [{ value: "", label: routingFallbackLabels[purpose] || t("ai.services.inherit_default") }, ...providerOptions.value];
 }
 const discovery = computed(() => discoveries.value[selectedId.value]?.baseUrl === selected.value?.base_url.trim() ? discoveries.value[selectedId.value] : undefined);
 const candidateOptions = computed(() => (discovery.value?.models || []).map(value => ({ value, label: `${value}${Object.prototype.hasOwnProperty.call(selected.value?.models || {}, value) ? '（已添加）' : ''}`, disabled: Object.prototype.hasOwnProperty.call(selected.value?.models || {}, value) })));
@@ -216,7 +276,38 @@ async function runTest(kind: "connection" | "call", model = "") {
   try { const res = await testAIProvider(selectedId.value, kind, model, credentials()); testResult.value = { success: res.success, message: `${model || '厂商连接'}：${res.message || (res.success ? '测试成功' : '测试失败')}` }; }
   catch (e) { testResult.value = { success: false, message: formatError(e) }; } finally { testLoading.value = ""; }
 }
-function routeModels(purpose: AIPurpose) { const p = draft.value?.providers[draft.value.routing[purpose].provider_id]; return Object.entries(p?.models || {}).map(([value, m]) => ({ value, label: m.name ? `${m.name} (${value})` : value })); }
+function modelsForProvider(id: string) {
+  return Object.entries(draft.value?.providers[id]?.models || {}).map(([value, m]) => ({ value, label: m.name ? `${m.name} (${value})` : value }));
+}
+function routeModels(purpose: AIPurpose) { return modelsForProvider(draft.value?.routing[purpose].provider_id ?? ""); }
+function setServiceProvider(service: keyof AIServicesConfig, id: string) {
+  const settings = draft.value?.services;
+  if (!settings) return;
+  settings[service].provider_id = id;
+  settings[service].model_id = "";
+  if (service === "default") delete settings.default.supports_vision;
+}
+function setDefaultServiceModel(id: string) {
+  const fallback = draft.value?.services?.default;
+  if (fallback) {
+    fallback.model_id = id;
+    delete fallback.supports_vision;
+  }
+}
+async function reloadRetrieval() {
+  if (!saved.value?.services || busy.value || dirty.value) return;
+  applyingRetrieval.value = true;
+  error.value = "";
+  try {
+    const response = await applyAIRetrieval(saved.value.revision);
+    if (!response.success) throw new Error(response.message || t("ai.services.reload_failed"));
+    message.success(response.message || t("ai.services.reload"));
+  } catch (cause) {
+    error.value = formatError(cause);
+  } finally {
+    applyingRetrieval.value = false;
+  }
+}
 function setRouteProvider(purpose: AIPurpose, id: string) {
   if (!draft.value) return;
   const { reasoning_effort } = draft.value.routing[purpose];
@@ -238,9 +329,10 @@ function routeCapability(purpose: AIPurpose) {
 }
 function effectiveLabel(purpose: AIPurpose) {
   const r = saved.value?.effective[purpose];
-  if (!r) return "尚未配置";
+  if (!r?.model_id) return "尚未配置";
   const effort = reasoningOptions.find((option) => option.value === r.reasoning_effort)?.label;
-  return `${saved.value?.providers[r.provider_id]?.name || "默认配置"} / ${r.model_id} / ${r.supports_vision ? "支持图片" : "仅文本"}${effort ? ` / 思考等级 ${effort}` : ""}`;
+  const providerID = r.provider_id || saved.value?.services?.default.provider_id || "";
+  return `${saved.value?.providers[providerID]?.name || t("ai.services.default")} / ${r.model_id} / ${r.supports_vision ? "支持图片" : "仅文本"}${effort ? ` / 思考等级 ${effort}` : ""}`;
 }
 watch(selectedId, () => { manualId.value = ""; candidateIds.value = []; testResult.value = null; });
 watch(() => [selected.value?.base_url, selected.value?.api_key, selected.value?.clear_api_key], () => { candidateIds.value = []; testResult.value = null; });

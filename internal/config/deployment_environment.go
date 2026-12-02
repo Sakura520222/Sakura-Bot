@@ -5,6 +5,8 @@ package config
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -25,26 +27,27 @@ type deploymentField struct {
 	kind      string
 	secret    bool
 	dedicated bool
+	legacyAI  bool
 }
 
 // Each setting is read after the MySQL configuration has been attached. The
 // installation can still connect to its database and unlock secrets at boot.
 var deploymentFields = map[string]deploymentField{
-	KeyLLMAPIKey:           {kind: "text", secret: true},
-	KeyDeepseekAPIKey:      {kind: "text", secret: true},
-	KeyLLMBaseURL:          {kind: "url"},
-	KeyLLMModel:            {kind: "text"},
-	KeyEmbeddingAPIKey:     {kind: "text", secret: true},
-	KeyEmbeddingAPIBase:    {kind: "url"},
-	KeyEmbeddingModel:      {kind: "text"},
-	KeyEmbeddingDimension:  {kind: "integer"},
-	KeyRerankerAPIKey:      {kind: "text", secret: true},
-	KeyRerankerAPIBase:     {kind: "url"},
-	KeyRerankerModel:       {kind: "text"},
-	KeyRerankerTopK:        {kind: "integer"},
-	KeyRerankerFinal:       {kind: "integer"},
-	KeyQABotUserLimit:      {kind: "integer"},
-	KeyQABotDailyLimit:     {kind: "integer"},
+	KeyLLMAPIKey:           {kind: "text", secret: true, legacyAI: true},
+	KeyDeepseekAPIKey:      {kind: "text", secret: true, legacyAI: true},
+	KeyLLMBaseURL:          {kind: "url", legacyAI: true},
+	KeyLLMModel:            {kind: "text", legacyAI: true},
+	KeyEmbeddingAPIKey:     {kind: "text", secret: true, legacyAI: true},
+	KeyEmbeddingAPIBase:    {kind: "url", legacyAI: true},
+	KeyEmbeddingModel:      {kind: "text", legacyAI: true},
+	KeyEmbeddingDimension:  {kind: "integer", legacyAI: true},
+	KeyRerankerAPIKey:      {kind: "text", secret: true, legacyAI: true},
+	KeyRerankerAPIBase:     {kind: "url", legacyAI: true},
+	KeyRerankerModel:       {kind: "text", legacyAI: true},
+	KeyRerankerTopK:        {kind: "integer", legacyAI: true},
+	KeyRerankerFinal:       {kind: "integer", legacyAI: true},
+	KeyQABotUserLimit:      {kind: "integer", legacyAI: true},
+	KeyQABotDailyLimit:     {kind: "integer", legacyAI: true},
 	KeyQABotUsername:       {kind: "text"},
 	KeyReportAdminIDs:      {kind: "text"},
 	"SAKURA_METRICS_TOKEN": {kind: "text", secret: true},
@@ -66,6 +69,7 @@ type deploymentEnvironmentRecord struct {
 	Settings      map[string]string `json:"settings"`
 	Active        map[string]string `json:"active"`
 	ActiveVersion int64             `json:"active_version"`
+	RetiredAI     map[string]string `json:"retired_ai"`
 }
 
 type DeploymentSetting struct {
@@ -160,7 +164,7 @@ func (c *Config) GetDeploymentSettings(ctx context.Context) (DeploymentSettings,
 	}
 	for _, key := range slices.Sorted(maps.Keys(deploymentFields)) {
 		field := deploymentFields[key]
-		if field.dedicated {
+		if field.dedicated || field.legacyAI && record.RetiredAI != nil {
 			continue
 		}
 		v, ok := record.Settings[key]
@@ -188,7 +192,12 @@ func (c *Config) SaveDeploymentSettings(ctx context.Context, version int64, chan
 			return ErrDeploymentEnvironmentInput
 		}
 	}
-	return c.changeDeploymentEnvironment(ctx, version, func(record *deploymentEnvironmentRecord) bool {
+	return c.changeDeploymentEnvironment(ctx, version, func(record *deploymentEnvironmentRecord) (bool, error) {
+		for key := range changes {
+			if deploymentFields[key].legacyAI && record.RetiredAI != nil {
+				return false, ErrDeploymentEnvironmentInput
+			}
+		}
 		previous := maps.Clone(record.Settings)
 		for key, value := range changes {
 			if value == nil {
@@ -197,7 +206,7 @@ func (c *Config) SaveDeploymentSettings(ctx context.Context, version int64, chan
 				record.Settings[key] = *value
 			}
 		}
-		return !maps.Equal(previous, record.Settings)
+		return !maps.Equal(previous, record.Settings), nil
 	})
 }
 
@@ -206,20 +215,20 @@ func (c *Config) ActivateDeploymentSettings(ctx context.Context, version int64) 
 		return 0, ErrDeploymentEnvironmentInput
 	}
 	var activeVersion int64
-	err := c.changeDeploymentEnvironment(ctx, version, func(record *deploymentEnvironmentRecord) bool {
+	err := c.changeDeploymentEnvironment(ctx, version, func(record *deploymentEnvironmentRecord) (bool, error) {
 		activeVersion = record.ActiveVersion
 		if maps.Equal(record.Settings, record.Active) {
-			return false
+			return false, nil
 		}
 		record.Active = maps.Clone(record.Settings)
 		record.ActiveVersion++
 		activeVersion = record.ActiveVersion
-		return true
+		return true, nil
 	})
 	return activeVersion, err
 }
 
-func (c *Config) changeDeploymentEnvironment(ctx context.Context, version int64, change func(*deploymentEnvironmentRecord) bool) error {
+func (c *Config) changeDeploymentEnvironment(ctx context.Context, version int64, change func(*deploymentEnvironmentRecord) (bool, error)) error {
 	binding := c.deploymentEnvironment()
 	if binding == nil {
 		return ErrDeploymentEnvironmentUnavailable
@@ -229,13 +238,41 @@ func (c *Config) changeDeploymentEnvironment(ctx context.Context, version int64,
 		if err != nil {
 			return nil, false, err
 		}
-		if !change(&record) {
-			return nil, false, nil
+		changed, err := change(&record)
+		if err != nil || !changed {
+			return nil, false, err
 		}
 		raw, err := json.Marshal(record)
 		return raw, err == nil, err
 	})
 	return err
+}
+
+// RetireDeploymentAISettings runs after the provider document has committed.
+// The encrypted revision history retains the earlier values and drafts.
+func (c *Config) RetireDeploymentAISettings(ctx context.Context) error {
+	return c.changeDeploymentEnvironment(ctx, 0, func(record *deploymentEnvironmentRecord) (bool, error) {
+		if record.RetiredAI != nil {
+			return false, nil
+		}
+		record.RetiredAI = make(map[string]string)
+		for key, field := range deploymentFields {
+			if !field.legacyAI {
+				continue
+			}
+			if value, present := record.Active[key]; present {
+				record.RetiredAI[key] = deploymentAssignmentDigest(key, value)
+			}
+			delete(record.Active, key)
+			delete(record.Settings, key)
+		}
+		return true, nil
+	})
+}
+
+func deploymentAssignmentDigest(key, value string) string {
+	sum := sha256.Sum256([]byte(key + "\x00" + value))
+	return hex.EncodeToString(sum[:])
 }
 
 func (f deploymentField) valid(value string) bool {

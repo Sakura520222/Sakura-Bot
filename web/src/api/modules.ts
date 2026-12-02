@@ -170,6 +170,15 @@ export interface AIProviderRoute {
   supports_vision?: boolean | null;
   reasoning_effort?: AIReasoningEffort;
 }
+export interface AIServiceModel {
+  provider_id: string;
+  model_id: string;
+}
+export interface AIServicesConfig {
+  default: AIServiceModel & { supports_vision?: boolean };
+  embedding: AIServiceModel & { dimension: number };
+  reranking: AIServiceModel & { endpoint: string; final_k: number };
+}
 export interface AIProvidersConfig {
   version: 2;
   providers: Record<string, AIProvider>;
@@ -177,6 +186,7 @@ export interface AIProvidersConfig {
   vision: AIVisionSettings;
   effective: Record<AIPurpose, AIProviderRoute>;
   revision: string;
+  services?: AIServicesConfig;
 }
 export interface AIProvidersInput {
   version: 2;
@@ -184,12 +194,16 @@ export interface AIProvidersInput {
   routing: Record<AIPurpose, AIProviderRoute>;
   vision: AIVisionSettings;
   revision: string;
+  services?: AIServicesConfig;
 }
 export async function getAIProviders() {
   return (await apiClient.get<ApiResponse<AIProvidersConfig>>("/ai/providers")).data;
 }
 export async function updateAIProviders(data: AIProvidersInput) {
   return (await apiClient.put<ApiResponse<AIProvidersConfig>>("/ai/providers", data)).data;
+}
+export async function applyAIRetrieval(revision: string) {
+  return (await apiClient.post<ApiResponse>("/ai/providers/apply-retrieval", { revision })).data;
 }
 export async function getAIProviderModels(id: string, creds: AIProfileCredentials & { clear_api_key?: boolean }) {
   return (await apiClient.post<ApiResponse<string[]>>(`/ai/providers/${encodeURIComponent(id)}/models`, creds, { timeout: 60000 })).data;

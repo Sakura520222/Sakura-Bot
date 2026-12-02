@@ -270,8 +270,9 @@ func assembleEngine(cfg *config.Config, mgr *db.Manager, conversations *engine.C
 	}), llm.WithLogger(logger))
 
 	memMgr := memory.New(mgr, mgr.DB)
-	embGen := embedder.NewGenerator(cfg.Env)
-	rr := reranker.New(cfg.Env)
+	retrieval := cfg.RetrievalEnvironment()
+	embGen := embedder.NewGenerator(retrieval)
+	rr := reranker.New(retrieval)
 
 	toolKit := &engineTools{
 		vs:   &toolVectorStore{vec: vecStore, emb: embGen, log: logger},

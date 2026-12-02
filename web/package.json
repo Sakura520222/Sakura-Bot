@@ -16,6 +16,7 @@
     "test:model-pricing:browser": "node tests/model-pricing-browser.mjs",
     "test:platform-reconciliation:browser": "node tests/platform-reconciliation-browser.mjs",
     "test:deployment-settings:browser": "node tests/deployment-settings-browser.mjs",
+    "test:ai-unified:browser": "node tests/ai-unified-browser.mjs",
     "test:wiki:browser": "node tests/wiki-browser.mjs",
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",

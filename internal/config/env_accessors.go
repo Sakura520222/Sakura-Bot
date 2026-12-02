@@ -486,7 +486,7 @@ func (e *Env) EmbeddingDimension() int {
 }
 
 // EmbeddingDimension 转发 Env.EmbeddingDimension。
-func (c *Config) EmbeddingDimension() int { return c.Env.EmbeddingDimension() }
+func (c *Config) EmbeddingDimension() int { return c.RetrievalEnvironment().EmbeddingDimension() }
 
 // MessageSourceDir 返回 MESSAGE_SOURCE_DIR（默认 "data/message_sources"，对齐 source_archive.py:16）。
 func (e *Env) MessageSourceDir() string {

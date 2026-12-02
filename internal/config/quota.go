@@ -36,12 +36,16 @@ const (
 //     调用方（quota manager 等价物）必须整体拒绝本次配额检查
 //     （评审 #10：config.json 越界是“拒绝”而非 clamp 放宽）。
 func (c *Config) EffectiveQuota() (contracts.QuotaLimits, error) {
+	return effectiveQuotaFromDoc(c.readConfig(), c.Env)
+}
+
+func effectiveQuotaFromDoc(doc map[string]any, env *Env) (contracts.QuotaLimits, error) {
 	limits := contracts.QuotaLimits{
-		UserDaily:  envQuotaInt(c.Env, KeyQABotUserLimit, defaultUserDailyLimit, contracts.QuotaUserMin),
-		TotalDaily: envQuotaInt(c.Env, KeyQABotDailyLimit, defaultTotalDailyLimit, contracts.QuotaTotalMin),
+		UserDaily:  envQuotaInt(env, KeyQABotUserLimit, defaultUserDailyLimit, contracts.QuotaUserMin),
+		TotalDaily: envQuotaInt(env, KeyQABotDailyLimit, defaultTotalDailyLimit, contracts.QuotaTotalMin),
 	}
 
-	raw, ok := c.readConfig()["qa_bot_quota"]
+	raw, ok := doc["qa_bot_quota"]
 	if !ok {
 		return limits, nil
 	}

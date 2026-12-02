@@ -62,7 +62,8 @@ func (c *Config) MigrateDeploymentEnvironmentFile(ctx context.Context, confirmat
 		if _, managed := deploymentFields[key]; !managed {
 			continue
 		}
-		if active, found := record.Active[key]; !found || active != value {
+		active, found := record.Active[key]
+		if (!found || active != value) && record.RetiredAI[key] != deploymentAssignmentDigest(key, value) {
 			return plan, fmt.Errorf("%s differs from its active database setting", key)
 		}
 		imported[key] = value

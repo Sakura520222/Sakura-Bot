@@ -89,6 +89,9 @@ func ProvidersRevision(doc map[string]any) string {
 			content[k] = nil
 		}
 	}
+	if services, ok := doc["ai_services"]; ok {
+		content["ai_services"] = services
+	}
 	return sha256PythonSortedJSON(content)
 }
 
@@ -314,6 +317,7 @@ type PublicAIProvidersView struct {
 	Vision    PublicAIVision                     `json:"vision"`
 	Effective map[string]PublicEffectiveProvider `json:"effective"`
 	Revision  string                             `json:"revision"`
+	Services  *AIServices                        `json:"services,omitempty"`
 }
 
 // migrateAIProvidersInternal 将 v1 配置无损内存迁移为 v2 结构（不写盘，对齐 core/config/ai_profiles.py:migrate_providers）。
@@ -509,13 +513,18 @@ func BuildPublicAIProviders(doc map[string]any, env *Env) (*PublicAIProvidersVie
 		},
 		Effective: effectiveView,
 		Revision:  ProvidersRevision(doc),
+		Services:  migrated.services,
 	}, nil
 }
 
 // SaveAIProviders 校验乐观锁 revision、从迁移基线恢复省略的 api_key 并原子保存 v2 厂商配置
 // （对齐 core/web_api/routes/ai_profiles.py:save_providers）。
 func (c *Config) SaveAIProviders(body map[string]any) (*PublicAIProvidersView, error) {
-	if !hasExactKeys(body, "version", "providers", "routing", "vision", "revision") {
+	fields := []string{"version", "providers", "routing", "vision", "revision"}
+	if _, present := body["services"]; present {
+		fields = append(fields, "services")
+	}
+	if !hasExactKeys(body, fields...) {
 		return nil, fmt.Errorf("%w: 请求字段无效", ErrConfigValidation)
 	}
 	if !isStrictVersion2(body["version"]) {
@@ -560,6 +569,11 @@ func (c *Config) SaveAIProviders(body map[string]any) (*PublicAIProvidersView, e
 			"ai_routing":        deepCopyValue(body["routing"]),
 			"ai_vision":         deepCopyValue(body["vision"]),
 		}
+		if services, present := body["services"]; present {
+			tempDoc["ai_services"] = deepCopyValue(services)
+		} else if services, present := doc["ai_services"]; present {
+			tempDoc["ai_services"] = deepCopyValue(services)
+		}
 		parsed, err := parseAIProfiles(tempDoc)
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrConfigValidation, err)
@@ -569,6 +583,10 @@ func (c *Config) SaveAIProviders(body map[string]any) (*PublicAIProvidersView, e
 		doc["ai_providers"] = dumpNormalizedProviders(parsed.providers)
 		doc["ai_routing"] = dumpNormalizedRoutes(parsed.routing)
 		doc["ai_vision"] = dumpNormalizedVision(parsed.vision)
+		if parsed.services != nil {
+			doc["ai_services"] = *parsed.services
+			removeLegacyAIFields(doc)
+		}
 		return nil
 	})
 	if err != nil {
@@ -649,11 +667,15 @@ func (c *Config) LegacyAIConfig() (LegacyAIConfigView, error) {
 	}
 	delete(doc, "ai_routing")
 	resolved := resolveEffectiveFromDoc(doc, c.Env, "summary")
+	preview := MaskLegacyAPIKeyPreview(resolved.APIKey)
+	if _, unified := doc["ai_services"]; unified {
+		preview = MaskAPIKeyPreview(resolved.APIKey)
+	}
 	return LegacyAIConfigView{
 		BaseURL:       resolved.BaseURL,
 		Model:         resolved.Model,
 		APIKeySet:     resolved.APIKey != "",
-		APIKeyPreview: MaskLegacyAPIKeyPreview(resolved.APIKey),
+		APIKeyPreview: preview,
 	}, nil
 }
 
@@ -737,6 +759,23 @@ func resolveEffectiveFromProfiles(profiles aiProfiles, doc map[string]any, env *
 		return result
 	}
 
+	if profiles.services != nil {
+		binding := profiles.services.Default
+		if binding.ProviderID == "" {
+			return result
+		}
+		provider := profiles.providers[binding.ProviderID]
+		result.APIKey, result.BaseURL, result.Model = provider.apiKey, provider.baseURL, binding.ModelID
+		result.SupportsVision = provider.models[binding.ModelID].supportsVision
+		if binding.SupportsVision != nil {
+			result.SupportsVision = *binding.SupportsVision
+		}
+		if r := profiles.routing[purpose]; r.supportsVision != nil {
+			result.SupportsVision = *r.supportsVision
+		}
+		// An installation default remains distinct from a paid platform binding.
+		return result
+	}
 	defKey, defBaseURL, defModel := legacyEnvAIDefaults(env)
 	result.APIKey = stringField(doc, "api_key")
 	if result.APIKey == "" {

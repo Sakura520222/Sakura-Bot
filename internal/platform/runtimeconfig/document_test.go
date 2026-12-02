@@ -415,4 +415,57 @@ func TestMySQLEncryptedRuntimeConfig(t *testing.T) {
 			t.Fatal("legacy reader did not recover the effective persona")
 		}
 	})
+
+	t.Run("unified AI retires deployment drafts", func(t *testing.T) {
+		ctx := t.Context()
+		path := filepath.Join(t.TempDir(), ".env")
+		settings := "SAKURA_DEPLOY_MODE=saas\nSAKURA_IN_PLACE=true\nSAKURA_MASTER_KEK=" + strings.Repeat("ae", 32) + "\n"
+		if err := os.WriteFile(path, []byte(settings), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.New(path, filepath.Join(filepath.Dir(path), "config.json"))
+		keys, err := KeyRing(cfg, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := NewDeploymentEnvironment(pdb.Scoped(), keys, database.DialectMySQL)
+		detachEnv, err := cfg.AttachDeploymentEnvironment(ctx, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		draft := "unapproved-deployment-model"
+		state, err := cfg.GetDeploymentSettings(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.SaveDeploymentSettings(ctx, state.Version, map[string]*string{config.KeyLLMModel: &draft}); err != nil {
+			t.Fatal(err)
+		}
+		detachEnv()
+		if err := a.UpdateConfig(func(doc map[string]any) error {
+			doc["model"] = "approved-runtime-model"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		detach, err := Attach(ctx, cfg, pdb, database.DialectMySQL, cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer detach()
+		if cfg.EffectiveAIConfig("summary").Model != "approved-runtime-model" {
+			t.Fatal("the staged deployment model displaced the approved default")
+		}
+		state, err = cfg.GetDeploymentSettings(ctx)
+		if err != nil || state.Pending || len(state.Settings) != 3 {
+			t.Fatalf("unexpected deployment settings after import: %+v (%v)", state, err)
+		}
+		if err := cfg.SaveDeploymentSettings(ctx, state.Version, map[string]*string{config.KeyLLMModel: &draft}); !errors.Is(err, config.ErrDeploymentEnvironmentInput) {
+			t.Fatalf("deployment settings still accepted the old model key: %v", err)
+		}
+		var history int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM runtime_config_history WHERE tenant_id=? AND namespace=? AND version=?", tenant.DefaultTenantID, deploymentEnvironmentNamespace, state.Version-1).Scan(&history); err != nil || history != 1 {
+			t.Fatalf("previous draft was not retained in encrypted history: %d (%v)", history, err)
+		}
+	})
 }

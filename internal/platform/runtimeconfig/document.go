@@ -242,6 +242,17 @@ func Attach(ctx context.Context, cfg *config.Config, db *database.PlatformDB, di
 		detachEnv()
 		return nil, err
 	}
+	if cfg.InPlaceSaaS() {
+		err = cfg.UnifyAISettings()
+		if err == nil {
+			err = cfg.RetireDeploymentAISettings(ctx)
+		}
+		if err != nil {
+			detach()
+			detachEnv()
+			return nil, err
+		}
+	}
 	running, cancel := context.WithCancel(ctx)
 	wake := make(chan struct{}, 1)
 	done := make(chan struct{})

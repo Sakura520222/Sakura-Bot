@@ -16,13 +16,13 @@ func (c *Config) HostedUserBotsEnabled() bool {
 
 func (c *Config) SaveHostedUserBots(ctx context.Context, enabled bool) error {
 	value := strconv.FormatBool(enabled)
-	return c.changeDeploymentEnvironment(ctx, 0, func(record *deploymentEnvironmentRecord) bool {
+	return c.changeDeploymentEnvironment(ctx, 0, func(record *deploymentEnvironmentRecord) (bool, error) {
 		if record.Active[keyHostedUserBots] == value {
-			return false
+			return false, nil
 		}
 		record.Active[keyHostedUserBots] = value
 		record.Settings[keyHostedUserBots] = value
 		record.ActiveVersion++
-		return true
+		return true, nil
 	})
 }

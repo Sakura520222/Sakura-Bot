@@ -46,11 +46,12 @@ func newPrivateKnowledge(cfg *config.Config) (*privateKnowledge, error) {
 	if (cfg.IsSaaSMode() || cfg.MultiReplicaEnabled()) && endpoint == "" {
 		return nil, nil
 	}
-	modelID := strings.TrimSpace(cfg.Env.Get(config.KeyEmbeddingModel))
+	retrieval := cfg.RetrievalEnvironment()
+	modelID := strings.TrimSpace(retrieval.Get(config.KeyEmbeddingModel))
 	if modelID == "" {
 		modelID = embedder.DefaultModel
 	}
-	model := vectorstore.Model{ID: modelID, Dimension: cfg.EmbeddingDimension()}
+	model := vectorstore.Model{ID: modelID, Dimension: retrieval.EmbeddingDimension()}
 	if err := model.Validate(); err != nil {
 		return nil, err
 	}

@@ -57,6 +57,7 @@ func (s *Server) registerAIRoutes(mux *http.ServeMux) {
 func (s *Server) registerModelPoolRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/ai/providers", s.handleGetAIProviders)
 	mux.HandleFunc("PUT /api/ai/providers", s.handlePutAIProviders)
+	mux.HandleFunc("POST /api/ai/providers/apply-retrieval", s.handleApplyAIRetrieval)
 	mux.HandleFunc("POST /api/ai/providers/{provider_id}/models", s.handlePostAIProviderModels)
 	mux.HandleFunc("POST /api/ai/providers/{provider_id}/test", s.handlePostAIProviderTest)
 }
@@ -209,6 +210,28 @@ func (s *Server) handlePutAIProviders(w http.ResponseWriter, r *http.Request) {
 	}
 	s.recordAudit(r, "ai.providers.update", "ai_providers", "", true, "已保存 AI 厂商与路由配置", 0)
 	writeEnvelopeOK(w, view, "厂商、已添加模型和用途配置已保存并校验")
+}
+
+func (s *Server) handleApplyAIRetrieval(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Config == nil || s.deps.TriggerRestart == nil {
+		writeHTTPError(w, http.StatusServiceUnavailable, "当前部署的重启由服务编排器负责")
+		return
+	}
+	var body struct {
+		Revision string `json:"revision"`
+	}
+	if readJSONBody(r, &body, 512) != nil || body.Revision == "" {
+		writeHTTPError(w, http.StatusBadRequest, "需要当前配置版本")
+		return
+	}
+	view, err := s.deps.Config.PublicAIProviders()
+	if err != nil || view.Services == nil || view.Revision != body.Revision {
+		writeHTTPError(w, http.StatusConflict, "配置版本已更新，请刷新后再应用")
+		return
+	}
+	s.recordAudit(r, "ai.retrieval.apply", "ai_services", "", true, "已申请应用检索模型配置", 0)
+	writeEnvelopeOK(w, nil, "已提交服务重启")
+	s.deps.TriggerRestart(config.ApplyDeploymentEnvironment)
 }
 
 func (s *Server) handlePostAIProviderModels(w http.ResponseWriter, r *http.Request) {
@@ -791,6 +814,9 @@ func (s *Server) handlePutLegacyAIConfig(w http.ResponseWriter, r *http.Request)
 	}
 
 	err := s.deps.Config.UpdateConfig(func(doc map[string]any) error {
+		if _, unified := doc["ai_services"]; unified {
+			return fmt.Errorf("%w: 请在「模型与提示词」配置默认模型", config.ErrConfigConflict)
+		}
 		aiMap, ok := doc["ai"].(map[string]any)
 		if !ok || aiMap == nil {
 			aiMap = map[string]any{}

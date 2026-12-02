@@ -171,9 +171,10 @@ func runBot(
 	legacy := newLegacyOwnership(cfg, tenantstore.NewRepository(manager.PlatformDB()), manager.DB, func() []*mtproto.Client { return []*mtproto.Client{user.Client(), bot} })
 	botClient = func() mtproto.Messenger { return legacy.wrap(bot) }
 	legacyHistory := func() mtproto.Messenger { return legacy.wrap(historyClient()) }
-	retrieval := vectors.NewReadWrite(cfg.VectorDBPath(), cfg.EmbeddingDimension())
+	retrievalConfig := cfg.RetrievalEnvironment()
+	retrieval := vectors.NewReadWrite(cfg.VectorDBPath(), retrievalConfig.EmbeddingDimension())
 	defer retrieval.Close()
-	embedding := embedder.NewGenerator(cfg.Env, embedder.WithLogger(logger))
+	embedding := embedder.NewGenerator(retrievalConfig, embedder.WithLogger(logger))
 	embed := func(ctx context.Context, texts []string) ([][]float32, error) {
 		if !embedding.IsAvailable() {
 			return nil, errors.New("Embedding 服务未配置")
