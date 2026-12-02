@@ -20,6 +20,14 @@ import (
 )
 
 func TestTenantAICompletionHTTP(t *testing.T) {
+	const longPrefix = "long-prompt-fixture"
+	const longInputTokens, longOutputTokens = 30_000, 32_000
+	longPrompt := longPrefix + "\n" + strings.Repeat("逐条核对账单 α\n", 8_192) + "提示词结束"
+	longChunks := []string{
+		"first\n" + strings.Repeat("明细一\n", 4_096),
+		"second\n" + strings.Repeat("明细二\n", 4_096),
+		"third\n" + strings.Repeat("明细三\n", 4_096) + "输出结束",
+	}
 	var count atomic.Int32
 	sent := make(chan struct{})
 	resume := make(chan struct{})
@@ -29,6 +37,27 @@ func TestTenantAICompletionHTTP(t *testing.T) {
 		raw, _ := io.ReadAll(r.Body)
 		if r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer fixture" || strings.Contains(string(raw), "max_tokens") {
 			t.Error("unexpected upstream path, authentication or output limit")
+		}
+		if strings.Contains(string(raw), longPrefix) {
+			var input struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+				MaxCompletionTokens json.RawMessage `json:"max_completion_tokens"`
+			}
+			if err := json.Unmarshal(raw, &input); err != nil || len(input.Messages) != 1 || input.Messages[0].Role != "user" || input.Messages[0].Content != longPrompt || input.MaxCompletionTokens != nil {
+				t.Error("upstream did not receive the full long prompt without an output limit")
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, chunk := range longChunks {
+				delta, _ := json.Marshal(chunk)
+				fmt.Fprintf(w, `data: {"choices":[{"index":0,"delta":{"content":%s}}]}`+"\n\n", delta)
+				w.(http.Flusher).Flush()
+			}
+			fmt.Fprintf(w, `data: {"choices":[{"index":0,"finish_reason":"stop","delta":{}}],"usage":{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d}}`+"\n\n", longInputTokens, longOutputTokens, longInputTokens+longOutputTokens)
+			fmt.Fprintln(w, "data: [DONE]")
+			return
 		}
 		if strings.Contains(string(raw), "hold") {
 			close(sent)
@@ -204,6 +233,47 @@ func TestTenantAICompletionHTTP(t *testing.T) {
 	after, err := s.billingSvc.GetAccount(ctx)
 	if err != nil || after.AvailableBalanceMicros != acc.AvailableBalanceMicros-40 || after.ReservedExposureMicros != 0 || count.Load() != 5 {
 		t.Fatal(after, err)
+	}
+
+	const longKey = "long-stream"
+	const longCredit = 2_000_000
+	const longCost = longInputTokens*3 + longOutputTokens*2
+	if _, _, err = s.billingSvc.CreditTopUp(ctx, longCredit, billing.LedgerTypeTopUp, "long-stream-seed", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	longBody, err := json.Marshal(billing.CompletionRequest{Prompt: longPrompt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	longResponse := request(route, longKey, string(longBody))
+	if longResponse.Code != http.StatusOK {
+		t.Fatalf("long completion returned HTTP %d", longResponse.Code)
+	}
+	var longResult struct{ Data billing.Completion }
+	if err := json.Unmarshal(longResponse.Body.Bytes(), &longResult); err != nil || longResult.Data.Content != strings.Join(longChunks, "") {
+		t.Fatalf("long completion lost bytes: received %d bytes, decode error %v", len(longResult.Data.Content), err)
+	}
+	if longResult.Data.Settlement == nil || longResult.Data.Settlement.TotalCostMicros != longCost {
+		t.Fatalf("unexpected long completion settlement: %+v", longResult.Data.Settlement)
+	}
+	check(request(route, longKey, string(longBody)), http.StatusConflict)
+	rows, err = s.billingSvc.ListUsageRecords(ctx, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matched := 0
+	for _, row := range rows {
+		if row.IdempotencyKey != "completion:"+longKey {
+			continue
+		}
+		matched++
+		if row.InputTokens != longInputTokens || row.OutputTokens != longOutputTokens || row.TotalCostMicros != longCost || row.UsageSource != llm.UsageSourceProvider {
+			t.Fatalf("unexpected long completion usage: %+v", row)
+		}
+	}
+	finalAccount, err := s.billingSvc.GetAccount(ctx)
+	if err != nil || finalAccount.AvailableBalanceMicros != after.AvailableBalanceMicros+longCredit-longCost || finalAccount.ReservedExposureMicros != 0 || matched != 1 || count.Load() != 6 {
+		t.Fatalf("long completion did not settle exactly once: account=%+v usage_count=%d upstream_count=%d err=%v", finalAccount, matched, count.Load(), err)
 	}
 }
 
