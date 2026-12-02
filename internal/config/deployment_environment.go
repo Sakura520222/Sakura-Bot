@@ -1,0 +1,255 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package config
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+var (
+	ErrDeploymentEnvironmentUnavailable = errors.New("deployment environment is unavailable")
+	ErrDeploymentEnvironmentInput       = errors.New("invalid deployment environment setting")
+)
+
+const ApplyDeploymentEnvironment = "deployment_environment"
+
+type deploymentField struct {
+	kind      string
+	secret    bool
+	dedicated bool
+}
+
+// Each setting is read after the MySQL configuration has been attached. The
+// installation can still connect to its database and unlock secrets at boot.
+var deploymentFields = map[string]deploymentField{
+	KeyLLMAPIKey:           {kind: "text", secret: true},
+	KeyDeepseekAPIKey:      {kind: "text", secret: true},
+	KeyLLMBaseURL:          {kind: "url"},
+	KeyLLMModel:            {kind: "text"},
+	KeyEmbeddingAPIKey:     {kind: "text", secret: true},
+	KeyEmbeddingAPIBase:    {kind: "url"},
+	KeyEmbeddingModel:      {kind: "text"},
+	KeyEmbeddingDimension:  {kind: "integer"},
+	KeyRerankerAPIKey:      {kind: "text", secret: true},
+	KeyRerankerAPIBase:     {kind: "url"},
+	KeyRerankerModel:       {kind: "text"},
+	KeyRerankerTopK:        {kind: "integer"},
+	KeyRerankerFinal:       {kind: "integer"},
+	KeyQABotUserLimit:      {kind: "integer"},
+	KeyQABotDailyLimit:     {kind: "integer"},
+	KeyQABotUsername:       {kind: "text"},
+	KeyReportAdminIDs:      {kind: "text"},
+	"SAKURA_METRICS_TOKEN": {kind: "text", secret: true},
+	keyHostedUserBots:      {kind: "boolean", dedicated: true},
+}
+
+type DeploymentEnvironmentRepository interface {
+	DocumentRepository
+	ChangeAt(context.Context, int64, func([]byte) ([]byte, bool, error)) (VersionedDocument, error)
+}
+
+type deploymentEnvironment struct {
+	repo    DeploymentEnvironmentRepository
+	version int64
+	applied map[string]string
+}
+
+type deploymentEnvironmentRecord struct {
+	Settings      map[string]string `json:"settings"`
+	Active        map[string]string `json:"active"`
+	ActiveVersion int64             `json:"active_version"`
+}
+
+type DeploymentSetting struct {
+	Key    string  `json:"key"`
+	Kind   string  `json:"kind"`
+	Set    bool    `json:"set"`
+	Secret bool    `json:"secret"`
+	Value  *string `json:"value,omitempty"`
+}
+
+type DeploymentSettings struct {
+	Version        int64               `json:"version"`
+	AppliedVersion int64               `json:"applied_version"`
+	ActiveVersion  int64               `json:"active_version"`
+	Pending        bool                `json:"pending"`
+	Settings       []DeploymentSetting `json:"settings"`
+}
+
+func decodeDeploymentEnvironment(payload []byte) (deploymentEnvironmentRecord, error) {
+	var record deploymentEnvironmentRecord
+	if err := json.Unmarshal(payload, &record); err != nil || record.Settings == nil || record.Active == nil || record.ActiveVersion < 1 {
+		return record, ErrDeploymentEnvironmentInput
+	}
+	for _, values := range []map[string]string{record.Settings, record.Active} {
+		for key := range values {
+			if _, ok := deploymentFields[key]; !ok {
+				return record, ErrDeploymentEnvironmentInput
+			}
+		}
+	}
+	return record, nil
+}
+
+func (c *Config) AttachDeploymentEnvironment(ctx context.Context, repo DeploymentEnvironmentRepository) (func(), error) {
+	doc, err := repo.Initialize(ctx, func() ([]byte, error) {
+		values := make(map[string]string)
+		for key := range deploymentFields {
+			if v, ok := c.Env.values[key]; ok {
+				values[key] = v
+			}
+		}
+		return json.Marshal(deploymentEnvironmentRecord{Settings: values, Active: values, ActiveVersion: 1})
+	})
+	if err != nil {
+		return nil, err
+	}
+	record, err := decodeDeploymentEnvironment(doc.Payload)
+	if err != nil {
+		return nil, err
+	}
+	binding := &deploymentEnvironment{repo: repo, version: record.ActiveVersion, applied: record.Active}
+	c.Env.deployment.Store(binding)
+	return func() { c.Env.deployment.CompareAndSwap(binding, nil) }, nil
+}
+
+func (c *Config) DeploymentEnvironmentEnabled() bool {
+	return c.deploymentEnvironment() != nil
+}
+
+func (c *Config) deploymentEnvironment() *deploymentEnvironment {
+	if c == nil || c.Env == nil {
+		return nil
+	}
+	return c.Env.deployment.Load()
+}
+
+func (d *deploymentEnvironment) read(ctx context.Context) (int64, deploymentEnvironmentRecord, error) {
+	doc, ok, err := d.repo.ReadAfter(ctx, 0)
+	if err != nil {
+		return 0, deploymentEnvironmentRecord{}, err
+	}
+	if !ok {
+		return 0, deploymentEnvironmentRecord{}, ErrDeploymentEnvironmentUnavailable
+	}
+	record, err := decodeDeploymentEnvironment(doc.Payload)
+	return doc.Version, record, err
+}
+
+func (c *Config) GetDeploymentSettings(ctx context.Context) (DeploymentSettings, error) {
+	binding := c.deploymentEnvironment()
+	if binding == nil {
+		return DeploymentSettings{}, ErrDeploymentEnvironmentUnavailable
+	}
+	version, record, err := binding.read(ctx)
+	if err != nil {
+		return DeploymentSettings{}, err
+	}
+	out := DeploymentSettings{
+		Version: version, AppliedVersion: binding.version, ActiveVersion: record.ActiveVersion,
+		Pending:  !maps.Equal(record.Settings, record.Active) || binding.version != record.ActiveVersion,
+		Settings: make([]DeploymentSetting, 0, len(deploymentFields)),
+	}
+	for _, key := range slices.Sorted(maps.Keys(deploymentFields)) {
+		field := deploymentFields[key]
+		if field.dedicated {
+			continue
+		}
+		v, ok := record.Settings[key]
+		item := DeploymentSetting{Key: key, Kind: field.kind, Set: ok, Secret: field.secret}
+		if field.kind == "url" && ok {
+			if u, err := url.Parse(v); err == nil && (u.User != nil || u.RawQuery != "") {
+				item.Secret = true
+			}
+		}
+		if ok && !item.Secret {
+			item.Value = &v
+		}
+		out.Settings = append(out.Settings, item)
+	}
+	return out, nil
+}
+
+func (c *Config) SaveDeploymentSettings(ctx context.Context, version int64, changes map[string]*string) error {
+	if version < 1 || len(changes) == 0 {
+		return ErrDeploymentEnvironmentInput
+	}
+	for key, value := range changes {
+		field, ok := deploymentFields[key]
+		if !ok || field.dedicated || value != nil && !field.valid(*value) {
+			return ErrDeploymentEnvironmentInput
+		}
+	}
+	return c.changeDeploymentEnvironment(ctx, version, func(record *deploymentEnvironmentRecord) bool {
+		previous := maps.Clone(record.Settings)
+		for key, value := range changes {
+			if value == nil {
+				delete(record.Settings, key)
+			} else {
+				record.Settings[key] = *value
+			}
+		}
+		return !maps.Equal(previous, record.Settings)
+	})
+}
+
+func (c *Config) ActivateDeploymentSettings(ctx context.Context, version int64) (int64, error) {
+	if version < 1 {
+		return 0, ErrDeploymentEnvironmentInput
+	}
+	var activeVersion int64
+	err := c.changeDeploymentEnvironment(ctx, version, func(record *deploymentEnvironmentRecord) bool {
+		activeVersion = record.ActiveVersion
+		if maps.Equal(record.Settings, record.Active) {
+			return false
+		}
+		record.Active = maps.Clone(record.Settings)
+		record.ActiveVersion++
+		activeVersion = record.ActiveVersion
+		return true
+	})
+	return activeVersion, err
+}
+
+func (c *Config) changeDeploymentEnvironment(ctx context.Context, version int64, change func(*deploymentEnvironmentRecord) bool) error {
+	binding := c.deploymentEnvironment()
+	if binding == nil {
+		return ErrDeploymentEnvironmentUnavailable
+	}
+	_, err := binding.repo.ChangeAt(ctx, version, func(payload []byte) ([]byte, bool, error) {
+		record, err := decodeDeploymentEnvironment(payload)
+		if err != nil {
+			return nil, false, err
+		}
+		if !change(&record) {
+			return nil, false, nil
+		}
+		raw, err := json.Marshal(record)
+		return raw, err == nil, err
+	})
+	return err
+}
+
+func (f deploymentField) valid(value string) bool {
+	if strings.ContainsAny(value, "\r\n\x00") {
+		return false
+	}
+	switch f.kind {
+	case "integer":
+		_, err := strconv.Atoi(strings.TrimSpace(value))
+		return err == nil
+	case "url":
+		u, err := url.Parse(value)
+		return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil && u.Fragment == ""
+	default:
+		return true
+	}
+}

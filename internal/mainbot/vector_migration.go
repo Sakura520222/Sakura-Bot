@@ -14,12 +14,31 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/filelock"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
 	"github.com/Sakura520222/Sakura-Bot/internal/vectors"
 )
 
 func MigrateVectors(ctx context.Context, verifyOnly bool, out io.Writer) error {
 	cfg := config.Default()
+	if cfg.InPlaceSaaS() {
+		manager := db.NewMain(cfg)
+		if err := manager.OpenMain(ctx); err != nil {
+			return err
+		}
+		defer manager.Close()
+		keys, err := runtimeconfig.KeyRing(cfg, true)
+		if err != nil {
+			return err
+		}
+		detach, err := runtimeconfig.AttachExistingDeploymentEnvironment(ctx, cfg, manager.ScopedDB(), keys, database.DialectMySQL)
+		if err != nil {
+			return err
+		}
+		defer detach()
+	}
 	dir := cfg.VectorDBPath()
 	lock, err := lockVectorDirectory(ctx, dir)
 	if err != nil {

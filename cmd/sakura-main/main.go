@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -25,6 +26,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/channelidentity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/mediaassets"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
+	"github.com/Sakura520222/Sakura-Bot/internal/process"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
 	"github.com/Sakura520222/Sakura-Bot/internal/webapi"
 )
@@ -46,6 +48,7 @@ func run() int {
 	restoreConfig := flag.Int64("restore-default-config", 0, "将保留的配置版本恢复为新的当前版本")
 	expectedConfig := flag.Int64("expected-config-version", 0, "恢复前当前版本的乐观锁校验")
 	importConfig := flag.Bool("migrate-default-config", false, "幂等导入默认租户的本地运行配置")
+	migrateDeploymentEnv := flag.String("migrate-deployment-env", "", "核对已入库的 .env 配置。用 check 核对，或提供结果中的 plan_sha256 以备份并移出已入库的键")
 	exportState := flag.String("export-deployment-state", "", "导出默认租户配置、总结和投票状态到新的私有目录")
 	exportConfig := flag.String("export-default-config", "", "将当前运行配置导出到新建的私有文件以便回切")
 	migratePlatform := flag.Bool("migrate-platform", false, "执行平台数据库版本迁移后退出")
@@ -62,7 +65,7 @@ func run() int {
 		return 0
 	}
 	modes := 0
-	for _, enabled := range []bool{*guardBackfill, *adoptGuardGroups != "", *backfill, *adoptMedia, *restoreConfig != 0, *exportState != "", *importConfig, *exportConfig != "", *controlPlane, *setupOwner != "", *migratePlatform, *workflowArchive != "", *prepareMainWebhook, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors, *allInOne} {
+	for _, enabled := range []bool{*guardBackfill, *adoptGuardGroups != "", *backfill, *adoptMedia, *restoreConfig != 0, *exportState != "", *importConfig, *migrateDeploymentEnv != "", *exportConfig != "", *controlPlane, *setupOwner != "", *migratePlatform, *workflowArchive != "", *prepareMainWebhook, *webOnly, *loginUserBot, *migrateVectors, *verifyVectors, *allInOne} {
 		if enabled {
 			modes++
 		}
@@ -169,6 +172,13 @@ func run() int {
 		}
 		return 0
 	}
+	if *migrateDeploymentEnv != "" {
+		if err := migrateDeploymentEnvironment(ctx, config.Default(), *migrateDeploymentEnv); err != nil {
+			slog.Error("迁移部署配置失败", "error", err)
+			return 1
+		}
+		return 0
+	}
 	if *restoreConfig != 0 || *importConfig || *exportConfig != "" || *exportState != "" {
 		cfg := config.Default()
 		manager := db.NewMain(cfg)
@@ -233,8 +243,36 @@ func run() int {
 		return 0
 	}
 	if err := mainbot.Run(ctx, mainbot.Options{WebOnly: *webOnly, LoginUserBot: *loginUserBot, AllInOne: *allInOne}); err != nil {
+		if errors.Is(err, process.ErrServiceGroupReload) {
+			return process.ServiceGroupReloadExitCode
+		}
 		slog.Error("主 Bot 已退出", "error", err)
 		return 1
 	}
 	return 0
+}
+
+func migrateDeploymentEnvironment(ctx context.Context, cfg *config.Config, confirmation string) error {
+	if !cfg.InPlaceSaaS() {
+		return config.ErrDeploymentEnvironmentUnavailable
+	}
+	manager := db.NewMain(cfg)
+	if err := manager.OpenMain(ctx); err != nil {
+		return err
+	}
+	defer manager.Close()
+	keys, err := runtimeconfig.KeyRing(cfg, true)
+	if err != nil {
+		return err
+	}
+	detach, err := runtimeconfig.AttachExistingDeploymentEnvironment(ctx, cfg, manager.ScopedDB(), keys, database.DialectMySQL)
+	if err != nil {
+		return err
+	}
+	defer detach()
+	plan, err := cfg.MigrateDeploymentEnvironmentFile(ctx, confirmation)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(plan)
 }

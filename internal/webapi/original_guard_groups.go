@@ -47,6 +47,11 @@ func AdoptOriginalGuardGroups(ctx context.Context, cfg *config.Config, platform 
 	if err != nil {
 		return OriginalGuardGroupAdoption{}, err
 	}
+	detachEnv, err := runtimeconfig.AttachExistingDeploymentEnvironment(ctx, cfg, platform.Scoped(), keys, database.DialectMySQL)
+	if err != nil {
+		return OriginalGuardGroupAdoption{}, err
+	}
+	defer detachEnv()
 	document := runtimeconfig.New(platform.Scoped(), keys, database.DialectMySQL, nil)
 	readGroups := func() ([]int64, error) {
 		snapshot, found, err := document.ReadAfter(ctx, 0)

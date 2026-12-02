@@ -315,15 +315,21 @@ func runBot(
 		return fmt.Errorf("解析调度时区: %w", err)
 	}
 	tasks := scheduler.New(loc, logger)
-	assistant := process.NewQAManager(cfg, ".", logger)
+	var assistant *process.QAManager
+	var assistantCommands botcmd.QAController
 	var wikiLinks *qaruntime.WikiLinks
 	if allInOne {
 		wikiLinks = &qaruntime.WikiLinks{}
 		assistant = process.NewEmbeddedQAManager(ctx, cfg, logger, func(ctx context.Context) error {
 			return qaruntime.RunEmbedded(ctx, cfg, logger, wikiLinks, opts.assistantAPI)
 		})
+	} else if !originalWorker && !cfg.QABotExternal() {
+		assistant = process.NewQAManager(cfg, ".", logger)
 	}
-	defer assistant.Stop(5 * time.Second)
+	if assistant != nil {
+		defer assistant.Stop(5 * time.Second)
+		assistantCommands = assistantControl{assistant}
+	}
 	defer func() {
 		grace, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -367,7 +373,7 @@ func runBot(
 	router := botcmd.NewRouter(botcmd.Deps{
 		Config: cfg, BotClient: botClient, UserBot: func() botcmd.UserBotController { return user },
 		SummaryService: summaries, TimeManager: timeManager, Scheduler: schedulerControl{tasks},
-		QAManager: assistantControl{assistant}, DB: manager, VectorClearer: vectorIndex, GuardHandler: guardService, WikiHandler: wikiRuntime,
+		QAManager: assistantCommands, DB: manager, VectorClearer: vectorIndex, GuardHandler: guardService, WikiHandler: wikiRuntime,
 		TriggerRestart: restart, TriggerReleaseRestart: releaseRestart, TriggerShutdown: stop, WorkDir: ".", Logger: logger,
 		SharedMenus: sharedMenus,
 	})
@@ -516,7 +522,10 @@ func runBot(
 		deps.BotClient, deps.UserBot, deps.CommandRouter = bot, user, router
 		deps.Scheduler, deps.SummaryService, deps.TimeManager, deps.PollRegenerations = tasks, summaries, timeManager, polls.RegenStore()
 		deps.Vector, deps.Embedding, deps.Images, deps.HistoryClient = retrieval, embedding, images, legacyHistory
-		deps.Guard, deps.QAManager, deps.TriggerRestart, deps.Wiki = guardService, assistant, restart, wikiRuntime
+		deps.Guard, deps.TriggerRestart, deps.Wiki = guardService, restart, wikiRuntime
+		if assistant != nil {
+			deps.QAManager = assistant
+		}
 		if wikiLinks != nil {
 			deps.LocalWikiAssistant = wikiLinks.Assistant
 		}
@@ -627,7 +636,7 @@ func runBot(
 			})
 		}
 		tasks.Start(runCtx)
-		if originalWorker || cfg.QABotExternal() {
+		if assistant == nil {
 			logger.Info("问答 Bot 运行于外部独立服务模式（QA_BOT_EXEC_MODE=external），跳过本地子进程拉起")
 		} else if cfg.QABotEnabled() && cfg.QABotToken() != "" {
 			if result := assistant.Start(); !result.Success {

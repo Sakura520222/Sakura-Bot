@@ -2,13 +2,13 @@
 
 > **权威架构总纲：** [Sakura-Bot 3.0 Architecture RFC.md](./Sakura-Bot%203.0%20Architecture%20RFC.md)（Draft 2.2）  
 > **实施分支：** `feat/saas-3.0`（基于 `main` v2.6.4 `8610ce0` 切出）  
-> **最后更新：** 2026-12-01
+> **最后更新：** 2026-12-02
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `281c30d`（V69，见 §5.82）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行 `df9a19c`（V69，见 §5.83）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，访问端口为 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 通过 MTProto 接收，助手通过 Webhook 接收。[原登录入口](https://pd.firefly520.top/login)
 >
-> 本次升级的回滚点见 §5.82。下次 Webhook 交接需基于本次修订构建，按 §5.37 的条件切换。
+> 本次升级的回滚点见 §5.83。下次 Webhook 交接需基于本次修订构建，按 §5.37 的条件切换。
 
 ---
 
@@ -1054,6 +1054,13 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - `@zaihuapd` 的历史核对失败与 Telegram UserBot 限流记录对应。读取消息时识别 Telegram 返回的等待时间，等到指定时间再继续核对。已经确认的计数、查询断点和普通失败重试额度均保留。
 - 隔离 MySQL 验证了 `FLOOD_WAIT_73` 场景中的等待时间、任务领取条件和下一批消息 ID。生产原任务状态为失败，保留 `#2752` 续跑断点。原 8081 WebUI、MySQL、Redis 和两个接收器均已复核。
 - 现行镜像为 `sha256:0648fedc38fd2b39db095f4636c1115f56c5185edfa52f43a719e262499ca59f`。回滚点在 `/root/Sakura-Bot/backups/original-wiki-history-recovery.38fc1t6s/`，对应 `34a0384`。发布包在 `D:\Sakura-Bot-releases\saas-inplace-281c30d`。
+
+## 5.83 原实例应用环境配置迁移
+
+- `data/.env` 中 18 项应用参数已迁入 MySQL 加密配置，包含模型默认值、助手配额、举报管理员、监控令牌和云端 UserBot 开关。52 项启动配置继续提供数据库连接、密钥、Bot 身份与基础设施连接。平台所有者可在「平台运维 → 运行配置 → 部署配置」编辑、保存和应用。云端 UserBot 开关在 Telegram 账号页。首次上线与回切使用[原地迁移命令](../deploy/saas-inplace.md#将应用环境参数迁到后台)。
+- 隔离 MySQL 验证了加密入库、移出旧键后的启动回读、并发版本校验和敏感值遮罩。桌面与手机宽度验证了保存、应用和状态回读。应用配置会重载原进程组。外部助手由进程组管理，主进程只在持有本地助手时注册本地健康检查。
+- 第一次切换的校验将空键清单判为错误，已自动恢复旧镜像和原文件。修正校验后完成上线，逐项核对源值、备份及精简后的启动文件，原 8081 和两个接收器通过复核。
+- 镜像为 `sha256:fe7984ce40800acabb71ac61915ee6c08c89021d45a7f52b0104ac718c8e04e6`。回切文件、旧 WebUI 和数据库备份保存在 `/root/Sakura-Bot/backups/original-deployment-environment.zsz4npo3/`，对应 `281c30d`。发布包在 `D:\Sakura-Bot-releases\saas-inplace-df9a19c`。
 
 ## 6. 验证命令速查（供接手者复核）
 

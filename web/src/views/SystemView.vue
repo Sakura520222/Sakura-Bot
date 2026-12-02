@@ -272,6 +272,10 @@
         </section>
       </n-tab-pane>
 
+      <n-tab-pane v-if="session?.is_platform_owner && session.deploy_mode === 'saas'" name="deployment" :tab="t('deployment_env.title')">
+        <DeploymentSettingsPanel />
+      </n-tab-pane>
+
       <!-- ============ 页签二：运行日志 ============ -->
       <n-tab-pane name="logs" tab="运行日志">
         <div class="panel">
@@ -513,6 +517,7 @@ import { useDialog, useMessage } from "naive-ui";
 import type { DataTableColumns } from "naive-ui";
 import { useAuthSession } from "@/api/auth";
 import { useI18n } from "@/i18n";
+import DeploymentSettingsPanel from "./admin/DeploymentSettingsPanel.vue";
 import { formatUptime } from "@/utils/formatters";
 import { ChannelOutlined, DatabaseOutlined, RobotOutlined, TerminalOutlined } from "@/components/icons";
 import {

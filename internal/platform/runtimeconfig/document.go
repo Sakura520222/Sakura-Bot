@@ -18,6 +18,7 @@ import (
 )
 
 const runtimeNamespace = "runtime_config_v1"
+const deploymentEnvironmentNamespace = "deployment_environment_v1"
 
 type Document struct {
 	namespace string
@@ -29,6 +30,25 @@ type Document struct {
 
 func New(db *database.ScopedDB, ring *crypto.KeyRing, dialect database.Dialect, redis *sharedcache.Store) *Document {
 	return &Document{namespace: runtimeNamespace, db: db, ring: ring, dialect: dialect, redis: redis}
+}
+
+func NewDeploymentEnvironment(db *database.ScopedDB, ring *crypto.KeyRing, dialect database.Dialect) *Document {
+	return &Document{namespace: deploymentEnvironmentNamespace, db: db, ring: ring, dialect: dialect}
+}
+
+// AttachExistingDeploymentEnvironment serves one-off commands, which can also
+// run while the legacy bootstrap file is still authoritative.
+func AttachExistingDeploymentEnvironment(ctx context.Context, cfg *config.Config, db *database.ScopedDB, ring *crypto.KeyRing, dialect database.Dialect) (func(), error) {
+	if !cfg.InPlaceSaaS() || cfg.DeploymentEnvironmentEnabled() {
+		return func() {}, nil
+	}
+	store := NewDeploymentEnvironment(db, ring, dialect)
+	if _, exists, err := store.ReadAfter(ctx, 0); err != nil {
+		return nil, err
+	} else if !exists {
+		return func() {}, nil
+	}
+	return cfg.AttachDeploymentEnvironment(ctx, store)
 }
 
 // This compatibility document belongs to the deployment's original tenant.
@@ -115,6 +135,10 @@ func (d *Document) Initialize(ctx context.Context, seed func() ([]byte, error)) 
 func (d *Document) Change(ctx context.Context, transform func([]byte) ([]byte, bool, error)) (config.VersionedDocument, error) {
 	return d.change(ctx, 0, transform)
 }
+
+func (d *Document) ChangeAt(ctx context.Context, expected int64, transform func([]byte) ([]byte, bool, error)) (config.VersionedDocument, error) {
+	return d.change(ctx, expected, transform)
+}
 func (d *Document) change(ctx context.Context, expected int64, transform func([]byte) ([]byte, bool, error)) (config.VersionedDocument, error) {
 	ctx = legacyContext(ctx)
 	var out config.VersionedDocument
@@ -149,7 +173,8 @@ func (d *Document) change(ctx context.Context, expected int64, transform func([]
 			return err
 		}
 		now := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
-		if d.namespace == runtimeNamespace {
+		history := d.namespace == runtimeNamespace || d.namespace == deploymentEnvironmentNamespace
+		if history {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO runtime_config_history (tenant_id,namespace,version,payload,changed_at) VALUES(?,?,?,?,?)`, tenant.DefaultTenantID, d.namespace, out.Version, old, now); err != nil {
 				return err
 			}
@@ -172,7 +197,7 @@ func (d *Document) change(ctx context.Context, expected int64, transform func([]
 		if d.namespace == summaryNamespace {
 			return projectWatermarks(ctx, tx, []byte(plain), data, d.dialect)
 		}
-		if d.namespace != runtimeNamespace {
+		if !history {
 			return nil
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM runtime_config_history WHERE tenant_id=? AND namespace=? AND version<?`, tenant.DefaultTenantID, d.namespace, out.Version-20)
@@ -204,8 +229,17 @@ func Attach(ctx context.Context, cfg *config.Config, db *database.PlatformDB, di
 		return nil, err
 	}
 	store := New(db.Scoped(), keys, dialect, redis)
+	detachEnv := func() {}
+	if cfg.InPlaceSaaS() {
+		environment := NewDeploymentEnvironment(db.Scoped(), keys, dialect)
+		detachEnv, err = cfg.AttachDeploymentEnvironment(ctx, environment)
+		if err != nil {
+			return nil, err
+		}
+	}
 	detach, err := cfg.AttachDocument(ctx, store)
 	if err != nil {
+		detachEnv()
 		return nil, err
 	}
 	running, cancel := context.WithCancel(ctx)
@@ -246,5 +280,5 @@ func Attach(ctx context.Context, cfg *config.Config, db *database.PlatformDB, di
 			}
 		}
 	}()
-	return func() { cancel(); <-done; <-subDone; detach() }, nil
+	return func() { cancel(); <-done; <-subDone; detach(); detachEnv() }, nil
 }

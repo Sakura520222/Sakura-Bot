@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/process"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -58,6 +59,16 @@ func superviseOriginal(ctx context.Context, cfg *config.Config) error {
 	if e != nil {
 		return e
 	}
+	for ctx.Err() == nil {
+		if err := runOriginalRoles(ctx, exe, roles); !errors.Is(err, process.ErrServiceGroupReload) {
+			return err
+		}
+		slog.Info("重新加载原服务进程组")
+	}
+	return nil
+}
+
+func runOriginalRoles(ctx context.Context, exe string, roles []childRole) error {
 	group, run := errgroup.WithContext(ctx)
 	for _, role := range roles {
 		path := filepath.Join(filepath.Dir(exe), role.name)
@@ -66,6 +77,7 @@ func superviseOriginal(ctx context.Context, cfg *config.Config) error {
 		}
 		group.Go(func() error {
 			cmd := exec.CommandContext(run, path, role.args...)
+			cmd.Env = append(os.Environ(), process.ServiceGroupChildEnv+"=true")
 			cmd.Stdin = nil
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
@@ -80,6 +92,10 @@ func superviseOriginal(ctx context.Context, cfg *config.Config) error {
 			err := cmd.Run()
 			if run.Err() != nil {
 				return nil
+			}
+			var exit *exec.ExitError
+			if role.name == "sakura-main" && errors.As(err, &exit) && exit.ExitCode() == process.ServiceGroupReloadExitCode {
+				return process.ErrServiceGroupReload
 			}
 			if err == nil {
 				return fmt.Errorf("original service role %s stopped", role.name)

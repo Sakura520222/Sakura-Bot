@@ -40,9 +40,8 @@ const (
 // Config 聚合 env 快照、config.json 热读器、事务持久化与配置事件总线。
 type Config struct {
 	// Env 是不可变的进程环境 + data/.env 快照。
-	Env                    *Env
-	envPath                string
-	hostedUserBotsOverride atomic.Pointer[bool]
+	Env     *Env
+	envPath string
 
 	shared  atomic.Pointer[sharedDocument]
 	runtime *RuntimeJSON

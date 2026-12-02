@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -14,14 +13,10 @@ import (
 )
 
 func TestHostedUserBotSettingsOwnerCanApplyOneDeploymentFlag(t *testing.T) {
-	dir := t.TempDir()
-	env, json := filepath.Join(dir, ".env"), filepath.Join(dir, "config.json")
-	const original = "# keep\r\nSAKURA_DEPLOY_MODE=saas\r\nSAKURA_IN_PLACE=true\r\nTELEGRAM_API_ID=1\r\nTELEGRAM_API_HASH=fixture\r\nSAKURA_MASTER_KEK=v1:synthetic-userbot-setting-fixture\r\n"
-	if err := os.WriteFile(env, []byte(original), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	const original = "TELEGRAM_API_ID=1\r\nTELEGRAM_API_HASH=fixture\r\n"
+	fixture := newDeploymentSettingsFixture(t, original)
 	var restarts []string
-	s := Server{deps: Deps{Config: config.New(env, json), TriggerRestart: func(reason string) { restarts = append(restarts, reason) }}}
+	s := Server{deps: Deps{Config: fixture.cfg, TriggerRestart: func(reason string) { restarts = append(restarts, reason) }}}
 	request := func(method, input string, owner bool, status int) string {
 		t.Helper()
 		r := httptest.NewRequest(method, hostedUserBotSettingsPath, strings.NewReader(input))
@@ -39,12 +34,13 @@ func TestHostedUserBotSettingsOwnerCanApplyOneDeploymentFlag(t *testing.T) {
 		t.Fatalf("unexpected initial settings: %s", body)
 	}
 	request(http.MethodPut, `{"enabled":true}`, true, http.StatusOK)
-	if len(restarts) != 1 || restarts[0] != "hosted_userbots_setting" || !s.deps.Config.HostedUserBotsEnabled() || !config.New(env, json).HostedUserBotsEnabled() {
-		t.Fatal("flag did not reach both boot paths")
+	if len(restarts) != 1 || restarts[0] != config.ApplyDeploymentEnvironment || !fixture.reboot(t).HostedUserBotsEnabled() {
+		t.Fatal("flag was not committed for the next service group")
 	}
+	s.deps.Config = fixture.reboot(t)
 	request(http.MethodPut, `{"enabled":false}`, true, http.StatusOK)
-	data, err := os.ReadFile(env)
-	if err != nil || string(data) != original+"SAKURA_HOSTED_USERBOTS=false\r\n" || s.deps.Config.HostedUserBotsEnabled() {
-		t.Fatal("other deployment settings changed")
+	data, err := os.ReadFile(fixture.envPath)
+	if err != nil || string(data) != fixture.fileContents || fixture.reboot(t).HostedUserBotsEnabled() {
+		t.Fatal("database toggle changed the bootstrap file or the next generation still has hosted UserBots enabled")
 	}
 }

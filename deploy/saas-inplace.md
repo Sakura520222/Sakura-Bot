@@ -16,6 +16,19 @@
 
 首次平台所有者由部署者在服务器用 `sakura-main --bootstrap-owner` 建立。自部署如需在 WebUI 创建首个管理员，先在服务端配置至少 32 字符的随机 `WEBUI_SETUP_TOKEN`。已有管理员仍使用原密码登录。
 
+### 将应用环境参数迁到后台
+
+支持迁移的应用参数在原地 SaaS 启动时导入现有的 MySQL 加密配置库。平台所有者可在「平台运维 → 运行配置 → 部署配置」保存模型默认参数、助手配额、举报管理员及监控令牌，再选择「应用并重启」。后台只接受敏感值的替换和清除。主 Bot、助手和 Worker 会读入同一份已应用配置。云端 UserBot 继续通过 Telegram 账号页的开关管理。
+
+MySQL 连接、主密钥、Bot 凭据、接收方式、对外监听和基础设施连接由启动环境提供。新版服务通过健康检查后，核对 `data/.env` 中已经入库且值一致的应用参数：
+
+```bash
+docker exec sakura-bot sakura-main --migrate-deployment-env=check
+docker exec sakura-bot sakura-main --migrate-deployment-env="$plan_sha256"
+```
+
+从第一条命令的 JSON 结果取得 `plan_sha256`。执行命令以私有文件备份原 `.env`，再移出核对通过的键。输出包含键名与备份路径。回切到本功能上线前的镜像时，先恢复这份完整 `.env`。
+
 ### 接入原 Guard 群组
 
 在原容器中核对已启用的旧 Guard 群组。主 Bot 权限和 `REPORT_ADMIN_IDS` 中的管理员归属沿用社区绑定的 Telegram 校验。已归属其他社区或租户的群组计入冲突。

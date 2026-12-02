@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 // QA 进程消费的全部环境键（清单来源：行为规格 §4，逐项对齐 core/settings.py
@@ -139,7 +140,8 @@ const (
 // Env 是不可变的进程环境 + data/.env 覆盖快照。
 // .env 值覆盖进程环境（对齐 settings.py:34 的 override=True）。
 type Env struct {
-	values map[string]string
+	values     map[string]string
+	deployment atomic.Pointer[deploymentEnvironment]
 }
 
 // NewEnv 构建环境快照：先拷贝进程环境，再解析 dataEnvPath（存在时）覆盖同名键。
@@ -221,18 +223,25 @@ func stripPairedQuotes(v string) string {
 // Lookup 返回键值与是否存在；快照内“存在但为空”会以 ("", true) 返回，
 // 与 os.LookupEnv 语义一致（qa_bot.py:94 依赖该区分）。
 func (e *Env) Lookup(key string) (string, bool) {
+	if binding := e.deployment.Load(); binding != nil {
+		if _, managed := deploymentFields[key]; managed {
+			v, ok := binding.applied[key]
+			return v, ok
+		}
+	}
 	v, ok := e.values[key]
 	return v, ok
 }
 
 // Get 等价 os.getenv(key)：不存在返回空串。
 func (e *Env) Get(key string) string {
-	return e.values[key]
+	v, _ := e.Lookup(key)
+	return v
 }
 
 // GetDefault 等价 os.getenv(key, def)：仅当键不存在时用默认值。
 func (e *Env) GetDefault(key, def string) string {
-	if v, ok := e.values[key]; ok {
+	if v, ok := e.Lookup(key); ok {
 		return v
 	}
 	return def
@@ -244,7 +253,7 @@ func (e *Env) GetIntDef(key string, def int64) int64 {
 	if e == nil {
 		return def
 	}
-	raw, ok := e.values[key]
+	raw, ok := e.Lookup(key)
 	if !ok {
 		return def
 	}
@@ -260,7 +269,7 @@ func (e *Env) GetNativeIntDef(key string, def int) int {
 	if e == nil {
 		return def
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(e.values[key]))
+	n, err := strconv.Atoi(strings.TrimSpace(e.Get(key)))
 	if err != nil {
 		return def
 	}
@@ -272,7 +281,7 @@ func (e *Env) GetBoolDef(key string, def bool) bool {
 	if e == nil {
 		return def
 	}
-	raw, ok := e.values[key]
+	raw, ok := e.Lookup(key)
 	if !ok {
 		return def
 	}

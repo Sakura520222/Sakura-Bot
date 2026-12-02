@@ -26,7 +26,7 @@ func (s *Server) handleHostedUserBotSettings(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	cfg := s.deps.Config
-	state := hostedUserBotSettings{Editable: cfg.InPlaceSaaS() && s.deps.TriggerRestart != nil, Running: s.deps.HostedUserBots != nil}
+	state := hostedUserBotSettings{Editable: cfg.DeploymentEnvironmentEnabled() && s.deps.TriggerRestart != nil, Running: s.deps.HostedUserBots != nil}
 	if cfg != nil {
 		state.Enabled = cfg.HostedUserBotsEnabled()
 	}
@@ -60,12 +60,13 @@ func (s *Server) handleHostedUserBotSettings(w http.ResponseWriter, r *http.Requ
 		writeV1Error(w, http.StatusServiceUnavailable, "HOSTED_USERBOTS_SAVE_FAILED", "保存云端 UserBot 部署设置失败", nil)
 		return
 	}
-	if state.Enabled != enabled {
+	changed := state.Enabled != enabled
+	if changed {
 		s.recordAudit(r, "hosted_userbots.settings", "deployment", "enabled="+strconv.FormatBool(enabled), true, "已保存云端 UserBot 部署设置", 0)
 		state.Enabled = enabled
 	}
 	writeV1OK(w, http.StatusOK, state, "")
-	if state.Running != enabled {
-		s.deps.TriggerRestart("hosted_userbots_setting")
+	if changed || state.Running != enabled {
+		s.deps.TriggerRestart(config.ApplyDeploymentEnvironment)
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/process"
 	"github.com/Sakura520222/Sakura-Bot/internal/qaruntime"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/Sakura520222/Sakura-Bot/internal/webapi"
@@ -109,9 +110,13 @@ func run(ctx context.Context, cfg *config.Config, opts Options) error {
 	for ctx.Err() == nil {
 		runCtx, stop := context.WithCancel(ctx)
 		var restart atomic.Bool
+		var restartGroup atomic.Bool
 		var pendingRelease atomic.Pointer[stagedRelease]
 		requestRestart := func(reason string) {
 			logger.Info("正在重启主 Bot", "reason", reason)
+			if reason == config.ApplyDeploymentEnvironment && cfg.InPlaceSaaS() && os.Getenv(process.ServiceGroupChildEnv) == "true" {
+				restartGroup.Store(true)
+			}
 			restart.Store(true)
 			stop()
 		}
@@ -130,6 +135,9 @@ func run(ctx context.Context, cfg *config.Config, opts Options) error {
 		}
 		if staged := pendingRelease.Load(); staged != nil && ctx.Err() == nil {
 			return restartRelease(*staged)
+		}
+		if restartGroup.Load() && ctx.Err() == nil {
+			return process.ErrServiceGroupReload
 		}
 		if !restart.Load() {
 			break

@@ -100,6 +100,64 @@ func TestMySQLEncryptedRuntimeConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer detachB()
+	t.Run("deployment environment", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		envPath := filepath.Join(dir, ".env")
+		const secret = "synthetic-deployment-secret"
+		const bootstrap = "SAKURA_IN_PLACE=true\r\nMYSQL_HOST=fixture-db\r\n"
+		legacy := bootstrap + "LLM_API_KEY=" + secret + "\r\nLLM_MODEL=legacy\r\n"
+		if err := os.WriteFile(envPath, []byte(legacy), 0600); err != nil {
+			t.Fatal(err)
+		}
+		keys, err := KeyRing(a, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := NewDeploymentEnvironment(pdb.Scoped(), keys, database.DialectMySQL)
+		start := func() *config.Config {
+			t.Helper()
+			cfg := config.New(envPath, filepath.Join(dir, "config.json"))
+			detach, err := cfg.AttachDeploymentEnvironment(ctx, store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(detach)
+			return cfg
+		}
+		cfg := start()
+		var encrypted string
+		if err := db.QueryRowContext(ctx, `SELECT payload FROM tenant_configs WHERE tenant_id=? AND namespace=?`, tenant.DefaultTenantID, deploymentEnvironmentNamespace).Scan(&encrypted); err != nil {
+			t.Fatal(err)
+		}
+		if encrypted == "" || strings.Contains(encrypted, secret) {
+			t.Fatal("deployment credential was not encrypted")
+		}
+		plan, err := cfg.MigrateDeploymentEnvironmentFile(ctx, "check")
+		if err != nil || len(plan.Keys) != 2 {
+			t.Fatalf("unexpected migration plan %v %v", plan, err)
+		}
+		if _, err := cfg.MigrateDeploymentEnvironmentFile(ctx, plan.Fingerprint); err != nil {
+			t.Fatal(err)
+		}
+		cfg = start()
+		if cfg.Env.Get("MYSQL_HOST") != "fixture-db" || cfg.Env.Get(config.KeyLLMAPIKey) != secret || cfg.Env.Get(config.KeyLLMModel) != "legacy" {
+			t.Fatal("the trimmed environment did not boot with the previous settings")
+		}
+		next := "approved"
+		if err := cfg.SaveDeploymentSettings(ctx, 1, map[string]*string{config.KeyLLMModel: &next}); err != nil {
+			t.Fatal(err)
+		}
+		if cfg := start(); cfg.Env.Get(config.KeyLLMModel) != "legacy" {
+			t.Fatal("saved settings became active before confirmation")
+		}
+		if n, err := cfg.ActivateDeploymentSettings(ctx, 2); err != nil || n != 2 {
+			t.Fatalf("activation revision %d: %v", n, err)
+		}
+		if cfg := start(); cfg.Env.Get(config.KeyLLMModel) != next {
+			t.Fatal("the approved deployment configuration was not reused on boot")
+		}
+	})
 	if got := b.RawSnapshot()["integration_private_key"]; got != "synthetic-secret-value" {
 		t.Fatal("missing decrypted settings")
 	}

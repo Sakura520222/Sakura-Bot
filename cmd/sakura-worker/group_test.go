@@ -3,11 +3,16 @@
 package main
 
 import (
-	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/process"
 )
 
 func TestOriginalRoleGroup(t *testing.T) {
@@ -40,4 +45,60 @@ func TestOriginalRoleGroup(t *testing.T) {
 			t.Fatal("duplicate or unconfigured receiver accepted")
 		}
 	}
+}
+
+func TestOriginalGroupReloadDrainsExternalQA(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("SAKURA_GROUP_TEST_DIR", dir)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roles := []childRole{
+		{name: "sakura-main", args: []string{"-test.run=^TestGroupFixtureChild$"}},
+		{name: "sakura-qa", args: []string{"-test.run=^TestGroupFixtureChild$"}},
+	}
+	for _, role := range roles {
+		path := filepath.Join(dir, role.name)
+		if runtime.GOOS == "windows" {
+			path += ".exe"
+		}
+		if err := os.WriteFile(path, data, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := time.Now()
+	if err := runOriginalRoles(t.Context(), filepath.Join(dir, "supervisor"), roles); !errors.Is(err, process.ErrServiceGroupReload) {
+		t.Fatalf("unexpected process group result: %v", err)
+	}
+	if time.Since(started) >= 25*time.Second {
+		t.Fatal("the group did not stop waiting for the old assistant")
+	}
+}
+
+func TestGroupFixtureChild(t *testing.T) {
+	dir := os.Getenv("SAKURA_GROUP_TEST_DIR")
+	if dir == "" || os.Getenv(process.ServiceGroupChildEnv) != "true" {
+		return
+	}
+	ready := filepath.Join(dir, "assistant-started")
+	if strings.HasPrefix(filepath.Base(os.Args[0]), "sakura-qa") {
+		if err := os.WriteFile(ready, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Second)
+		return
+	}
+	until := time.Now().Add(5 * time.Second)
+	for time.Now().Before(until) {
+		if _, err := os.Stat(ready); err == nil {
+			os.Exit(process.ServiceGroupReloadExitCode)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("assistant did not start")
 }

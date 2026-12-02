@@ -50,17 +50,19 @@ func registerJobs(
 	registerSummaryJobs(tasks, cfg, summaries, logger)
 	tasks.AddInterval("check_requests", "communication", 30*time.Second, 30*time.Second, false, requests.CheckPendingRequests)
 	tasks.AddInterval("check_submissions", "communication", 30*time.Second, 30*time.Second, false, reviews.CheckPendingSubmissions)
-	tasks.AddInterval("qa_bot_health_check", "assistant", time.Minute, time.Minute, false, func(ctx context.Context) {
-		healthy, restart, message := assistant.CheckHealth()
-		if !healthy {
-			logger.Warn("助手健康检查失败", "message", message)
-		}
-		if restart && ctx.Err() == nil {
-			if result := assistant.Start(); !result.Success {
-				logger.Warn("恢复助手失败", "message", result.Message)
+	if assistant != nil {
+		tasks.AddInterval("qa_bot_health_check", "assistant", time.Minute, time.Minute, false, func(ctx context.Context) {
+			healthy, restart, message := assistant.CheckHealth()
+			if !healthy {
+				logger.Warn("助手健康检查失败", "message", message)
 			}
-		}
-	})
+			if restart && ctx.Err() == nil {
+				if result := assistant.Start(); !result.Success {
+					logger.Warn("恢复助手失败", "message", result.Message)
+				}
+			}
+		})
+	}
 	daily, _ := scheduler.DailyCron(3, 0)
 	tasks.AddCron("cleanup_poll_regenerations", "maintenance", daily, false, func(ctx context.Context) {
 		polls.RegenStore().CleanupOld(30)
