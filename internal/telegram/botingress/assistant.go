@@ -414,6 +414,14 @@ func (r *Runtime) runAssistant(parent context.Context, e entry) error {
 		if r.assistantEngine == nil {
 			return r.retry(parent, e)
 		}
+		if e.body.Destination > 0 {
+			locale, err := r.privateAssistantLocale(ctx, e)
+			if err != nil {
+				return r.retry(parent, e)
+			}
+			tc.Locale, g.Locale = locale, locale
+			ctx = tenant.WithContext(ctx, tc)
+		}
 		verify := func(check context.Context) error { _, _, err := r.assistantGrant(check, e); return err }
 		text, refs, err := r.assistantEngine.AnswerTelegram(ctx, g, e.body.Command, e.body.Question, "tg-assistant-"+formatID(r.botID)+"-"+formatID(e.id), verify)
 		if err != nil {
@@ -444,6 +452,23 @@ func (r *Runtime) runAssistant(parent context.Context, e entry) error {
 	return r.deliverAssistant(ctx, parent, e, reply)
 }
 
+func (r *Runtime) privateAssistantLocale(ctx context.Context, e entry) (string, error) {
+	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: e.tenant})
+	row, err := r.db.Scoped().QueryRowContext(ctx, `SELECT COALESCE(u.locale,''),t.default_locale FROM tenants t
+ LEFT JOIN user_identities i ON i.provider='telegram_oidc' AND i.subject=?
+ LEFT JOIN tenant_members m ON m.tenant_id=? AND m.user_id=i.user_id AND m.status='active'
+ LEFT JOIN platform_users u ON u.id=m.user_id AND u.status='active'
+ WHERE t.id=?`, formatID(e.body.User), e.tenant, e.tenant)
+	if err != nil {
+		return "", err
+	}
+	var personal, tenantDefault string
+	if err = row.Scan(&personal, &tenantDefault); err != nil {
+		return "", err
+	}
+	return i18n.ResolvePersonalLocale(personal, "", tenantDefault, ""), nil
+}
+
 func (r *Runtime) genericReply(ctx, parent context.Context, e entry, key string) error {
 	// Help contains no private evidence. A forwarded, unbound or anonymous actor cannot enter this route.
 	group, err := r.repo.ResolveChatOwner(ctx, e.body.ChatID)
@@ -460,7 +485,11 @@ func (r *Runtime) genericReply(ctx, parent context.Context, e entry, key string)
 		return r.retry(parent, e)
 	}
 	var locale string
-	err = r.db.Raw().QueryRowContext(ctx, `SELECT locale FROM communities WHERE tenant_id=? AND id=?`, e.tenant, e.body.Community).Scan(&locale)
+	if e.body.Destination > 0 {
+		locale, err = r.privateAssistantLocale(ctx, e)
+	} else {
+		err = r.db.Raw().QueryRowContext(ctx, `SELECT locale FROM communities WHERE tenant_id=? AND id=?`, e.tenant, e.body.Community).Scan(&locale)
+	}
 	if err != nil {
 		return r.retry(parent, e)
 	}

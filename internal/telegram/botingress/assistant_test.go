@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
+	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -144,7 +145,7 @@ func exerciseAssistant(t *testing.T, db *sql.DB, d database.Dialect) {
 	}
 	// Platform registration and Telegram admin status are independent facts.
 	now := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
-	_, err = db.Exec(`INSERT INTO platform_users(id,username,display_name,status,locale,timezone,is_platform_owner,created_at,updated_at) VALUES(?,?,'fixture','active','en-US','UTC',FALSE,?,?)`, actor, "u-"+actor, now, now)
+	_, err = db.Exec(`INSERT INTO platform_users(id,username,display_name,status,locale,timezone,is_platform_owner,created_at,updated_at) VALUES(?,?,'fixture','active','ja-JP','UTC',FALSE,?,?)`, actor, "u-"+actor, now, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,10 +171,14 @@ func exerciseAssistant(t *testing.T, db *sql.DB, d database.Dialect) {
 	}
 	grant = grants[0]
 	var during func()
+	wantLocale := i18n.LangEnUS
 	r.UseAssistantEngine(modelFixture(func(c context.Context, g AssistantGrant, op, p, k string, verify func(context.Context) error) (string, []knowledgearchive.Source, error) {
 		current, _ := tenant.FromContext(c)
 		if current.TenantID != ten.ID || g.Source != channel.ID || !strings.HasPrefix(k, "tg-assistant-43-") {
 			t.Fatal("incorrect billed scope")
+		}
+		if current.Locale != wantLocale || g.Locale != wantLocale {
+			t.Fatalf("unexpected reply locales context=%s grant=%s want=%s", current.Locale, g.Locale, wantLocale)
 		}
 		if err := verify(c); err != nil {
 			return "", nil, err
@@ -243,7 +248,9 @@ func exerciseAssistant(t *testing.T, db *sql.DB, d database.Dialect) {
 	if submit(3, 55, 55, "private", "/summary "+formatID(groupID)+" news", "", "assistant-secret") != 200 {
 		t.Fatal("DM intake")
 	}
+	wantLocale = i18n.LangJaJP
 	process()
+	wantLocale = i18n.LangEnUS
 	if state(3) != "done" || modelCalls.Load() != 2 {
 		t.Fatal("linked admin DM")
 	}
@@ -271,6 +278,18 @@ func exerciseAssistant(t *testing.T, db *sql.DB, d database.Dialect) {
 	process()
 	if state(7) != "rejected" || sends.Load() != 2 {
 		t.Fatal("revoked grant leaked reply")
+	}
+	in(8, 55, "/help")
+	process()
+	if state(8) != "done" || last.Load() != i18n.TLang(i18n.LangEnUS, "assistant.help", nil) {
+		t.Fatal("group help did not use the community language")
+	}
+	if submit(9, 55, 55, "private", "/help "+formatID(groupID), "", "assistant-secret") != 200 {
+		t.Fatal("private help intake")
+	}
+	process()
+	if state(9) != "done" || last.Load() != i18n.TLang(i18n.LangJaJP, "assistant.help", nil) {
+		t.Fatal("private help did not use the linked user's language")
 	}
 	_, err = r.linkedActor(ctx, ten.ID, co.ID, 88)
 	if err != nil {
