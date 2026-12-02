@@ -1143,6 +1143,7 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 定向回归覆盖 Stripe 入账与 PaymentIntent 同事务提交、关联写入失败的回滚，以及隔离 MySQL V72 样本在 V73 上重复迁移和旧订单结算。生产迁移记录已应用 `73 stripe_checkout_claims`。运行镜像与验证记录保存在 `/root/sakura-stripe-settle.4mJlbyWm/run/`，其中 `native-deploy.json` 记录本次替换。
 - 公网和原 8081 的就绪状态及源码版本一致，`/login`、`/wiki/admin`、`/forwarding` 的入口 JS 和 CSS 字节一致。Cloudflare 为公网 HTML 注入挑战代码。支付配置接口的匿名请求返回 401。
 - 主 Bot 的 MTProto 心跳和助手 Webhook 消费连接均已复核。替换后重新累计原接收器的观察时间。复核时 Telegram 上游有 668 条待投递更新、551 秒连续观察，未出现可验证的新增受管收件样本。Webhook 正式交接仍按 §5.37 核对。
+- 自然流量复核以同一容器的启动时间为起点。主 Bot 新增 1 条 MTProto 成员事件记录，助手收到并完成 4 条原 QA Webhook 入箱。原 UserBot 启用的 16 条规则中，14 条成功完成来源核对，另 2 条来源受内容保护。该时段尚无新增转发成功回执。V73 仍保留 §5.80 所述 #40549 的目标 #3924 回执及两条关键词过滤结果。公网会话接口报告 HTTPS 和 SaaS 模式，公开 Wiki 目录返回 JSON。只读证据保存在 `post-deploy-traffic.json` 与 `historical-forwarding-readback.json`。
 - 替换前保存了 354,148,677 字节的单事务 MySQL 压缩备份，完成压缩完整性和 SHA-256 校验。回切目录为 `/root/Sakura-Bot/backups/v73-native-release.iokc6yih/`。回切镜像时保留 V73 表和已发生的账务记录。
 
 ## 6. 验证命令速查（供接手者复核）
