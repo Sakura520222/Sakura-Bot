@@ -59,6 +59,7 @@ type VerifiedChat struct {
 	Type     tenant.ChatType
 	Title    string
 	Username string
+	Creator  bool
 }
 
 type ChatBindVerifier interface {

@@ -35,7 +35,11 @@ var exportFields = map[string]string{
 	"tenants":                 "id slug name status default_locale timezone created_at updated_at",
 	"communities":             "id slug name locale telegram_admin_sync_policy created_at updated_at",
 	"managed_chats":           "id community_id telegram_chat_id chat_type title username enabled verified_at created_at",
-	"tenant_members":          "user_id role status created_at", "team_community_grants": "user_id community_id role",
+
+	"managed_chat_takeover_requests": "id community_id actor_id telegram_chat_id title created_at_ms",
+	"managed_chat_takeover_notices":  "request_id community_id telegram_chat_id title created_at_ms",
+
+	"tenant_members": "user_id role status created_at", "team_community_grants": "user_id community_id role",
 	"tenant_configs": "namespace version payload updated_at", "summary_watermarks": "channel_id watermark updated_at",
 	"summaries":   "id channel_id channel_name summary summary_text content message_count start_time end_time created_at ai_model summary_type keywords topics",
 	"wiki_spaces": "id community_id slug name enabled deleted version current_publication public_current", "wiki_pages": "id channel_id title slug kind topic updated_at",

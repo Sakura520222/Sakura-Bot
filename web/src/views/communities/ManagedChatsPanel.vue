@@ -48,6 +48,7 @@
             <n-button
               type="primary"
               :loading="operation === 'verify'"
+              :disabled="operation === 'takeover'"
               @click="confirmBinding"
             >{{ t("onboarding.verify") }}</n-button>
             <n-button text :disabled="!!operation" @click="resetBinding">{{ t("onboarding.close") }}</n-button>
@@ -55,6 +56,11 @@
         </n-alert>
         <n-alert v-if="bindingError" :type="bindingError === 'onboarding.error.pending' ? 'info' : 'error'" role="status">
           {{ t(customErrorText(bindingError), { bot: selectedBotName }) }}
+          <router-link
+            v-if="bindingError === 'onboarding.takeover.identity_required' && session?.telegram_link_available"
+            class="retry"
+            to="/login?link_telegram=1"
+          >{{ t("auth.telegram.link") }}</router-link>
           <template v-if="bindPermissions">
             <ul class="missing-rights">
               <li v-for="right in bindPermissions.missing" :key="right">{{ t(`onboarding.right.${right}`) }}</li>
@@ -64,9 +70,51 @@
               target="_blank" rel="noopener noreferrer" size="small" secondary
             >{{ t("onboarding.permissions.grant") }}</n-button>
           </template>
+          <n-popconfirm
+            v-if="challenge && takeoverAvailable && canBind"
+            :positive-text="t('onboarding.takeover.submit')"
+            @positive-click="requestTakeover"
+          >
+            <template #trigger>
+              <n-button size="small" secondary class="retry" :disabled="!!operation" :loading="operation === 'takeover'">
+                {{ t("onboarding.takeover.action") }}
+              </n-button>
+            </template>
+            <span class="unbind-confirmation">{{ t("onboarding.takeover.confirm") }}</span>
+          </n-popconfirm>
         </n-alert>
         <n-alert v-if="confirmed" type="success" role="status">
           {{ t("onboarding.success", { chat: confirmed }) }}
+        </n-alert>
+        <n-alert v-if="takeoverSubmitted" type="success" role="status">
+          {{ t("onboarding.takeover.submitted", { chat: takeoverSubmitted }) }}
+        </n-alert>
+        <n-alert v-if="takeovers.length || takeoverPage > 1" type="info" :title="t('onboarding.takeover.requests')">
+          <ul v-if="takeovers.length" class="takeover-list">
+            <li v-for="item in takeovers" :key="item.id" class="takeover-item">
+              <strong>{{ item.title || item.telegram_chat_id }}</strong>
+              <n-tag size="small" round :bordered="false">{{ t("onboarding.takeover.direction." + item.direction) }}</n-tag>
+              <n-tag size="small" round :bordered="false" :type="item.status === 'pending' ? 'warning' : 'default'">
+                {{ t("onboarding.takeover.status." + item.status) }}
+              </n-tag>
+              <n-button
+                v-if="item.direction === 'outgoing' && item.status === 'released' && canBind && !challenge"
+                size="small" secondary :disabled="!!operation" @click="startBinding"
+              >{{ t("onboarding.takeover.reconnect") }}</n-button>
+            </li>
+          </ul>
+          <p v-if="incomingTakeoverPending" class="connect-help">{{ t("onboarding.takeover.review") }}</p>
+          <div class="connect-actions">
+            <n-button v-if="takeoverPage > 1" size="small" secondary :disabled="loadingTakeovers" @click="takeoverPage--">
+              {{ t("onboarding.takeover.previous") }}
+            </n-button>
+            <n-button v-if="nextTakeoverPage" size="small" secondary :disabled="loadingTakeovers" @click="takeoverPage = nextTakeoverPage ?? takeoverPage">
+              {{ t("onboarding.takeover.next") }}
+            </n-button>
+            <n-button size="small" secondary :loading="loadingTakeovers" @click="reloadTakeovers++">
+              {{ t("onboarding.permissions.refresh") }}
+            </n-button>
+          </div>
         </n-alert>
         <n-alert v-if="legacyAccess && monitorError" type="warning" role="status">
           {{ t("onboarding.monitor.load_error") }}
@@ -218,8 +266,8 @@ import { useChannelSummary } from "@/composables/useChannelSummary";
 import { channelMonitorReference, findMonitoredChannel } from "@/utils/monitoring-channels";
 import {
   bindingErrorKey, bindingPermissions, createBindChallenge, getManagedChatPermissions,
-  listCommunities, listManagedChats, removeManagedChat, verifyBindChallenge,
-  type BindChallenge, type Community, type ManagedChat, type ManagedChatPermissions,
+  listCommunities, listManagedChats, listManagedChatTakeovers, removeManagedChat, requestManagedChatTakeover, verifyBindChallenge,
+  type BindChallenge, type Community, type ManagedChat, type ManagedChatPermissions, type ManagedChatTakeover,
 } from "../../api/onboarding";
 import { useI18n } from "../../i18n";
 import CommunityMediaPanel from "./CommunityMediaPanel.vue";
@@ -236,7 +284,7 @@ const props = defineProps<{ legacyAccess?: boolean }>();
 const emptyTheme = { textColor: "var(--sb-text-2)" };
 const communities = ref<Community[]>([]);
 const communityID = ref("");
-const canBind = ref(false);
+const canBindAnyCommunity = ref(false);
 const bindBotID = ref("");
 const customBots = ref<{id:string;username:string}[]>([]);
 const selectedBotName = computed(() => "@" + (customBots.value.find(bot => bot.id === bindBotID.value)?.username ?? ""));
@@ -257,6 +305,8 @@ const businessPermissions=useBusinessPermissions(communityID);
 const canChangeMedia = computed(() => session.value?.roles?.some(r => r === "tenant_owner" || r === "tenant_admin" || r === "operator" || r === "community_admin") === true
   || ["community_admin", "operator"].includes(communityRoles.value[communityID.value] ?? ""));
 const communityRoles = ref<Record<string,string>>({});
+const canBind = computed(() => Boolean(communityID.value) && canBindAnyCommunity.value &&
+  (session.value?.roles?.includes("community_member") !== true || communityRoles.value[communityID.value] === "community_admin"));
 const canEditArchive = computed(() => canUseIndex.value || communityRoles.value[communityID.value] === "community_admin");
 const canUseIndex = computed(() => session.value?.roles?.some((role) => role === "tenant_owner" || role === "tenant_admin") === true);
 const archiveTarget = ref<{ community: string; id: string; name: string } | null>(null);
@@ -272,10 +322,18 @@ const loadingChats = ref(false);
 const chatsError = ref(false);
 const reloadChats = ref(0);
 const challenge = ref<BindChallenge | null>(null);
-const operation = ref<"create" | "verify" | null>(null);
+const operation = ref<"create" | "verify" | "takeover" | null>(null);
 const bindingError = ref("");
 const bindPermissions = ref<ManagedChatPermissions | null>(null);
 const confirmed = ref("");
+const takeoverAvailable = ref(false);
+const takeoverSubmitted = ref("");
+const takeovers = ref<ManagedChatTakeover[]>([]);
+const takeoverPage = ref(1);
+const nextTakeoverPage = ref<number | null>(null);
+const loadingTakeovers = ref(false);
+const reloadTakeovers = ref(0);
+const incomingTakeoverPending = computed(() => takeovers.value.some(item => item.direction === "incoming" && item.status === "pending"));
 const monitored = ref<ChannelInfo[]>([]);
 const monitoringLoaded = ref(false);
 const monitorError = ref(false);
@@ -340,6 +398,7 @@ async function copyChatID(id: number) {
 }
 
 function openPermissions(chat: ManagedChat) {
+  if (!canBind.value) return;
   permissionTarget.value = { community: communityID.value, id: chat.id, name: getChannelName(chat.telegram_chat_id, chat.username, chat.title) };
   permissions.value = null;
   showPermissions.value = true;
@@ -365,7 +424,7 @@ async function loadPermissions() {
 }
 
 async function unbindChat(chat: ManagedChat) {
-  if (removing.value.has(chat.id)) return;
+  if (!canBind.value || removing.value.has(chat.id)) return;
   const community = communityID.value;
   removing.value.add(chat.id);
   try {
@@ -374,6 +433,7 @@ async function unbindChat(chat: ManagedChat) {
       confirmed.value = "";
       chats.value = chats.value.filter((item) => item.id !== chat.id);
       reloadChats.value++;
+      reloadTakeovers.value++;
     }
     message.success(t("onboarding.unbind.success"));
   } catch {
@@ -390,7 +450,7 @@ async function loadCommunities() {
     const result = await listCommunities();
     communities.value = result.items;
     communityID.value = result.items[0]?.id ?? "";
-    canBind.value = result.can_bind_chats;
+    canBindAnyCommunity.value = result.can_bind_chats;
     customBots.value = result.custom_bots ?? [];
     communityRoles.value = result.community_roles ?? {};
     guardAvailable.value = result.managed_guard_available === true;
@@ -408,9 +468,16 @@ function resetBinding() {
   bindingError.value = "";
   bindPermissions.value = null;
   confirmed.value = "";
+  takeoverAvailable.value = false;
+  takeoverSubmitted.value = "";
 }
 
-watch(communityID, resetBinding);
+watch([communityID, canBind], ([id, allowed], [previous]) => {
+  if (id === previous && allowed) return;
+  resetBinding();
+  showPermissions.value = false;
+  permissionTarget.value = null;
+});
 watch([communityID, reloadChats], async ([id], _, onCleanup) => {
   if (!id) return;
   const controller = new AbortController();
@@ -427,29 +494,95 @@ watch([communityID, reloadChats], async ([id], _, onCleanup) => {
   }
 });
 
+watch([communityID, canBind, takeoverPage, reloadTakeovers], async ([id, allowed, page], [previous, , lastPage], onCleanup) => {
+  if (id !== previous || page !== lastPage || !allowed) {
+    takeovers.value = [];
+    nextTakeoverPage.value = null;
+  }
+  if ((id !== previous || !allowed) && page !== 1) {
+    takeoverPage.value = 1;
+    loadingTakeovers.value = false;
+    return;
+  }
+  if (!id || !allowed) {
+    loadingTakeovers.value = false;
+    return;
+  }
+  const controller = new AbortController();
+  onCleanup(() => controller.abort());
+  loadingTakeovers.value = true;
+  try {
+    const result = await listManagedChatTakeovers(id, page, controller.signal);
+    if (!controller.signal.aborted) {
+      takeovers.value = result.items;
+      nextTakeoverPage.value = result.nextPage;
+    }
+  } catch {
+    if (!controller.signal.aborted) {
+      takeovers.value = [];
+      nextTakeoverPage.value = null;
+    }
+  } finally {
+    if (!controller.signal.aborted) loadingTakeovers.value = false;
+  }
+});
+
 async function startBinding() {
+  if (!canBind.value || operation.value) return;
+  const community = communityID.value;
   resetBinding();
   operation.value = "create";
   try {
-    challenge.value = await createBindChallenge(communityID.value, bindBotID.value);
+    const result = await createBindChallenge(community, bindBotID.value);
+    if (communityID.value === community && canBind.value) challenge.value = result;
   } catch (error) {
-    bindingError.value = bindingErrorKey(error);
+    if (communityID.value === community && canBind.value) bindingError.value = bindingErrorKey(error);
   } finally {
     operation.value = null;
   }
 }
 
 async function confirmBinding() {
-  if (!challenge.value || operation.value) return;
+  const pending = challenge.value;
+  if (!pending || !canBind.value || operation.value) return;
+  const community = communityID.value;
   operation.value = "verify";
   bindingError.value = "";
   bindPermissions.value = null;
+  takeoverAvailable.value = false;
   try {
-    const chat = await verifyBindChallenge(communityID.value, challenge.value.token, bindBotID.value);
+    const chat = await verifyBindChallenge(community, pending.token, bindBotID.value);
+    if (communityID.value !== community || challenge.value !== pending || !canBind.value) return;
     challenge.value = null;
     confirmed.value = getChannelName(chat.telegram_chat_id, chat.username, chat.title);
     reloadChats.value++;
+    reloadTakeovers.value++;
   } catch (error) {
+    if (communityID.value !== community || challenge.value !== pending || !canBind.value) return;
+    bindingError.value = bindingErrorKey(error);
+    bindPermissions.value = bindingPermissions(error);
+    takeoverAvailable.value = bindingError.value === "onboarding.error.bound";
+    if (bindingError.value === "onboarding.error.expired") challenge.value = null;
+  } finally {
+    operation.value = null;
+  }
+}
+
+async function requestTakeover() {
+  const pending = challenge.value;
+  if (!pending || !canBind.value || !takeoverAvailable.value || operation.value) return;
+  const community = communityID.value;
+  operation.value = "takeover";
+  bindPermissions.value = null;
+  try {
+    const item = await requestManagedChatTakeover(community, pending.token, bindBotID.value);
+    if (communityID.value !== community || challenge.value !== pending || !canBind.value) return;
+    resetBinding();
+    takeoverSubmitted.value = item.title || item.telegram_chat_id;
+    takeoverPage.value = 1;
+    reloadTakeovers.value++;
+  } catch (error) {
+    if (communityID.value !== community || challenge.value !== pending || !canBind.value) return;
     bindingError.value = bindingErrorKey(error);
     bindPermissions.value = bindingPermissions(error);
     if (bindingError.value === "onboarding.error.expired") challenge.value = null;
@@ -462,6 +595,18 @@ onMounted(loadCommunities);
 </script>
 
 <style scoped>
+.takeover-list {
+  display: grid;
+  gap: 8px;
+  padding: 0;
+  list-style: none;
+}
+.takeover-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
 .permissions-body {
   display: grid;
   gap: 12px;

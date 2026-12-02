@@ -29,7 +29,8 @@ func TestDirectBotBindVerifierChecksCurrentRightsAndMetadata(t *testing.T) {
 		{"bot removed", "left", "creator", tenantstore.ErrBotNotReady, nil},
 		{"admin demoted", "administrator", "member", tenantstore.ErrNotChatAdmin, nil},
 		{"read-only bot", "administrator", "creator", nil, []string{"post_messages", "edit_messages", "delete_messages"}},
-		{"can bind", "administrator", "creator", nil, nil},
+		{"creator can bind and request takeover", "administrator", "creator", nil, nil},
+		{"administrator can bind without takeover authority", "administrator", "administrator", nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -77,7 +78,7 @@ func TestDirectBotBindVerifierChecksCurrentRightsAndMetadata(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("VerifyChat err=%v, want %v", err, tc.wantErr)
 			}
-			if tc.wantErr == nil && chat != (tenantstore.VerifiedChat{Type: tenant.ChatTypeChannel, Title: "Live Title", Username: "live_channel"}) {
+			if tc.wantErr == nil && chat != (tenantstore.VerifiedChat{Type: tenant.ChatTypeChannel, Title: "Live Title", Username: "live_channel", Creator: tc.userStatus == "creator"}) {
 				t.Fatalf("unexpected chat metadata %+v", chat)
 			}
 		})

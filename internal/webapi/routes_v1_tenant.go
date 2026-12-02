@@ -538,7 +538,9 @@ func (v directBotBindVerifier) VerifyChat(ctx context.Context, chatID, telegramU
 	if missing := tg.MissingCommunityChatRights(botMember, isChannel); len(missing) > 0 {
 		return tenantstore.VerifiedChat{}, &botRightsRequired{channel: isChannel, rights: missing}
 	}
-	return tenantstore.VerifiedChat{Type: tenant.ChatType(chat.Type), Title: chat.Title, Username: chat.Username}, nil
+	creator := member != nil && member.Type == models.ChatMemberTypeOwner && member.Owner != nil &&
+		member.Owner.User != nil && !member.Owner.User.IsBot && member.Owner.User.ID == telegramUserID
+	return tenantstore.VerifiedChat{Type: tenant.ChatType(chat.Type), Title: chat.Title, Username: chat.Username, Creator: creator}, nil
 }
 
 func mapTelegramMemberStatus(m *models.ChatMember) rbac.TelegramMemberStatus {

@@ -25,6 +25,15 @@ export interface BindChallenge {
   expires_at: string;
 }
 
+export interface ManagedChatTakeover {
+  id: string;
+  title: string;
+  telegram_chat_id: string;
+  created_at: string;
+  direction: "incoming" | "outgoing";
+  status: "pending" | "released" | "bound" | "superseded";
+}
+
 export interface ManagedChatPermissions {
   missing: string[];
   grant_url: string;
@@ -62,6 +71,20 @@ export async function createBindChallenge(id: string, account = "") {
 
 export async function verifyBindChallenge(id: string, token: string, account = "") {
   const { data } = await apiClient.post<V1Result<ManagedChat>>(`${communityPath(id)}/managed-chats/verify`, account ? { token, account_id: account } : { token });
+  return data.data;
+}
+
+export async function listManagedChatTakeovers(id: string, page: number, signal: AbortSignal) {
+  const { data } = await apiClient.get<V1Result<{ items?: ManagedChatTakeover[] | null; next_page?: number | null }>>(
+    `${communityPath(id)}/managed-chats/takeovers`, { params: { page }, signal },
+  );
+  return { items: data.data.items ?? [], nextPage: data.data.next_page === page + 1 ? data.data.next_page : null };
+}
+
+export async function requestManagedChatTakeover(id: string, token: string, account: string) {
+  const { data } = await apiClient.post<V1Result<ManagedChatTakeover>>(
+    `${communityPath(id)}/managed-chats/takeovers`, account ? { token, account_id: account } : { token },
+  );
   return data.data;
 }
 
@@ -172,6 +195,9 @@ export function bindingErrorKey(error: unknown) {
     case "BOT_NOT_READY": return "onboarding.error.bot";
     case "BOT_RIGHTS_REQUIRED": return "onboarding.permissions.missing";
     case "CHAT_ALREADY_BOUND": return "onboarding.error.bound";
+    case "CHAT_CREATOR_REQUIRED": return "onboarding.takeover.creator_required";
+    case "CHAT_TAKEOVER_IDENTITY_REQUIRED": return "onboarding.takeover.identity_required";
+    case "CHAT_TAKEOVER_NOT_AVAILABLE": return "onboarding.takeover.unavailable";
     case "INVALID_BIND_CHALLENGE": return "onboarding.error.expired";
     case "INVALID_BIND_CHAT": return "onboarding.error.chat";
     case "ONBOARDING_UNAVAILABLE": return "onboarding.error.unavailable";

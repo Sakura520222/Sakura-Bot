@@ -90,6 +90,8 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/communities/{community_id}/managed-chats", s.handleV1ListManagedChats)
 	mux.HandleFunc("POST /api/v1/communities/{community_id}/bind-challenges", s.handleV1CreateBindChallenge)
 	mux.HandleFunc("POST /api/v1/communities/{community_id}/managed-chats/verify", s.handleV1VerifyAndBindChat)
+	mux.HandleFunc("POST /api/v1/communities/{community_id}/managed-chats/takeovers", s.handleV1RequestChatTakeover)
+	mux.HandleFunc("GET /api/v1/communities/{community_id}/managed-chats/takeovers", s.handleV1ListChatTakeovers)
 	mux.HandleFunc("GET /api/v1/communities/{community_id}/managed-chats/{asset_id}/permissions", s.handleV1ManagedChatPermissions)
 	mux.HandleFunc("DELETE /api/v1/communities/{community_id}/managed-chats/{asset_id}", s.handleV1RemoveManagedChat)
 	s.registerV1KnowledgeRoutes(mux)

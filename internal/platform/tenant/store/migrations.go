@@ -642,6 +642,8 @@ func P0Migrations() []database.Migration {
 		submissionReviewMigration(),
 		distributionRuleEditMigration(),
 		managedAppealMigration(),
+		chatTakeoverMigration(),
+		detachTakeoverNoticesMigration(),
 	}
 }
 
