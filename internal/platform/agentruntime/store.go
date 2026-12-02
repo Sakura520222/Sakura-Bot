@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
@@ -29,14 +30,16 @@ type PlanResult struct {
 }
 type Planner func(context.Context, PlanInput) (PlanResult, error)
 type Store struct {
-	db      *database.PlatformDB
-	dialect database.Dialect
-	plan    Planner
-	now     func() time.Time
+	db        *database.PlatformDB
+	dialect   database.Dialect
+	plan      Planner
+	now       func() time.Time
+	plannerMu sync.Mutex
+	planning  map[string]struct{}
 }
 
 func New(db *database.PlatformDB, dialect database.Dialect, plan Planner) *Store {
-	return &Store{db: db, dialect: dialect, plan: plan, now: time.Now}
+	return &Store{db: db, dialect: dialect, plan: plan, now: time.Now, planning: make(map[string]struct{})}
 }
 func (s *Store) lock() string {
 	if s.dialect == database.DialectMySQL {

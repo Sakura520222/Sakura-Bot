@@ -184,10 +184,44 @@ func (s *Store) execute(ctx context.Context, tx *database.TenantTx, r Run, p Pol
 	return err
 }
 
+func (s *Store) planningTenants() []string {
+	s.plannerMu.Lock()
+	defer s.plannerMu.Unlock()
+	tenants := make([]string, 0, len(s.planning))
+	for tid := range s.planning {
+		tenants = append(tenants, tid)
+	}
+	return tenants
+}
+
+func (s *Store) reservePlanner(tid string) bool {
+	s.plannerMu.Lock()
+	defer s.plannerMu.Unlock()
+	if _, busy := s.planning[tid]; busy {
+		return false
+	}
+	s.planning[tid] = struct{}{}
+	return true
+}
+
+func (s *Store) releasePlanner(tid string) {
+	s.plannerMu.Lock()
+	defer s.plannerMu.Unlock()
+	delete(s.planning, tid)
+}
+
 func (s *Store) ProcessOne(ctx context.Context) (bool, error) {
 	var id, tid string
 	now := s.now()
-	err := s.db.Raw().QueryRowContext(ctx, `SELECT id,tenant_id FROM agent_runs WHERE state IN ('queued','planning','ready','approval') AND available_at<=? ORDER BY available_at,id LIMIT 1`, now.UnixMilli()).Scan(&id, &tid)
+	query := `SELECT id,tenant_id FROM agent_runs WHERE state IN ('queued','planning','ready','approval') AND available_at<=?`
+	args := []any{now.UnixMilli()}
+	// One live planner per tenant on this replica leaves capacity for other
+	// tenants. Tools, approvals and deadline/lease recovery remain eligible.
+	for _, planningTenant := range s.planningTenants() {
+		query += ` AND (state<>'queued' OR deadline<=? OR tenant_id<>?)`
+		args = append(args, now.UnixMilli(), planningTenant)
+	}
+	err := s.db.Raw().QueryRowContext(ctx, query+` ORDER BY available_at,id LIMIT 1`, args...).Scan(&id, &tid)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -196,6 +230,12 @@ func (s *Store) ProcessOne(ctx context.Context) (bool, error) {
 	}
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid})
 	var call *PlanInput
+	var reserved, slotBusy bool
+	defer func() {
+		if reserved {
+			s.releasePlanner(tid)
+		}
+	}()
 	err = s.db.Scoped().WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
 		r, err := s.lockedRun(ctx, tx, id)
 		if err != nil {
@@ -219,6 +259,13 @@ func (s *Store) ProcessOne(ctx context.Context) (bool, error) {
 		if r.Step >= r.MaxSteps {
 			return s.stop(ctx, tx, r, "limited", "step_limit")
 		}
+		// Recheck after taking the run lock. Another local worker may have
+		// claimed this tenant since the discovery query ran.
+		reserved = s.reservePlanner(tid)
+		if !reserved {
+			slotBusy = true
+			return nil
+		}
 		messages, err := s.messages(ctx, tx, r, p)
 		if err != nil {
 			return err
@@ -236,7 +283,7 @@ func (s *Store) ProcessOne(ctx context.Context) (bool, error) {
 		return err
 	})
 	if err != nil || call == nil {
-		return true, err
+		return !slotBusy, err
 	}
 	if s.plan == nil {
 		return true, s.completePlan(ctx, *call, PlanResult{}, ErrUnavailable)

@@ -50,8 +50,12 @@ func sqliteFixture(t *testing.T) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := fixture{db: db, tid: database.NewUUIDv7Hex(), cid: database.NewUUIDv7Hex(), asset: database.NewUUIDv7Hex(), owner: database.NewUUIDv7Hex(), operator: database.NewUUIDv7Hex(), admin: database.NewUUIDv7Hex()}
-	f.s = New(database.NewPlatformDB(db), database.DialectSQLite, nil)
+	return seedSQLiteAgentTenant(t, db, New(database.NewPlatformDB(db), database.DialectSQLite, nil))
+}
+
+func seedSQLiteAgentTenant(t *testing.T, db *sql.DB, s *Store) fixture {
+	t.Helper()
+	f := fixture{db: db, s: s, tid: database.NewUUIDv7Hex(), cid: database.NewUUIDv7Hex(), asset: database.NewUUIDv7Hex(), owner: database.NewUUIDv7Hex(), operator: database.NewUUIDv7Hex(), admin: database.NewUUIDv7Hex()}
 	must := func(q string, args ...any) {
 		if _, err := db.Exec(q, args...); err != nil {
 			t.Fatal(err)
@@ -218,6 +222,99 @@ func exerciseAgent(t *testing.T, f fixture) {
 	}
 }
 func TestAgentRiskWorkflowAndRestart(t *testing.T) { exerciseAgent(t, sqliteFixture(t)) }
+
+func TestAgentPlannerCapacityIsSharedAcrossTenants(t *testing.T) {
+	busy := sqliteFixture(t)
+	quiet := seedSQLiteAgentTenant(t, busy.db, busy.s)
+	busyVersion, quietVersion := busy.configure(t, 4), quiet.configure(t, 4)
+	ready := busy.start(t, "ready-tool", busyVersion)
+	busy.s.plan = func(context.Context, PlanInput) (PlanResult, error) {
+		return propose("inspect_asset", `{}`), nil
+	}
+	busy.work(t)
+	if d := busy.detail(t, ready); d.Run.State != "ready" {
+		t.Fatalf("expected ready tool before contention: %+v", d.Run)
+	}
+	first := busy.start(t, "blocking-plan", busyVersion)
+	second := busy.start(t, "second-plan", busyVersion)
+	expired := busy.start(t, "expired-plan", busyVersion)
+	for i, id := range []string{first, second, expired, ready} {
+		due := time.Now().Add(time.Duration(i-5) * time.Second).UnixMilli()
+		if _, err := busy.db.Exec(`UPDATE agent_runs SET available_at=? WHERE tenant_id=? AND id=?`, due, busy.tid, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := busy.db.Exec(`UPDATE agent_runs SET state='planning',lease_id='expired' WHERE tenant_id=? AND id=?`, busy.tid, expired); err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	busy.s.plan = func(ctx context.Context, in PlanInput) (PlanResult, error) {
+		if in.Run.ID == first {
+			close(entered)
+			<-ctx.Done()
+			return PlanResult{}, ctx.Err()
+		}
+		return PlanResult{Text: "completed"}, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	joined := make(chan error, 1)
+	go func() {
+		_, err := busy.s.ProcessOne(ctx)
+		joined <- err
+	}()
+	defer func() {
+		cancel()
+		if joined != nil {
+			select {
+			case <-joined:
+			case <-time.After(time.Second):
+				t.Error("planner failed to stop")
+			}
+		}
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("first planner never started")
+	}
+
+	busy.work(t)
+	if d := busy.detail(t, expired); d.Run.State != "interrupted" {
+		t.Fatalf("saturated tenant's expired lease was not recovered: %+v", d.Run)
+	}
+	busy.work(t)
+	if d := busy.detail(t, ready); d.Run.State != "queued" || len(d.Steps) != 1 || d.Steps[0].State != "executed" {
+		t.Fatalf("saturated tenant's ready tool was not executed: %+v", d)
+	}
+	if worked, err := busy.s.ProcessOne(ctx); worked || err != nil {
+		t.Fatalf("only blocked planners remain, should wait: worked=%t err=%v", worked, err)
+	}
+	other := quiet.start(t, "quiet-plan", quietVersion)
+	quiet.work(t)
+	if d := quiet.detail(t, other); d.Run.State != "done" {
+		t.Fatalf("another tenant's plan was blocked: %+v", d.Run)
+	}
+	if d := busy.detail(t, second); d.Run.State != "queued" {
+		t.Fatalf("second plan took the other tenant's capacity: %+v", d.Run)
+	}
+	if err := busy.s.Cancel(busy.ctx(busy.operator), busy.cid, first); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-joined:
+		joined = nil
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("cancelled planner did not release the slot")
+	}
+	busy.work(t)
+	if d := busy.detail(t, second); d.Run.State != "done" {
+		t.Fatalf("released capacity did not resume the second plan: %+v", d.Run)
+	}
+}
 
 func TestAgentGuardrails(t *testing.T) {
 	for _, c := range []struct{ name, args, reason string }{
