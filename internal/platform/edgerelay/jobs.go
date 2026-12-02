@@ -108,7 +108,7 @@ func (s *Store) Start(ctx context.Context, device, cid, asset string, days, maxC
 		if n != 0 {
 			return ErrConflict
 		}
-		_, e = tx.ExecContext(c, `INSERT INTO edge_history_jobs (id,tenant_id,device_id,community_id,managed_chat_id,since_sec,max_messages,state,created_ms,expires_ms) VALUES(?,?,?,?,?,?,?,'queued',?,?)`, id, p.Tenant, device, cid, asset, time.UnixMilli(h.now).Add(-time.Duration(days)*24*time.Hour).Unix(), maxCount, h.now, h.now+(7*24*time.Hour).Milliseconds())
+		_, e = tx.ExecContext(c, `INSERT INTO edge_history_jobs (id,tenant_id,device_id,community_id,managed_chat_id,since_sec,max_messages,state,created_ms,expires_ms) VALUES(?,?,?,?,?,?,?,'queued',?,?)`, id, p.Tenant, device, cid, asset, time.UnixMilli(h.now).Add(-time.Duration(days)*24*time.Hour).Unix(), maxCount, h.now, h.now+HistoryJobTTL.Milliseconds())
 		return e
 	})
 	return id, e
@@ -148,7 +148,7 @@ func CancelOnPause(ctx context.Context, tx *database.TenantTx, chat tenant.Manag
 }
 
 func (s *Store) job(c context.Context, tx *database.TenantTx, p Principal, id string) (Work, error) {
-	query := `SELECT j.id,j.community_id,j.managed_chat_id,c.telegram_chat_id,COALESCE(c.username,''),j.since_sec,j.offset_id,j.max_messages-j.seen_count
+	query := `SELECT j.id,j.community_id,j.managed_chat_id,c.telegram_chat_id,COALESCE(c.username,''),j.since_sec,j.created_ms,j.offset_id,j.max_messages-j.seen_count
 		FROM edge_history_jobs j JOIN managed_chats c ON c.tenant_id=j.tenant_id AND c.community_id=j.community_id AND c.id=j.managed_chat_id
 		JOIN private_knowledge_archives a ON a.tenant_id=c.tenant_id AND a.community_id=c.community_id AND a.managed_chat_id=c.id
 		WHERE j.tenant_id=? AND j.device_id=? AND j.state='queued' AND j.expires_ms>` + s.clock() + " AND c.enabled=TRUE AND c.chat_type='channel' AND a.enabled=TRUE"
@@ -162,7 +162,7 @@ func (s *Store) job(c context.Context, tx *database.TenantTx, p Principal, id st
 		return Work{}, e
 	}
 	var j Work
-	e = row.Scan(&j.ID, &j.Community, &j.Asset, &j.Chat, &j.Username, &j.Since, &j.Offset, &j.Limit)
+	e = row.Scan(&j.ID, &j.Community, &j.Asset, &j.Chat, &j.Username, &j.Since, &j.CreatedMS, &j.Offset, &j.Limit)
 	j.Limit = min(PageSize, j.Limit)
 	return j, e
 }

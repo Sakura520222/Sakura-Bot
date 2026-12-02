@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -36,10 +37,12 @@ type StarsCheckout struct {
 }
 
 func NewStarsCheckout(token, priceJSON, support, relaySecret string, api *tg.DirectBotAPI) (*StarsCheckout, error) {
-	botID, ok := tg.BotIDFromToken(token)
-	support = strings.TrimSpace(support)
+	p, err := NewStarsReceiptReceiver(token, support, relaySecret, api)
+	if err != nil {
+		return nil, err
+	}
 	prices := make(map[string]map[string]int64)
-	if !ok || support == "" || len(support) > 2000 || json.Unmarshal([]byte(priceJSON), &prices) != nil || len(prices) == 0 {
+	if p.support == "" || json.Unmarshal([]byte(priceJSON), &prices) != nil || len(prices) == 0 {
 		return nil, errors.New("Stars 需要主 Bot、套餐 XTR 报价和付款支持说明")
 	}
 	for code, terms := range prices {
@@ -52,10 +55,25 @@ func NewStarsCheckout(token, priceJSON, support, relaySecret string, api *tg.Dir
 			}
 		}
 	}
+	p.prices = prices
+	return p, nil
+}
+
+// NewStarsReceiptReceiver keeps already issued invoices bound to the Bot
+// even when the operator pauses new checkout by removing the price settings.
+func NewStarsReceiptReceiver(token, support, relaySecret string, api *tg.DirectBotAPI) (*StarsCheckout, error) {
+	botID, ok := tg.BotIDFromToken(token)
+	if !ok {
+		return nil, errors.New("Stars 需要有效的主 Bot")
+	}
 	if api == nil {
 		api = tg.NewDirectBotAPI()
 	}
-	p := &StarsCheckout{botID: botID, token: token, support: support, prices: prices, api: api}
+	support = strings.TrimSpace(support)
+	if len(support) > 2000 || !utf8.ValidString(support) || strings.ContainsRune(support, '\x00') {
+		support = ""
+	}
+	p := &StarsCheckout{botID: botID, token: token, support: support, api: api}
 	if strings.TrimSpace(relaySecret) != "" {
 		p.relay = NewHMACPaymentProvider(PaymentProviderTelegramStars, relaySecret)
 	}
@@ -87,6 +105,11 @@ func (r *PaymentRouter) StarsPrices() map[string]map[string]int64 {
 		return nil
 	}
 	return p.prices
+}
+
+func (r *PaymentRouter) HasStarsReceiver(botID int64) bool {
+	p := r.starsCheckout()
+	return p != nil && p.botID == botID
 }
 
 func (r *PaymentRouter) StarsSupport(botID int64) string {
@@ -123,7 +146,7 @@ func (p *StarsCheckout) invoice(ctx context.Context, payload string, amount int6
 
 func (r *PaymentRouter) CreateStarsPlanCheckout(ctx context.Context, requestKey, code string, months int, expectedCents, expectedStars int64) (*CheckoutOrder, error) {
 	p := r.starsCheckout()
-	if p == nil {
+	if p == nil || len(p.prices) == 0 {
 		return nil, ErrUnknownPaymentProvider
 	}
 	tc, err := tenant.RequireContext(ctx)

@@ -26,13 +26,18 @@ var (
 )
 
 const (
-	PairTTL   = 5 * time.Minute
-	LeaseTTL  = 60 * time.Second
-	ClockSkew = 90 * time.Second
-	MaxBody   = 1 << 20
-	PageSize  = 40
-	Prefix    = "/edge/v1/devices/"
+	PairTTL       = 5 * time.Minute
+	LeaseTTL      = 60 * time.Second
+	ClockSkew     = 90 * time.Second
+	HistoryJobTTL = 7 * 24 * time.Hour
+	MaxBody       = 1 << 20
+	PageSize      = 40
+	Prefix        = "/edge/v1/devices/"
 )
+
+// HistoryCreatedHeader negotiates whether poll replies may include the history
+// job's creation timestamp. It does not participate in authentication.
+const HistoryCreatedHeader = "X-Sakura-Edge-History-Created"
 
 type Claim struct {
 	Code   string `json:"code"`
@@ -77,6 +82,7 @@ type Work struct {
 	Chat      int64  `json:"telegram_chat_id,string"`
 	Username  string `json:"username,omitempty"`
 	Since     int64  `json:"since"`
+	CreatedMS int64  `json:"created_ms,omitempty"`
 	Offset    int    `json:"offset"`
 	Limit     int    `json:"limit"`
 	Fence     string `json:"fence"`

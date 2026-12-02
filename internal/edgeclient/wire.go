@@ -85,6 +85,9 @@ func (w *Wire) request(ctx context.Context, op, contentType string, body io.Read
 	}
 	req.ContentLength = size
 	req.Header.Set("Content-Type", contentType)
+	if op == "poll" {
+		req.Header.Set(edgerelay.HistoryCreatedHeader, "1")
+	}
 	if op != "claim" {
 		if len(key) != ed25519.PrivateKeySize {
 			return errState

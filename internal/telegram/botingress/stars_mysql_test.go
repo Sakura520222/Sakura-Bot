@@ -6,6 +6,7 @@ package botingress
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -33,7 +34,7 @@ func TestMySQLStarsWebhookLifecycle(t *testing.T) {
 		const token = "123:test"
 		const secret = "fixture-stars-webhook"
 		const support = "For payment help, contact Sakura-Bot support."
-		var invoices, replies atomic.Int32
+		var invoices, replies, historyReads atomic.Int32
 		answers := make(chan bool, 12)
 		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			switch req.URL.Path {
@@ -79,6 +80,9 @@ func TestMySQLStarsWebhookLifecycle(t *testing.T) {
 				}
 				replies.Add(1)
 				fmt.Fprint(w, `{"ok":true,"result":{"message_id":1}}`)
+			case "/bot123:test/getStarTransactions":
+				historyReads.Add(1)
+				fmt.Fprint(w, `{"ok":true,"result":{"transactions":[]}}`)
 			default:
 				t.Errorf("unexpected Bot API request %s", req.URL.Path)
 				http.NotFound(w, req)
@@ -170,15 +174,53 @@ func TestMySQLStarsWebhookLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		assertDelivery(pre(8, 303, "second-query", annual.ExternalID, 6000), http.StatusOK)
-		if !<-answers {
-			t.Fatal("valid annual checkout was denied")
-		}
-		assertDelivery(receipt(9, 303, "refunded_payment", annual.ExternalID, 6000, "stars-charge-2"), http.StatusOK)
-		assertDelivery(receipt(10, 303, "successful_payment", annual.ExternalID, 6000, "stars-charge-2"), http.StatusOK)
-		assertDelivery(`{"update_id":11,"message":{"chat":{"id":303,"type":"private"},"from":{"id":303},"text":"/paysupport"}}`, http.StatusOK)
+		assertDelivery(`{"update_id":8,"message":{"chat":{"id":303,"type":"private"},"from":{"id":303},"text":"/paysupport"}}`, http.StatusOK)
 		if processed, err := runtime.ProcessOne(ctx); !processed || err != nil || replies.Load() != 1 {
 			t.Fatalf("payment support reply: %t %v", processed, err)
+		}
+
+		// After an operator removes pricing, the same Bot still owes receipts
+		// and reconciliation for invoice URLs it already issued.
+		receiver, err := billing.NewStarsReceiptReceiver(token, support, "", direct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payments = billing.NewPaymentRouter(svc)
+		payments.Register(receiver)
+		if len(payments.StarsPrices()) != 0 || !payments.HasStarsReceiver(123) || payments.HasStarsReceiver(124) {
+			t.Fatal("receipt-only Stars readiness does not match the current Bot")
+		}
+		if _, err := payments.CreateStarsPlanCheckout(ctx, "stars-disabled-attempt", "pro", 1, 990, 600); !errors.Is(err, billing.ErrUnknownPaymentProvider) || invoices.Load() != 2 {
+			t.Fatalf("disabled Stars created a new invoice: %v", err)
+		}
+		runtime, err = NewMain(config.New(env, ""), db, dialect, direct, nil)
+		if err != nil || runtime == nil {
+			t.Fatalf("restarted main intake: %v", err)
+		}
+		runtime.UseStarsPayments(payments)
+		if err := runtime.register(ctx); err != nil {
+			t.Fatal(err)
+		}
+		mux = http.NewServeMux()
+		mux.Handle("POST /webhooks/telegram/bot/{account_id}", runtime.Handler)
+		assertDelivery(pre(9, 303, "second-query", annual.ExternalID, 6000), http.StatusOK)
+		select {
+		case approved := <-answers:
+			if !approved {
+				t.Fatal("previously issued annual checkout was denied")
+			}
+		default:
+			t.Fatal("previously issued annual checkout received no answer")
+		}
+		assertDelivery(receipt(10, 303, "refunded_payment", annual.ExternalID, 6000, "stars-charge-2"), http.StatusOK)
+		assertDelivery(receipt(11, 303, "successful_payment", annual.ExternalID, 6000, "stars-charge-2"), http.StatusOK)
+		assertDelivery(receipt(11, 303, "successful_payment", annual.ExternalID, 6000, "stars-charge-2"), http.StatusOK)
+		assertDelivery(`{"update_id":12,"message":{"chat":{"id":303,"type":"private"},"from":{"id":303},"text":"/paysupport"}}`, http.StatusOK)
+		if processed, err := runtime.ProcessOne(ctx); !processed || err != nil || replies.Load() != 2 {
+			t.Fatalf("payment support with pricing disabled: %t %d %v", processed, replies.Load(), err)
+		}
+		if err := payments.ProcessRecurring(ctx); err != nil || historyReads.Load() != 1 {
+			t.Fatalf("Stars history was not checked with pricing disabled: %d %v", historyReads.Load(), err)
 		}
 
 		account, err := svc.GetAccount(ctx)

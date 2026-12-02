@@ -299,7 +299,7 @@ func OpenPaymentRouter(cfg *config.Config, billingSvc *billing.Service) *billing
 			if err != nil {
 				slog.Warn("Stripe Checkout 配置不完整", "error", err)
 			} else {
-				paymentRouter.Register(native)
+				paymentRouter.Register(native.WithRelaySecret(env.Get("PAYMENT_WEBHOOK_SECRET_STRIPE")))
 			}
 		}
 		if env.Get("PADDLE_API_KEY") != "" || env.Get("PADDLE_WEBHOOK_SECRET") != "" {
@@ -314,14 +314,20 @@ func OpenPaymentRouter(cfg *config.Config, billingSvc *billing.Service) *billing
 				paymentRouter.Register(native)
 			}
 		}
-		if prices := strings.TrimSpace(env.Get("TELEGRAM_STARS_PLAN_PRICES")); prices != "" && cfg.IsSaaSMode() &&
-			(!cfg.InPlaceSaaS() || cfg.MainWebhookTransport()) && env.Get("TELEGRAM_WEBHOOK_SECRET") != "" {
-			stars, err := billing.NewStarsCheckout(cfg.TelegramBotToken(), prices, env.Get("TELEGRAM_STARS_SUPPORT_TEXT"),
-				env.Get("PAYMENT_WEBHOOK_SECRET_STARS"), nil)
-			if err != nil {
-				slog.Warn("Telegram Stars 配置不完整", "error", err)
-			} else {
-				paymentRouter.Register(stars)
+		if cfg.IsSaaSMode() && (!cfg.InPlaceSaaS() || cfg.MainWebhookTransport()) && env.Get("TELEGRAM_WEBHOOK_SECRET") != "" {
+			token, relay := cfg.TelegramBotToken(), env.Get("PAYMENT_WEBHOOK_SECRET_STARS")
+			support := env.Get("TELEGRAM_STARS_SUPPORT_TEXT")
+			receiver, err := billing.NewStarsReceiptReceiver(token, support, relay, nil)
+			if err == nil {
+				if prices := strings.TrimSpace(env.Get("TELEGRAM_STARS_PLAN_PRICES")); prices != "" {
+					checkout, err := billing.NewStarsCheckout(token, prices, support, relay, nil)
+					if err != nil {
+						slog.Warn("Telegram Stars 配置不完整", "error", err)
+					} else {
+						receiver = checkout
+					}
+				}
+				paymentRouter.Register(receiver)
 			}
 		}
 

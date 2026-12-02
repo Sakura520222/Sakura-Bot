@@ -117,7 +117,6 @@ func validateMerchantActivation(record deploymentEnvironmentRecord) error {
 	}{
 		{name: "Stripe", required: []string{stripeSecretKey, stripeSigningSecret, stripeReturnURL}},
 		{name: "Paddle", required: []string{paddleAPIKey, paddleSigningSecret, paddleProductID, paddleCheckoutURL}, optional: []string{paddleEnvironment}},
-		{name: "Telegram Stars", required: []string{telegramStarsPrices, telegramStarsSupport}},
 	} {
 		changed, configured := false, false
 		for _, key := range provider.required {
@@ -140,6 +139,16 @@ func validateMerchantActivation(record deploymentEnvironmentRecord) error {
 				return fmt.Errorf("%w: %s requires a valid %s", ErrDeploymentEnvironmentInput, provider.name, key)
 			}
 		}
+	}
+	prices, support := record.Settings[telegramStarsPrices], record.Settings[telegramStarsSupport]
+	if prices == record.Active[telegramStarsPrices] && support == record.Active[telegramStarsSupport] {
+		return nil
+	}
+	if prices != "" && !merchantFields[telegramStarsPrices].valid(prices) {
+		return fmt.Errorf("%w: Telegram Stars requires a valid %s", ErrDeploymentEnvironmentInput, telegramStarsPrices)
+	}
+	if (prices != "" || support != "") && !merchantFields[telegramStarsSupport].valid(support) {
+		return fmt.Errorf("%w: Telegram Stars requires a valid %s", ErrDeploymentEnvironmentInput, telegramStarsSupport)
 	}
 	return nil
 }

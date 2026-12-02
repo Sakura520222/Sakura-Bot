@@ -11,16 +11,20 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var stripeRelayOrderID = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 // StripeCheckout uses hosted Checkout for one-time USD wallet payments.
 type StripeCheckout struct {
 	secret, webhookSecret, returnURL string
 	httpClient                       *http.Client
 	now                              func() time.Time
+	relay                            *HMACPaymentProvider
 }
 
 func NewStripeCheckout(secret, webhookSecret, returnURL string) (*StripeCheckout, error) {
@@ -33,6 +37,44 @@ func NewStripeCheckout(secret, webhookSecret, returnURL string) (*StripeCheckout
 }
 
 func (*StripeCheckout) Name() string { return PaymentProviderStripe }
+
+// WithRelaySecret keeps pending relay checkouts verifiable after native activation.
+func (p *StripeCheckout) WithRelaySecret(secret string) *StripeCheckout {
+	if secret = strings.TrimSpace(secret); secret != "" {
+		p.relay = NewHMACPaymentProvider(PaymentProviderStripe, secret)
+	}
+	return p
+}
+
+// HandleStripeWebhook uses the signature scheme selected by the HTTP header.
+// Relay checkout IDs are the server's hex quote digest, never a native ID.
+func (r *PaymentRouter) HandleStripeWebhook(ctx context.Context, payload []byte, signature string, native bool) (*PaymentProcessResult, error) {
+	provider, ok := r.hasProvider(PaymentProviderStripe)
+	if !ok {
+		return nil, ErrUnknownPaymentProvider
+	}
+	checkout, hasNative := provider.(*StripeCheckout)
+	if native {
+		if !hasNative {
+			return nil, ErrInvalidPaymentSignature
+		}
+		return r.handleProviderWebhook(ctx, checkout, payload, signature)
+	}
+	if hasNative {
+		if checkout.relay == nil {
+			return nil, ErrInvalidPaymentSignature
+		}
+		provider = checkout.relay
+	}
+	event, err := provider.VerifyWebhook(payload, signature)
+	if err != nil || event == nil {
+		return nil, err
+	}
+	if !stripeRelayOrderID.MatchString(event.ExternalOrderID) {
+		return nil, ErrInvalidPaymentSignature
+	}
+	return r.settleOrder(ctx, PaymentProviderStripe, event.ExternalOrderID, event.ExternalEventID, event.AmountMicros, event.Currency, "")
+}
 
 func (p *StripeCheckout) create(ctx context.Context, cents int64, key, label, product string) (string, string, error) {
 	form := url.Values{

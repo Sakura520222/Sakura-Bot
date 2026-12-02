@@ -30,6 +30,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
 func openP2BillingServer(t *testing.T, deployMode netpolicy.DeployMode, setup ...func(*sql.DB)) (*Server, *billing.HMACPaymentProvider) {
@@ -235,12 +236,41 @@ func TestP2BillingAPIsBYOKSSRFAndPaymentWebhook(t *testing.T) {
 		t.Fatalf("错误支付签名应返回 401，got=%d", badPayRec.Code)
 	}
 
-	okPay := httptest.NewRequest(http.MethodPost, "/api/v1/payments/webhook/stripe", bytes.NewReader(payPayload))
-	okPay.Header.Set("X-Sakura-Signature", stripeProv.ComputeSignature(payPayload))
-	okPayRec := httptest.NewRecorder()
-	srv.ServeHTTP(okPayRec, okPay)
-	if okPayRec.Code != http.StatusOK {
-		t.Fatalf("合法支付回调期望 200，got=%d body=%s", okPayRec.Code, okPayRec.Body.String())
+	// Enable native Checkout while the preceding relay quote is still pending.
+	stripeConfig := newTestConfigWithEnv(t, "PAYMENT_WEBHOOK_SECRET_STRIPE=whsec_p2_secret\nSTRIPE_SECRET_KEY=sk_fixture\nSTRIPE_WEBHOOK_SECRET=whsec_fixture\nSTRIPE_RETURN_URL=https://merchant.invalid/billing\n")
+	srv.paymentRouter = OpenPaymentRouter(stripeConfig, srv.billingSvc)
+	if !srv.paymentRouter.StripeCheckoutEnabled() {
+		t.Fatal("fixture did not enable native Checkout")
+	}
+	postRelay := func(payload []byte, nativeHeader bool) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/payments/webhook/stripe", bytes.NewReader(payload))
+		request.Header.Set("X-Sakura-Signature", stripeProv.ComputeSignature(payload))
+		if nativeHeader {
+			request.Header.Set("Stripe-Signature", "")
+		}
+		recorder := httptest.NewRecorder()
+		srv.ServeHTTP(recorder, request)
+		return recorder
+	}
+	if response := postRelay(payPayload, true); response.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid native signature fell back to the relay: HTTP %d", response.Code)
+	}
+	if response := postRelay(payPayload, false); response.Code != http.StatusOK {
+		t.Fatalf("pending relay checkout failed after native activation: HTTP %d", response.Code)
+	}
+	var replay struct{ Data billing.PaymentProcessResult }
+	if response := postRelay(payPayload, false); response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &replay) != nil || !replay.Data.AlreadyProcessed {
+		t.Fatal("relay callback replay did not report the original settlement")
+	}
+	owner := tenant.WithContext(t.Context(), tenant.DefaultSelfHostedContext("fixture", "zh-CN"))
+	for _, externalID := range []string{"cs_test_native_fixture", "auto_native_fixture"} {
+		if _, err := srv.paymentRouter.RecordOrder(owner, billing.PaymentProviderStripe, externalID, 5_000_000); err != nil {
+			t.Fatal(err)
+		}
+		payload := []byte(fmt.Sprintf(`{"external_order_id":%q,"external_event_id":%q,"amount_micros":5000000,"currency":"USD"}`, externalID, "relay_"+externalID))
+		if response := postRelay(payload, false); response.Code != http.StatusUnauthorized {
+			t.Fatalf("relay signature was accepted for a native order: HTTP %d", response.Code)
+		}
 	}
 
 	// 4. 查询账务总览 & 开启 AI 开关。

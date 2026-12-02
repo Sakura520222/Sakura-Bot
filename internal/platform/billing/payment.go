@@ -223,6 +223,10 @@ func (r *PaymentRouter) HandleWebhook(ctx context.Context, providerName string, 
 	if !ok {
 		return nil, ErrUnknownPaymentProvider
 	}
+	return r.handleProviderWebhook(ctx, prov, payload, signature)
+}
+
+func (r *PaymentRouter) handleProviderWebhook(ctx context.Context, prov PaymentProvider, payload []byte, signature string) (*PaymentProcessResult, error) {
 	ev, err := prov.VerifyWebhook(payload, signature)
 	if err != nil {
 		return nil, err

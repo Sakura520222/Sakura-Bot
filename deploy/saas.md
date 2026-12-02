@@ -65,7 +65,7 @@ docker compose --env-file deploy/.env -f deploy/compose.saas.yml up -d --no-deps
 
 Paddle API 密钥需要 `transaction.write` 和 `transaction.read` 权限。退款和拒付回调会触发交易核对。在「支付核对队列」决定保留或终止受影响的预付套餐。[交易与调整读取](https://developer.paddle.com/api-reference/transactions/get-transaction)
 
-`TELEGRAM_STARS_PLAN_PRICES` 使用按套餐代码和时长组织的整数 XTR 报价，例如 `{"pro":{"1":600,"12":6000}}`。实际报价由运营者填写。`TELEGRAM_STARS_SUPPORT_TEXT` 是 Bot 对 `/paysupport` 的回复。主 Bot 注册接收 `pre_checkout_query` 和支付消息，按本地订单核销付款及退款回执。[Telegram Stars 支付流程](https://core.telegram.org/bots/payments-stars)
+`TELEGRAM_STARS_PLAN_PRICES` 使用按套餐代码和时长组织的整数 XTR 报价，例如 `{"pro":{"1":600,"12":6000}}`。实际报价由运营者填写。`TELEGRAM_STARS_SUPPORT_TEXT` 是 Bot 对 `/paysupport` 的回复。暂停新发票时可清空报价并保留支持说明。主 Bot 继续按本地订单核销已发行发票的付款及退款回执。[Telegram Stars 支付流程](https://core.telegram.org/bots/payments-stars)
 
 升级前备份 MySQL、Qdrant 数据和部署密钥，记录正在运行的镜像。使用候选镜像的 `sakura-main --migrate-platform` 在恢复副本上执行迁移。回切应用时使用已记录的旧镜像，保留兼容的新增表。功能交付范围与真实环境验收记录见 [3.0 交接文档](../docs/saas-3.0-handoff.md)。
 
@@ -117,7 +117,7 @@ Paddle API 密钥需要 `transaction.write` 和 `transaction.read` 权限。退�
 1. 在「Telegram 账号 → Edge Relay」创建配对码。租户管理员须先关联自己的 Telegram 身份。配对码有效五分钟。
 2. 在自己的终端运行 `sakura-worker edge pair --origin https://console.example.com --device <控制台设备ID>`。按提示设置本地状态文件口令并输入配对码。将终端打印的完整公钥指纹粘贴回控制台确认。
 3. 在设备本机配置自己的 `TELEGRAM_API_ID`、`TELEGRAM_API_HASH`，执行 `sakura-worker edge login`。使用本人 Telegram 扫描终端二维码。如有两步验证，密码与 SRP 计算均留在本机。
-4. 在设备上执行 `sakura-worker edge allow --channel=-1001234567890 --days=30`，仅允许这一频道及回溯时长。首次解析已加入的私有频道时可追加 `--private-invite`，在终端输入邀请链接。设备不会自行加入频道。
+4. 在设备上执行 `sakura-worker edge allow --channel=-1001234567890 --days=30`，仅授权此频道从任务创建时间起最多回溯 30 天。新版设备与服务端续跑同一任务时沿用该时间范围和已确认游标，任务有效期为 7 天。首次解析已加入的私有频道时可追加 `--private-invite`，在终端输入邀请链接。设备不会自行加入频道。
 5. 开启该频道的社区私有归档，从账号页给此设备创建历史回填任务，运行 `sakura-worker edge run`。每页最多检查 40 条消息。设备读取前后都核验当前真实频道 ID、管理权限和内容保护标记；服务器也在回写前通过 Bot API 检查。任务断开后从服务端已确认的游标恢复。
 
 本地会话、设备私钥、频道邀请提示和 access hash 保存在口令加密的状态文件中。可用 `--state <文件>` 隔离不同设备配置，守护进程可通过 `--passphrase-file <本地受保护文件>` 解锁。每个配置同时只允许运行一个进程。一次性运行使用 `edge run --once`，撤销某个频道的本地许可使用 `edge deny --channel=<ID>`，密钥轮换使用 `edge rotate`，查看非敏感状态使用 `edge status`。修改本地配置或轮换前先停止正在使用相同状态文件的进程。

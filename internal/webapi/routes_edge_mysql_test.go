@@ -441,11 +441,20 @@ func TestMySQLEdgeRelayHTTPSLifecycle(t *testing.T) {
 	if e := agent.Allow(chat.TelegramChatID, 7, "https://t.me/+private-invite-local"); e != nil {
 		t.Fatal(e)
 	}
+	input["days"] = 7
 	request(token, "POST", start, input, 200, &job)
+	delay := 2 * edgerelay.ClockSkew
+	if _, e = db.ExecContext(ctx, `UPDATE edge_history_jobs SET created_ms=created_ms-?,since_sec=since_sec-?,expires_ms=expires_ms-? WHERE id=?`,
+		delay.Milliseconds(), int64(delay/time.Second), delay.Milliseconds(), job.ID); e != nil {
+		t.Fatal(e)
+	}
 	localKey := v.Profile.Key
 	poll := func(inst string) *edgerelay.Work {
 		in, _ := json.Marshal(map[string]string{"instance": inst})
 		raw, _ := proto("poll", in, localKey, 2, time.Now(), nil, 200)
+		if bytes.Contains(raw, []byte(`"created_ms"`)) {
+			t.Fatal("legacy poll received an unknown history creation field")
+		}
 		var result struct{ Work *edgerelay.Work }
 		if e := json.Unmarshal(raw, &result); e != nil {
 			t.Fatal(e)

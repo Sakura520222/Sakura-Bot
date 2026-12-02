@@ -324,6 +324,9 @@ func (s *Server) edgeAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		j, e := st.Pull(r.Context(), p, b.Instance, s.edgeTelegram)
+		if j != nil && r.Header.Get(edgerelay.HistoryCreatedHeader) != "1" {
+			j.CreatedMS = 0 // Older clients reject new response fields.
+		}
 		edgeResult(w, map[string]any{"work": j}, e)
 	case "guard":
 		var b edgerelay.Lease

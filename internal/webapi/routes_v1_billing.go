@@ -405,15 +405,21 @@ func (s *Server) handleV1PaymentWebhook(w http.ResponseWriter, r *http.Request) 
 	if sig == "" {
 		sig = strings.TrimSpace(r.Header.Get("X-Webhook-Signature"))
 	}
-	if provider == billing.PaymentProviderStripe && s.paymentRouter.StripeCheckoutEnabled() {
-		sig = r.Header.Get("Stripe-Signature")
-	}
-	if provider == billing.PaymentProviderPaddle && s.paymentRouter.PaddleCheckoutEnabled() {
-		if paddle := r.Header.Get("Paddle-Signature"); paddle != "" {
-			sig = paddle
+	var res *billing.PaymentProcessResult
+	if provider == billing.PaymentProviderStripe {
+		native := len(r.Header.Values("Stripe-Signature")) > 0
+		if native {
+			sig = r.Header.Get("Stripe-Signature")
 		}
+		res, err = s.paymentRouter.HandleStripeWebhook(r.Context(), raw, sig, native)
+	} else {
+		if provider == billing.PaymentProviderPaddle && s.paymentRouter.PaddleCheckoutEnabled() {
+			if paddle := r.Header.Get("Paddle-Signature"); paddle != "" {
+				sig = paddle
+			}
+		}
+		res, err = s.paymentRouter.HandleWebhook(r.Context(), provider, raw, sig)
 	}
-	res, err := s.paymentRouter.HandleWebhook(r.Context(), provider, raw, sig)
 	if err != nil {
 		switch {
 		case errors.Is(err, billing.ErrUnknownPaymentProvider):

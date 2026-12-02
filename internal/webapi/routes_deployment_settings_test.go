@@ -172,4 +172,21 @@ func TestMerchantSettingsOwnerMaskingAndScope(t *testing.T) {
 	if f.cfg.Env.Get("PADDLE_ENVIRONMENT") == "sandbox" {
 		t.Fatal("merchant draft was applied without activation and restart")
 	}
+	const support = "Contact billing about an existing purchase"
+	call(http.MethodPut, merchant, `{"version":2,"changes":{"PADDLE_ENVIRONMENT":"live","TELEGRAM_STARS_SUPPORT_TEXT":"`+support+`"}}`, true, http.StatusOK)
+	var restart string
+	s.deps.TriggerRestart = func(reason string) { restart = reason }
+	call(http.MethodPost, merchant, `{"version":3}`, true, http.StatusAccepted)
+	if restart != config.ApplyDeploymentEnvironment {
+		t.Fatalf("merchant activation did not request the configuration restart: %q", restart)
+	}
+	detach()
+	reloaded, err := f.cfg.AttachMerchantEnvironment(t.Context(), f.merchant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reloaded)
+	if f.cfg.Env.Get("TELEGRAM_STARS_SUPPORT_TEXT") != support || f.cfg.Env.Get("TELEGRAM_STARS_PLAN_PRICES") != "" {
+		t.Fatal("Stars support-only settings were not restored after restart")
+	}
 }

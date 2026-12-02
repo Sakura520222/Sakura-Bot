@@ -75,6 +75,25 @@ func (a Agent) Allow(chat int64, days int, link string) error {
 	a.Vault.Profile.Allowed[chat] = prior
 	return a.Vault.Save()
 }
+
+func historyLookbackAllowed(w edgerelay.Work, days int, now time.Time) bool {
+	if days < 1 || days > 365 || w.Since <= 0 || w.Since > now.Unix() || w.CreatedMS < 0 {
+		return false
+	}
+	lookback := time.Duration(days) * 24 * time.Hour
+	if w.CreatedMS == 0 {
+		// Older servers do not include creation time. Keep their original local cutoff.
+		return w.Since >= now.Add(-lookback-edgerelay.ClockSkew).Unix()
+	}
+	created := time.UnixMilli(w.CreatedMS)
+	age := now.Sub(created)
+	if age < -edgerelay.ClockSkew || age >= edgerelay.HistoryJobTTL+edgerelay.ClockSkew {
+		return false
+	}
+	// The job's historical window stays fixed across lease renewals and device restarts.
+	return w.Since < created.Unix() && w.Since >= created.Add(-lookback).Unix()
+}
+
 func (a Agent) Step(ctx context.Context, instance string) (bool, error) {
 	p := &a.Vault.Profile
 	if len(p.Session) == 0 {
@@ -106,7 +125,7 @@ func (a Agent) Step(ctx context.Context, instance string) (bool, error) {
 	}
 	allow, ok := p.Allowed[w.Chat]
 	kind, rawID := mtproto.ParseMarkedPeerID(w.Chat)
-	if !ok || kind != mtproto.PeerKindChannel || allow.MaxDays < 1 || w.Since < time.Now().Add(-time.Duration(allow.MaxDays)*24*time.Hour-edgerelay.ClockSkew).Unix() {
+	if !ok || kind != mtproto.PeerKindChannel || !historyLookbackAllowed(w, allow.MaxDays, time.Now()) {
 		return true, fail("local_not_allowed", 0)
 	}
 	j, e := userbotpool.LocalHistoryJob(w.Since, w.Limit, w.Offset, allow.Invite)

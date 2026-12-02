@@ -13,7 +13,7 @@ import (
 )
 
 func (r *Runtime) UseStarsPayments(payments *billing.PaymentRouter) {
-	if r.account == "main" && payments != nil && payments.StarsSupport(r.botID) != "" {
+	if r.account == "main" && payments != nil && payments.HasStarsReceiver(r.botID) {
 		r.stars = payments
 	}
 }
@@ -31,7 +31,7 @@ func (r *Runtime) acceptStars(ctx context.Context, account string, updateID int6
 			buyer = m.Chat.ID
 			command := strings.Fields(m.Text)
 			support = m.From != nil && !m.From.Bot && m.From.ID == buyer && buyer > 0 &&
-				len(command) > 0 && strings.SplitN(command[0], "@", 2)[0] == "/paysupport"
+				len(command) > 0 && strings.SplitN(command[0], "@", 2)[0] == "/paysupport" && r.stars.StarsSupport(r.botID) != ""
 		}
 	}
 	check := u.PreCheckout
