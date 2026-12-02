@@ -60,17 +60,23 @@ func ImportLegacyDataDir(ctx context.Context, store *Store, dataDir string, arch
 	return importLegacy(ctx, store, dataDir, archiveLegacy, true)
 }
 
-// ImportLegacyConfiguration maintains the redacted compatibility views after the
-// runtime owns the complete summary/poll documents. Old files cannot replay a watermark.
+// ImportLegacyConfiguration maintains and scrubs the compatibility views after
+// the runtime owns the complete summary and poll documents. It skips legacy state files.
 func ImportLegacyConfiguration(ctx context.Context, store *Store, dataDir string, archiveLegacy bool) (*LegacyImportReport, error) {
 	return importLegacy(ctx, store, dataDir, archiveLegacy, false)
 }
 
 func importLegacy(ctx context.Context, store *Store, dataDir string, archiveLegacy, importStates bool) (*LegacyImportReport, error) {
-
 	report := &LegacyImportReport{}
 	if strings.TrimSpace(dataDir) == "" {
 		return report, nil
+	}
+
+	// Already imported snapshots need scrubbing even if the local configuration is gone.
+	scrubbed, err := scrubImportedSecrets(ctx, store)
+	report.SecretsRedacted = scrubbed
+	if err != nil {
+		return report, fmt.Errorf("清洗已导入配置中的明文凭据失败: %w", err)
 	}
 
 	// 1. 导入 data/config.json（若存在）。
@@ -163,13 +169,6 @@ func importLegacy(ctx context.Context, store *Store, dataDir string, archiveLega
 			}
 		}
 	}
-
-	// 4. 清洗早期版本已明文写入的凭据（只处理仍由导入器持有的快照行，失败不影响继续运行）。
-	scrubbed, err := scrubImportedSecrets(ctx, store)
-	if err != nil {
-		return report, fmt.Errorf("清洗已导入配置中的明文凭据失败: %w", err)
-	}
-	report.SecretsRedacted = scrubbed
 
 	return report, nil
 }

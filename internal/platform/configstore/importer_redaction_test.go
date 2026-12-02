@@ -13,11 +13,13 @@ package configstore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
@@ -127,6 +129,66 @@ func TestImportRedactsSecretsAndScrubsLegacySnapshots(t *testing.T) {
 	}
 	if kept, err := store.Get(ctx, NamespaceAI); err != nil || !strings.Contains(string(kept.Payload), "enc:v1:business-owned-ciphertext") {
 		t.Fatalf("业务层保存的凭据被误清: payload=%s err=%v", kept.Payload, err)
+	}
+}
+
+func TestImportLegacyConfigurationScrubsWithoutReplayingState(t *testing.T) {
+	store := setupTestConfigStore(t)
+	ctx := tenant.WithContext(context.Background(), tenant.DefaultSelfHostedContext("bootstrap", "zh-CN"))
+	otherTenant := tenant.WithContext(context.Background(), tenant.Context{TenantID: database.NewUUIDv7Hex()})
+	dir := t.TempDir()
+	const fixtureSecret = "synthetic-legacy-key"
+	snapshot := json.RawMessage(`{"ai":{"api_key":"` + fixtureSecret + `","model":"deepseek-chat"}}`)
+	entries := []struct {
+		ctx       context.Context
+		namespace string
+		owner     string
+		scrubbed  bool
+	}{
+		{ctx, NamespaceLegacyConfig, legacyImporter, true},
+		{ctx, NamespaceAI, legacyImporter, true},
+		{ctx, NamespaceGuard, "guard-module", false},
+		{ctx, "unrelated_fixture", legacyImporter, false},
+		{otherTenant, NamespaceAI, legacyImporter, false},
+	}
+	for _, row := range entries {
+		if _, err := store.Put(row.ctx, row.namespace, snapshot, row.owner, 0); err != nil {
+			t.Fatalf("seed %s: %v", row.namespace, err)
+		}
+	}
+	const channelKey = "-1001234567890"
+	if err := os.WriteFile(filepath.Join(dir, ".last_summary_time.json"), []byte(`{"`+channelKey+`":"2026-11-20T12:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".poll_regenerations.json"), []byte(`{"entries":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := ImportLegacyConfiguration(ctx, store, dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.SecretsRedacted != 2 || report.ConfigImported || report.WatermarksImported != 0 || report.PollsImported || len(report.ArchivedFiles) != 0 {
+		t.Fatalf("unexpected configuration-only import report: %+v", report)
+	}
+	for _, row := range entries {
+		entry, err := store.Get(row.ctx, row.namespace)
+		if err != nil {
+			t.Fatalf("read %s: %v", row.namespace, err)
+		}
+		if row.scrubbed {
+			if entry.Version != 2 || strings.Contains(string(entry.Payload), fixtureSecret) || !strings.Contains(string(entry.Payload), `"model":"deepseek-chat"`) {
+				t.Fatalf("compatibility snapshot %s was not redacted in place", row.namespace)
+			}
+		} else if entry.Version != 1 || string(entry.Payload) != string(snapshot) {
+			t.Fatalf("snapshot outside scrub scope changed in %s", row.namespace)
+		}
+	}
+	if _, found, err := store.GetSummaryWatermark(ctx, channelKey); err != nil || found {
+		t.Fatalf("configuration-only import replayed summary state: found=%v err=%v", found, err)
+	}
+	if _, err := store.Get(ctx, NamespacePollState); !errors.Is(err, ErrConfigNotFound) {
+		t.Fatalf("configuration-only import replayed poll state: %v", err)
 	}
 }
 
