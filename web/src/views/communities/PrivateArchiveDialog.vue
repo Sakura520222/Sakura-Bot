@@ -16,6 +16,10 @@
         <div>
           <span class="archive-label">{{ t("onboarding.archive.toggle") }}</span>
           <p>{{ t("onboarding.archive.hint") }}</p>
+          <p v-if="archiveStart">{{ t("onboarding.archive.live_since", { time: archiveStart }) }}</p>
+          <router-link v-if="canOpenHistory" :to="{ name: 'UserBot', query: { history_community: community, history_asset: asset } }">
+            {{ t("onboarding.archive.history_link") }}
+          </router-link>
         </div>
         <n-switch
           :value="state.enabled"
@@ -47,7 +51,8 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { useAuthSession } from "@/api/auth";
 import { getKnowledgeArchive, saveKnowledgeArchive, type KnowledgeArchiveState } from "@/api/onboarding";
 import { useI18n } from "@/i18n";
 import ArchiveIndexPanel from "./ArchiveIndexPanel.vue";
@@ -56,8 +61,18 @@ import ChannelSharingPanel from "./ChannelSharingPanel.vue";
 
 const props = defineProps<{ community: string; asset: string; name: string; canUseIndex: boolean }>();
 const emit = defineEmits<{ close: [] }>();
-const { t } = useI18n();
+const { t, locale } = useI18n();
+const { session } = useAuthSession();
 const state = ref<KnowledgeArchiveState | null>(null);
+const archiveStart = computed(() => {
+  if (!state.value?.enabled || state.value.enabled_since <= 0) return "";
+  return new Date(state.value.enabled_since * 1000).toLocaleString(locale.value, { dateStyle: "medium", timeStyle: "short" });
+});
+const canOpenHistory = computed(() => {
+  const auth = session.value;
+  return state.value?.enabled === true && auth?.deploy_mode === "saas" && auth.https && !!auth.csrf_token
+    && auth.roles?.some(role => role === "tenant_owner" || role === "tenant_admin") === true;
+});
 const loading = ref(false);
 const saving = ref(false);
 const error = ref("");
