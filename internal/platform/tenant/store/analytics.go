@@ -4,11 +4,13 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	"github.com/go-sql-driver/mysql"
 )
 
 type ActivityCounts struct {
@@ -96,22 +98,16 @@ func (r *Repository) Activity(ctx context.Context, scope []tenant.Community, day
 	}
 	args = append(args,
 		tid, since.Unix(), end.Unix(),
-		tid, since, end,
 		tid, since.UnixMilli(), end.UnixMilli(),
 		tid, since.Unix(), end.Unix(),
 	)
 	slots := strings.TrimSuffix(strings.Repeat("?,", len(scope)), ",")
-	rows, err := r.scoped.QueryContext(ctx, fmt.Sprintf(`
+	managedCounts := fmt.Sprintf(`
 		WITH report_scope AS (SELECT id FROM communities WHERE tenant_id=? AND id IN (%s))
 		SELECT 0, a.community_id, a.published_at DIV 86400 AS bucket, COUNT(*)
 		  FROM private_knowledge_sources a JOIN report_scope p ON p.id=a.community_id
 		 WHERE a.tenant_id=? AND a.published_at>=? AND a.published_at<? AND a.deleted=FALSE
 		 GROUP BY a.community_id, bucket
-		UNION ALL
-		SELECT 1, s.community_id, DATEDIFF(s.created_at, '1970-01-01') AS bucket, COUNT(*)
-		  FROM summaries s JOIN report_scope p ON p.id=s.community_id
-		 WHERE s.tenant_id=? AND s.created_at>=? AND s.created_at<?
-		 GROUP BY s.community_id, bucket
 		UNION ALL
 		SELECT 2, f.community_id, f.target_applied_at DIV 86400000 AS bucket, COUNT(*)
 		  FROM forward_message_mappings f JOIN report_scope p ON p.id=f.community_id
@@ -121,7 +117,21 @@ func (r *Repository) Activity(ctx context.Context, scope []tenant.Community, day
 		SELECT 3, g.community_id, g.occurred_at DIV 86400 AS bucket, COUNT(*)
 		  FROM managed_guard_audit g JOIN report_scope p ON p.id=g.community_id
 		 WHERE g.tenant_id=? AND g.occurred_at>=? AND g.occurred_at<? AND g.event='case.deleted'
-		 GROUP BY g.community_id, bucket`, slots), args...)
+		 GROUP BY g.community_id, bucket`, slots)
+	const summaryCounts = `
+		UNION ALL
+		SELECT 1, s.community_id, DATEDIFF(s.created_at, '1970-01-01') AS bucket, COUNT(*)
+		  FROM summaries s JOIN report_scope p ON p.id=s.community_id
+		 WHERE s.tenant_id=? AND s.created_at>=? AND s.created_at<?
+		 GROUP BY s.community_id, bucket`
+	rows, err := r.scoped.QueryContext(ctx, managedCounts+summaryCounts, append(args, tid, since, end)...)
+	const mysqlNoSuchTable = 1146
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == mysqlNoSuchTable {
+		// Hosted installs can omit legacy summaries. Every required table is
+		// queried again, so a missing managed table still returns an error.
+		rows, err = r.scoped.QueryContext(ctx, managedCounts, args...)
+	}
 	if err != nil {
 		return ActivityReport{}, err
 	}

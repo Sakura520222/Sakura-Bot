@@ -16,6 +16,15 @@ import (
 )
 
 func TestMySQLTenantAnalyticsScopeAndMetrics(t *testing.T) {
+	testMySQLTenantAnalytics(t, true)
+}
+
+func TestMySQLTenantAnalyticsWithoutLegacySummaries(t *testing.T) {
+	testMySQLTenantAnalytics(t, false)
+}
+
+func testMySQLTenantAnalytics(t *testing.T, withLegacy bool) {
+	t.Helper()
 	ctx := t.Context()
 	raw := isolatedMySQLWikiStore(t).DB
 	must := func(err error) {
@@ -29,13 +38,16 @@ func TestMySQLTenantAnalyticsScopeAndMetrics(t *testing.T) {
 		_, err := raw.ExecContext(ctx, query, args...)
 		must(err)
 	}
-	exec(`CREATE TABLE summaries (id BIGINT AUTO_INCREMENT PRIMARY KEY,
-		channel_id VARCHAR(255) NOT NULL, created_at DATETIME NOT NULL) ENGINE=InnoDB`)
 	migrations := tenantstore.P0Migrations()
-	var baseline []database.Migration
-	for _, migration := range migrations {
-		if migration.Version < 66 {
-			baseline = append(baseline, migration)
+	baseline := migrations
+	if withLegacy {
+		exec(`CREATE TABLE summaries (id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			channel_id VARCHAR(255) NOT NULL, created_at DATETIME NOT NULL) ENGINE=InnoDB`)
+		baseline = nil
+		for _, migration := range migrations {
+			if migration.Version < 66 {
+				baseline = append(baseline, migration)
+			}
 		}
 	}
 	runner, err := database.NewMigrationRunner(baseline...)
@@ -83,8 +95,10 @@ func TestMySQLTenantAnalyticsScopeAndMetrics(t *testing.T) {
 			telegram_message_id,telegram_pts,revision,published_at,deleted,content)
 			VALUES(?,?,?,1,1,1,?,FALSE,'{}'),(?,?,?,2,2,2,?,TRUE,'{}')`,
 			tid, cid, from.ID, today.Unix(), tid, cid, from.ID, today.Unix())
-		exec(`INSERT INTO summaries(tenant_id,community_id,channel_id,created_at) VALUES(?,?,'fixture',?),(?,?,'fixture',?)`,
-			tid, cid, today, tid, cid, today.AddDate(0, 0, -30))
+		if withLegacy {
+			exec(`INSERT INTO summaries(tenant_id,community_id,channel_id,created_at) VALUES(?,?,'fixture',?),(?,?,'fixture',?)`,
+				tid, cid, today, tid, cid, today.AddDate(0, 0, -30))
+		}
 		rule := database.NewUUIDv7Hex()
 		exec(`INSERT INTO forwarding_rules(id,tenant_id,community_id,source_asset,target_asset,mode,sync_edits,delete_policy,enabled,
 			enabled_since,revision,created_by,updated_by) VALUES(?,?,?,?,?,'copy',TRUE,'mark',TRUE,?,1,?,?)`,
@@ -105,19 +119,33 @@ func TestMySQLTenantAnalyticsScopeAndMetrics(t *testing.T) {
 	seed(a.ID, first.ID, owner.Principal.UserID, -1001234500111)
 	seed(a.ID, second, owner.Principal.UserID, -1001234500222)
 	seed(b.ID, foreign.ID, other.Principal.UserID, -1001234500333)
-	upgraded, err := database.NewMigrationRunner(migrations...)
-	must(err)
-	upgraded.LockName = runner.LockName
-	_, err = upgraded.Apply(ctx, raw)
-	must(err)
+	var summaryCount int64
+	wantIndexes := 3
+	if withLegacy {
+		lockName := runner.LockName
+		runner, err = database.NewMigrationRunner(migrations...)
+		must(err)
+		runner.LockName = lockName
+		_, err = runner.Apply(ctx, raw)
+		must(err)
+		summaryCount = 1
+		wantIndexes++
+	} else {
+		var summaryTables int
+		must(raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.tables
+			WHERE table_schema=DATABASE() AND table_name='summaries'`).Scan(&summaryTables))
+		if summaryTables != 0 {
+			t.Fatal("a fresh hosted installation unexpectedly has a legacy summaries table")
+		}
+	}
 	var indexes int
 	must(raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.statistics
 		WHERE table_schema=DATABASE() AND seq_in_index=1
 		AND index_name IN ('idx_activity_archive','idx_activity_summaries','idx_activity_forward','idx_activity_guard')`).Scan(&indexes))
-	if indexes != 4 {
-		t.Fatalf("expected four analytics indexes after V65 upgrade, got %d", indexes)
+	if indexes != wantIndexes {
+		t.Fatalf("expected %d analytics indexes, got %d", wantIndexes, indexes)
 	}
-	if result, err := upgraded.Apply(ctx, raw); err != nil || len(result.Applied) != 0 {
+	if result, err := runner.Apply(ctx, raw); err != nil || len(result.Applied) != 0 {
 		t.Fatalf("reapply analytics migrations: %+v, %v", result, err)
 	}
 	server := New(Deps{TenantRepo: repo, Identity: identityService, Config: newTestConfigWithEnv(t, "SAKURA_DEPLOY_MODE=saas\n"), ControlPlane: true, Logger: webTestLogger()})
@@ -151,8 +179,8 @@ func TestMySQLTenantAnalyticsScopeAndMetrics(t *testing.T) {
 	read(owner, "?days=91", http.StatusBadRequest)
 	read(owner, "?community_id="+foreign.ID, http.StatusNotFound)
 	read(limited, "?community_id="+second, http.StatusNotFound)
-	one := tenantstore.ActivityCounts{ArchivedMessages: 1, Summaries: 1, Delivered: 1, Intercepted: 1}
-	two := tenantstore.ActivityCounts{ArchivedMessages: 2, Summaries: 2, Delivered: 2, Intercepted: 2}
+	one := tenantstore.ActivityCounts{ArchivedMessages: 1, Summaries: summaryCount, Delivered: 1, Intercepted: 1}
+	two := tenantstore.ActivityCounts{ArchivedMessages: 2, Summaries: 2 * summaryCount, Delivered: 2, Intercepted: 2}
 	report := read(owner, "?days=7", http.StatusOK)
 	if len(report.Daily) != 7 || report.Daily[0].Date != today.AddDate(0, 0, -6).Format(time.DateOnly) ||
 		report.Total != two || report.Daily[6].ActivityCounts != two || len(report.ByCommunity) != 2 {
@@ -180,5 +208,9 @@ func TestMySQLTenantAnalyticsScopeAndMetrics(t *testing.T) {
 	read(limited, "?community_id="+first.ID, http.StatusNotFound)
 	if scoped := read(limited, "", http.StatusOK); len(scoped.Communities) != 0 || scoped.Total != (tenantstore.ActivityCounts{}) {
 		t.Fatalf("revoked actor still sees analytics: %+v", scoped)
+	}
+	if !withLegacy {
+		exec(`RENAME TABLE managed_guard_audit TO fixture_missing_guard_audit`)
+		read(owner, "", http.StatusInternalServerError)
 	}
 }
