@@ -159,9 +159,10 @@ func (r *PaymentRouter) retainLateRetirementPayment(ctx context.Context, tx *dat
 	//nolint:tenantsql // This evidence lives under the same anonymous retirement receipt as other retained financial records.
 	insert, err := tx.ExecContext(ctx, `INSERT INTO erased_financial_records
 		(receipt,category,record_ref,event_time,event_type,amount_micros,balance_micros,currency,provider)
-		VALUES(?,'checkout_review',?,?,'late_payment_review',?,0,?,?)
+		SELECT receipt,'checkout_review',?,?,'late_payment_review',?,0,?,?
+		FROM tenant_erasure_jobs WHERE tenant_id=? AND receipt=?
 		ON DUPLICATE KEY UPDATE record_ref=record_ref`,
-		receipt, hex.EncodeToString(digest[:]), r.billing.nowFn().UTC().Format(callTimeLayout), paid, currency, provider)
+		hex.EncodeToString(digest[:]), r.billing.nowFn().UTC().Format(callTimeLayout), paid, currency, provider, tid, receipt)
 	if err != nil {
 		return nil, err
 	}
