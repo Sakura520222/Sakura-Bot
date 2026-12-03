@@ -106,7 +106,10 @@ func (s *Server) handleV1AuthLogoutAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.identitySvc != nil && strings.TrimSpace(u.UserID) != "" {
-		_ = s.identitySvc.RevokeAllUserSessions(r.Context(), u.UserID)
+		if err := s.identitySvc.RevokeAllUserSessions(r.Context(), u.UserID); err != nil {
+			writeSessionRevokeError(w)
+			return
+		}
 	}
 	s.clearSessionCookies(w, r)
 	writeV1OK(w, http.StatusOK, map[string]any{"logged_out_all": true}, "已全端安全登出")

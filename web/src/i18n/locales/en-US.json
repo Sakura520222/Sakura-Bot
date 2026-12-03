@@ -1303,6 +1303,7 @@
   "platform.nav.back_to_workspace": "Back to workspace",
   "platform.header.status_online": "Running",
   "platform.header.status_offline": "Stopped",
+  "auth.logout_failed": "Could not sign out. Please try again.",
   "auth.telegram.password": "Current console password",
   "auth.telegram.link": "Link Telegram",
   "auth.telegram.link_hint": "Authorize Telegram to sign in to this console account with it.",

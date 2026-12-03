@@ -216,6 +216,7 @@ func (s *Server) resolveRequestAuth(r *http.Request, now time.Time) (WebUIUser, 
 					IsPlatformOwner: p.IsPlatformOwner,
 					Roles:           p.Roles,
 					CSRFToken:       p.CSRFToken,
+					sessionID:       p.SessionID,
 				}
 				tc := tenant.Context{
 					TenantID:    p.TenantID,
@@ -535,11 +536,19 @@ func (s *Server) handleV1AuthLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleV1AuthLogout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if rawCookie := extractSessionCookie(r); rawCookie != "" && s.identitySvc != nil {
-		_ = s.identitySvc.RevokeAccessSession(r.Context(), rawCookie)
+	access, refresh := extractSessionCookie(r), extractRefreshCookie(r)
+	if s.identitySvc != nil && (access != "" || refresh != "") {
+		if err := s.identitySvc.RevokePresentedSessions(r.Context(), access, refresh); err != nil {
+			writeSessionRevokeError(w)
+			return
+		}
 	}
 	s.clearSessionCookies(w, r)
 	writeV1OK(w, http.StatusOK, map[string]any{"logged_out": true}, "已安全退出")
+}
+
+func writeSessionRevokeError(w http.ResponseWriter) {
+	writeV1Error(w, http.StatusServiceUnavailable, "SESSION_REVOKE_FAILED", "暂时无法撤销登录会话，请重试", nil)
 }
 
 func (s *Server) handleV1CurrentTenant(w http.ResponseWriter, r *http.Request) {

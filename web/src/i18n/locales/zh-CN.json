@@ -1303,6 +1303,7 @@
   "platform.nav.back_to_workspace": "返回工作台",
   "platform.header.status_online": "运行中",
   "platform.header.status_offline": "已停止",
+  "auth.logout_failed": "退出失败，请重试。",
   "auth.telegram.password": "当前平台账号密码",
   "auth.telegram.link": "关联 Telegram",
   "auth.telegram.link_hint": "授权后，可以使用此 Telegram 账号登录当前控制台账号。",

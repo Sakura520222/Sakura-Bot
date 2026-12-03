@@ -154,6 +154,7 @@ import { isTenantPage } from "@/router/tenant-pages";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Component } from "vue";
 import {refreshPaymentUnread,unreadPayments,resetPaymentUnread} from "@/api/payments";
 import { loadRouteLocation, useRoute, useRouter } from "vue-router";
+import { useMessage } from "naive-ui";
 import { version as webuiVersion } from "../../package.json";
 import { logoutV1, useAuthSession } from "@/api/auth";
 import apiClient from "@/api/client";
@@ -183,6 +184,7 @@ function prefetchRoute(path: string) {
 }
 const { session, fetchSession } = useAuthSession();
 const { locale, locales, setLocale, t } = useI18n();
+const message = useMessage();
 const areaLabel = computed(() => t(props.platform ? "platform.nav.admin" : "platform.nav.workspace"));
 const homePath = computed(() =>
   (props.platform ? platformStartPath(session.value) : workspaceStartPath(session.value)) ?? "/",
@@ -422,8 +424,12 @@ watch(() => route.path, async () => {
 });
 
 async function handleLogout() {
-  await logoutV1();
-  void router.push("/login");
+  try {
+    await logoutV1();
+    void router.push("/login");
+  } catch {
+    message.error(t("auth.logout_failed"));
+  }
 }
 
 function syncTheme(event: Event) {

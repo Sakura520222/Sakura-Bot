@@ -87,7 +87,7 @@ func (s *Server) hostedUserBots(w http.ResponseWriter, r *http.Request) {
 			userBotResult(w, nil, userbotpool.ErrInput)
 			return
 		}
-		userBotResult(w, nil, p.SubmitProof(r.Context(), id, proof))
+		userBotResult(w, nil, p.SubmitProofForSession(r.Context(), id, proof, u.sessionID))
 	case "GET /api/v1/telegram/userbots/{account}/history":
 		v, e := p.Jobs(r.Context(), id)
 		userBotResult(w, map[string]any{"items": v}, e)

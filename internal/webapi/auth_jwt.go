@@ -45,6 +45,7 @@ type WebUIUser struct {
 	IsPlatformOwner bool     `json:"is_platform_owner,omitempty"`
 	Roles           []string `json:"roles,omitempty"`
 	CSRFToken       string   `json:"csrf_token,omitempty"`
+	sessionID       string
 }
 
 // ContextWithUser 将认证用户绑定到请求 Context。

@@ -126,7 +126,7 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 		t.Fatal(e)
 	}
 	ident := identity.NewService(pdb, database.DialectMySQL)
-	register := func(name string, tg int64) (context.Context, string) {
+	register := func(name string, tg int64) (context.Context, string, *identity.SessionTokens) {
 		code := "TEST-" + name
 		if _, e := ident.CreateInviteCode(ctx, "", code, 1, time.Hour); e != nil {
 			t.Fatal(e)
@@ -152,10 +152,10 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		return c, com
+		return c, com, u
 	}
-	a, com := register("alice", 1001)
-	b, _ := register("bob", 1002)
+	a, com, oldSession := register("alice", 1001)
+	b, _, foreignSession := register("bob", 1002)
 	if _, e := s.Enroll(a, false); !errors.Is(e, ErrInput) {
 		t.Fatalf("consent not checked %v", e)
 	}
@@ -243,8 +243,37 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 	if e := s.SubmitProof(b, id, proof); !errors.Is(e, ErrConflict) {
 		t.Fatalf("foreign proof accepted %v", e)
 	}
-	if e := s.SubmitProof(a, id, proof); e != nil {
-		t.Fatal(e)
+	if err := ident.RevokeAccessSession(ctx, oldSession.AccessToken); err != nil {
+		t.Fatal(err)
+	}
+	active, err := ident.IssueSessionForPrincipal(ctx, oldSession.Principal, "", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, err := ident.IssueSessionForPrincipal(ctx, oldSession.Principal, "", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE auth_sessions SET access_until=UTC_TIMESTAMP(6)-INTERVAL 1 MINUTE
+		WHERE tenant_id=? AND id=?`, oldSession.Principal.TenantID, expired.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []struct{ name, sessionID string }{
+		{"empty", ""},
+		{"foreign", foreignSession.SessionID},
+		{"revoked", oldSession.SessionID},
+		{"expired", expired.SessionID},
+	} {
+		if err := s.SubmitProofForSession(a, id, proof, invalid.sessionID); !errors.Is(err, ErrIdentity) {
+			t.Fatalf("%s session did not fail the identity gate: %v", invalid.name, err)
+		}
+	}
+	var noProof bool
+	if err := db.QueryRowContext(ctx, `SELECT proof_box IS NULL FROM tenant_userbots WHERE tenant_id=? AND id=?`, oldSession.Principal.TenantID, id).Scan(&noProof); err != nil || !noProof {
+		t.Fatalf("an invalid session stored a proof: %v", err)
+	}
+	if err := s.SubmitProofForSession(a, id, proof, active.SessionID); err != nil {
+		t.Fatal(err)
 	}
 	if e := <-done; e != nil {
 		t.Fatal(e)

@@ -278,14 +278,27 @@ func (s *Service) VerifyAccessSession(ctx context.Context, rawAccessToken string
 
 // RevokeAccessSession 吊销指定会话（单端登出）。
 func (s *Service) RevokeAccessSession(ctx context.Context, rawAccessToken string) error {
-	tok := strings.TrimSpace(rawAccessToken)
-	if tok == "" || s == nil || s.platform == nil || s.platform.Raw() == nil {
+	return s.RevokePresentedSessions(ctx, rawAccessToken, "")
+}
+
+// RevokePresentedSessions also accepts the refresh token when the browser has
+// already expired the access cookie. Only digests are sent to the database.
+func (s *Service) RevokePresentedSessions(ctx context.Context, rawAccessToken, rawRefreshToken string) error {
+	access, refresh := strings.TrimSpace(rawAccessToken), strings.TrimSpace(rawRefreshToken)
+	if access == "" && refresh == "" || s == nil || s.platform == nil || s.platform.Raw() == nil {
 		return nil
+	}
+	var accessHash, refreshHash any
+	if access != "" {
+		accessHash = sha256Hex(access)
+	}
+	if refresh != "" {
+		refreshHash = sha256Hex(refresh)
 	}
 	now := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
 	_, err := s.platform.Raw().ExecContext(ctx,
-		`UPDATE auth_sessions SET revoked_at = ? WHERE access_hash = ? AND revoked_at IS NULL`,
-		now, sha256Hex(tok),
+		`UPDATE auth_sessions SET revoked_at = ? WHERE revoked_at IS NULL AND (access_hash = ? OR refresh_hash = ?)`,
+		now, accessHash, refreshHash,
 	)
 	return err
 }

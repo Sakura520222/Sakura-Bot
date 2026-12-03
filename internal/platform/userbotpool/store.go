@@ -268,14 +268,22 @@ func (s *Store) Prompt(ctx context.Context, id string) (Prompt, error) {
 	return p, err
 }
 func (s *Store) SubmitProof(ctx context.Context, id string, p Proof) error {
+	return s.submitProof(ctx, id, p, "")
+}
+
+// SubmitProofForSession binds a browser's proof to its current database session.
+func (s *Store) SubmitProofForSession(ctx context.Context, id string, p Proof, sessionID string) error {
+	if sessionID == "" {
+		return ErrIdentity
+	}
+	return s.submitProof(ctx, id, p, sessionID)
+}
+
+func (s *Store) submitProof(ctx context.Context, id string, p Proof, sessionID string) error {
 	if len(p.A) != 256 || len(p.M1) != 32 || len(p.Nonce) != 32 {
 		return ErrInput
 	}
 	tc, err := tenant.RequireContext(ctx)
-	if err != nil {
-		return err
-	}
-	now, err := s.now(ctx)
 	if err != nil {
 		return err
 	}
@@ -285,7 +293,11 @@ func (s *Store) SubmitProof(ctx context.Context, id string, p Proof) error {
 	}
 	defer tx.Rollback()
 	l := lease{tid: tc.TenantID, id: id}
-	err = tx.QueryRowContext(ctx, `SELECT a.generation,a.fence FROM tenant_userbots a WHERE a.tenant_id=? AND a.id=? AND a.owner_id=? AND a.state='authorizing' AND a.prompt_kind='srp' AND a.prompt_nonce=? AND a.proof_box IS NULL AND a.lease_until>? AND a.deadline_ms>? AND a.prompt_until>? AND `+tenantActive+" AND "+ownerEligible+s.lock(), tc.TenantID, id, tc.ActorID, p.Nonce, now, now, now).Scan(&l.generation, &l.key)
+	clock := s.clockSQL()
+	promptLive := `lease_until>` + clock + ` AND deadline_ms>` + clock + ` AND prompt_until>` + clock
+	err = tx.QueryRowContext(ctx, `SELECT a.generation,a.fence FROM tenant_userbots a WHERE a.tenant_id=? AND a.id=? AND a.owner_id=?
+		AND a.state='authorizing' AND a.prompt_kind='srp' AND a.prompt_nonce=? AND a.proof_box IS NULL AND `+promptLive+` AND `+tenantActive+" AND "+ownerEligible+s.lock(),
+		tc.TenantID, id, tc.ActorID, p.Nonce).Scan(&l.generation, &l.key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrConflict
 	}
@@ -297,9 +309,35 @@ func (s *Store) SubmitProof(ctx context.Context, id string, p Proof) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE tenant_userbots SET proof_box=? WHERE tenant_id=? AND id=? AND fence=? AND prompt_nonce=?`, sealed, tc.TenantID, id, l.key, p.Nonce)
+	if sessionID != "" {
+		// Acquire the session lock after the account lock and keep it until
+		// commit, so a concurrent revocation cannot pass a stale session check.
+		var accessUntil string
+		err = tx.QueryRowContext(ctx, `SELECT CAST(access_until AS CHAR) FROM auth_sessions
+			WHERE tenant_id=? AND user_id=? AND id=? AND revoked_at IS NULL`+s.lock(), tc.TenantID, tc.ActorID, sessionID).Scan(&accessUntil)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrIdentity
+		}
+		if err != nil {
+			return err
+		}
+		until, err := time.Parse(time.DateTime, accessUntil)
+		if err != nil || !until.After(time.Now().UTC()) {
+			return ErrIdentity
+		}
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE tenant_userbots AS a SET proof_box=? WHERE a.tenant_id=? AND a.id=?
+		AND a.fence=? AND a.prompt_nonce=? AND a.proof_box IS NULL AND `+promptLive+` AND `+tenantActive+" AND "+ownerEligible,
+		sealed, tc.TenantID, id, l.key, p.Nonce)
 	if err != nil {
 		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrConflict
 	}
 	return tx.Commit()
 }

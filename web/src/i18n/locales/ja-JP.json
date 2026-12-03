@@ -1303,6 +1303,7 @@
   "platform.nav.back_to_workspace": "ワークスペースに戻る",
   "platform.header.status_online": "稼働中",
   "platform.header.status_offline": "停止中",
+  "auth.logout_failed": "ログアウトできませんでした。もう一度お試しください。",
   "auth.telegram.password": "現在のコンソールパスワード",
   "auth.telegram.link": "Telegram を連携",
   "auth.telegram.link_hint": "認証後、この Telegram アカウントで現在のコンソールアカウントにログインできます。",

@@ -142,23 +142,17 @@ export async function refreshSessionV1(): Promise<V1Envelope<Record<string, unkn
 }
 
 export async function logoutV1(): Promise<void> {
-  try {
-    await apiClient.post("/v1/auth/logout");
-  } finally {
-    localStorage.removeItem("sakura_bot_token");
-    setDisplayedTenant();
-    clearCachedSession();
-  }
+  await apiClient.post("/v1/auth/logout");
+  localStorage.removeItem("sakura_bot_token");
+  setDisplayedTenant();
+  clearCachedSession();
 }
 
 export async function logoutAllV1(): Promise<void> {
-  try {
-    await apiClient.post("/v1/auth/logout-all");
-  } finally {
-    localStorage.removeItem("sakura_bot_token");
-    setDisplayedTenant();
-    clearCachedSession();
-  }
+  await apiClient.post("/v1/auth/logout-all");
+  localStorage.removeItem("sakura_bot_token");
+  setDisplayedTenant();
+  clearCachedSession();
 }
 
 export function useAuthSession() {
