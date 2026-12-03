@@ -41,14 +41,14 @@ func (q *Queue) RecordNative(ctx context.Context, event mtproto.WebhookEvent) (b
 	if mode != "mtproto" {
 		return false, ErrNativeInactive
 	}
-	pin, allowed, err := q.scope(ctx, tx, event, true)
+	pin, allowed, err := q.scope(ctx, tx, event, true, shareLock)
 	if err != nil {
 		return false, err
 	}
 	if !allowed {
 		return true, nil
 	} // Not a delivery handled by the original Webhook queue.
-	if foreign, err := foreignForward(ctx, tx, event); err != nil || foreign {
+	if foreign, err := foreignForward(ctx, tx, event, shareLock); err != nil || foreign {
 		return true, err
 	}
 	if event.Kind == "participants" {

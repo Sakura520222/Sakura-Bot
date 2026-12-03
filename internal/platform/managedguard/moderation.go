@@ -20,6 +20,16 @@ func evaluate(p Policy, m Message) *guard.Match {
 // A duplicate of a queued observation returns the same case so an interrupted
 // inbox insert can be retried. Paused or unbound chats never enter this path.
 func (s *Store) Observe(ctx context.Context, chat tenant.ManagedChat, m Message) (*Case, error) {
+	return s.observe(ctx, chat, m, false)
+}
+
+// ObserveWebhook can return a lock conflict so the receiver can ask Telegram
+// to retry instead of holding a database connection through a moderation RPC.
+func (s *Store) ObserveWebhook(ctx context.Context, chat tenant.ManagedChat, m Message) (*Case, error) {
+	return s.observe(ctx, chat, m, true)
+}
+
+func (s *Store) observe(ctx context.Context, chat tenant.ManagedChat, m Message, nowait bool) (*Case, error) {
 	p, err := s.Policy(ctx, chat)
 	if err != nil {
 		return nil, err
@@ -29,7 +39,7 @@ func (s *Store) Observe(ctx context.Context, chat tenant.ManagedChat, m Message)
 	}
 	var pending *Case
 	err = s.db.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
-		if err := s.lock(ctx, tx, chat); err != nil {
+		if err := s.lockChat(ctx, tx, chat, nowait); err != nil {
 			return err
 		}
 		current, err := readPolicy(ctx, tx, chat)

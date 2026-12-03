@@ -89,9 +89,16 @@ func scope(ctx context.Context, chat tenant.ManagedChat) error {
 	return nil
 }
 func (s *Store) lock(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat) error {
+	return s.lockChat(ctx, tx, chat, false)
+}
+
+func (s *Store) lockChat(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat, nowait bool) error {
 	q := `SELECT id FROM managed_chats WHERE tenant_id=? AND community_id=? AND id=? AND telegram_chat_id=? AND chat_type IN ('group','supergroup') AND enabled=TRUE AND EXISTS (SELECT 1 FROM tenants WHERE id=? AND status='active')`
 	if s.dialect == database.DialectMySQL {
 		q += " FOR UPDATE"
+		if nowait {
+			q += " NOWAIT"
+		}
 	}
 	row, err := tx.QueryRowContext(ctx, q, chat.TenantID, chat.CommunityID, chat.ID, chat.TelegramChatID, chat.TenantID)
 	if err != nil {

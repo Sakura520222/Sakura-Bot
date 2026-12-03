@@ -43,6 +43,7 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 		const quietGroup int64 = -1001234567001
 		const quietUser int64 = 701
 		const quietModerator int64 = 702
+		const lockedGroup int64 = -1001234567011
 		const busySource int64 = -1001234567091
 		const busyTarget int64 = -1001234567092
 		const busyMessage = 61
@@ -52,6 +53,9 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 		const webhookSecret = "inbox-isolation"
 		mainWebhook := mixedForwarding && account == "main"
 		useAppeal := account == "main-native" || mainWebhook
+		if account == "main" {
+			db.SetMaxOpenConns(8)
+		}
 		botID := int64(99)
 		var redisRuntime *Runtime
 		if mixedForwarding && os.Getenv("SAKURA_TEST_REDIS_URL") != "" {
@@ -61,6 +65,7 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 		botPrefix := fmt.Sprintf("/bot%d:isolation", botID)
 		busyEntered := make(chan int64, 5)
 		busyEnded := make(chan int64, 5)
+		releaseLockedGroup := make(chan struct{})
 		quietEffects := make(chan string, 2)
 		forwardingEntered := make(chan struct{}, 1)
 		releaseForwarding := make(chan struct{})
@@ -137,10 +142,18 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 					case <-req.Context().Done():
 						return
 					}
-					<-req.Context().Done()
+					var release <-chan struct{}
+					if payload.Chat == lockedGroup && payload.ID == 1 {
+						release = releaseLockedGroup
+					}
 					select {
-					case busyEnded <- payload.Chat:
-					default:
+					case <-release:
+						fmt.Fprint(w, `{"ok":true,"result":true}`)
+					case <-req.Context().Done():
+						select {
+						case busyEnded <- payload.Chat:
+						default:
+						}
 					}
 					return
 				}
@@ -195,12 +208,16 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 		if r.Handler != nil {
 			mux.Handle("POST /webhooks/telegram/bot/{account_id}", r.Handler)
 		}
-		postWebhook := func(body, secret string, want int) {
-			t.Helper()
-			req := httptest.NewRequest(http.MethodPost, webhookPath, strings.NewReader(body)).WithContext(ctx)
+		serveWebhook := func(call context.Context, body, secret string) *httptest.ResponseRecorder {
+			req := httptest.NewRequestWithContext(call, http.MethodPost, webhookPath, strings.NewReader(body))
 			req.Header.Set(botapi.HeaderSecretToken, secret)
 			w := httptest.NewRecorder()
 			mux.ServeHTTP(w, req)
+			return w
+		}
+		postWebhook := func(body, secret string, want int) {
+			t.Helper()
+			w := serveWebhook(ctx, body, secret)
 			if w.Code != want {
 				t.Fatalf("Webhook HTTP %d, want %d: %s", w.Code, want, w.Body)
 			}
@@ -274,7 +291,7 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 			}
 			return asset
 		}
-		busyChats := []int64{-1001234567011, -1001234567012, -1001234567013, -1001234567014, -1001234567015}
+		busyChats := []int64{lockedGroup, -1001234567012, -1001234567013, -1001234567014, -1001234567015}
 		var firstBusyAsset *tenant.ManagedChat
 		for _, chat := range busyChats {
 			asset := bindGuard(busy, busyCommunity, chat)
@@ -291,6 +308,10 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 			}
 			interactive = "/start bind_" + challenge.Token
 		}
+		webhookMessage := func(id int, chatID, user int64, chatType, text string) string {
+			return fmt.Sprintf(`{"update_id":%d,"message":{"message_id":%d,"date":%d,"chat":{"type":%q,"id":%d},"from":{"id":%d},"text":%q}}`,
+				id, id, time.Now().Add(2*time.Second).Unix(), chatType, chatID, user, text)
+		}
 		enqueue := func(id int, chatID, user int64, chatType, message string) {
 			t.Helper()
 			date := time.Now().Add(2 * time.Second)
@@ -304,9 +325,7 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 				}
 				return
 			}
-			body := fmt.Sprintf(`{"update_id":%d,"message":{"message_id":%d,"date":%d,"chat":{"type":%q,"id":%d},"from":{"id":%d},"text":%q}}`,
-				id, id, date.Unix(), chatType, chatID, user, message)
-			postWebhook(body, webhookSecret, http.StatusOK)
+			postWebhook(webhookMessage(id, chatID, user, chatType, message), webhookSecret, http.StatusOK)
 		}
 
 		otherAccount := "main-native"
@@ -366,6 +385,54 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 				t.Fatal("busy group did not reach Telegram moderation")
 			}
 		}
+		const firstProbe, lastProbe = 101, 103
+		var retryBody string
+		checkProbeRows := func(first, last, wantInbox, wantOriginal int) {
+			t.Helper()
+			var inbox, original, cases int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM telegram_webhook_inbox
+				WHERE account_id=? AND bot_id=? AND update_id BETWEEN ? AND ?`, account, r.botID, first, last).Scan(&inbox); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM original_main_updates
+				WHERE bot_id=? AND update_id BETWEEN ? AND ?`, r.botID, first, last).Scan(&original); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM managed_guard_cases
+				WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND message_id BETWEEN ? AND ?`,
+				busyTenant, busyCommunity, firstBusyAsset.ID, first, last).Scan(&cases); err != nil {
+				t.Fatal(err)
+			}
+			if inbox != wantInbox || original != wantOriginal || cases != wantInbox {
+				t.Fatalf("same-group Webhook receipts: inbox=%d original=%d cases=%d; want %d, %d, %d", inbox, original, cases, wantInbox, wantOriginal, wantInbox)
+			}
+		}
+		if account == "main" {
+			start := time.Now()
+			probeCtx, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
+			defer stop()
+			results := make(chan int, lastProbe-firstProbe+1)
+			for id := firstProbe; id <= lastProbe; id++ {
+				body := webhookMessage(id, lockedGroup, 33, "supergroup", "spam while first delete holds the asset lock")
+				if id == firstProbe {
+					retryBody = body
+				}
+				go func() { results <- serveWebhook(probeCtx, body, webhookSecret).Code }()
+			}
+			for range cap(results) {
+				select {
+				case status := <-results:
+					if status != http.StatusServiceUnavailable || probeCtx.Err() != nil {
+						t.Fatalf("locked group Webhook did not return 503 before its deadline: HTTP %d, context %v", status, probeCtx.Err())
+					}
+				case <-probeCtx.Done():
+					t.Fatal("same-group Webhook waited on the active delete lock")
+				}
+			}
+			stop()
+			checkProbeRows(firstProbe, lastProbe, 0, 0)
+			t.Logf("three authenticated same-group updates returned 503 in %s without durable receipts", time.Since(start))
+		}
 		// Use a durable inbox record for the later same-group item. The guard
 		// intake for that group is fenced by its pending delete transaction.
 		if err := r.enqueueTask(ctx, account, 1000, "guard", busyTenant, task{
@@ -405,8 +472,12 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 			WHERE account_id=? AND bot_id=? AND tenant_id=? AND kind='guard' AND status='pending'`, account, r.botID, busyTenant).Scan(&waiting); err != nil || waiting != 2 {
 			t.Fatalf("busy tenant should retain its same-group reply and fifth group: %d %v", waiting, err)
 		}
-		if mixedForwarding {
+		if mixedForwarding || account == "main" {
 			quietTenant, _ := tenant.RequireTenantID(quiet)
+			quietInteraction := "picker"
+			if useAppeal {
+				quietInteraction = appealStart
+			}
 			receipts := time.NewTicker(20 * time.Millisecond)
 			defer receipts.Stop()
 			for {
@@ -414,7 +485,7 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 				if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM telegram_webhook_inbox
 					WHERE account_id=? AND bot_id=? AND tenant_id=? AND status='done'
 					AND ((update_id=7 AND kind='guard') OR (update_id=8 AND kind=?))`,
-					account, r.botID, quietTenant, appealStart).Scan(&completed); err != nil {
+					account, r.botID, quietTenant, quietInteraction).Scan(&completed); err != nil {
 					t.Fatal(err)
 				}
 				if completed == 2 {
@@ -435,6 +506,8 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 				t.Fatalf("busy guard chat %d ended before the quiet receipts were saved", chat)
 			default:
 			}
+		}
+		if mixedForwarding {
 			limiter := "MySQL"
 			if redisRuntime != nil {
 				limiter = "Redis"
@@ -453,6 +526,37 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 			if err != nil || len(mappings) != 1 || mappings[0].Status != "sent" || mappings[0].TargetID != deliveredMessage {
 				t.Fatalf("busy tenant did not preserve its forwarding receipt: %v %v", mappings, err)
 			}
+		}
+		if account == "main" {
+			close(releaseLockedGroup)
+			wait, stop := context.WithTimeout(ctx, 2*time.Second)
+			defer stop()
+			tick := time.NewTicker(20 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				var state string
+				if err := db.QueryRowContext(wait, `SELECT status FROM telegram_webhook_inbox
+					WHERE account_id=? AND bot_id=? AND tenant_id=? AND update_id=1`, account, r.botID, busyTenant).Scan(&state); err != nil {
+					t.Fatal(err)
+				}
+				if state == "done" {
+					break
+				}
+				select {
+				case <-wait.Done():
+					t.Fatal("released same-group delete did not commit")
+				case <-tick.C:
+				}
+			}
+			postWebhook(retryBody, webhookSecret, http.StatusOK)
+			postWebhook(retryBody, webhookSecret, http.StatusOK)
+			wantOriginal := 0
+			if mainWebhook {
+				wantOriginal = 1
+			}
+			checkProbeRows(firstProbe, firstProbe, 1, wantOriginal)
+			checkProbeRows(firstProbe+1, lastProbe, 0, 0)
+			t.Log("retried a same-group update after releasing the delete lock and observed one durable receipt")
 		}
 		if account == "main-native" {
 			if err := r.NativeMessage(ctx, &mtproto.IncomingMessage{

@@ -28,12 +28,17 @@ type Policy struct {
 	Guard   func(int64) bool
 }
 
-func foreignForward(ctx context.Context, tx *sql.Tx, ev mtproto.WebhookEvent) (bool, error) {
+const (
+	shareLock    = " FOR SHARE"
+	tryShareLock = " FOR SHARE NOWAIT"
+)
+
+func foreignForward(ctx context.Context, tx *sql.Tx, ev mtproto.WebhookEvent, lock string) (bool, error) {
 	if ev.Message == nil || ev.Message.FwdFrom == nil || ev.Message.FwdFrom.FromID >= 0 {
 		return false, nil
 	}
 	var tid string
-	e := tx.QueryRowContext(ctx, "SELECT tenant_id FROM managed_chats WHERE telegram_chat_id=? FOR SHARE", ev.Message.FwdFrom.FromID).Scan(&tid)
+	e := tx.QueryRowContext(ctx, "SELECT tenant_id FROM managed_chats WHERE telegram_chat_id=?"+lock, ev.Message.FwdFrom.FromID).Scan(&tid)
 	if errors.Is(e, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -63,7 +68,7 @@ type Pin struct {
 // replay. It never keeps the Telegram chat ID, including during erasure.
 const ignoredGroupPeer = -1
 
-func (q *Queue) scope(ctx context.Context, tx *sql.Tx, e mtproto.WebhookEvent, verifyUnbound bool) (Pin, bool, error) {
+func (q *Queue) scope(ctx context.Context, tx *sql.Tx, e mtproto.WebhookEvent, verifyUnbound bool, lock string) (Pin, bool, error) {
 	p := Pin{Chat: e.ChatID}
 	if p.Chat == 0 {
 		return p, false, nil
@@ -92,7 +97,7 @@ func (q *Queue) scope(ctx context.Context, tx *sql.Tx, e mtproto.WebhookEvent, v
 	var enabled, active bool
 	var since int64
 	err := tx.QueryRowContext(ctx, `SELECT m.tenant_id,m.community_id,m.id,m.enabled,t.status='active',FLOOR(UNIX_TIMESTAMP(m.created_at))
- FROM managed_chats m JOIN tenants t ON t.id=m.tenant_id WHERE m.telegram_chat_id=? FOR SHARE`, p.Chat).Scan(&p.Tenant, &p.Community, &p.Asset, &enabled, &active, &since)
+ FROM managed_chats m JOIN tenants t ON t.id=m.tenant_id WHERE m.telegram_chat_id=?`+lock, p.Chat).Scan(&p.Tenant, &p.Community, &p.Asset, &enabled, &active, &since)
 	if err == nil {
 		if !enabled || !active || e.Occurred != 0 && e.Occurred < since {
 			p.Tenant, p.Community, p.Asset = "", "", ""
@@ -152,12 +157,15 @@ func (q *Queue) Capture(ctx context.Context, id int64, raw []byte) (Pin, error) 
 	if !errors.Is(e, sql.ErrNoRows) {
 		return Pin{}, e
 	}
-	p, allow, e := q.scope(ctx, tx, event, false)
+	// An in-flight Guard action may hold the group lock across an RPC. Leave
+	// the update unacknowledged so Telegram can retry it without occupying a
+	// pooled connection while unrelated chats are being received.
+	p, allow, e := q.scope(ctx, tx, event, false, tryShareLock)
 	if e != nil {
 		return Pin{}, e
 	}
 	if allow {
-		foreign, e := foreignForward(ctx, tx, event)
+		foreign, e := foreignForward(ctx, tx, event, tryShareLock)
 		if e != nil {
 			return Pin{}, e
 		}
@@ -318,12 +326,12 @@ func (q *Queue) processOne(ctx context.Context, deliver Deliver, log *slog.Logge
 		return q.delayPending(ctx, tx, p, id, e)
 	}
 	ctx = logging.WithSubject(ctx, p.Tenant, p.Community, "tg:"+strconv.FormatInt(ev.Actor, 10))
-	current, allow, e := q.scope(ctx, tx, ev, true)
+	current, allow, e := q.scope(ctx, tx, ev, true, shareLock)
 	if e != nil {
 		return q.delayPending(ctx, tx, p, id, e)
 	}
 	if allow {
-		foreign, e := foreignForward(ctx, tx, ev)
+		foreign, e := foreignForward(ctx, tx, ev, shareLock)
 		if e != nil {
 			return false, e
 		}

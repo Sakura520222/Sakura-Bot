@@ -119,7 +119,11 @@ func (r *Runtime) routeGuardFor(ctx context.Context, updateID int64, m *message,
 		spans = append(spans, mtproto.EntitySpan{Kind: kind, Offset: field.Offset, Length: field.Length, URL: field.URL})
 	}
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: chat.TenantID, CommunityID: chat.CommunityID, ActorID: "bot:" + r.account})
-	c, err := r.guard.Observe(ctx, *chat, managedguard.Message{ID: m.ID, Sender: m.From.ID, Bot: r.botID, Update: updateID, Published: m.Date, Changed: changed, Edited: edited, Text: text, Entities: spans})
+	observe := r.guard.Observe
+	if r.account == "main" {
+		observe = r.guard.ObserveWebhook
+	}
+	c, err := observe(ctx, *chat, managedguard.Message{ID: m.ID, Sender: m.From.ID, Bot: r.botID, Update: updateID, Published: m.Date, Changed: changed, Edited: edited, Text: text, Entities: spans})
 	if errors.Is(err, managedguard.ErrAsset) {
 		return "", "", task{}, nil
 	}
