@@ -48,6 +48,7 @@ func (f nativeWorkerFixture) PublishNativeForward(ctx context.Context, a Access,
 func exerciseHostedNative(t *testing.T, db *sql.DB, cfg *config.Config, first, second *Store, owner, foreign context.Context, community, account string, target tenant.ManagedChat, session string) {
 	t.Helper()
 	const sourceRaw, sourceHash, targetHash int64 = 1234567893, 71152, 18290
+	const updatedCaption = "permit the updated album"
 	sourceID := mtproto.ChannelMarkedID(sourceRaw)
 	_, targetRaw := mtproto.ParseMarkedPeerID(target.TelegramChatID)
 	src := &tg.Channel{ID: sourceRaw, Broadcast: true, Title: "Public fixture", Photo: &tg.ChatPhotoEmpty{}}
@@ -123,6 +124,9 @@ func exerciseHostedNative(t *testing.T, db *sql.DB, cfg *config.Config, first, s
 				var updates []tg.UpdateClass
 				for i := len(req.ID) - 1; i >= 0; i-- {
 					original := source[req.ID[i]]
+					if original.ID == 16 && original.Message != updatedCaption {
+						return fmt.Errorf("native forward used caption %q, want %q", original.Message, updatedCaption)
+					}
 					forward := *original
 					forward.ID, forward.PeerID, forward.Date = 1000+original.ID, &tg.PeerChannel{ChannelID: targetRaw}, original.Date+120
 					origin, exists := original.GetFwdFrom()
@@ -353,7 +357,7 @@ func exerciseHostedNative(t *testing.T, db *sql.DB, cfg *config.Config, first, s
 		}
 	}
 
-	source[16].Message = "permit the updated album"
+	source[16].Message = updatedCaption
 	source[16].SetEditDate(anchor + 1)
 	publishSnapshot(106)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -368,7 +372,7 @@ func exerciseHostedNative(t *testing.T, db *sql.DB, cfg *config.Config, first, s
 	}
 	step(second, true)
 	if a, b := mapping(15), mapping(16); a.Status != "sent" || a.TargetID != 1015 || b.Status != "sent" ||
-		b.TargetID != 1016 || b.Applied.Text != "permit the updated album" || forwards != forwardsBefore+1 {
+		b.TargetID != 1016 || forwards != forwardsBefore+1 {
 		t.Fatalf("updated qualifying album did not send exactly once: %+v %+v, forwards=%d", a, b, forwards)
 	}
 	if err := dist.Remove(owner, community, rule.ID, rule.Revision); err != nil {
