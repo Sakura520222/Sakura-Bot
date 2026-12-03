@@ -186,9 +186,15 @@ func (s *Sharing) syncShared(ctx context.Context, j sharedJob) error {
 					}
 					return err
 				}
-				vec, err = s.embed(ctx, src.Text)
+				shareable, err := sharedRevisionShareable(ctx, s.archive.db, j.chat, src)
 				if err != nil {
-					return &sharedEmbeddingBlocked{err}
+					return err
+				}
+				if shareable {
+					vec, err = s.embed(ctx, src.Text)
+					if err != nil {
+						return &sharedEmbeddingBlocked{err}
+					}
 				}
 			}
 		}
@@ -217,6 +223,16 @@ func (s *Sharing) syncShared(ctx context.Context, j sharedJob) error {
 		}
 		if src.MessageID != 0 {
 			doc := strconv.FormatInt(src.MessageID, 10)
+			if len(vec) != 0 {
+				// The permission may have changed during the external embedding.
+				shareable, err := sharedRevisionShareable(ctx, tx, j.chat, src)
+				if err != nil {
+					return err
+				}
+				if !shareable {
+					vec = nil
+				}
+			}
 			if _, err = tx.ExecContext(ctx, `DELETE FROM shared_knowledge_refs WHERE tenant_id=? AND grant_id=? AND message_id=?`, j.chat.TenantID, j.id, src.MessageID); err != nil {
 				return err
 			}
@@ -233,6 +249,12 @@ func (s *Sharing) syncShared(ctx context.Context, j sharedJob) error {
 			}
 			j.cursor = Cursor{Revision: src.Revision, MessageID: src.MessageID}
 			next = s.archive.now()
+		} else if usable {
+			// A protection change can invalidate a reference without advancing
+			// the archive revision, so the regular cursor may see no new source.
+			if err := s.clearStaleSharedRefs(ctx, tx, j, scope); err != nil {
+				return err
+			}
 		}
 		delta := 0
 		if skipped {
@@ -241,6 +263,18 @@ func (s *Sharing) syncShared(ctx context.Context, j sharedJob) error {
 		_, err = tx.ExecContext(ctx, `UPDATE shared_knowledge_indexes SET cursor_revision=?,cursor_message_id=?,lease_id='',available_at=?,skipped=skipped+? WHERE tenant_id=? AND id=? AND lease_id=?`, j.cursor.Revision, j.cursor.MessageID, next.UnixMilli(), delta, j.chat.TenantID, j.id, j.lease)
 		return err
 	})
+}
+
+func sharedRevisionShareable(ctx context.Context, q rowQueryer, chat tenant.ManagedChat, src Source) (bool, error) {
+	var allowed bool
+	row, err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM private_knowledge_sources s
+		WHERE s.tenant_id=? AND s.community_id=? AND s.managed_chat_id=? AND s.telegram_message_id=? AND s.revision=?
+		  AND s.deleted=FALSE AND s.content<>'' `+trustedSharedRevision+`)`, chat.TenantID, chat.CommunityID, chat.ID, src.MessageID, src.Revision)
+	if err != nil {
+		return false, err
+	}
+	err = row.Scan(&allowed)
+	return allowed, err
 }
 
 func (s *Sharing) lockSharedJob(ctx context.Context, tx *database.TenantTx, j sharedJob) (bool, error) {
@@ -274,7 +308,12 @@ func (s *Sharing) removeStaleSharedRefs(ctx context.Context, j sharedJob) error 
 		if err != nil || !current {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT f.message_id,f.revision FROM shared_knowledge_refs f
+		return s.clearStaleSharedRefs(ctx, tx, j, scope)
+	})
+}
+
+func (s *Sharing) clearStaleSharedRefs(ctx context.Context, tx *database.TenantTx, j sharedJob, scope vectorstore.Scope) error {
+	rows, err := tx.QueryContext(ctx, `SELECT f.message_id,f.revision FROM shared_knowledge_refs f
 			WHERE f.tenant_id=? AND f.grant_id=? AND EXISTS(SELECT 1`+liveGrantJoin+`
 			  AND g.tenant_id=f.tenant_id AND g.id=f.grant_id AND g.community_id=? AND g.managed_chat_id=?)
 			AND NOT EXISTS(SELECT 1 FROM private_knowledge_sources s
@@ -282,36 +321,35 @@ func (s *Sharing) removeStaleSharedRefs(ctx context.Context, j sharedJob) error 
 			  AND s.telegram_message_id=f.message_id AND s.revision=f.revision AND s.deleted=FALSE
 			  AND s.content<>'' `+trustedSharedRevision+`)
 			ORDER BY f.message_id LIMIT 16`, j.chat.TenantID, j.id, j.chat.CommunityID, j.chat.ID, j.chat.CommunityID, j.chat.ID)
-		if err != nil {
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var stale []struct{ message, revision int64 }
+	var ids []string
+	for rows.Next() {
+		var ref struct{ message, revision int64 }
+		if err := rows.Scan(&ref.message, &ref.revision); err != nil {
 			return err
 		}
-		defer rows.Close()
-		var stale []struct{ message, revision int64 }
-		var ids []string
-		for rows.Next() {
-			var ref struct{ message, revision int64 }
-			if err := rows.Scan(&ref.message, &ref.revision); err != nil {
-				return err
-			}
-			stale = append(stale, ref)
-			ids = append(ids, strconv.FormatInt(ref.message, 10))
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		if err := rows.Close(); err != nil || len(stale) == 0 {
-			return err
-		}
-		if err := s.vectors.Delete(ctx, scope, ids); err != nil {
-			return err
-		}
-		for _, ref := range stale {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM shared_knowledge_refs
+		stale = append(stale, ref)
+		ids = append(ids, strconv.FormatInt(ref.message, 10))
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil || len(stale) == 0 {
+		return err
+	}
+	if err := s.vectors.Delete(ctx, scope, ids); err != nil {
+		return err
+	}
+	for _, ref := range stale {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM shared_knowledge_refs
 				WHERE tenant_id=? AND grant_id=? AND message_id=? AND revision=?`,
-				j.chat.TenantID, j.id, ref.message, ref.revision); err != nil {
-				return err
-			}
+			j.chat.TenantID, j.id, ref.message, ref.revision); err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }

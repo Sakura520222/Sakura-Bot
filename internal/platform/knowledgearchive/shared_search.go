@@ -52,7 +52,13 @@ func (s *Sharing) visible(ctx context.Context, id string) (visibleGrant, error) 
 	return g, err
 }
 
-const trustedSharedRevision = ` AND NOT EXISTS (SELECT 1 FROM edge_source_origins eo WHERE eo.tenant_id=s.tenant_id AND eo.community_id=s.community_id AND eo.managed_chat_id=s.managed_chat_id AND eo.telegram_message_id=s.telegram_message_id AND eo.revision=s.revision) `
+// Sharing requires the same revision-specific Telegram protection proof used
+// for assistant replies. Unverified legacy revisions remain private.
+const trustedSharedRevision = ` AND EXISTS(SELECT 1 FROM assistant_source_permissions p
+	WHERE p.tenant_id=s.tenant_id AND p.community_id=s.community_id AND p.managed_chat_id=s.managed_chat_id
+	  AND p.telegram_message_id=s.telegram_message_id AND p.revision=s.revision)
+	AND NOT EXISTS(SELECT 1 FROM edge_source_origins eo WHERE eo.tenant_id=s.tenant_id AND eo.community_id=s.community_id
+	  AND eo.managed_chat_id=s.managed_chat_id AND eo.telegram_message_id=s.telegram_message_id AND eo.revision=s.revision) `
 
 func (s *Sharing) evidence(ctx context.Context, g visibleGrant, message, revision int64) (SharedEvidence, error) {
 	origin := tenant.WithContext(ctx, tenant.Context{TenantID: g.chat.TenantID})

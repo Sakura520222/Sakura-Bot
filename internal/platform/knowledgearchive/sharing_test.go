@@ -106,8 +106,8 @@ func TestSharedWorkerClearsDeletedSourceWhileEmbeddingRetries(t *testing.T) {
 		}
 		return []float32{1, 0}, nil
 	}, DefaultShareLimits())
-	must(archive.Apply(owner, c, 1, []Mutation{{MessageID: 1, PublishedAt: now.Unix() + 1, Text: "Will be deleted"},
-		{MessageID: 2, PublishedAt: now.Unix() + 1, Text: "Still live"}}))
+	must(archive.Apply(owner, c, 1, []Mutation{{ProtectionKnown: true, MessageID: 1, PublishedAt: now.Unix() + 1, Text: "Will be deleted"},
+		{ProtectionKnown: true, MessageID: 2, PublishedAt: now.Unix() + 1, Text: "Still live"}}))
 	must(s.Consent(owner, c, true, "Shared archive", ""))
 	state, err := s.OwnerState(owner, c)
 	must(err)
@@ -118,7 +118,7 @@ func TestSharedWorkerClearsDeletedSourceWhileEmbeddingRetries(t *testing.T) {
 			t.Fatalf("failed to index the original sources: %v %v", worked, err)
 		}
 	}
-	must(archive.Apply(owner, c, 2, []Mutation{{MessageID: 3, PublishedAt: now.Unix() + 2, Text: "Waiting to be embedded"}}))
+	must(archive.Apply(owner, c, 2, []Mutation{{ProtectionKnown: true, MessageID: 3, PublishedAt: now.Unix() + 2, Text: "Waiting to be embedded"}}))
 	must(archive.Apply(owner, c, 3, []Mutation{{MessageID: 1, Deleted: true}}))
 	if worked, err := s.ProcessOne(ctx); !worked || !errors.Is(err, providerDown) {
 		t.Fatalf("embedding failure was not preserved: %v %v", worked, err)
@@ -149,6 +149,134 @@ func TestSharedWorkerClearsDeletedSourceWhileEmbeddingRetries(t *testing.T) {
 	must(err)
 	if state.Indexed != 2 {
 		t.Fatalf("ordinary indexing did not resume cleanly: %+v", state)
+	}
+}
+
+func TestSharedTelegramProtectionRevocationAndRecovery(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "shared-protection.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = db.Exec("PRAGMA foreign_keys=ON;" + fixtureDDL + sharedFixture + "CREATE TABLE tenants(id TEXT PRIMARY KEY,status TEXT);")
+	must(err)
+	chat := tenant.ManagedChat{ID: database.NewUUIDv7Hex(), TenantID: database.NewUUIDv7Hex(), CommunityID: database.NewUUIDv7Hex(),
+		Enabled: true, ChatType: tenant.ChatTypeChannel, TelegramChatID: -1001111111141}
+	_, err = db.Exec(`INSERT INTO tenants(id,status) VALUES(?,'active')`, chat.TenantID)
+	must(err)
+	_, err = db.Exec(`INSERT INTO managed_chats(id,tenant_id,community_id,telegram_chat_id,enabled,chat_type) VALUES(?,?,?,?,TRUE,'channel')`,
+		chat.ID, chat.TenantID, chat.CommunityID, chat.TelegramChatID)
+	must(err)
+	owner := tenant.WithContext(ctx, tenant.Context{TenantID: chat.TenantID})
+	reader := tenant.WithContext(ctx, tenant.Context{TenantID: database.NewUUIDv7Hex()})
+	platform := database.NewPlatformDB(db)
+	archive := NewStore(platform.Scoped(), database.DialectSQLite)
+	now := time.Date(2027, 1, 1, 1, 0, 0, 0, time.UTC)
+	archive.now = func() time.Time { return now }
+	_, err = archive.SetEnabled(owner, chat, true)
+	must(err)
+	post := Mutation{ProtectionKnown: true, MessageID: 1, PublishedAt: now.Unix() + 1, ChangedAt: now.Unix() + 1, Text: "Ordinary shared post"}
+	must(archive.Apply(owner, chat, 1, []Mutation{
+		post,
+		{ProtectionKnown: true, Protected: true, MessageID: 2, PublishedAt: post.PublishedAt, Text: "Protected archive fixture"},
+		{MessageID: 3, PublishedAt: post.PublishedAt, Text: "Unverified archive fixture"},
+	}))
+	vectors := vectorstore.NewLocal(t.TempDir())
+	defer vectors.Close()
+	model := vectorstore.Model{ID: "protection-fixture", Dimension: 2}
+	const revokedDuringEmbedding = "Protection enabled during embedding"
+	var indexed []string
+	sharing := NewSharing(archive, platform, vectors, model, 1, func(_ context.Context, text string) ([]float32, error) {
+		if text != "query" {
+			indexed = append(indexed, text)
+		}
+		if text == revokedDuringEmbedding {
+			return []float32{1, 0}, archive.BlockTelegramEvidence(owner, chat, 4)
+		}
+		return []float32{1, 0}, nil
+	}, DefaultShareLimits())
+	must(sharing.Consent(owner, chat, true, "Shared archive", ""))
+	state, err := sharing.OwnerState(owner, chat)
+	must(err)
+	grant := state.ID
+	must(sharing.Review(ctx, grant, "reviewer", true))
+	step := func() {
+		t.Helper()
+		if worked, err := sharing.ProcessOne(ctx); !worked || err != nil {
+			t.Fatalf("shared index step: %v %v", worked, err)
+		}
+	}
+	step()
+	step()
+	if len(indexed) != 1 || indexed[0] != post.Text {
+		t.Fatalf("embedding received protected or unverified content: %v", indexed)
+	}
+	before, err := sharing.Search(reader, []string{grant}, "query", 4)
+	if err != nil || len(before) != 1 || before[0].MessageID != post.MessageID {
+		t.Fatalf("ordinary archive evidence missing: %v %v", before, err)
+	}
+	if _, err := sharing.Citation(reader, grant, post.MessageID, before[0].Revision); err != nil {
+		t.Fatal(err)
+	}
+	scope, err := vectorstore.NewSharedScope(owner, &chat, model, grant)
+	must(err)
+
+	post.Protected = true
+	post.ChangedAt++
+	must(archive.ApplyBotPost(owner, chat, 10, post))
+	private, err := archive.List(owner, chat, Cursor{}, 10)
+	if err != nil || len(private.Items) != 3 || private.Items[0].Revision != before[0].Revision || private.Items[0].Text != post.Text {
+		t.Fatalf("protection change altered the private revision or content: %+v %v", private, err)
+	}
+	if hits, err := vectors.Search(owner, scope, []float32{1, 0}, 4); err != nil || len(hits) != 1 {
+		t.Fatalf("expected the old point before asynchronous cleanup: %v %v", hits, err)
+	}
+	if err := sharing.Verify(reader, before); !errors.Is(err, ErrSharedDenied) {
+		t.Fatalf("previous evidence remained valid after protection: %v", err)
+	}
+	if _, err := sharing.Citation(reader, grant, post.MessageID, before[0].Revision); !errors.Is(err, ErrSharedDenied) {
+		t.Fatalf("citation remained available after protection: %v", err)
+	}
+	if hits, err := sharing.Search(reader, []string{grant}, "query", 4); !errors.Is(err, ErrNoSources) || len(hits) != 0 {
+		t.Fatalf("stale protected point escaped the archive check: %v %v", hits, err)
+	}
+	now = now.Add(time.Minute)
+	step()
+	if hits, err := vectors.Search(owner, scope, []float32{1, 0}, 4); err != nil || len(hits) != 0 || len(indexed) != 1 {
+		t.Fatalf("index did not remove the stale point without embedding it again: %v %v", hits, err)
+	}
+
+	post.Protected = false
+	post.ChangedAt++
+	must(archive.ApplyBotPost(owner, chat, 11, post))
+	post.ChangedAt++
+	must(archive.ApplyBotPost(owner, chat, 12, post))
+	restored, err := archive.State(owner, chat)
+	if err != nil || restored.Revision != before[0].Revision+1 {
+		t.Fatalf("renewed proof must advance the cursor exactly once: %+v %v", restored, err)
+	}
+	now = now.Add(time.Minute)
+	step()
+	step()
+	after, err := sharing.Search(reader, []string{grant}, "query", 4)
+	if err != nil || len(after) != 1 || after[0].Revision != restored.Revision || after[0].Text != post.Text || len(indexed) != 2 || indexed[1] != post.Text {
+		t.Fatalf("source did not rejoin the index after the proof was restored: %v %v", after, err)
+	}
+
+	must(archive.ApplyBotPost(owner, chat, 13, Mutation{ProtectionKnown: true, MessageID: 4,
+		PublishedAt: now.Unix() + 1, ChangedAt: now.Unix() + 1, Text: revokedDuringEmbedding}))
+	now = now.Add(time.Minute)
+	step()
+	if hits, err := vectors.Search(owner, scope, []float32{1, 0}, 4); err != nil || len(hits) != 1 || hits[0].ID != "1" || len(indexed) != 3 {
+		t.Fatalf("an embedding completed after revocation was published: %v %v", hits, err)
 	}
 }
 
@@ -193,7 +321,7 @@ func exerciseShared(t *testing.T, db *sql.DB, dialect database.Dialect, vectors 
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := archive.Apply(owners[i], c, 1, []Mutation{{MessageID: 1, PublishedAt: now.Unix() + 2, Text: "Research https://example.org/private and text"}}); err != nil {
+		if err := archive.Apply(owners[i], c, 1, []Mutation{{ProtectionKnown: true, MessageID: 1, PublishedAt: now.Unix() + 2, Text: "Research https://example.org/private and text"}}); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.Consent(owners[i], c, true, "Shared research", ""); err != nil {
@@ -254,7 +382,7 @@ func exerciseShared(t *testing.T, db *sql.DB, dialect database.Dialect, vectors 
 	if _, err := s.Search(requester, ids, "query", 4); !errors.Is(err, ErrSharedQuota) {
 		t.Fatalf("requester daily quota: %v", err)
 	}
-	if err := archive.Apply(owners[0], chats[0], 2, []Mutation{{MessageID: 2, PublishedAt: now.Unix() + 3, Text: "over storage limit"}}); err != nil {
+	if err := archive.Apply(owners[0], chats[0], 2, []Mutation{{ProtectionKnown: true, MessageID: 2, PublishedAt: now.Unix() + 3, Text: "over storage limit"}}); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Minute)
@@ -273,7 +401,7 @@ func exerciseShared(t *testing.T, db *sql.DB, dialect database.Dialect, vectors 
 	if !errors.Is(overBytes, ErrSharedQuota) {
 		t.Fatalf("byte quota %v", overBytes)
 	}
-	if err := archive.Apply(owners[0], chats[0], 3, []Mutation{{MessageID: 1, PublishedAt: now.Unix() + 4, Text: "hold-current-embedding"}}); err != nil {
+	if err := archive.Apply(owners[0], chats[0], 3, []Mutation{{ProtectionKnown: true, MessageID: 1, PublishedAt: now.Unix() + 4, Text: "hold-current-embedding"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Verify(requester, hits); !errors.Is(err, ErrSharedDenied) {

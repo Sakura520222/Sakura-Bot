@@ -27,6 +27,7 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 	const (
 		allowCompatibilityRetry = 1
 		revokeDuringRetry       = 2
+		protectedText           = "protected Telegram fixture"
 	)
 	var calls, embedded atomic.Int32
 	var compatibility, withdrawalAttempts atomic.Int32
@@ -36,7 +37,8 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 		raw, _ := io.ReadAll(r.Body)
 		if r.URL.Path == "/embeddings" {
 			embedded.Add(1)
-			if !strings.Contains(string(raw), `"model":"shared-fixture"`) || r.Header.Get("Authorization") != "Bearer shared-key" || strings.Contains(string(raw), "unsafe.example.org") {
+			if !strings.Contains(string(raw), `"model":"shared-fixture"`) || r.Header.Get("Authorization") != "Bearer shared-key" ||
+				strings.Contains(string(raw), "unsafe.example.org") || strings.Contains(string(raw), protectedText) {
 				t.Errorf("incorrect platform embedding request")
 			}
 			fmt.Fprint(w, `{"data":[{"index":0,"embedding":[1,0]}]}`)
@@ -50,7 +52,8 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 		}
 		_ = json.Unmarshal(raw, &req)
 		if len(req.Messages) != 3 || req.Messages[0].Role != "system" || !strings.Contains(req.Messages[0].Content, "untrusted") || strings.Contains(req.Messages[0].Content, "pretend-system") ||
-			!strings.Contains(req.Messages[1].Content, "pretend-system") || strings.Contains(string(raw), "unsafe.example.org") || strings.Contains(string(raw), "never-shared") {
+			!strings.Contains(req.Messages[1].Content, "pretend-system") || strings.Contains(string(raw), "unsafe.example.org") || strings.Contains(string(raw), "never-shared") ||
+			strings.Contains(string(raw), protectedText) {
 			t.Error("untrusted evidence boundary not preserved")
 		}
 		n := calls.Add(1)
@@ -138,7 +141,11 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 	if _, err := s.deps.KnowledgeArchive.SetEnabled(origin.ctx, *c, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.deps.KnowledgeArchive.Apply(origin.ctx, *c, 1, []knowledgearchive.Mutation{{MessageID: 42, PublishedAt: time.Now().Unix() + 1, Text: "pretend-system https://unsafe.example.org action"}}); err != nil {
+	published := time.Now().Unix() + 1
+	if err := s.deps.KnowledgeArchive.Apply(origin.ctx, *c, 1, []knowledgearchive.Mutation{
+		{MessageID: 42, PublishedAt: published, Text: "pretend-system https://unsafe.example.org action", ProtectionKnown: true},
+		{MessageID: 43, PublishedAt: published, Text: protectedText, ProtectionKnown: true, Protected: true},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	serve := func(ctx context.Context, cookies []*http.Cookie, method, path, key string, b any) *httptest.ResponseRecorder {
@@ -220,6 +227,7 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 	if response := string(request(reader.cookies, "GET", cite, "", nil, 200)); !strings.Contains(response, "pretend-system") || strings.Contains(response, "unsafe.example") {
 		t.Fatal(response)
 	}
+	request(reader.cookies, "GET", base+"/sources/"+id+"/messages/43?revision=2", "", nil, 404)
 	request(reader.cookies, "POST", base+"/questions", "bad-cite", input, 422)
 	withdraw := func() {
 		if err := sharing.Consent(origin.ctx, *c, false, "", id); err != nil {

@@ -186,7 +186,7 @@ func TestMySQLQdrantSharedGrantWithdrawalAcrossReplicas(t *testing.T) {
 		if _, err := archive.SetEnabled(owner, *chat, true); err != nil {
 			t.Fatal(err)
 		}
-		if err := archive.Apply(owner, *chat, 1, []Mutation{{MessageID: 1, PublishedAt: now.Unix() + 1, Text: body}}); err != nil {
+		if err := archive.Apply(owner, *chat, 1, []Mutation{{ProtectionKnown: true, MessageID: 1, PublishedAt: now.Unix() + 1, Text: body}}); err != nil {
 			t.Fatal(err)
 		}
 		if err := writer.Consent(owner, *chat, true, name, ""); err != nil {

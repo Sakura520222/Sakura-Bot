@@ -284,16 +284,16 @@ func applyMutation(ctx context.Context, tx *database.TenantTx, chat tenant.Manag
 		return false, nil
 	}
 	row, err := tx.QueryRowContext(ctx, `
-		SELECT telegram_pts, published_at, deleted, content FROM private_knowledge_sources
+		SELECT telegram_pts, published_at, deleted, content, revision FROM private_knowledge_sources
 		WHERE tenant_id = ? AND community_id = ? AND managed_chat_id = ? AND telegram_message_id = ?
 	`, chat.TenantID, chat.CommunityID, chat.ID, change.MessageID)
 	if err != nil {
 		return false, err
 	}
-	var oldPTS, publishedAt int64
+	var oldPTS, publishedAt, previousRevision int64
 	var deleted bool
 	var oldContent string
-	err = row.Scan(&oldPTS, &publishedAt, &deleted, &oldContent)
+	err = row.Scan(&oldPTS, &publishedAt, &deleted, &oldContent, &previousRevision)
 	exists := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
@@ -320,6 +320,19 @@ func applyMutation(ctx context.Context, tx *database.TenantTx, chat tenant.Manag
 		change.PublishedAt = publishedAt
 	}
 	unchanged := exists && change.ChangedAt > 0 && oldContent == change.Text && deleted == change.Deleted
+	if unchanged && change.ProtectionKnown && !change.Protected && !change.Deleted && change.Text != "" {
+		// Newly confirmed shareability must reach the existing archive cursors.
+		// A repeat observation of the same authorized version remains unchanged.
+		row, err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM assistant_source_permissions
+			WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_message_id=? AND revision=?)`,
+			chat.TenantID, chat.CommunityID, chat.ID, change.MessageID, previousRevision)
+		if err != nil {
+			return false, err
+		}
+		if err := row.Scan(&unchanged); err != nil {
+			return false, err
+		}
+	}
 	if unchanged {
 		_, err = tx.ExecContext(ctx, `UPDATE private_knowledge_sources SET telegram_pts=? WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_message_id=?`, pts, chat.TenantID, chat.CommunityID, chat.ID, change.MessageID)
 	} else if exists {
