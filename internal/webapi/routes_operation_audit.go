@@ -3,6 +3,7 @@
 package webapi
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -65,24 +66,25 @@ func writeOperationAuditPage(w http.ResponseWriter, page audit.Page, err error) 
 	writeV1OK(w, http.StatusOK, page, "")
 }
 
-func (s *Server) recordAuthAudit(r *http.Request, principal *identity.Principal, action string, success bool) {
+func (s *Server) sessionAuditContext(r *http.Request, action string) context.Context {
+	if s.deployMode() == deployModeSaaS {
+		return identity.WithSessionAudit(r.Context(), action)
+	}
+	return r.Context()
+}
+
+func (s *Server) platformOperationAuditContext(r *http.Request, actor string) context.Context {
+	if s.deployMode() == deployModeSaaS {
+		return identity.WithPlatformOperationAudit(r.Context(), actor)
+	}
+	return r.Context()
+}
+
+func (s *Server) recordDeniedPasswordLogin(r *http.Request) {
 	if s.deployMode() != deployModeSaaS || s.deps.DB == nil {
 		return
 	}
-	db := s.deps.DB.PlatformDB()
-	ctx := r.Context()
-	entry := audit.Entry{Action: action, Success: success}
-	if principal != nil {
-		entry.Actor = principal.UserID
-	}
-	var err error
-	if principal == nil || principal.IsPlatformOwner {
-		err = audit.AppendPlatform(ctx, db, entry)
-	} else {
-		ctx = tenant.WithContext(ctx, tenant.Context{TenantID: principal.TenantID, ActorID: principal.UserID})
-		err = audit.AppendTenant(ctx, db, entry)
-	}
-	if err != nil && s.logger != nil {
-		s.logger.WarnContext(ctx, "认证审计写入失败", "action", action, "error_type", fmt.Sprintf("%T", err))
+	if err := audit.AppendPlatform(r.Context(), s.deps.DB.PlatformDB(), audit.Entry{Action: "auth.login"}); err != nil && s.logger != nil {
+		s.logger.WarnContext(r.Context(), "登录失败审计写入失败", "error_type", fmt.Sprintf("%T", err))
 	}
 }

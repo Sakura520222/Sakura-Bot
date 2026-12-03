@@ -67,7 +67,7 @@ func (s *Server) handleV1AuthRefresh(w http.ResponseWriter, r *http.Request) {
 		writeV1Error(w, http.StatusUnauthorized, "REFRESH_TOKEN_MISSING", "缺少有效刷新凭证，请重新登录", nil)
 		return
 	}
-	sess, err := s.identitySvc.RefreshSession(r.Context(), rawRefresh, s.realClientIP(r), r.UserAgent())
+	sess, err := s.identitySvc.RefreshSession(s.sessionAuditContext(r, "auth.refresh"), rawRefresh, s.realClientIP(r), r.UserAgent())
 	if err != nil {
 		if !errors.Is(err, identity.ErrSessionInvalid) {
 			// 会话存储暂时不可用：此时无法判断刷新令牌是否有效，不得清除客户端 Cookie 或判定为未登录。
@@ -84,7 +84,6 @@ func (s *Server) handleV1AuthRefresh(w http.ResponseWriter, r *http.Request) {
 		writeV1Error(w, http.StatusUnauthorized, "SESSION_INVALID", "会话已失效，请重新登录", nil)
 		return
 	}
-	s.recordAuthAudit(r, &sess.Principal, "auth.refresh", true)
 	s.setSessionCookie(w, r, sess.AccessToken, int(identity.AccessTokenTTL.Seconds()))
 	s.setRefreshCookie(w, r, sess.RefreshToken, int(identity.RefreshTokenTTL.Seconds()))
 	writeV1OK(w, http.StatusOK, map[string]any{
@@ -107,14 +106,10 @@ func (s *Server) handleV1AuthLogoutAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.identitySvc != nil && strings.TrimSpace(u.UserID) != "" {
-		if err := s.identitySvc.RevokeAllUserSessions(r.Context(), u.UserID); err != nil {
+		if err := s.identitySvc.RevokeAllUserSessions(s.sessionAuditContext(r, "auth.logout_all"), u.UserID); err != nil {
 			writeSessionRevokeError(w)
 			return
 		}
-		tc, _ := tenant.FromContext(r.Context())
-		s.recordAuthAudit(r, &identity.Principal{
-			UserID: u.UserID, TenantID: tc.TenantID, IsPlatformOwner: u.IsPlatformOwner,
-		}, "auth.logout_all", true)
 	}
 	s.clearSessionCookies(w, r)
 	writeV1OK(w, http.StatusOK, map[string]any{"logged_out_all": true}, "已全端安全登出")
@@ -143,7 +138,7 @@ func (s *Server) handleV1AuthRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess, err := s.identitySvc.RegisterLocal(
-		r.Context(),
+		s.sessionAuditContext(r, "auth.register"),
 		body.InviteCode, body.Username, body.DisplayName, body.Password,
 		body.TenantName, body.Locale,
 		s.realClientIP(r), r.UserAgent(), s.deployMode() == deployModeSaaS,
@@ -159,12 +154,13 @@ func (s *Server) handleV1AuthRegister(w http.ResponseWriter, r *http.Request) {
 			writeV1Error(w, http.StatusConflict, "USERNAME_TAKEN", err.Error(), nil)
 		case errors.Is(err, identity.ErrInvalidUsername), errors.Is(err, identity.ErrWeakPassword):
 			writeV1Error(w, http.StatusBadRequest, "INVALID_INPUT", err.Error(), nil)
+		case errors.Is(err, identity.ErrSessionAudit):
+			writeV1Error(w, http.StatusServiceUnavailable, "AUTH_STORE_UNAVAILABLE", "注册服务暂时不可用，请稍后重试", nil)
 		default:
 			writeV1Error(w, http.StatusInternalServerError, "REGISTER_FAILED", "暂时无法完成注册", nil)
 		}
 		return
 	}
-	s.recordAuthAudit(r, &sess.Principal, "auth.register", true)
 	s.setSessionCookie(w, r, sess.AccessToken, int(identity.AccessTokenTTL.Seconds()))
 	s.setRefreshCookie(w, r, sess.RefreshToken, int(identity.RefreshTokenTTL.Seconds()))
 	writeV1OK(w, http.StatusCreated, map[string]any{
@@ -228,17 +224,24 @@ func (s *Server) handleV1AdminCreateInvite(w http.ResponseWriter, r *http.Reques
 	if body.TTLHours > 0 {
 		ttl = time.Duration(body.TTLHours) * time.Hour
 	}
-	inv, err := s.identitySvc.CreateInviteCode(r.Context(), sub.UserID, body.Code, body.MaxUses, ttl)
+	inv, err := s.identitySvc.CreateInviteCode(s.platformOperationAuditContext(r, sub.UserID), sub.UserID, body.Code, body.MaxUses, ttl)
 	if err != nil {
+		if errors.Is(err, identity.ErrPlatformOperationAudit) {
+			writePlatformOperationAuditError(w)
+			return
+		}
 		writeV1Error(w, http.StatusBadRequest, "CREATE_INVITE_FAILED", err.Error(), nil)
 		return
 	}
-	s.recordAudit(r, "platform_invite.create", "", "", true, "已创建注册邀请码", 0)
+	if s.deployMode() != deployModeSaaS {
+		s.recordAudit(r, "platform_invite.create", "", "", true, "已创建注册邀请码", 0)
+	}
 	writeV1OK(w, http.StatusCreated, inv, "邀请码已创建")
 }
 
 func (s *Server) handleV1AdminDisableInvite(w http.ResponseWriter, r *http.Request) {
-	if err := rbac.Authorize(s.rbacSubject(r), rbac.PermPlatformAdmin, rbac.Resource{}); err != nil {
+	sub := s.rbacSubject(r)
+	if err := rbac.Authorize(sub, rbac.PermPlatformAdmin, rbac.Resource{}); err != nil {
 		writeV1Error(w, http.StatusForbidden, "PLATFORM_ADMIN_REQUIRED", "仅平台所有者可停用邀请码", nil)
 		return
 	}
@@ -247,7 +250,11 @@ func (s *Server) handleV1AdminDisableInvite(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	code := strings.TrimSpace(r.PathValue("code"))
-	if err := s.identitySvc.DisableInviteCode(r.Context(), code); err != nil {
+	if err := s.identitySvc.DisableInviteCode(s.platformOperationAuditContext(r, sub.UserID), code); err != nil {
+		if errors.Is(err, identity.ErrPlatformOperationAudit) {
+			writePlatformOperationAuditError(w)
+			return
+		}
 		if errors.Is(err, identity.ErrInvalidInviteCode) {
 			writeV1Error(w, http.StatusNotFound, "INVITE_NOT_FOUND", "邀请码不存在", nil)
 			return
@@ -255,8 +262,14 @@ func (s *Server) handleV1AdminDisableInvite(w http.ResponseWriter, r *http.Reque
 		writeV1Error(w, http.StatusInternalServerError, "DISABLE_INVITE_FAILED", "停用邀请码失败", nil)
 		return
 	}
-	s.recordAudit(r, "platform_invite.disable", "", "", true, "已停用注册邀请码", 0)
+	if s.deployMode() != deployModeSaaS {
+		s.recordAudit(r, "platform_invite.disable", "", "", true, "已停用注册邀请码", 0)
+	}
 	writeV1OK(w, http.StatusOK, map[string]any{"code": code, "disabled": true}, "邀请码已停用")
+}
+
+func writePlatformOperationAuditError(w http.ResponseWriter) {
+	writeV1Error(w, http.StatusServiceUnavailable, "OPERATION_AUDIT_UNAVAILABLE", "暂时无法保存操作审计，请稍后重试", nil)
 }
 
 // ────────────────────────────── /api/v1/communities/* (Bot-First 防抢注接入) ──────────────────────────────

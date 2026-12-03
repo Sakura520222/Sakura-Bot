@@ -125,6 +125,49 @@ func TestMySQLHostedUserBotAcrossControlPlanes(t *testing.T) {
 	}
 	const userbots = "/api/v1/telegram/userbots"
 	const logout, logoutAll, refresh = "/api/v1/auth/logout", "/api/v1/auth/logout-all", "/api/v1/auth/refresh"
+	{
+		const invite = "USERBOT-ATOMIC-SIGNUP"
+		_, err := ident.CreateInviteCode(ctx, "", invite, 1, time.Hour)
+		must(err)
+		active := func() int {
+			t.Helper()
+			var n int
+			must(raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_sessions WHERE user_id=? AND revoked_at IS NULL`,
+				first.Principal.UserID).Scan(&n))
+			return n
+		}
+		before := active()
+		_, err = raw.ExecContext(ctx, `CREATE TRIGGER fixture_reject_session_audit BEFORE INSERT ON audit_events
+			FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture audit unavailable'`)
+		must(err)
+		attempts := []struct {
+			path string
+			who  *identity.SessionTokens
+			body []byte
+			code string
+		}{
+			{"/api/v1/auth/login", nil, []byte(`{"username":"userbot_http","password":"SyntheticUserBot!2026"}`), "AUTH_STORE_UNAVAILABLE"},
+			{"/api/v1/auth/register", nil, []byte(`{"invite_code":"USERBOT-ATOMIC-SIGNUP","username":"audit_rollback","display_name":"Fixture","password":"SyntheticUserBot!2026","tenant_name":"Fixture","locale":"en-US"}`), "AUTH_STORE_UNAVAILABLE"},
+			{refresh, &identity.SessionTokens{RefreshToken: second.RefreshToken}, nil, "AUTH_STORE_UNAVAILABLE"},
+			{logout, &identity.SessionTokens{RefreshToken: second.RefreshToken}, nil, "SESSION_REVOKE_FAILED"},
+			{logoutAll, first, nil, "SESSION_REVOKE_FAILED"},
+		}
+		for _, attempt := range attempts {
+			res, payload := request(a, attempt.who, http.MethodPost, attempt.path, attempt.body, http.StatusServiceUnavailable)
+			if len(res.Cookies()) != 0 || !bytes.Contains(payload, []byte(attempt.code)) || active() != before {
+				t.Fatalf("uncommitted session operation %s changed authentication state: %s", attempt.path, payload)
+			}
+		}
+		var used, created int
+		must(raw.QueryRowContext(ctx, `SELECT used_count FROM invite_codes WHERE code=?`, invite).Scan(&used))
+		must(raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM platform_users WHERE username='audit_rollback'`).Scan(&created))
+		if used != 0 || created != 0 {
+			t.Fatal("registration changed the account or invitation without its audit")
+		}
+		request(b, second, http.MethodGet, userbots, nil, http.StatusOK)
+		_, err = raw.ExecContext(ctx, "DROP TRIGGER fixture_reject_session_audit")
+		must(err)
+	}
 	_, enrolled := request(a, first, http.MethodPost, userbots, []byte(`{"consent":true}`), http.StatusOK)
 	var result struct{ Data struct{ ID string } }
 	must(json.Unmarshal(enrolled, &result))

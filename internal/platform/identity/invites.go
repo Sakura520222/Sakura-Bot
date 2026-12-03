@@ -139,10 +139,13 @@ func (s *Service) CreateInviteCode(ctx context.Context, createdBy, customCode st
 		createdByArg = strings.TrimSpace(createdBy)
 	}
 
-	_, err := s.platform.Raw().ExecContext(ctx, `
-		INSERT INTO invite_codes (code, created_by, max_uses, used_count, expires_at, disabled, created_at)
-		VALUES (?, ?, ?, 0, ?, FALSE, ?)
-	`, code, createdByArg, maxUses, expArg, now.Format("2006-01-02 15:04:05.000000"))
+	err := s.withPlatformOperationAudit(ctx, "platform_invite.create", func(exec operationExec) error {
+		_, err := exec(ctx, `
+			INSERT INTO invite_codes (code, created_by, max_uses, used_count, expires_at, disabled, created_at)
+			VALUES (?, ?, ?, 0, ?, FALSE, ?)
+		`, code, createdByArg, maxUses, expArg, now.Format("2006-01-02 15:04:05.000000"))
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("创建邀请码失败: %w", err)
 	}
@@ -193,14 +196,16 @@ func (s *Service) ListInviteCodes(ctx context.Context) ([]InviteCode, error) {
 
 // DisableInviteCode 停用指定邀请码。
 func (s *Service) DisableInviteCode(ctx context.Context, code string) error {
-	res, err := s.platform.Raw().ExecContext(ctx, `UPDATE invite_codes SET disabled = TRUE WHERE code = ?`, strings.TrimSpace(code))
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrInvalidInviteCode
-	}
-	return nil
+	return s.withPlatformOperationAudit(ctx, "platform_invite.disable", func(exec operationExec) error {
+		res, err := exec(ctx, `UPDATE invite_codes SET disabled = TRUE WHERE code = ?`, strings.TrimSpace(code))
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrInvalidInviteCode
+		}
+		return nil
+	})
 }
 
 // RegisterWithInvite retains the invitation-only contract for existing callers.

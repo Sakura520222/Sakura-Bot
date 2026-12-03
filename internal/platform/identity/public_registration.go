@@ -52,16 +52,22 @@ func (s *Service) RegistrationPolicy(ctx context.Context) (RegistrationPolicy, e
 }
 
 func (s *Service) SetRegistrationPolicy(ctx context.Context, enabled bool, revision int64) (RegistrationPolicy, error) {
-	res, err := s.platform.Raw().ExecContext(ctx, `UPDATE platform_registration_policy SET public_enabled=?, revision=revision+1 WHERE id=1 AND revision=?`, enabled, revision)
+	err := s.withPlatformOperationAudit(ctx, "platform_registration.update", func(exec operationExec) error {
+		res, err := exec(ctx, `UPDATE platform_registration_policy SET public_enabled=?, revision=revision+1 WHERE id=1 AND revision=?`, enabled, revision)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrRegistrationPolicyChanged
+		}
+		return nil
+	})
 	if err != nil {
 		return RegistrationPolicy{}, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return RegistrationPolicy{}, err
-	}
-	if n != 1 {
-		return RegistrationPolicy{}, ErrRegistrationPolicyChanged
 	}
 	return RegistrationPolicy{Public: enabled, Revision: revision + 1}, nil
 }

@@ -36,23 +36,51 @@ type Page struct {
 
 const eventFields = "event_id,action,actor_id,target_id,success,created_at"
 
+type eventExecutor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
 func AppendTenant(ctx context.Context, db *database.PlatformDB, entry Entry) error {
+	if db == nil || db.Raw() == nil {
+		return errors.New("audit store unavailable")
+	}
+	return appendTenant(ctx, db.Raw(), entry)
+}
+
+func AppendTenantTx(ctx context.Context, tx *sql.Tx, entry Entry) error {
+	if tx == nil {
+		return errors.New("audit transaction unavailable")
+	}
+	return appendTenant(ctx, tx, entry)
+}
+
+func appendTenant(ctx context.Context, exec eventExecutor, entry Entry) error {
 	scope, err := tenant.RequireContext(ctx)
 	if err != nil {
 		return err
 	}
-	return appendEvent(ctx, db, "tenant", scope.TenantID, entry)
+	return appendEvent(ctx, exec, "tenant", scope.TenantID, entry)
 }
 
 func AppendPlatform(ctx context.Context, db *database.PlatformDB, entry Entry) error {
-	return appendEvent(ctx, db, "platform", nil, entry)
+	if db == nil || db.Raw() == nil {
+		return errors.New("audit store unavailable")
+	}
+	return appendEvent(ctx, db.Raw(), "platform", nil, entry)
 }
 
-func appendEvent(ctx context.Context, db *database.PlatformDB, scope string, tenantID any, entry Entry) error {
-	if db == nil || db.Raw() == nil || !operationName(entry.Action) {
+func AppendPlatformTx(ctx context.Context, tx *sql.Tx, entry Entry) error {
+	if tx == nil {
+		return errors.New("audit transaction unavailable")
+	}
+	return appendEvent(ctx, tx, "platform", nil, entry)
+}
+
+func appendEvent(ctx context.Context, exec eventExecutor, scope string, tenantID any, entry Entry) error {
+	if !operationName(entry.Action) {
 		return errors.New("invalid audit event")
 	}
-	if !isID(entry.Actor) && entry.Actor != tenant.LegacyAdminActorID {
+	if !isID(entry.Actor) && entry.Actor != tenant.LegacyAdminActorID && entry.Actor != "system" {
 		entry.Actor = "anonymous"
 	}
 	var target any
@@ -61,7 +89,7 @@ func appendEvent(ctx context.Context, db *database.PlatformDB, scope string, ten
 	if isID(entry.Target) {
 		target = entry.Target
 	}
-	_, err := db.Raw().ExecContext(ctx, `INSERT INTO audit_events
+	_, err := exec.ExecContext(ctx, `INSERT INTO audit_events
 		(event_id,tenant_id,scope,actor_id,action,target_id,success) VALUES (?,?,?,?,?,?,?)`,
 		database.NewUUIDv7Hex(), tenantID, scope, entry.Actor, entry.Action, target, entry.Success)
 	return err

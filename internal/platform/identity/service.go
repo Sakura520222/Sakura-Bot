@@ -295,6 +295,9 @@ func (s *Service) RevokePresentedSessions(ctx context.Context, rawAccessToken, r
 	if refresh != "" {
 		refreshHash = sha256Hex(refresh)
 	}
+	if action := sessionAuditAction(ctx); action != "" {
+		return s.revokeAuditedSessions(ctx, action, "(s.access_hash = ? OR s.refresh_hash = ?)", accessHash, refreshHash)
+	}
 	now := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
 	_, err := s.platform.Raw().ExecContext(ctx,
 		`UPDATE auth_sessions SET revoked_at = ? WHERE revoked_at IS NULL AND (access_hash = ? OR refresh_hash = ?)`,
@@ -305,10 +308,17 @@ func (s *Service) RevokePresentedSessions(ctx context.Context, rawAccessToken, r
 
 // RevokeAllUserSessions 吊销该用户全部端会话（全端强制下线）。
 func (s *Service) RevokeAllUserSessions(ctx context.Context, userID string) error {
+	userID = strings.TrimSpace(userID)
+	if userID == "" || s == nil || s.platform == nil || s.platform.Raw() == nil {
+		return nil
+	}
+	if action := sessionAuditAction(ctx); action != "" {
+		return s.revokeAuditedSessions(ctx, action, "s.user_id = ?", userID)
+	}
 	now := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
 	_, err := s.platform.Raw().ExecContext(ctx,
 		`UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`,
-		now, strings.TrimSpace(userID),
+		now, userID,
 	)
 	return err
 }
@@ -389,6 +399,9 @@ func issueSessionWith(ctx context.Context, tx *sql.Tx, principal Principal, clie
 	)
 	if err != nil {
 		return nil, fmt.Errorf("写入会话失败: %w", err)
+	}
+	if err := auditIssuedSession(ctx, tx, principal, sessID); err != nil {
+		return nil, err
 	}
 
 	principal.SessionID = sessID

@@ -155,7 +155,7 @@ func (s *Server) finishConsoleOIDC(w http.ResponseWriter, r *http.Request, cfg w
 		}
 		return
 	}
-	sess, err := s.identitySvc.TelegramConsoleSession(ctx, p, intent.InviteCode, s.realClientIP(r), r.UserAgent(), s.deployMode() == deployModeSaaS)
+	sess, err := s.identitySvc.TelegramConsoleSession(s.sessionAuditContext(r, "auth.telegram"), p, intent.InviteCode, s.realClientIP(r), r.UserAgent(), s.deployMode() == deployModeSaaS)
 	if errors.Is(err, identity.ErrSignupLimited) {
 		fail("limited")
 		return
@@ -168,7 +168,6 @@ func (s *Server) finishConsoleOIDC(w http.ResponseWriter, r *http.Request, cfg w
 		fail("unavailable")
 		return
 	}
-	s.recordAuthAudit(r, &sess.Principal, "auth.telegram", true)
 	s.setSessionCookie(w, r, sess.AccessToken, int(identity.AccessTokenTTL.Seconds()))
 	s.setRefreshCookie(w, r, sess.RefreshToken, int(identity.RefreshTokenTTL.Seconds()))
 	target := "/login"

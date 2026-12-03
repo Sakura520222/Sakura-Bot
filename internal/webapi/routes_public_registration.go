@@ -13,7 +13,8 @@ import (
 
 func (s *Server) handleRegistrationPolicy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if err := rbac.Authorize(s.rbacSubject(r), rbac.PermPlatformAdmin, rbac.Resource{}); err != nil {
+	sub := s.rbacSubject(r)
+	if err := rbac.Authorize(sub, rbac.PermPlatformAdmin, rbac.Resource{}); err != nil {
 		writeV1Error(w, http.StatusForbidden, "PLATFORM_ADMIN_REQUIRED", "仅平台所有者可管理注册策略", nil)
 		return
 	}
@@ -32,16 +33,13 @@ func (s *Server) handleRegistrationPolicy(w http.ResponseWriter, r *http.Request
 			writeV1Error(w, http.StatusBadRequest, "INVALID_POLICY", "请指定注册策略和当前版本", nil)
 			return
 		}
-		p, err = s.identitySvc.SetRegistrationPolicy(r.Context(), *body.Public, body.Revision)
-		if err == nil {
-			change := "已关闭公开注册"
-			if p.Public {
-				change = "已开启公开注册"
-			}
-			s.recordAudit(r, "platform_registration.update", "", "", true, change, 0)
-		}
+		p, err = s.identitySvc.SetRegistrationPolicy(s.platformOperationAuditContext(r, sub.UserID), *body.Public, body.Revision)
 	} else {
 		p, err = s.identitySvc.RegistrationPolicy(r.Context())
+	}
+	if errors.Is(err, identity.ErrPlatformOperationAudit) {
+		writePlatformOperationAuditError(w)
+		return
 	}
 	if errors.Is(err, identity.ErrRegistrationPolicyChanged) {
 		writeV1Error(w, http.StatusConflict, "REGISTRATION_POLICY_CHANGED", err.Error(), nil)

@@ -425,12 +425,11 @@ func (s *Server) handleV1AuthSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess, err := s.identitySvc.LoginWithPassword(r.Context(), body.Username, body.Password, s.realClientIP(r), r.UserAgent())
+	sess, err := s.identitySvc.LoginWithPassword(s.sessionAuditContext(r, "auth.setup"), body.Username, body.Password, s.realClientIP(r), r.UserAgent())
 	if err != nil {
 		writeV1Error(w, http.StatusInternalServerError, "SESSION_ISSUE_FAILED", "管理员已创建但签发会话失败，请直接登录", nil)
 		return
 	}
-	s.recordAuthAudit(r, &sess.Principal, "auth.setup", true)
 	s.setSessionCookie(w, r, sess.AccessToken, int(identity.AccessTokenTTL.Seconds()))
 	s.setRefreshCookie(w, r, sess.RefreshToken, int(identity.RefreshTokenTTL.Seconds()))
 	writeV1OK(w, http.StatusCreated, map[string]any{
@@ -465,17 +464,20 @@ func (s *Server) handleV1AuthLogin(w http.ResponseWriter, r *http.Request) {
 			writeV1Error(w, http.StatusServiceUnavailable, "AUTH_DB_UNAVAILABLE", "身份数据库服务尚未就绪", nil)
 			return
 		}
-		sess, err := s.identitySvc.LoginWithPassword(r.Context(), body.Username, body.Password, s.realClientIP(r), r.UserAgent())
+		sess, err := s.identitySvc.LoginWithPassword(s.sessionAuditContext(r, "auth.login"), body.Username, body.Password, s.realClientIP(r), r.UserAgent())
 		if err != nil {
 			if errors.Is(err, identity.ErrNoTenantMembership) {
 				writeV1Error(w, http.StatusForbidden, "NO_TENANT_MEMBERSHIP", err.Error(), nil)
 				return
 			}
-			s.recordAuthAudit(r, nil, "auth.login", false)
+			if !errors.Is(err, identity.ErrInvalidCredentials) {
+				writeV1Error(w, http.StatusServiceUnavailable, "AUTH_STORE_UNAVAILABLE", "会话存储暂时不可用，请稍后重试", nil)
+				return
+			}
+			s.recordDeniedPasswordLogin(r)
 			writeV1Error(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "用户名或密码错误", nil)
 			return
 		}
-		s.recordAuthAudit(r, &sess.Principal, "auth.login", true)
 		s.setSessionCookie(w, r, sess.AccessToken, int(identity.AccessTokenTTL.Seconds()))
 		s.setRefreshCookie(w, r, sess.RefreshToken, int(identity.RefreshTokenTTL.Seconds()))
 		writeV1OK(w, http.StatusOK, map[string]any{
@@ -542,15 +544,10 @@ func (s *Server) handleV1AuthLogout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	access, refresh := extractSessionCookie(r), extractRefreshCookie(r)
 	if s.identitySvc != nil && (access != "" || refresh != "") {
-		var principal *identity.Principal
-		if s.deployMode() == deployModeSaaS && access != "" {
-			principal, _ = s.identitySvc.VerifyAccessSession(r.Context(), access)
-		}
-		if err := s.identitySvc.RevokePresentedSessions(r.Context(), access, refresh); err != nil {
+		if err := s.identitySvc.RevokePresentedSessions(s.sessionAuditContext(r, "auth.logout"), access, refresh); err != nil {
 			writeSessionRevokeError(w)
 			return
 		}
-		s.recordAuthAudit(r, principal, "auth.logout", true)
 	}
 	s.clearSessionCookies(w, r)
 	writeV1OK(w, http.StatusOK, map[string]any{"logged_out": true}, "已安全退出")
