@@ -483,7 +483,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// 宿主机运维与裸库编辑接口属于平台运维后台（RFC §11.3 的 /admin/*），仅平台所有者可用；
 		// 其中裸表在线编辑在 SaaS 模式下彻底下线。
 		if s.isPlatformOperationRequest(r) &&
-			(!s.isPlatformOperator(user, tc) || (s.deployMode() == deployModeSaaS && strings.HasPrefix(path, "/api/tables/"))) {
+			(!s.isPlatformOperator(user, tc) || (s.deployMode() == deployModeSaaS && isLegacyDatabaseTablePath(path))) {
 			writeHTTPError(w, http.StatusForbidden, "该接口仅限平台所有者使用")
 			return
 		}

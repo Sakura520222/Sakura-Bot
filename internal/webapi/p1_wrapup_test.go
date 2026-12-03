@@ -448,7 +448,7 @@ func TestP1WebhookAuthAndSaaSHostRestartBlocked(t *testing.T) {
 	}
 
 	// 4. SaaS 模式下裸表在线编辑接口（已从租户工作台下线的 DatabaseView 后端）同样必须拒绝，即使请求者是平台所有者。
-	for _, ep := range []string{"/api/tables/summaries/rows", "/api/tables/summaries"} {
+	for _, ep := range []string{"/api/tables", "/api/tables/summaries", "/api/tables/summaries/rows"} {
 		rawReq := httptest.NewRequest(http.MethodGet, ep, nil)
 		for _, c := range cookies {
 			rawReq.AddCookie(c)
