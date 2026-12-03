@@ -92,16 +92,17 @@ func TestPublicForwardingRefreshesOnlyInvalidCachedChannel(t *testing.T) {
 }
 
 func TestPrivateHistoryRefreshesJoinedPeerWithoutChangingCursor(t *testing.T) {
-	const id, stale, fresh int64 = 1234567890, 77, -99
+	const id, stale, fresh, newest int64 = 1234567890, 77, -99, -100
 	chat := tenant.ManagedChat{TelegramChatID: mtproto.ChannelMarkedID(id)}
 	for _, tc := range []struct {
-		name, invite                 string
-		folders                      []int
-		left, revoked, inviteExpired bool
+		name, invite                         string
+		folders                              []int
+		left, revoked, inviteExpired, rotate bool
 	}{
 		{name: "selected invite before dialogs", invite: "known-invite"},
 		{name: "expired invite and existing dialog", invite: "old-invite", folders: []int{0, 1}, inviteExpired: true},
 		{name: "existing archived dialog", folders: []int{0, 1}},
+		{name: "peer changes during page read", folders: []int{0, 1, 0, 1}, rotate: true},
 		{name: "left channel cannot supply a peer", folders: []int{0, 1}, left: true},
 		{name: "fresh peer still needs administrator rights", folders: []int{0, 1}, revoked: true},
 	} {
@@ -121,7 +122,7 @@ func TestPrivateHistoryRefreshesJoinedPeerWithoutChangingCursor(t *testing.T) {
 						t.Fatal("verification left the requested channel")
 					}
 					appliedHashes = append(appliedHashes, peer.AccessHash)
-					if peer.AccessHash == stale {
+					if peer.AccessHash == stale || tc.rotate && history > 0 && peer.AccessHash == fresh {
 						return tgerr.New(400, "CHANNEL_INVALID")
 					}
 					out.(*tg.MessagesChatsBox).Chats = &tg.MessagesChats{Chats: []tg.ChatClass{&verified}}
@@ -148,6 +149,10 @@ func TestPrivateHistoryRefreshesJoinedPeerWithoutChangingCursor(t *testing.T) {
 					if peer.ChannelID != id || peer.AccessHash != fresh || req.OffsetID != 350 || req.Limit != 6 {
 						t.Fatalf("history did not resume its original bounded cursor: %+v", req)
 					}
+					if tc.rotate {
+						joined.SetAccessHash(newest)
+						verified.SetAccessHash(newest)
+					}
 					out.(*tg.MessagesMessagesBox).Messages = &tg.MessagesChannelMessages{Messages: []tg.MessageClass{
 						&tg.Message{ID: 349, Date: 120, PeerID: &tg.PeerChannel{ChannelID: id}, Message: "authorized page"},
 					}}
@@ -170,8 +175,13 @@ func TestPrivateHistoryRefreshesJoinedPeerWithoutChangingCursor(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || history != 1 || !slices.Equal(appliedHashes, []int64{stale, fresh}) || page.Peer != (Peer{ID: id, Hash: fresh}) || page.Offset != 349 {
-				t.Fatalf("private recovery did not resume the page: peer=%+v offset=%d calls=%d err=%v", page.Peer, page.Offset, history, err)
+			wantHashes, wantPeer := []int64{stale, fresh, fresh}, Peer{ID: id, Hash: fresh}
+			if tc.rotate {
+				wantHashes = append(wantHashes, newest)
+				wantPeer.Hash = newest
+			}
+			if err != nil || history != 1 || !slices.Equal(appliedHashes, wantHashes) || page.Peer != wantPeer || page.Offset != 349 {
+				t.Fatalf("private recovery did not resume the page: peer=%+v offset=%d calls=%d verification=%v err=%v", page.Peer, page.Offset, history, appliedHashes, err)
 			}
 		})
 	}

@@ -365,7 +365,7 @@ func readAuthorizedPage(ctx context.Context, api *tg.Client, chat tenant.Managed
 		result.Items = append(result.Items, knowledgearchive.Mutation{MessageID: int64(msg.ID), PublishedAt: int64(msg.Date), ChangedAt: int64(max(msg.Date, msg.EditDate)), Text: msg.Message})
 	}
 	// Revalidate the channel rights and content-protection flag after a page was fetched.
-	if _, e = verifiedChannel(ctx, api, chat, peer, ""); e != nil {
+	if result.Peer, e = verifiedChannel(ctx, api, chat, peer, ""); e != nil {
 		return Page{}, e
 	}
 	return result, nil
