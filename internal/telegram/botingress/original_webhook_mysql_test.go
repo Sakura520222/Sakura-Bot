@@ -26,6 +26,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/sessions"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/originalwebhook"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
@@ -499,7 +500,42 @@ func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
 	exec("INSERT INTO user_identities(id,user_id,provider,subject) VALUES(?,?,'telegram_oidc','69')", database.NewUUIDv7Hex(), uid)
 	otherDM := strings.ReplaceAll(strings.ReplaceAll(dm, `"update_id":10`, `"update_id":90`), `"id":50`, `"id":69`)
 	send(otherDM, 200)
-	count(1, "SELECT COUNT(*) FROM original_main_updates WHERE update_id=90 AND body IS NULL AND status='ignored'")
+	count(1, "SELECT COUNT(*) FROM original_main_updates WHERE update_id=90 AND chat_id=0 AND body IS NULL AND status='ignored'")
+
+	// The original receipt can commit before the managed inbox writes its receipt.
+	// Even during that window a replay cannot change a rejected group into a private picker.
+	exec("UPDATE tenants SET status='cooling' WHERE id=?", ten.ID)
+	retiredPost := post(96, fc, "channel_post", "do not retain the retired peer")
+	if got, err := q.Capture(ctx, 96, []byte(retiredPost)); err != nil || !got.RejectHosted {
+		t.Fatal("retired group capture", got, err)
+	}
+	count(1, `SELECT COUNT(*) FROM original_main_updates WHERE bot_id=? AND update_id=96 AND chat_id<0 AND chat_id<>?
+		AND tenant_id IS NULL AND community_id='' AND asset_id='' AND body IS NULL AND status='ignored'`, botID, fc)
+	count(0, "SELECT COUNT(*) FROM telegram_webhook_inbox WHERE bot_id=? AND update_id=96", botID)
+	exec("INSERT INTO original_main_updates(bot_id,update_id,chat_id,status,created_ms) VALUES(?,97,?,'ignored',?)", botID, fc, time.Now().UnixMilli())
+	exec("UPDATE tenants SET status='active' WHERE id=?", ten.ID)
+	if got, err := q.Capture(ctx, 96, []byte(retiredPost)); err != nil || !got.RejectHosted {
+		t.Fatal("retired group replay after reactivation", got, err)
+	}
+	owner := tenant.WithContext(ctx, tenant.Context{TenantID: ten.ID, CommunityID: comm.ID, ActorID: uid})
+	challenge, e := rt.onboarding.CreateBindChallenge(owner, comm.ID, botID, "FixtureBot")
+	if e != nil {
+		t.Fatal(e)
+	}
+	picker := func(updateID int) string {
+		return fmt.Sprintf(`{"update_id":%d,"message":{"date":%d,"message_id":600,"chat":{"type":"private","id":69},"from":{"id":69},"text":%q}}`,
+			updateID, now, "/start "+tenantstore.BindTokenPrefix+challenge.Token)
+	}
+	send(picker(96), 200)
+	send(picker(97), 200)
+	count(2, "SELECT COUNT(*) FROM telegram_webhook_inbox WHERE bot_id=? AND update_id IN (96,97) AND tenant_id='' AND status='ignored'", botID)
+	count(0, "SELECT COUNT(*) FROM chat_bind_challenges WHERE tenant_id=? AND actor_id=? AND telegram_user_id IS NOT NULL", ten.ID, uid)
+	legitimateRetry := picker(98)
+	if got, err := q.Capture(ctx, 98, []byte(legitimateRetry)); err != nil || got.Chat != 0 || got.RejectHosted {
+		t.Fatal("private receipt must allow hosted retry", got, err)
+	}
+	send(legitimateRetry, 200)
+	count(1, "SELECT COUNT(*) FROM telegram_webhook_inbox WHERE bot_id=? AND update_id=98 AND tenant_id=? AND kind='picker' AND status='pending'", botID, ten.ID)
 
 	keys, e := crypto.NewKeyRing("test", map[string][32]byte{"test": {41}})
 	if e != nil {

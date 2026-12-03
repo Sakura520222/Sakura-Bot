@@ -56,7 +56,12 @@ type Pin struct {
 	Chat                     int64
 	Tenant, Community, Asset string
 	OldGuard                 bool
+	RejectHosted             bool
 }
+
+// An unscoped group receipt keeps only the peer category needed to reject a
+// replay. It never keeps the Telegram chat ID, including during erasure.
+const ignoredGroupPeer = -1
 
 func (q *Queue) scope(ctx context.Context, tx *sql.Tx, e mtproto.WebhookEvent, verifyUnbound bool) (Pin, bool, error) {
 	p := Pin{Chat: e.ChatID}
@@ -114,9 +119,10 @@ func (q *Queue) scope(ctx context.Context, tx *sql.Tx, e mtproto.WebhookEvent, v
 	}
 	return p, allowed, err
 }
-func readPin(ctx context.Context, tx *sql.Tx, bot, update int64) (Pin, error) {
+func readPin(ctx context.Context, tx *sql.Tx, bot, update, receivedChat int64) (Pin, error) {
 	var p Pin
 	e := tx.QueryRowContext(ctx, "SELECT chat_id,COALESCE(tenant_id,''),community_id,asset_id,old_guard FROM original_main_updates WHERE bot_id=? AND update_id=?", bot, update).Scan(&p.Chat, &p.Tenant, &p.Community, &p.Asset, &p.OldGuard)
+	p.RejectHosted = (p.Chat < 0 || receivedChat < 0) && (p.Chat != receivedChat || p.Tenant == "")
 	return p, e
 }
 
@@ -139,7 +145,7 @@ func (q *Queue) Capture(ctx context.Context, id int64, raw []byte) (Pin, error) 
 	}
 	// The first binding is immutable. A retry can acknowledge an existing
 	// receipt even while a worker is verifying the original conversation.
-	pinned, e := readPin(ctx, tx, q.bot, id)
+	pinned, e := readPin(ctx, tx, q.bot, id, event.ChatID)
 	if e == nil {
 		return pinned, tx.Commit()
 	}
@@ -166,12 +172,18 @@ func (q *Queue) Capture(ctx context.Context, id int64, raw []byte) (Pin, error) 
 		}
 		state = "pending"
 	}
+	if p.Tenant == "" {
+		p.Chat = 0
+		if event.ChatID < 0 {
+			p.Chat = ignoredGroupPeer
+		}
+	}
 	_, e = tx.ExecContext(ctx, `INSERT INTO original_main_updates(bot_id,update_id,chat_id,tenant_id,community_id,asset_id,old_guard,status,body,created_ms)
  VALUES(?,?,?,NULLIF(?,''),?,?,?,?,?,?) ON DUPLICATE KEY UPDATE update_id=update_id`, q.bot, id, p.Chat, p.Tenant, p.Community, p.Asset, p.OldGuard, state, body, time.Now().UnixMilli())
 	if e != nil {
 		return Pin{}, e
 	}
-	p, e = readPin(ctx, tx, q.bot, id)
+	p, e = readPin(ctx, tx, q.bot, id, event.ChatID)
 	if e != nil {
 		return Pin{}, e
 	}

@@ -457,6 +457,9 @@ func (r *Runtime) acceptUpdate(ctx context.Context, account string, updateID int
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	if pin.RejectHosted {
+		return r.enqueueTask(ctx, account, updateID, "", "", task{})
+	}
 	if !claimed {
 		kind, tenantID, job, err = r.route(ctx, u)
 		if err != nil {

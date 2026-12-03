@@ -42,11 +42,18 @@ func (r *Runtime) acceptStars(ctx context.Context, account string, updateID int6
 	}
 	if r.original != nil {
 		var mode string
-		if err := r.db.Raw().QueryRowContext(ctx, `SELECT mode FROM main_bot_transport WHERE bot_id=?`, r.botID).Scan(&mode); err != nil {
+		var groupReceipt bool
+		//nolint:tenantsql // The immutable Bot-wide receipt supplies only the public update's peer category.
+		if err := r.db.Raw().QueryRowContext(ctx, `SELECT mode,EXISTS(
+			SELECT 1 FROM original_main_updates WHERE bot_id=? AND update_id=? AND chat_id<0)
+			FROM main_bot_transport WHERE bot_id=?`, r.botID, updateID, r.botID).Scan(&mode, &groupReceipt); err != nil {
 			return true, err
 		}
 		if mode != "webhook" {
 			return true, originalwebhook.ErrWebhookInactive
+		}
+		if groupReceipt {
+			return true, r.enqueueTask(ctx, account, updateID, "", "", task{})
 		}
 	}
 	switch {

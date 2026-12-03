@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,8 @@ import (
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/wikispaces"
 	"github.com/go-sql-driver/mysql"
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 	_ "modernc.org/sqlite"
 )
 
@@ -226,6 +229,80 @@ func exerciseExportRetry(t *testing.T, svc *Service, owner, other context.Contex
 	}
 }
 
+func seedS3ErasureResidue(t *testing.T, ctx context.Context, opt storage.S3Options, tid string) func() {
+	t.Helper()
+	endpoint, err := url.Parse(opt.Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3, err := minio.NewCore(endpoint.Host, &minio.Options{
+		Secure: endpoint.Scheme == "https", Region: opt.Region,
+		Creds: credentials.NewStaticV4(opt.AccessKey, opt.SecretKey, opt.SessionToken),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	versioning, err := s3.GetBucketVersioning(ctx, opt.Bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := "tenants/" + tid + "/"
+	objects := minio.ListObjectsOptions{Prefix: prefix, Recursive: true, WithVersions: versioning.Status == minio.Enabled || versioning.Status == minio.Suspended}
+	if objects.WithVersions {
+		object, err := storage.BuildTenantObjectKey(ctx, "orphan", "old-object")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s3.RemoveObject(ctx, opt.Bucket, object, minio.RemoveObjectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		var marker bool
+		var versions int
+		for entry := range s3.Client.ListObjects(ctx, opt.Bucket, objects) {
+			if entry.Err != nil {
+				t.Fatal(entry.Err)
+			}
+			if entry.Key != object {
+				continue
+			}
+			if entry.IsDeleteMarker {
+				marker = true
+			} else {
+				versions++
+			}
+		}
+		if !marker || (versioning.Status == minio.Enabled && versions != 2) {
+			t.Fatalf("invalid S3 fixture: delete marker=%t, previous versions=%d", marker, versions)
+		}
+	}
+	key, err := storage.BuildTenantObjectKey(ctx, "orphan", "incomplete-upload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upload, err := s3.NewMultipartUpload(ctx, opt.Bucket, key, minio.PutObjectOptions{})
+	if err != nil || upload == "" {
+		t.Fatalf("initiate S3 multipart fixture: %v", err)
+	}
+	part := strings.NewReader("incomplete fixture part")
+	if _, err = s3.PutObjectPart(ctx, opt.Bucket, key, upload, 1, part, part.Size(), minio.PutObjectPartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	incomplete, err := s3.ListMultipartUploads(ctx, opt.Bucket, prefix, "", "", "", 1)
+	if err != nil || len(incomplete.Uploads) != 1 || incomplete.Uploads[0].Key != key || incomplete.Uploads[0].UploadID != upload {
+		t.Fatalf("S3 fixture multipart upload was not present: %v", err)
+	}
+	return func() {
+		for entry := range s3.Client.ListObjects(ctx, opt.Bucket, objects) {
+			t.Fatalf("S3 object, version or delete marker remains after tenant erasure: marker=%t err=%v", entry.IsDeleteMarker, entry.Err)
+		}
+		incomplete, err := s3.ListMultipartUploads(ctx, opt.Bucket, prefix, "", "", "", 1)
+		if err != nil || len(incomplete.Uploads) != 0 || incomplete.IsTruncated {
+			t.Fatalf("S3 multipart inventory after tenant erasure: uploads=%d err=%v", len(incomplete.Uploads), err)
+		}
+		t.Logf("S3 tenant object inventory empty (include versions=%t), no incomplete multipart uploads", objects.WithVersions)
+	}
+}
+
 func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	t.Helper()
 	base := database.NewPlatformDB(db)
@@ -299,13 +376,15 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 		}
 	}
 	var obj storage.ObjectStorage
+	var s3Options *storage.S3Options
 	local, err := storage.NewLocalFSStorage(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	obj = local
 	if endpoint := os.Getenv("S3_TEST_ENDPOINT"); endpoint != "" {
-		s, err := storage.NewS3(storage.S3Options{Endpoint: endpoint, Bucket: os.Getenv("S3_TEST_BUCKET"), Region: "us-east-1", AccessKey: os.Getenv("S3_TEST_ACCESS_KEY_ID"), SecretKey: os.Getenv("S3_TEST_SECRET_ACCESS_KEY")})
+		s3Options = &storage.S3Options{Endpoint: endpoint, Bucket: os.Getenv("S3_TEST_BUCKET"), Region: "us-east-1", AccessKey: os.Getenv("S3_TEST_ACCESS_KEY_ID"), SecretKey: os.Getenv("S3_TEST_SECRET_ACCESS_KEY")}
+		s, err := storage.NewS3(*s3Options)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -347,6 +426,15 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 				break
 			}
 		}
+		if s3Options != nil && t.Failed() {
+			cleanup := tenant.WithContext(context.Background(), tenant.Context{TenantID: tid})
+			for range 8 {
+				done, err := obj.(storage.TenantEraser).PurgeTenant(cleanup)
+				if done || err != nil {
+					break
+				}
+			}
+		}
 	})
 	svc := New(base, dialect, obj, "fixture-object", vec, "fixture-vector")
 	svc.FinancialRetentionDays = 365
@@ -368,6 +456,10 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	}
 	if _, err = obj.Put(a, "orphan", "old-object", []byte("new version"), "text/plain"); err != nil {
 		t.Fatal(err)
+	}
+	var checkS3Erasure func()
+	if s3Options != nil {
+		checkS3Erasure = seedS3ErasureResidue(t, a, *s3Options, tid)
 	}
 	sum := sha256.Sum256(blob)
 	_, err = db.Exec(`INSERT INTO media_objects(tenant_id,community_id,module,id,object_id,backend,name,content_type,size_bytes,digest,status,created_ms,due_ms) VALUES(?,?,'community-media',?,?,'fixture-object','private.bin','application/octet-stream',?,?,'ready',0,0)`, tid, cid, foo, foo, len(blob), hex.EncodeToString(sum[:]))
@@ -554,6 +646,9 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	}
 	if found, err := obj.Exists(a, "orphan", "old-object"); err != nil || found {
 		t.Fatal("orphan object survived", err)
+	}
+	if checkS3Erasure != nil {
+		checkS3Erasure()
 	}
 	if content, err := obj.Get(b, "community-media", foo); err != nil || string(content) != "keep other tenant" {
 		t.Fatal("foreign object lost", err)
