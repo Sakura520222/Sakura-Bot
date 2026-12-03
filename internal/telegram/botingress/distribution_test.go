@@ -321,6 +321,53 @@ func exerciseDist(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	if mapping(23).Status != "conflict" {
 		t.Fatal("manual target edit overwritten")
 	}
+
+	// A third item can be observed after an ordinary album is claimed but
+	// before dispatch acquires its send fence.
+	const lateAlbum = "late-member"
+	readyLateAlbum := func() {
+		t.Helper()
+		if _, err := db.Exec("UPDATE forward_message_mappings SET due_at=0 WHERE tenant_id=? AND rule_id=? AND source_grouped_id=?", ten.ID, rule.ID, lateAlbum); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(30, 24, 0, `"media_group_id":"late-member","photo":[{"file_id":"late-a","file_unique_id":"la"}]`)
+	send(31, 25, 0, `"media_group_id":"late-member","photo":[{"file_id":"late-b","file_unique_id":"lb"}]`)
+	readyLateAlbum()
+	initial, err := r.distribution.Claim(ctx, 81)
+	if err != nil || initial == nil || !initial.Publish || len(initial.Items) != 2 ||
+		initial.Items[0].SourceID != 24 || initial.Items[1].SourceID != 25 {
+		t.Fatalf("expected the first two album items in the claim: %+v %v", initial, err)
+	}
+	send(40, 26, 0, `"media_group_id":"late-member","photo":[{"file_id":"late-c","file_unique_id":"lc"}]`)
+	if err = r.distribution.Dispatch(ctx, *initial, distribution.Outcome{}, func(context.Context, distribution.Batch) distribution.Outcome {
+		t.Fatal("dispatched an album after its membership changed")
+		return distribution.Outcome{}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{24, 25, 26} {
+		if m := mapping(id); m.Status != "pending" || m.Lease != "" || m.TargetID != 0 {
+			t.Fatalf("album item unavailable for a fresh claim: %+v", m)
+		}
+	}
+	readyLateAlbum()
+	current, err := wk.distribution.Claim(ctx, 81)
+	if err != nil || current == nil || !current.Publish || len(current.Items) != 3 ||
+		current.Items[0].SourceID != 24 || current.Items[1].SourceID != 25 || current.Items[2].SourceID != 26 {
+		t.Fatalf("expected all three items in the next claim: %+v %v", current, err)
+	}
+	if err = wk.distribution.Dispatch(ctx, *current, distribution.Outcome{}, func(context.Context, distribution.Batch) distribution.Outcome {
+		return distribution.Outcome{Status: "sent", IDs: []int64{1024, 1025, 1026}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{24, 25, 26} {
+		if m := mapping(id); m.Status != "sent" || m.TargetID != 1000+id {
+			t.Fatalf("album receipt did not match its source item: %+v", m)
+		}
+	}
+
 	rule.Filters = &distribution.RuleFilters{OriginalOnly: true, Keywords: []string{"release"},
 		Blacklist: []string{"ads"}, OutputBlacklist: []string{"block-output"},
 		MediaKinds: []string{"photo"}, MaxMediaBytes: 100}

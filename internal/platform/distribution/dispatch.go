@@ -36,7 +36,9 @@ func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batc
 		}
 		stale = paging
 	}
-	if !stale && b.Publish && (b.needsReview() || b.UsesOriginalMediaRelay()) && b.Items[0].Album != "" {
+	// An album can gain members after any publisher claims it. Rebuild the
+	// batch before transport if the claim no longer represents the whole album.
+	if !stale && b.Publish && b.Items[0].Album != "" {
 		first := b.Items[0]
 		row, err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM forward_message_mappings
  WHERE tenant_id=? AND community_id=? AND rule_id=? AND source_grouped_id=? AND bot_id=? AND source_deleted=FALSE`,
@@ -62,7 +64,7 @@ func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batc
 		if m.Status != want || m.Lease != b.Lease {
 			return false, nil
 		}
-		if m.Update != before.Update || m.Changed != before.Changed || m.SourcePTS != before.SourcePTS ||
+		if m.Update != before.Update || m.Changed != before.Changed || m.SourcePTS != before.SourcePTS || m.Album != before.Album ||
 			m.SourceHash != before.SourceHash || m.ReviewID != before.ReviewID || m.Deleted != before.Deleted ||
 			m.MediaPending || m.MediaAsset != before.MediaAsset {
 			stale = true
