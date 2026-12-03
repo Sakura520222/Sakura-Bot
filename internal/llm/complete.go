@@ -58,6 +58,8 @@ type CompleteRequest struct {
 	Tools           json.RawMessage `json:"tools,omitempty"`
 	ToolChoice      string          `json:"tool_choice,omitempty"`
 
+	// BeforeSend runs synchronously before each outbound completion attempt.
+	BeforeSend func(context.Context) error `json:"-"`
 	// OnProgress runs synchronously for each fragment containing text.
 	OnProgress func(context.Context, CompletionProgress) error `json:"-"`
 }
@@ -140,8 +142,10 @@ func (c *Client) CompleteChat(ctx context.Context, req CompleteRequest) (*Comple
 		return c.completeChatJSON(ctx, req)
 	}
 	stream, err := c.openChatStream(ctx, req, true, maxCompleteBodyBytes)
+	var beforeSendErr *BeforeSendError
 	var apiErr *APIError
-	if !req.SingleAttempt && errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusBadRequest || apiErr.StatusCode == http.StatusUnprocessableEntity) {
+	if !req.SingleAttempt && !errors.As(err, &beforeSendErr) && errors.As(err, &apiErr) &&
+		(apiErr.StatusCode == http.StatusBadRequest || apiErr.StatusCode == http.StatusUnprocessableEntity) {
 		body := strings.ToLower(apiErr.Body)
 		if strings.Contains(body, "stream_options") || strings.Contains(body, "include_usage") {
 			stream, err = c.openChatStream(ctx, req, false, maxCompleteBodyBytes)

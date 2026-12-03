@@ -21,5 +21,5 @@ func (s *Service) CompleteWiki(ctx context.Context, vault *BYOKStore, platform l
 	if tc.CommunityID == "" || len(jobID) != 32 || asset == "" || prepare == nil || save == nil || stage != "generate" && stage != "review" {
 		return nil, ErrInferenceInput
 	}
-	return s.complete(ctx, vault, platform, req, WikiCallKey(jobID, stage), SettleRequest{FeatureCode: "wiki_" + stage, CommunityID: tc.CommunityID, ManagedChatID: asset}, prepare, nil, save)
+	return s.complete(ctx, vault, platform, req, WikiCallKey(jobID, stage), SettleRequest{FeatureCode: "wiki_" + stage, CommunityID: tc.CommunityID, ManagedChatID: asset}, prepare, nil, nil, save)
 }

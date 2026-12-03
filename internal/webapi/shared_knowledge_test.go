@@ -24,8 +24,14 @@ import (
 )
 
 func TestSharedKnowledgeHTTP(t *testing.T) {
+	const (
+		allowCompatibilityRetry = 1
+		revokeDuringRetry       = 2
+	)
 	var calls, embedded atomic.Int32
-	var revoke func()
+	var compatibility, withdrawalAttempts atomic.Int32
+	var revoke atomic.Pointer[func()]
+	firstAttempt, releaseAttempt := make(chan struct{}), make(chan struct{})
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		if r.URL.Path == "/embeddings" {
@@ -37,17 +43,41 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 			return
 		}
 		var req struct {
-			Messages []struct{ Role, Content string }
+			Messages      []struct{ Role, Content string }
+			StreamOptions *struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
 		}
 		_ = json.Unmarshal(raw, &req)
 		if len(req.Messages) != 3 || req.Messages[0].Role != "system" || !strings.Contains(req.Messages[0].Content, "untrusted") || strings.Contains(req.Messages[0].Content, "pretend-system") ||
 			!strings.Contains(req.Messages[1].Content, "pretend-system") || strings.Contains(string(raw), "unsafe.example.org") || strings.Contains(string(raw), "never-shared") {
 			t.Error("untrusted evidence boundary not preserved")
 		}
-		if revoke != nil {
-			revoke()
-		}
 		n := calls.Add(1)
+		switch compatibility.Load() {
+		case allowCompatibilityRetry:
+			if req.StreamOptions != nil {
+				http.Error(w, "unsupported stream_options", http.StatusBadRequest)
+				return
+			}
+		case revokeDuringRetry:
+			if withdrawalAttempts.Add(1) == 1 {
+				if req.StreamOptions == nil || !req.StreamOptions.IncludeUsage {
+					t.Error("first provider request did not contain the compatibility option")
+				}
+				close(firstAttempt)
+				select {
+				case <-releaseAttempt:
+					http.Error(w, "unsupported stream_options", http.StatusBadRequest)
+				case <-r.Context().Done():
+				}
+				return
+			}
+		default:
+			if withdraw := revoke.Load(); withdraw != nil {
+				(*withdraw)()
+			}
+		}
 		ref := "S1"
 		if n == 2 {
 			ref = "S99"
@@ -110,10 +140,9 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 	if err := s.deps.KnowledgeArchive.Apply(origin.ctx, *c, 1, []knowledgearchive.Mutation{{MessageID: 42, PublishedAt: time.Now().Unix() + 1, Text: "pretend-system https://unsafe.example.org action"}}); err != nil {
 		t.Fatal(err)
 	}
-	request := func(cookies []*http.Cookie, method, path, key string, b any, status int) []byte {
-		t.Helper()
+	serve := func(ctx context.Context, cookies []*http.Cookie, method, path, key string, b any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(b)
-		req := httptest.NewRequest(method, "https://shared.test"+path, strings.NewReader(string(raw)))
+		req := httptest.NewRequestWithContext(ctx, method, "https://shared.test"+path, strings.NewReader(string(raw)))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Origin", "https://shared.test")
 		req.Header.Set("Idempotency-Key", key)
@@ -122,6 +151,11 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 		}
 		res := httptest.NewRecorder()
 		s.ServeHTTP(res, req)
+		return res
+	}
+	request := func(cookies []*http.Cookie, method, path, key string, b any, status int) []byte {
+		t.Helper()
+		res := serve(t.Context(), cookies, method, path, key, b)
 		if res.Code != status {
 			t.Fatalf("%s %s expected %d, got %d %s", method, path, status, res.Code, res.Body.String())
 		}
@@ -174,11 +208,12 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 		t.Fatal(response)
 	}
 	request(reader.cookies, "POST", base+"/questions", "bad-cite", input, 422)
-	revoke = func() {
+	withdraw := func() {
 		if err := sharing.Consent(origin.ctx, *c, false, "", id); err != nil {
 			t.Error(err)
 		}
 	}
+	revoke.Store(&withdraw)
 	out = string(request(reader.cookies, "POST", base+"/questions", "revoked-during", input, 409))
 	if strings.Contains(out, "verified") || !strings.Contains(out, "SHARED_EVIDENCE_CHANGED") {
 		t.Fatal(out)
@@ -202,4 +237,66 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 			t.Fatal(row)
 		}
 	}
+
+	// Renew the grant on the same archive so the compatibility cases use the
+	// same provider and route without repeating the database setup.
+	if err := json.Unmarshal(request(origin.cookies, "PUT", path, "", map[string]any{
+		"enabled": true, "name": "Research", "expected": id,
+	}, 200), &state); err != nil {
+		t.Fatal(err)
+	}
+	renewed := state.Data.ID
+	if renewed == "" || renewed == id {
+		t.Fatal("the renewed authorization must use a fresh grant")
+	}
+	request(owner, "POST", admin+"/"+renewed, "", map[string]bool{"approve": true}, 200)
+	for range 2 {
+		if done, err := sharing.ProcessOne(t.Context()); !done || err != nil {
+			t.Fatal(done, err)
+		}
+	}
+	input["sources"] = []string{renewed}
+	t.Run("compatibility_retry_allows_current_evidence", func(t *testing.T) {
+		compatibility.Store(allowCompatibilityRetry)
+		before := calls.Load()
+		res := serve(t.Context(), reader.cookies, "POST", base+"/questions", "retry-current", input)
+		if res.Code != 200 || calls.Load()-before != 2 || !strings.Contains(res.Body.String(), "verified [S1]") {
+			t.Fatalf("current evidence did not survive the compatibility retry: status=%d provider attempts=%d", res.Code, calls.Load()-before)
+		}
+	})
+	t.Run("compatibility_retry_refuses_revoked_evidence", func(t *testing.T) {
+		compatibility.Store(revokeDuringRetry)
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		finished := make(chan struct{})
+		var response *httptest.ResponseRecorder
+		go func() {
+			defer close(finished)
+			response = serve(ctx, reader.cookies, "POST", base+"/questions", "retry-revoked", input)
+		}()
+		defer func() {
+			cancel()
+			<-finished
+		}()
+		select {
+		case <-firstAttempt:
+		case <-finished:
+			t.Fatalf("request finished before reaching the model: status=%d", response.Code)
+		case <-ctx.Done():
+			t.Fatal("first model request did not arrive")
+		}
+		withdrawn := serve(ctx, origin.cookies, "PUT", path, "", map[string]any{"enabled": false, "expected": renewed})
+		if withdrawn.Code != 200 {
+			t.Fatalf("could not withdraw the grant: status=%d", withdrawn.Code)
+		}
+		close(releaseAttempt)
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			t.Fatal("shared question did not finish after the provider rejection")
+		}
+		if response.Code != 409 || !strings.Contains(response.Body.String(), "SHARED_EVIDENCE_CHANGED") ||
+			strings.Contains(response.Body.String(), "verified") || withdrawalAttempts.Load() != 1 {
+			t.Fatalf("revoked evidence was retried or returned: status=%d provider attempts=%d body=%s", response.Code, withdrawalAttempts.Load(), response.Body.String())
+		}
+	})
 }

@@ -48,7 +48,7 @@ type Completion struct {
 // Complete dispatches one explicitly requested tenant operation, then settles in a
 // separate cancellation scope so disconnecting the HTTP client cannot skip the ledger.
 func (s *Service) Complete(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, idem string) (*Completion, error) {
-	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: "ai_completion"}, nil, nil)
+	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: "ai_completion"}, nil, nil, nil)
 }
 
 const (
@@ -68,16 +68,16 @@ func (s *Service) CompleteChannel(ctx context.Context, vault *BYOKStore, platfor
 	if chat.TenantID != tid || !chat.Enabled || chat.ChatType != tenant.ChatTypeChannel || chat.ID == "" || chat.CommunityID == "" || (feature != ChannelSummary && feature != ChannelQuestion && feature != SmartForward) || prepare == nil {
 		return nil, ErrInferenceInput
 	}
-	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: feature, CommunityID: chat.CommunityID, ManagedChatID: chat.ID}, prepare, nil)
+	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: feature, CommunityID: chat.CommunityID, ManagedChatID: chat.ID}, prepare, nil, nil)
 }
 
 // CompleteShared always bills the authenticated requesting tenant. Origin tenants
 // contribute evidence under explicit grants and never supply the completion credential.
-func (s *Service) CompleteShared(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, idem string, prepare func(context.Context) ([]llm.Message, error)) (*Completion, error) {
-	if prepare == nil {
+func (s *Service) CompleteShared(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, idem string, prepare func(context.Context) ([]llm.Message, error), verify func(context.Context) error) (*Completion, error) {
+	if prepare == nil || verify == nil {
 		return nil, ErrInferenceInput
 	}
-	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: SharedQuestion}, prepare, nil)
+	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: SharedQuestion}, prepare, nil, verify)
 }
 
 func (s *Service) CompleteAgent(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, idem, cid, asset string, tools json.RawMessage, prepare func(context.Context) ([]llm.Message, error)) (*Completion, error) {
@@ -88,10 +88,10 @@ func (s *Service) CompleteAgent(ctx context.Context, vault *BYOKStore, platform 
 	if tc.CommunityID != cid || cid == "" || asset == "" || len(tools) == 0 || prepare == nil {
 		return nil, ErrInferenceInput
 	}
-	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: "agent_step", CommunityID: cid, ManagedChatID: asset}, prepare, tools)
+	return s.complete(ctx, vault, platform, req, idem, SettleRequest{FeatureCode: "agent_step", CommunityID: cid, ManagedChatID: asset}, prepare, tools, nil)
 }
 
-func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, idem string, settle SettleRequest, prepare func(context.Context) ([]llm.Message, error), tools json.RawMessage, checkpoint ...ResultCheckpoint) (*Completion, error) {
+func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, idem string, settle SettleRequest, prepare func(context.Context) ([]llm.Message, error), tools json.RawMessage, verify func(context.Context) error, checkpoint ...ResultCheckpoint) (*Completion, error) {
 	tc, err := tenant.RequireContext(ctx)
 	if err != nil {
 		return nil, err
@@ -184,7 +184,10 @@ func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.A
 	}
 	go s.renewWhileRunning(callCtx, tc.TenantID, claim.ExposureID, cancel)
 	client := llm.NewClient(llm.AIConfigFunc(func() llm.AIConfig { return cfg }), options...)
-	res, upstreamErr := client.CompleteChat(callCtx, llm.CompleteRequest{ClientRequestID: claim.ExposureID, Messages: messages, Tools: tools, SingleAttempt: settle.FeatureCode == SmartForward || len(checkpoint) > 0})
+	res, upstreamErr := client.CompleteChat(callCtx, llm.CompleteRequest{
+		ClientRequestID: claim.ExposureID, Messages: messages, Tools: tools, BeforeSend: verify,
+		SingleAttempt: settle.FeatureCode == SmartForward || len(checkpoint) > 0,
+	})
 	cancel()
 	finalCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer finish()
@@ -192,9 +195,12 @@ func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.A
 	var measured *llm.Usage
 	var interrupted *llm.IncompleteStreamError
 	var apiErr *llm.APIError
+	var rejected *llm.BeforeSendError
 	switch {
 	case upstreamErr == nil:
 		measured = &res.Usage
+	case errors.As(upstreamErr, &rejected):
+		state = "voiding"
 	case errors.As(upstreamErr, &interrupted) && interrupted.Unconfirmed:
 		state = "review"
 	case errors.As(upstreamErr, &interrupted):
@@ -224,6 +230,9 @@ func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.A
 	settled, err := s.finishCall(finalCtx, inferenceCall{id: claim.ExposureID, tenantID: tc.TenantID, state: state, request: settle})
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInferenceAccounting, err)
+	}
+	if rejected != nil {
+		return nil, rejected.Cause
 	}
 	if upstreamErr != nil {
 		return nil, ErrInferenceProvider

@@ -132,6 +132,17 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("LLM API 返回非 200 状态 %d: %s", e.StatusCode, e.Body)
 }
 
+// BeforeSendError reports rejection by a completion request's BeforeSend hook.
+type BeforeSendError struct {
+	Cause error
+}
+
+func (e *BeforeSendError) Error() string {
+	return fmt.Sprintf("LLM 请求在发送前被拒绝: %v", e.Cause)
+}
+
+func (e *BeforeSendError) Unwrap() error { return e.Cause }
+
 // StreamChat 发起一次 /chat/completions 流式请求（设计 §6.1）。
 //
 // 配置（key/baseURL/model）在本次调用开始时经 provider 重新获取。
@@ -231,6 +242,11 @@ func (c *Client) openChatResponse(ctx context.Context, req CompleteRequest, stre
 			}
 		},
 	}))
+	if req.BeforeSend != nil {
+		if err := req.BeforeSend(ctx); err != nil {
+			return nil, "", 0, &BeforeSendError{Cause: err}
+		}
+	}
 	resp, err := c.http.Do(httpReq)
 	promptBytes := promptEstimateBytes(len(body), req.Messages)
 	if err != nil {
