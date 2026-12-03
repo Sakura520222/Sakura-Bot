@@ -44,12 +44,15 @@
       }}</n-text>
     </n-card>
     <ChannelMappingPanel v-if="session?.can_confirm_channel_mappings" />
+    <OperationAuditPanel v-if="session?.authenticated && session.deploy_mode === 'saas' && session.is_platform_owner && session.user_id && session.csrf_token"
+      :key="'audit-'+session.user_id+'-'+session.tenant_id" class="mt-md" />
   </section>
 </template>
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import api from "@/api/client";
 import { useAuthSession } from "@/api/auth";
+import OperationAuditPanel from "@/components/OperationAuditPanel.vue";
 import ChannelMappingPanel from "./ChannelMappingPanel.vue";
 const { session } = useAuthSession();
 import { saveError } from "@/composables/autosave";

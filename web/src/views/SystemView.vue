@@ -396,7 +396,7 @@
               </div>
             </div>
 
-            <div class="action-card">
+            <div v-if="session?.deploy_mode === 'self_hosted'" class="action-card">
               <div class="action-title">清理审计记录</div>
               <p class="action-desc">删除指定天数之前的 WebUI 操作审计。</p>
               <div class="cleanup-controls">

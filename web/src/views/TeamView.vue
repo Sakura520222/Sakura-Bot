@@ -59,6 +59,8 @@
           </n-collapse-item>
         </n-collapse>
       </n-card>
+      <OperationAuditPanel v-if="session.authenticated && session.deploy_mode === 'saas' && tenantAdmin && session.user_id && session.tenant_id"
+        :key="'audit-'+session.user_id+'-'+session.tenant_id" :tenant-id="session.tenant_id" />
     </template>
 
     <n-modal v-model:show="showGrant" preset="card" class="team-dialog" :title="editing ? t('team.edit') : t('team.invite')">
@@ -90,6 +92,7 @@
 import { computed, onMounted, ref } from "vue";
 import { isAxiosError } from "axios";
 import { useAuthSession } from "@/api/auth";
+import OperationAuditPanel from "@/components/OperationAuditPanel.vue";
 import TenantLifecyclePanel from "@/views/team/TenantLifecyclePanel.vue";
 import BusinessRolesPanel from "./team/BusinessRolesPanel.vue";
 import SupportOwnerPanel from "@/views/team/SupportOwnerPanel.vue";
