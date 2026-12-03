@@ -25,6 +25,7 @@ type Mapping struct {
 	Changed      int64   `json:"source_time"`
 	Update       int64   `json:"source_update"`
 	SourcePTS    int64   `json:"-"`
+	MutationSeq  int64   `json:"-"`
 	SourceHash   string  `json:"-"`
 	ReviewID     string  `json:"-"`
 	Deleted      bool    `json:"deleted"`
@@ -39,12 +40,12 @@ type Mapping struct {
 	MediaAsset   string  `json:"-"`
 }
 
-const mapFields = "id,rule_id,source_message_id,target_message_id,sync_status,reason_code,attempts,source_grouped_id,source_time,source_update,source_pts,source_deleted,bot_id,due_at,lease_id,desired_json,applied_json,applied_hash,target_applied_at,media_pending,media_asset,source_hash,review_id"
+const mapFields = "id,rule_id,source_message_id,target_message_id,sync_status,reason_code,attempts,source_grouped_id,source_time,source_update,source_pts,mutation_seq,source_deleted,bot_id,due_at,lease_id,desired_json,applied_json,applied_hash,target_applied_at,media_pending,media_asset,source_hash,review_id"
 
 func scanMap(row scanner) (Mapping, error) {
 	var m Mapping
 	var d, a string
-	err := row.Scan(&m.ID, &m.RuleID, &m.SourceID, &m.TargetID, &m.Status, &m.Reason, &m.Attempts, &m.Album, &m.Changed, &m.Update, &m.SourcePTS, &m.Deleted, &m.Bot, &m.Due, &m.Lease, &d, &a, &m.AppliedHash, &m.AppliedAt, &m.MediaPending, &m.MediaAsset, &m.SourceHash, &m.ReviewID)
+	err := row.Scan(&m.ID, &m.RuleID, &m.SourceID, &m.TargetID, &m.Status, &m.Reason, &m.Attempts, &m.Album, &m.Changed, &m.Update, &m.SourcePTS, &m.MutationSeq, &m.Deleted, &m.Bot, &m.Due, &m.Lease, &d, &a, &m.AppliedHash, &m.AppliedAt, &m.MediaPending, &m.MediaAsset, &m.SourceHash, &m.ReviewID)
 	if err == nil && d != "" {
 		err = json.Unmarshal([]byte(d), &m.Desired)
 	}
@@ -328,13 +329,19 @@ func (s *Store) observeSource(ctx context.Context, tx *database.TenantTx, r Rule
 		due = m.Due
 	}
 	if exists {
+		if m.TargetID > 0 {
+			m.MutationSeq, err = nextForwardingMutationSeq(ctx, tx, r)
+			if err != nil {
+				return err
+			}
+		}
 		if r.Mode == "smart" && (deleted || c.Protected) {
 			if _, err = tx.ExecContext(ctx, `UPDATE forward_smart_versions SET state='withdrawn',output_text='' WHERE tenant_id=? AND rule_id=? AND mapping_id=?`, r.Tenant, r.ID, m.ID); err != nil {
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET source_time=?,source_update=?,source_pts=?,source_deleted=?,desired_json=?,source_grouped_id=?,sync_status=?,reason_code=?,due_at=?,attempts=0,updated_at=?,media_pending=?,media_asset=?,source_hash=?,review_id='' WHERE tenant_id=? AND rule_id=? AND id=?`,
-			clock, seq, pts, deleted, payload, album, state, reason, due, now, mediaPending, asset, sourceHash, r.Tenant, r.ID, m.ID)
+		_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET source_time=?,source_update=?,source_pts=?,mutation_seq=?,source_deleted=?,desired_json=?,source_grouped_id=?,sync_status=?,reason_code=?,due_at=?,attempts=0,updated_at=?,media_pending=?,media_asset=?,source_hash=?,review_id='' WHERE tenant_id=? AND rule_id=? AND id=?`,
+			clock, seq, pts, m.MutationSeq, deleted, payload, album, state, reason, due, now, mediaPending, asset, sourceHash, r.Tenant, r.ID, m.ID)
 	} else {
 		_, err = tx.ExecContext(ctx, `INSERT INTO forward_message_mappings(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,source_grouped_id,target_chat_id,bot_id,source_time,source_update,source_pts,source_deleted,desired_json,applied_json,sync_status,reason_code,due_at,updated_at,media_pending,media_asset,source_hash)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?,?)`, database.NewUUIDv7Hex(), r.Tenant, r.Community, r.ID, r.SourceChat, c.ID, album, r.TargetChat, bot, clock, seq, pts, deleted, payload, state, reason, due, now, mediaPending, asset, sourceHash)
@@ -419,15 +426,22 @@ func (s *Store) ClaimNative(ctx context.Context, bot int64, collector string) (*
 }
 
 const nativePublicationSQL = `(r.external_source IS NOT NULL AND r.mode='native' AND m.target_message_id=0 AND m.source_deleted=FALSE)`
+
+// Initial publications retain source-message order. Edits and deletions of
+// existing targets use the order in which their source changes were accepted.
 const deliveryReadySQL = `
  AND (m.sync_status='sending' OR (m.media_pending=FALSE AND (m.target_message_id>0 OR m.source_grouped_id='' OR NOT EXISTS (
    SELECT 1 FROM forward_message_mappings album WHERE album.tenant_id=m.tenant_id AND album.rule_id=m.rule_id AND album.bot_id=m.bot_id
     AND album.source_grouped_id=m.source_grouped_id AND album.media_pending=TRUE AND album.sync_status IN ('pending','working')))))
  AND (m.sync_status='sending' OR m.target_message_id>0 OR m.source_deleted=TRUE OR NOT EXISTS (
    SELECT 1 FROM forward_reconciliation f WHERE f.tenant_id=m.tenant_id AND f.rule_id=m.rule_id AND f.bot_id=m.bot_id AND f.side='source' AND (f.status='catching_up' OR f.backfill_pts>0)))
- AND NOT EXISTS (SELECT 1 FROM forward_message_mappings prev WHERE prev.tenant_id=m.tenant_id AND prev.rule_id=m.rule_id AND prev.bot_id=m.bot_id
-   AND prev.source_message_id<m.source_message_id AND prev.sync_status IN ('pending','working','sending')
-   AND (m.source_grouped_id='' OR prev.source_grouped_id<>m.source_grouped_id))`
+ AND (m.sync_status='sending' OR NOT EXISTS (
+   SELECT 1 FROM forward_message_mappings prev WHERE prev.tenant_id=m.tenant_id AND prev.rule_id=m.rule_id AND prev.bot_id=m.bot_id
+   AND prev.sync_status IN ('pending','working','sending') AND (
+    (m.target_message_id=0 AND prev.target_message_id=0 AND prev.source_message_id<m.source_message_id
+     AND (m.source_grouped_id='' OR prev.source_grouped_id<>m.source_grouped_id))
+    OR (m.target_message_id>0 AND prev.target_message_id>0 AND
+     (prev.mutation_seq<m.mutation_seq OR (prev.mutation_seq=m.mutation_seq AND prev.source_message_id<m.source_message_id))))))`
 
 func deliveryTargetIdleSQL(clock string) string {
 	return ` AND (m.sync_status='sending' OR NOT EXISTS (

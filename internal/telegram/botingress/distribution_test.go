@@ -29,8 +29,8 @@ const distributionSchema = `
  CREATE TABLE forward_smart_policies(rule_id TEXT PRIMARY KEY,tenant_id TEXT,policy_json TEXT);
  CREATE TABLE forward_smart_versions(billing_key TEXT PRIMARY KEY,tenant_id TEXT,rule_id TEXT,mapping_id TEXT,policy_hash TEXT,utc_day INTEGER,state TEXT,output_text TEXT);
  CREATE TABLE external_source_chats(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,community_id TEXT NOT NULL,telegram_chat_id INTEGER,username TEXT,source_ref TEXT,title TEXT DEFAULT '',UNIQUE(tenant_id,community_id,source_ref));
- CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT REFERENCES managed_chats(id) ON DELETE CASCADE,external_source TEXT,source_userbot TEXT,source_edge TEXT,target_asset TEXT REFERENCES managed_chats(id) ON DELETE CASCADE,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT,filters_json TEXT,replaced_by TEXT NOT NULL DEFAULT '',UNIQUE(tenant_id,community_id,source_asset,target_asset,replaced_by));
- CREATE TABLE forward_message_mappings(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,rule_id TEXT REFERENCES forwarding_rules(id) ON DELETE CASCADE,source_chat_id INTEGER,source_message_id INTEGER,source_grouped_id TEXT,target_chat_id INTEGER,target_message_id INTEGER DEFAULT 0,bot_id INTEGER,source_time INTEGER,source_update INTEGER,source_pts INTEGER NOT NULL DEFAULT 0,source_deleted BOOLEAN,desired_json TEXT,applied_json TEXT,applied_hash TEXT DEFAULT '',target_applied_at INTEGER NOT NULL DEFAULT 0,media_pending BOOLEAN NOT NULL DEFAULT FALSE,media_asset TEXT NOT NULL DEFAULT '',source_hash TEXT NOT NULL DEFAULT '',review_id TEXT NOT NULL DEFAULT '',sync_status TEXT,reason_code TEXT,attempts INTEGER DEFAULT 0,due_at INTEGER,lease_id TEXT DEFAULT '',updated_at INTEGER,UNIQUE(tenant_id,rule_id,source_message_id));
+ CREATE TABLE forwarding_rules(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,source_asset TEXT REFERENCES managed_chats(id) ON DELETE CASCADE,external_source TEXT,source_userbot TEXT,source_edge TEXT,target_asset TEXT REFERENCES managed_chats(id) ON DELETE CASCADE,mode TEXT,sync_edits BOOLEAN,delete_policy TEXT,enabled BOOLEAN,enabled_since INTEGER,revision INTEGER,created_by TEXT,updated_by TEXT,filters_json TEXT,replaced_by TEXT NOT NULL DEFAULT '',mutation_tail INTEGER NOT NULL DEFAULT 0,UNIQUE(tenant_id,community_id,source_asset,target_asset,replaced_by));
+ CREATE TABLE forward_message_mappings(id TEXT PRIMARY KEY,tenant_id TEXT,community_id TEXT,rule_id TEXT REFERENCES forwarding_rules(id) ON DELETE CASCADE,source_chat_id INTEGER,source_message_id INTEGER,source_grouped_id TEXT,target_chat_id INTEGER,target_message_id INTEGER DEFAULT 0,bot_id INTEGER,source_time INTEGER,source_update INTEGER,source_pts INTEGER NOT NULL DEFAULT 0,source_deleted BOOLEAN,desired_json TEXT,applied_json TEXT,applied_hash TEXT DEFAULT '',target_applied_at INTEGER NOT NULL DEFAULT 0,media_pending BOOLEAN NOT NULL DEFAULT FALSE,media_asset TEXT NOT NULL DEFAULT '',source_hash TEXT NOT NULL DEFAULT '',review_id TEXT NOT NULL DEFAULT '',sync_status TEXT,reason_code TEXT,attempts INTEGER DEFAULT 0,due_at INTEGER,lease_id TEXT DEFAULT '',updated_at INTEGER,mutation_seq INTEGER NOT NULL DEFAULT 0,UNIQUE(tenant_id,rule_id,source_message_id));
  CREATE TABLE forward_delivery_reviews(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,community_id TEXT NOT NULL,rule_id TEXT NOT NULL REFERENCES forwarding_rules(id) ON DELETE CASCADE,rule_revision INTEGER NOT NULL,delivery_hash TEXT NOT NULL,state TEXT NOT NULL,item_count INTEGER NOT NULL,preview_json TEXT NOT NULL,created_at INTEGER NOT NULL,decided_at INTEGER NOT NULL DEFAULT 0,reviewer_id TEXT NOT NULL DEFAULT '');
 CREATE TABLE forward_reconciliation(rule_id TEXT NOT NULL REFERENCES forwarding_rules(id) ON DELETE CASCADE,tenant_id TEXT,community_id TEXT,bot_id INTEGER,pts INTEGER DEFAULT 0,status TEXT DEFAULT '',checked_at INTEGER DEFAULT 0,due_at INTEGER DEFAULT 0,earliest_at INTEGER DEFAULT 0,lease_id TEXT DEFAULT '',lease_until INTEGER DEFAULT 0,side TEXT NOT NULL DEFAULT 'source',backfill_pts INTEGER NOT NULL DEFAULT 0,backfill_top_id INTEGER NOT NULL DEFAULT 0,backfill_before_id INTEGER NOT NULL DEFAULT 0,backfill_through_id INTEGER NOT NULL DEFAULT 0,backfill_mappings BOOLEAN NOT NULL DEFAULT FALSE,wake_revision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(rule_id,side));
 `
@@ -55,6 +55,7 @@ func exerciseDist(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	var sends, edits, deletes, albums atomic.Int32
 	var preparedTexts, preparedAlbums, preparedEdits, clearedCaptions, reviewedSends atomic.Int32
 	var protected, noRights atomic.Bool
+	mutationRequests := make(chan int64, 3)
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var body struct {
 			Chat    int64   `json:"chat_id"`
@@ -128,6 +129,18 @@ func exerciseDist(t *testing.T, db *sql.DB, dialect database.Dialect) {
 			preparedEdits.Add(1)
 			fmt.Fprint(w, `{"ok":true,"result":{"message_id":1056}}`)
 		case "/bot81:test/editMessageText":
+			if body.ID == 1031 || body.ID == 1032 || body.ID == 1034 {
+				if body.Chat != dst {
+					t.Error("source mutation reached the wrong destination")
+				}
+				select {
+				case mutationRequests <- body.ID:
+				default:
+					t.Error("unexpected additional source mutation")
+				}
+				fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, body.ID)
+				return
+			}
 			if body.Chat != dst || body.ID != 1005 {
 				t.Error("wrong edit target")
 			}
@@ -366,6 +379,89 @@ func exerciseDist(t *testing.T, db *sql.DB, dialect database.Dialect) {
 		if m := mapping(id); m.Status != "sent" || m.TargetID != 1000+id {
 			t.Fatalf("album receipt did not match its source item: %+v", m)
 		}
+	}
+
+	// A higher source ID is edited first. A lower-ID edit and a tombstone
+	// accepted afterward must wait for it, even when both workers are ready.
+	for _, id := range []int64{31, 32, 34} {
+		send(100+id, id, 0, `"text":"previously delivered"`)
+		proc()
+		if m := mapping(id); m.TargetID != 1000+id || m.Status != "sent" {
+			t.Fatalf("missing original publication for mutation fixture: %+v", m)
+		}
+	}
+	send(135, 34, date+7, `"text":"first accepted edit"`)
+	send(136, 31, date+8, `"text":"second accepted edit"`)
+	if err := r.distribution.EnqueueDeleted(a, *source, 81, []int64{32}); err != nil {
+		t.Fatal(err)
+	}
+	highEdit, lowEdit, removal := mapping(34), mapping(31), mapping(32)
+	if highEdit.MutationSeq <= 0 || lowEdit.MutationSeq <= highEdit.MutationSeq || removal.MutationSeq <= lowEdit.MutationSeq || !removal.Deleted {
+		t.Fatalf("unexpected accepted mutation sequences: first=%d second=%d deleted=%d", highEdit.MutationSeq, lowEdit.MutationSeq, removal.MutationSeq)
+	}
+	if _, err := db.Exec("UPDATE forward_message_mappings SET due_at=0 WHERE tenant_id=? AND rule_id=? AND source_message_id IN (31,32,34)", ten.ID, rule.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	type mutationClaim struct {
+		worker *Runtime
+		batch  *distribution.Batch
+		err    error
+	}
+	mutationCtx, stopMutations := context.WithTimeout(ctx, 10*time.Second)
+	defer stopMutations()
+	for _, want := range []struct {
+		id             int64
+		status, edited string
+	}{
+		{34, "sent", "first accepted edit"},
+		{31, "sent", "second accepted edit"},
+		{32, "marked", ""},
+	} {
+		start := make(chan struct{})
+		claims := make(chan mutationClaim, 2)
+		for _, worker := range []*Runtime{r, wk} {
+			go func(worker *Runtime) {
+				<-start
+				batch, err := worker.distribution.Claim(mutationCtx, 81)
+				claims <- mutationClaim{worker: worker, batch: batch, err: err}
+			}(worker)
+		}
+		close(start)
+		var chosen mutationClaim
+		for range 2 {
+			result := <-claims
+			if result.err != nil {
+				t.Fatal(result.err)
+			}
+			if result.batch == nil {
+				continue
+			}
+			if chosen.batch != nil {
+				t.Fatal("two mutations were claimed simultaneously for one rule")
+			}
+			chosen = result
+		}
+		if batch := chosen.batch; batch == nil || batch.Publish || len(batch.Items) != 1 || batch.Items[0].SourceID != want.id {
+			t.Fatalf("next mutation should be source %d, got %+v", want.id, batch)
+		}
+		if worked, err := chosen.worker.processDistribution(mutationCtx, func(context.Context, int64) (*distribution.Batch, error) {
+			return chosen.batch, nil
+		}); err != nil || !worked {
+			t.Fatalf("cannot dispatch mutation for source %d: %v %v", want.id, worked, err)
+		}
+		select {
+		case targetID := <-mutationRequests:
+			if targetID != 1000+want.id {
+				t.Fatalf("mutation for source %d reached target message %d", want.id, targetID)
+			}
+		default:
+			t.Fatalf("mutation for source %d never reached Telegram", want.id)
+		}
+		if m := mapping(want.id); m.Status != want.status || (want.edited != "" && m.Applied.Text != want.edited) {
+			t.Fatalf("mutation for source %d was not persisted: %+v", want.id, m)
+		}
+		clock = clock.Add(4 * time.Second)
 	}
 
 	rule.Filters = &distribution.RuleFilters{OriginalOnly: true, Keywords: []string{"release"},

@@ -64,7 +64,8 @@ func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batc
 		if m.Status != want || m.Lease != b.Lease {
 			return false, nil
 		}
-		if m.Update != before.Update || m.Changed != before.Changed || m.SourcePTS != before.SourcePTS || m.Album != before.Album ||
+		if m.Update != before.Update || m.Changed != before.Changed || m.SourcePTS != before.SourcePTS || m.MutationSeq != before.MutationSeq ||
+			m.Album != before.Album ||
 			m.SourceHash != before.SourceHash || m.ReviewID != before.ReviewID || m.Deleted != before.Deleted ||
 			m.MediaPending || m.MediaAsset != before.MediaAsset {
 			stale = true

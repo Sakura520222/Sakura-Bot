@@ -647,6 +647,7 @@ func P0Migrations() []database.Migration {
 		stripeCheckoutMigration(),
 		deletedMemberScanMigration(),
 		deletedMemberRemovalMigration(),
+		forwardingMutationOrderMigration(),
 	}
 }
 
