@@ -5,6 +5,7 @@ package webapi
 import (
 	"database/sql"
 	"fmt"
+	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
@@ -78,7 +79,7 @@ func testMySQLAssistantBilling(t *testing.T, polling bool, sharedMode ...bool) {
 			}
 			billed.Add(1)
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"content":"Answer [1]"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":4}}`)
+			fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"content":"Answer [1]"},"finish_reason":"length"}],"usage":{"prompt_tokens":11,"completion_tokens":4}}`)
 			fmt.Fprintln(w, "data: [DONE]")
 		case "/bot101:main/getChat":
 			fmt.Fprint(w, `{"ok":true,"result":{"id":-100555222,"type":"channel"}}`)
@@ -91,8 +92,9 @@ func testMySQLAssistantBilling(t *testing.T, polling bool, sharedMode ...bool) {
 				fmt.Fprint(w, `{"ok":true,"result":{"status":"member","user":{"id":33,"is_bot":false}}}`)
 			}
 		case "/bot102:assistant/sendMessage":
-			if !strings.Contains(string(body), "Answer [1]") || !strings.Contains(string(body), "https://t.me/c/555222/1") || !strings.Contains(string(body), `"message_thread_id":44`) {
-				t.Errorf("reply missing evidence or topic: %s", body)
+			warning := i18n.TLang("en-US", "ai.completion.finish.length", nil)
+			if !strings.Contains(string(body), "Answer [1]") || !strings.Contains(string(body), "https://t.me/c/555222/1") || !strings.Contains(string(body), `"message_thread_id":44`) || !strings.Contains(string(body), warning) {
+				t.Errorf("reply missing evidence, topic or model finish notice: %s", body)
 			}
 			receipts.Add(1)
 			fmt.Fprint(w, `{"ok":true,"result":{"message_id":12}}`)

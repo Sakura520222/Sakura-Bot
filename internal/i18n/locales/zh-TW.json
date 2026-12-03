@@ -1280,6 +1280,8 @@
   "ai.completion.cost": "{model} · 本次平台費用 {cost}",
   "ai.completion.platform": "平台模型 · {model}",
   "ai.completion.failed": "暫時無法完成請求，請重新整理後重試。",
+  "ai.completion.finish.length": "模型達到輸出長度上限，回答已提前結束。",
+  "ai.completion.finish.content_filter": "模型因內容過濾而提前結束回答。",
   "platform.nav.overview": "總覽",
   "platform.nav.dashboard": "工作台總覽",
   "platform.nav.analytics": "營運分析",

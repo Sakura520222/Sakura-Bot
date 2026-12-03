@@ -28,6 +28,7 @@
       <div v-if="result" aria-live="polite">
         <n-divider />
         <n-text depth="3">{{ t("ai.completion.cost", { model: result.model, cost: formatMicrosUSD(result.settlement.total_cost_micros) }) }}</n-text>
+        <n-alert v-if="finishNotice" type="warning">{{ finishNotice }}</n-alert>
         <p class="answer">{{ result.content }}</p>
         <n-space v-if="refs.length" wrap :size="8">
           <n-button v-for="(item,i) in refs" :key="item.source_id+':'+item.message_id" size="small" secondary @click="openCitation(item)">
@@ -61,6 +62,10 @@ const busy = ref(false);
 const error = ref("");
 const sourcesChanged = ref(false);
 const result = ref<TenantCompletion | null>(null);
+const finishNotice = computed(() => {
+  const reason = result.value?.finish_reason;
+  return reason === "length" || reason === "content_filter" ? t(`ai.completion.finish.${reason}`) : "";
+});
 const refs=ref<SharedRef[]>([]),excerpt=ref("");
 const sharedSelection = computed(() => props.sharedSources?.join(",") ?? null);
 let controller: AbortController | undefined;

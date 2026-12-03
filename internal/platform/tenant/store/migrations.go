@@ -649,6 +649,7 @@ func P0Migrations() []database.Migration {
 		deletedMemberRemovalMigration(),
 		forwardingMutationOrderMigration(),
 		paymentRetirementMigration(),
+		assistantReplyPartsMigration(),
 	}
 }
 

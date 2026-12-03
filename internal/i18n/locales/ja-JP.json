@@ -1280,6 +1280,8 @@
   "ai.completion.cost": "{model} · プラットフォーム料金 {cost}",
   "ai.completion.platform": "プラットフォームモデル · {model}",
   "ai.completion.failed": "リクエストを完了できませんでした。再読み込みしてやり直してください。",
+  "ai.completion.finish.length": "モデルの出力上限に達したため、回答が途中で終了しました。",
+  "ai.completion.finish.content_filter": "コンテンツフィルターにより、モデルの回答が途中で終了しました。",
   "platform.nav.overview": "概要",
   "platform.nav.dashboard": "ダッシュボード",
   "platform.nav.analytics": "分析レポート",

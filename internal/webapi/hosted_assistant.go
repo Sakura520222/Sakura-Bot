@@ -72,6 +72,11 @@ func (s *Server) AnswerTelegram(ctx context.Context, g botingress.AssistantGrant
 	}
 	var answer strings.Builder
 	answer.WriteString(res.Content)
+	switch res.FinishReason {
+	case "length", "content_filter":
+		answer.WriteString("\n\n")
+		answer.WriteString(i18n.TLang(g.Locale, "ai.completion.finish."+res.FinishReason, nil))
+	}
 	answer.WriteString("\n\n")
 	answer.WriteString(i18n.TLang(g.Locale, "assistant.sources", nil))
 	raw, ok := strings.CutPrefix(strconv.FormatInt(c.TelegramChatID, 10), "-100")

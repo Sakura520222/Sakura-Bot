@@ -38,11 +38,12 @@ type CompletionRequest struct {
 }
 
 type Completion struct {
-	ToolCalls  []llm.ToolCall `json:"-"`
-	Content    string         `json:"content"`
-	Model      string         `json:"model"`
-	Usage      llm.Usage      `json:"usage"`
-	Settlement *SettleResult  `json:"settlement"`
+	ToolCalls    []llm.ToolCall `json:"-"`
+	Content      string         `json:"content"`
+	Model        string         `json:"model"`
+	FinishReason string         `json:"finish_reason,omitempty"`
+	Usage        llm.Usage      `json:"usage"`
+	Settlement   *SettleResult  `json:"settlement"`
 }
 
 // Complete dispatches one explicitly requested tenant operation, then settles in a
@@ -237,7 +238,10 @@ func (s *Service) complete(ctx context.Context, vault *BYOKStore, platform llm.A
 	if upstreamErr != nil {
 		return nil, ErrInferenceProvider
 	}
-	return &Completion{Content: res.Content, ToolCalls: res.ToolCalls, Model: cfg.Model, Usage: settle.Usage, Settlement: settled}, nil
+	return &Completion{
+		Content: res.Content, ToolCalls: res.ToolCalls, Model: cfg.Model, FinishReason: res.FinishReason,
+		Usage: settle.Usage, Settlement: settled,
+	}, nil
 }
 
 func (s *Service) renewWhileRunning(ctx context.Context, tenantID, exposureID string, cancel context.CancelFunc) {

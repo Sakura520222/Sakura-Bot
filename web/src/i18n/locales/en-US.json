@@ -1272,6 +1272,8 @@
   "ai.completion.cost": "{model} · Platform fee {cost}",
   "ai.completion.platform": "Platform model · {model}",
   "ai.completion.failed": "The request could not be completed. Refresh and try again.",
+  "ai.completion.finish.length": "The model reached its output length limit and ended the response early.",
+  "ai.completion.finish.content_filter": "The model ended the response early due to content filtering.",
   "platform.nav.overview": "Overview",
   "platform.nav.dashboard": "Dashboard",
   "platform.nav.analytics": "Analytics",

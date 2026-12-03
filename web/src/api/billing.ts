@@ -309,6 +309,7 @@ export async function getPlatformModelPrice(): Promise<PlatformModelPrice | null
 export interface TenantCompletion {
   content: string;
   model: string;
+  finish_reason?: string;
   settlement: { total_cost_micros: number; record_id: string };
 }
 

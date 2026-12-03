@@ -55,7 +55,7 @@ func TestTenantAICompletionHTTP(t *testing.T) {
 				fmt.Fprintf(w, `data: {"choices":[{"index":0,"delta":{"content":%s}}]}`+"\n\n", delta)
 				w.(http.Flusher).Flush()
 			}
-			fmt.Fprintf(w, `data: {"choices":[{"index":0,"finish_reason":"stop","delta":{}}],"usage":{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d}}`+"\n\n", longInputTokens, longOutputTokens, longInputTokens+longOutputTokens)
+			fmt.Fprintf(w, `data: {"choices":[{"index":0,"finish_reason":"length","delta":{}}],"usage":{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d}}`+"\n\n", longInputTokens, longOutputTokens, longInputTokens+longOutputTokens)
 			fmt.Fprintln(w, "data: [DONE]")
 			return
 		}
@@ -252,6 +252,9 @@ func TestTenantAICompletionHTTP(t *testing.T) {
 	var longResult struct{ Data billing.Completion }
 	if err := json.Unmarshal(longResponse.Body.Bytes(), &longResult); err != nil || longResult.Data.Content != strings.Join(longChunks, "") {
 		t.Fatalf("long completion lost bytes: received %d bytes, decode error %v", len(longResult.Data.Content), err)
+	}
+	if longResult.Data.FinishReason != "length" {
+		t.Fatalf("unexpected long completion finish reason: %q", longResult.Data.FinishReason)
 	}
 	if longResult.Data.Settlement == nil || longResult.Data.Settlement.TotalCostMicros != longCost {
 		t.Fatalf("unexpected long completion settlement: %+v", longResult.Data.Settlement)

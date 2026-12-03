@@ -5,7 +5,6 @@ package botingress
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/url"
@@ -315,80 +314,6 @@ func denied(err error) bool {
 	return errors.Is(err, ErrAssistantGrant) || errors.Is(err, tenantstore.ErrNotFound) || errors.Is(err, rbac.ErrForbidden) || errors.Is(err, rbac.ErrNotTelegramAdmin) || errors.Is(err, rbac.ErrPlatformUserRequired) || errors.Is(err, tenant.ErrCrossTenantAccess)
 }
 
-type savedReply struct {
-	chunks []string
-	refs   []knowledgearchive.Source
-	part   int
-}
-
-func (r *Runtime) loadReply(ctx context.Context, e entry) (savedReply, bool, error) {
-	var data, src string
-	var out savedReply
-	err := r.db.Raw().QueryRowContext(ctx, `SELECT chunks,evidence,next_part FROM assistant_replies WHERE tenant_id=? AND bot_id=? AND update_id=?`, e.tenant, r.botID, e.id).Scan(&data, &src, &out.part)
-	if errors.Is(err, sql.ErrNoRows) {
-		return out, false, nil
-	}
-	if err != nil {
-		return out, false, err
-	}
-	if err = json.Unmarshal([]byte(data), &out.chunks); err != nil {
-		return out, false, err
-	}
-	if err = json.Unmarshal([]byte(src), &out.refs); err != nil {
-		return out, false, err
-	}
-	if out.part < 0 || out.part >= len(out.chunks) {
-		return out, false, errors.New("invalid assistant reply cursor")
-	}
-	return out, true, nil
-}
-func splitTelegram(s string) []string {
-	var out []string
-	start, units := 0, 0
-	for i, ch := range s {
-		size := 1
-		if ch > 0xffff {
-			size = 2
-		}
-		if units+size > 3900 {
-			out = append(out, s[start:i])
-			start = i
-			units = 0
-		}
-		units += size
-	}
-	if start < len(s) {
-		out = append(out, s[start:])
-	}
-	return out
-}
-func (r *Runtime) storeReply(ctx context.Context, e entry, text string, refs []knowledgearchive.Source) (savedReply, error) {
-	out := savedReply{chunks: splitTelegram(text)}
-	if len(out.chunks) == 0 {
-		return out, errors.New("empty assistant answer")
-	}
-	for _, v := range refs {
-		out.refs = append(out.refs, knowledgearchive.Source{MessageID: v.MessageID, Revision: v.Revision})
-	}
-	msg, err := json.Marshal(out.chunks)
-	if err != nil {
-		return out, err
-	}
-	sources, err := json.Marshal(out.refs)
-	if err != nil {
-		return out, err
-	}
-	res, err := r.db.Raw().ExecContext(ctx, `INSERT INTO assistant_replies(tenant_id,bot_id,update_id,chunks,evidence,next_part,expires_at)
-    SELECT tenant_id,bot_id,update_id,?,?,0,? FROM telegram_webhook_inbox WHERE tenant_id=? AND account_id=? AND bot_id=? AND update_id=? AND status='working' AND lease_id=?`, string(msg), string(sources), r.now().Add(24*time.Hour).UnixMilli(), e.tenant, r.account, r.botID, e.id, e.lease)
-	if err != nil {
-		return out, err
-	}
-	n, err := res.RowsAffected()
-	if n != 1 && err == nil {
-		err = ErrAssistantConflict
-	}
-	return out, err
-}
 func (r *Runtime) runAssistant(parent context.Context, e entry) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -493,7 +418,7 @@ func (r *Runtime) genericReply(ctx, parent context.Context, e entry, key string)
 	if err != nil {
 		return r.retry(parent, e)
 	}
-	return r.sendAssistantPart(ctx, parent, e, savedReply{chunks: []string{i18n.TLang(locale, key, nil)}}, ratelimit.PriorityInteractive)
+	return r.sendAssistantPart(ctx, parent, e, savedReply{text: i18n.TLang(locale, key, nil), count: 1}, ratelimit.PriorityInteractive)
 }
 func (r *Runtime) deliverAssistant(ctx, parent context.Context, e entry, reply savedReply) error {
 	g, tc, err := r.assistantGrant(ctx, e)
@@ -539,8 +464,8 @@ func (r *Runtime) sendAssistantPart(ctx, parent context.Context, e entry, reply 
 	if n != 1 || err != nil {
 		return err
 	}
-	args := map[string]any{"chat_id": e.body.Destination, "text": reply.chunks[reply.part], "protect_content": true, "link_preview_options": map[string]bool{"is_disabled": true}, "reply_parameters": map[string]int64{"message_id": e.body.MessageID}}
-	part := reply.chunks[reply.part]
+	part := reply.text
+	args := map[string]any{"chat_id": e.body.Destination, "text": part, "protect_content": true, "link_preview_options": map[string]bool{"is_disabled": true}, "reply_parameters": map[string]int64{"message_id": e.body.MessageID}}
 	if strings.Contains(part, "||") {
 		text, spans := mtproto.ParseMarkdownSpans(part)
 		if slices.ContainsFunc(spans, func(span mtproto.EntitySpan) bool { return span.Kind == "spoiler" }) {
@@ -576,7 +501,7 @@ func (r *Runtime) sendAssistantPart(ctx, parent context.Context, e entry, reply 
 	if receipt.ID <= 0 {
 		return r.finish(parent, e, "unknown")
 	}
-	if reply.part+1 == len(reply.chunks) {
+	if reply.part+1 == reply.count {
 		return r.finish(parent, e, "done")
 	}
 	tx, err := r.db.Raw().BeginTx(parent, nil)

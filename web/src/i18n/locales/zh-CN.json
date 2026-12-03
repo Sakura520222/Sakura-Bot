@@ -1272,6 +1272,8 @@
   "ai.completion.cost": "{model} · 本次平台费用 {cost}",
   "ai.completion.platform": "平台模型 · {model}",
   "ai.completion.failed": "暂时无法完成请求，请刷新后重试。",
+  "ai.completion.finish.length": "模型达到输出长度上限，回答提前结束。",
+  "ai.completion.finish.content_filter": "模型因内容过滤提前结束了回答。",
   "platform.nav.overview": "总览",
   "platform.nav.dashboard": "工作台总览",
   "platform.nav.analytics": "运营分析",

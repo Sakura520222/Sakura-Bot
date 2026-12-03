@@ -51,7 +51,7 @@ var tenantScopedTables = map[string]struct{}{
 	"channel_mapping_public_ids":    {},
 	"forward_smart_policies":        {},
 	"forward_smart_versions":        {},
-	"assistant_group_grants":        {}, "assistant_source_permissions": {}, "assistant_replies": {}, "assistant_request_windows": {}, "telegram_dispatch_turns": {},
+	"assistant_group_grants":        {}, "assistant_source_permissions": {}, "assistant_replies": {}, "assistant_reply_parts": {}, "assistant_request_windows": {}, "telegram_dispatch_turns": {},
 	"managed_guard_policies":          {},
 	"managed_guard_cases":             {},
 	"managed_guard_audit":             {},
