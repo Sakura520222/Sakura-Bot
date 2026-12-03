@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
@@ -126,10 +127,29 @@ func (s *Server) deployMode() string {
 	return deployModeSelfHosted
 }
 
+// legacyAdminSessionsEnabled controls the migration fallback, independently
+// of an authenticated default-tenant operator's access to the original APIs.
+func (s *Server) legacyAdminSessionsEnabled() bool {
+	if s.deps.ControlPlane {
+		return false
+	}
+	if s.deployMode() != deployModeSaaS {
+		return true
+	}
+	env := s.deps.Config.Env
+	if _, configured := env.Lookup(config.KeyLegacyAdminAuth); !configured {
+		return true
+	}
+	return env.GetBoolDef(config.KeyLegacyAdminAuth, false)
+}
+
 func (s *Server) allowLegacyQueryToken() bool {
+	if !s.legacyAdminSessionsEnabled() {
+		return false
+	}
 	if s.deps.Config != nil && s.deps.Config.Env != nil {
-		if _, set := s.deps.Config.Env.Lookup("ALLOW_LEGACY_QUERY_TOKEN"); set {
-			return s.deps.Config.Env.GetBoolDef("ALLOW_LEGACY_QUERY_TOKEN", false)
+		if _, set := s.deps.Config.Env.Lookup(config.KeyAllowLegacyQueryToken); set {
+			return s.deps.Config.Env.GetBoolDef(config.KeyAllowLegacyQueryToken, false)
 		}
 	}
 	// SaaS 模式默认禁止 ?token= URL Query 认证；自部署迁移期默认兼容。

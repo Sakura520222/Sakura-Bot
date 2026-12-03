@@ -62,6 +62,7 @@ const (
 	KeyAllowedOrigins        = "ALLOWED_ORIGINS"
 	KeySessionSigningKey     = "SESSION_SIGNING_KEY"
 	KeyMasterKEK             = "SAKURA_MASTER_KEK"
+	KeyLegacyAdminAuth       = "SAKURA_LEGACY_ADMIN_AUTH"
 	KeyAllowLegacyQueryToken = "ALLOW_LEGACY_QUERY_TOKEN"
 	KeyInternalServiceSecret = "INTERNAL_SERVICE_SECRET"
 	KeyTelegramWebhookSecret = "TELEGRAM_WEBHOOK_SECRET"

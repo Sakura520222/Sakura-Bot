@@ -64,9 +64,12 @@ export async function fetchSession(force = false, options: { startup?: boolean }
         dev_mode: false,
         local_auth_ready: false,
         needs_local_setup: false,
-        legacy_token_auth: true,
+        legacy_token_auth: false,
       };
       if (inflight === request) {
+        if (res?.data?.legacy_token_auth === false) {
+          localStorage.removeItem("sakura_bot_token");
+        }
         sessionState.value = data;
         setDisplayedTenant(data.tenant_id);
       }

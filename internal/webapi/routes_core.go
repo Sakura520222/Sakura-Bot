@@ -72,6 +72,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 // ────────────────────────────── /api/auth ──────────────────────────────
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.legacyAdminSessionsEnabled() {
+		writeHTTPError(w, http.StatusForbidden, "请使用平台账号或 Telegram 登录")
+		return
+	}
 	if !s.allowIP(w, r, s.authLoginRL, "auth", "登录尝试过于频繁，请稍后重试", time.Now().UTC()) {
 		return
 	}
@@ -130,6 +134,10 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthTelegramCallback(w http.ResponseWriter, r *http.Request) {
+	if !s.legacyAdminSessionsEnabled() {
+		writeHTTPError(w, http.StatusForbidden, "请使用平台账号或 Telegram 登录")
+		return
+	}
 	fields := make(map[string]string)
 	for k, vals := range r.URL.Query() {
 		if len(vals) > 0 {
@@ -215,6 +223,10 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
+	if !s.legacyAdminSessionsEnabled() {
+		writeHTTPError(w, http.StatusForbidden, "请使用平台账号或 Telegram 登录")
+		return
+	}
 	u, ok := UserFromContext(r.Context())
 	if !ok || u.UserID == "" {
 		writeHTTPError(w, http.StatusUnauthorized, "Token 无效或已过期")

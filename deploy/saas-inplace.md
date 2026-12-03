@@ -16,6 +16,12 @@
 
 首次平台所有者由部署者在服务器用 `sakura-main --bootstrap-owner` 建立。自部署如需在 WebUI 创建首个管理员，先在服务端配置至少 32 字符的随机 `WEBUI_SETUP_TOKEN`。已有管理员仍使用原密码登录。
 
+### 停用原地 SaaS 的旧管理员登录
+
+先用平台所有者密码或 Telegram OIDC 在新浏览器会话中登录。确认 `/api/v1/auth/session` 返回 `is_platform_owner=true` 和 `legacy_admin_access=true`，并能读取原 Guard 与原 Wiki 的管理信息。保留一份权限受限的原 `data/.env`，然后在同一 Compose 项目的 `data/.env` 加入 `SAKURA_LEGACY_ADMIN_AUTH=false` 并重建原 WebUI 服务。
+
+重建后，用平台账户重新登录并核对同一组权限。`legacy_token_auth` 应为 `false`。此前签发的旧 Cookie、Bearer 和 URL Token 无法访问管理接口。此开关由启动配置读取。需要恢复兼容时，从原环境备份还原该设置并重建原服务。独立 SaaS 控制面始终关闭旧登录。
+
 ### 将应用环境参数迁到后台
 
 支持迁移的应用参数在原地 SaaS 启动时导入现有的 MySQL 加密配置库。「模型与提示词」统一管理厂商凭据、默认模型、用途模型、嵌入和重排设置。保存检索设置后可选择「应用检索配置」重启原进程组。「AI 助手」管理助手配额。「平台运维 → 运行配置 → 部署配置」提供举报管理员、监控令牌和助手用户名的编辑入口。云端 UserBot 通过 Telegram 账号页的开关管理。敏感值可在各自的配置入口替换或清除。

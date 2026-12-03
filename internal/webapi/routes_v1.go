@@ -245,7 +245,7 @@ func (s *Server) resolveRequestAuth(r *http.Request, now time.Time) (WebUIUser, 
 				return u, tc, true, true
 			}
 		}
-		if s.deps.ControlPlane {
+		if !s.legacyAdminSessionsEnabled() {
 			return WebUIUser{}, tenant.Context{}, false, false
 		}
 		if u, err := VerifyAccessToken(rawCookie, s.sessionSigningKey(), s.devMode(), now); err == nil {
@@ -254,7 +254,7 @@ func (s *Server) resolveRequestAuth(r *http.Request, now time.Time) (WebUIUser, 
 	}
 
 	// 3. Bearer / 受控 Query Token。
-	if s.deps.ControlPlane {
+	if !s.legacyAdminSessionsEnabled() {
 		return WebUIUser{}, tenant.Context{}, false, false
 	}
 	rawTok := s.extractBearerToken(r)
@@ -330,7 +330,7 @@ func (s *Server) handleV1AuthSession(w http.ResponseWriter, r *http.Request) {
 		"local_auth_ready":      localAuthReady,
 		"needs_local_setup":     selfHosted && localAuthReady && !hasLocalAdmin,
 		"local_setup_available": selfHosted && localAuthReady && !hasLocalAdmin && s.localSetupToken() != "",
-		"legacy_token_auth":     !s.deps.ControlPlane && s.botToken() != "",
+		"legacy_token_auth":     s.legacyAdminSessionsEnabled() && s.botToken() != "",
 	}
 	if !ok && !selfHosted && s.identitySvc != nil {
 		if p, err := s.identitySvc.RegistrationPolicy(r.Context()); err == nil {
@@ -486,7 +486,7 @@ func (s *Server) handleV1AuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 路径 B：迁移期管理 Token / 开发模式登录（同样写入 HttpOnly 会话 Cookie）。
-	if s.deps.ControlPlane {
+	if !s.legacyAdminSessionsEnabled() {
 		writeV1Error(w, http.StatusForbidden, "LEGACY_AUTH_DISABLED", "请使用平台账号或 Telegram 登录", nil)
 		return
 	}

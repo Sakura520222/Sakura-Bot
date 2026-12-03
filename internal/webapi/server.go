@@ -416,7 +416,7 @@ func (s *Server) botToken() string {
 }
 
 func (s *Server) devMode() bool {
-	return !s.deps.ControlPlane && s.deps.Config != nil && s.deps.Config.Env != nil && s.deps.Config.WebUIDevMode()
+	return s.legacyAdminSessionsEnabled() && s.deps.Config != nil && s.deps.Config.Env != nil && s.deps.Config.WebUIDevMode()
 }
 
 var viteAssetName = regexp.MustCompile(`^assets/[^/]+-[A-Za-z0-9_-]{8}\.(?:css|js)$`)
