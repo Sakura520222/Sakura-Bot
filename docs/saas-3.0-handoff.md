@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `889c6099cd77`（V78，见 §5.126）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `ed93383fee3b`（V79，见 §5.127）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
 >
-> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点和 V78 迁移演练见 §5.126，完整应用回切演练见 §5.122。
+> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点和 V79 迁移演练见 §5.127，完整应用回切演练见 §5.122。
 
 ---
 
@@ -1377,6 +1377,13 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 隔离库用上一生产镜像初始化至 V77，再以候选镜像升级至 V78。父表定义一致，新表外键支持级联，上一镜像执行迁移命令后仍能读取 V78。上一版工作器无法消费分段回复。计划回切前应核对仍待投递或可重试的分段回复，并保留这些记录供新版在原 TTL 内续发。模型账务提交到首次保存回复之间仍有崩溃窗口。真实商户交易和实际 Telegram 长回复仍待授权验收。
 - 2026-12-04 05:30（北京时间）在 `server` 原服务部署 `sakura-bot:saas-inplace-next-3e6959463460`。镜像 ID `sha256:0e1e83e70fda21e8a5bae780660c90d4a57ee25992c70eb66a3d5d4eabbfc27e`，运行版本 `889c6099cd77ee5996aab28b3e8d7933c92202d7ced3ce503491a86df41f85e8`，生产 schema 为 V78。回滚点位于 `/root/Sakura-Bot/backups/assistant-reply-v78-tgyics_l`。公开登录和入口脚本返回 200，MySQL、Redis、Qdrant 就绪，容器重启计数为零。QA Webhook 消费活跃，主 Bot 上游待投递为零，本次启动后尚未观察到自然回执。临时容器和三个作业单元均已回收。
 - 同次生产只读核对确认 `data/.env` 和运行容器的旧 LLM、Embedding、Reranker、DeepSeek、平台模型及 Wiki 审校配置键中，没有非空值。默认租户配置记录的版本为 `ai=2`、`deployment_environment_v1=2`、`runtime_config_v1=14`、`merchant_environment_v1=1`。核对范围为环境键和配置版本。
+
+## 5.127 托管助手结算和回复恢复
+
+- `986a127` 将模型用量的 `ready` 状态、完整回复和来源修订引用写入同一事务。回复继续按当前 Webhook 租约写入，沿用 `completion:tg-assistant-…` 幂等键。结算恢复后工作器依据现有游标续发，逐段复验群组授权和来源。原有 HTTP 完成接口、Wiki 构建的请求键和上游重试策略保留。过期助手回复按批清理。
+- RFC §17.5 的 11 项定向回归及全仓租户 SQL 门禁通过。隔离 MySQL 用触发器在保存用量和回复后拒绝入账。换连接池和工作器后，账务等待期间发送量为零。去除故障并执行两次恢复，只落一笔账，回复完整续发且不重复调用模型。第二次请求在账务完成前撤销来源授权，结算后拒绝发送并清理回复。专用 Webhook、共享 QA Webhook、轮询和旧行读取均有回归。验证日志位于 `/root/sakura-v79-assistant-settlement.I1lG9N/`。
+- 隔离库从 V78 至 V79 只新增可空的回复账务关联列。上一镜像可读取已升级的库，旧回复内容和分片表定义均保持一致。V78 会拒绝发送 V79 保存的计费回复，重试耗尽会记为失败。计划回切前先排空相关回复。紧急回切后保留受影响的更新编号，回升至 V79 后可由平台所有者在原任务创建 24 小时内从 Telegram 投递队列重试。模型结果尚未提交到检查点时发生崩溃，依然可能没有可恢复的正文，并按账务规则进入核对。真实商户交易和真实 Telegram 长回复仍待授权验收。
+- 2026-12-04 05:45（北京时间）在 `server` 原服务部署 `sakura-bot:saas-inplace-next-986a12790f1f`。镜像 ID `sha256:d39eb50eaeeb08fba06b1a09665bc2085e31855f67112a7348c8184a870ff2c8`，运行版本 `ed93383fee3bf8154950c7f9df62f8ae865050cd971d177ea6ff921bffc36f44`，生产 schema 为 V79。回滚点位于 `/root/Sakura-Bot/backups/assistant-settlement-v79-vs70jr6l`。公网登录和入口脚本返回 200，MySQL、Redis、Qdrant 正常，容器重启计数为零。QA Webhook 工作器活跃，主 Bot 上游待投递为零，本次启动后的自然回执待观察。临时验证容器与作业单元均已回收。
 
 ## 6. 验证命令速查（供接手者复核）
 
