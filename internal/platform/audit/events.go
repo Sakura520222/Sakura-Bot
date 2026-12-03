@@ -15,6 +15,10 @@ import (
 
 var ErrCursor = errors.New("invalid audit cursor")
 
+// ErrTenantInactive means that an independent audit write reached a tenant
+// whose data can no longer receive new audit events.
+var ErrTenantInactive = errors.New("cannot audit an inactive or erased tenant")
+
 type Entry struct {
 	Action, Actor, Target string
 	Success               bool
@@ -44,7 +48,36 @@ func AppendTenant(ctx context.Context, db *database.PlatformDB, entry Entry) err
 	if db == nil || db.Raw() == nil {
 		return errors.New("audit store unavailable")
 	}
-	return appendTenant(ctx, db.Raw(), entry)
+	tid, err := tenant.RequireTenantID(ctx)
+	if err != nil {
+		return err
+	}
+	tx, err := db.Raw().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Take the same row lock as tenant erasure. A no-op update takes a
+	// write lock in MySQL and SQLite, without relying on changed-row counts.
+	if _, err := tx.ExecContext(ctx, "UPDATE tenants SET status=status WHERE id=?", tid); err != nil {
+		return err
+	}
+	var status string
+	err = tx.QueryRowContext(ctx, "SELECT status FROM tenants WHERE id=?", tid).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrTenantInactive
+	}
+	if err != nil {
+		return err
+	}
+	if status != "active" && status != "cooling" {
+		return ErrTenantInactive
+	}
+	if err := appendEvent(ctx, tx, "tenant", tid, entry); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func AppendTenantTx(ctx context.Context, tx *sql.Tx, entry Entry) error {
