@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/audit"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
@@ -249,6 +250,9 @@ func Confirm(ctx context.Context, db *sql.DB, id, version, assetID string) error
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO system_audit_logs (tenant_id,action,actor,target,params_summary,success,message) VALUES (?,'channel_mapping.confirm',?,?,?,TRUE,'历史频道映射已确认')`, tc.TenantID, tc.ActorID, id, fmt.Sprintf(`{"managed_chat_id":%q,"telegram_chat_id":"%d"}`, assetID, chat)); err != nil {
+		return err
+	}
+	if err := audit.AppendTenantTx(ctx, tx, audit.Entry{Action: "channel_mapping.confirm", Actor: tc.ActorID, Target: id, Success: true}); err != nil {
 		return err
 	}
 	return tx.Commit()

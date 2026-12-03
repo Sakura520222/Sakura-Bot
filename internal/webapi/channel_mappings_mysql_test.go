@@ -16,6 +16,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/audit"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/channelidentity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -185,13 +186,16 @@ func TestMySQLChannelMappingOwnerConfirmation(t *testing.T) {
 	update(firstPublicID, strings.Repeat("0", 64), live, ownerSession.AccessToken, 409)
 	update(firstPublicID, version, off, ownerSession.AccessToken, 409)
 	update(firstPublicID, version, foreign, ownerSession.AccessToken, 409)
-	// Losing the audit write must also roll back the linked status.
-	if _, err := raw.ExecContext(ctx, `CREATE TRIGGER reject_mapping_audit BEFORE INSERT ON system_audit_logs FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='audit fixture unavailable'`); err != nil {
-		t.Fatal(err)
-	}
-	update(firstPublicID, version, live, ownerSession.AccessToken, 503)
-	if _, err := raw.ExecContext(ctx, `DROP TRIGGER reject_mapping_audit`); err != nil {
-		t.Fatal(err)
+	// Losing either audit write must also roll back the linked status. The
+	// same version can be used successfully once both records can be written.
+	for _, table := range []string{"system_audit_logs", "audit_events"} {
+		if _, err := raw.ExecContext(ctx, `CREATE TRIGGER reject_mapping_audit BEFORE INSERT ON `+table+` FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='audit fixture unavailable'`); err != nil {
+			t.Fatal(err)
+		}
+		update(firstPublicID, version, live, ownerSession.AccessToken, 503)
+		if _, err := raw.ExecContext(ctx, `DROP TRIGGER reject_mapping_audit`); err != nil {
+			t.Fatal(err)
+		}
 	}
 	update(firstPublicID, version, live, ownerSession.AccessToken, 200)
 	update(firstPublicID, version, live, ownerSession.AccessToken, 409)
@@ -210,9 +214,30 @@ func TestMySQLChannelMappingOwnerConfirmation(t *testing.T) {
 	if !(e1 == nil && errors.Is(e2, channelidentity.ErrPendingChanged) || e2 == nil && errors.Is(e1, channelidentity.ErrPendingChanged)) {
 		t.Fatalf("concurrent confirmation: %v %v", e1, e2)
 	}
-	var audit, assets int
-	if err := raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM system_audit_logs WHERE tenant_id=? AND actor=? AND action='channel_mapping.confirm' AND success=TRUE AND target IN (?,?)`, tenant.DefaultTenantID, owner.UserID, firstPublicID, secondPublicID).Scan(&audit); err != nil || audit != 2 {
-		t.Fatalf("confirmation audit: %d, %v", audit, err)
+	var auditCount, assets int
+	if err := raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM system_audit_logs WHERE tenant_id=? AND actor=? AND action='channel_mapping.confirm' AND success=TRUE AND target IN (?,?)`, tenant.DefaultTenantID, owner.UserID, firstPublicID, secondPublicID).Scan(&auditCount); err != nil || auditCount != 2 {
+		t.Fatalf("confirmation audit: %d, %v", auditCount, err)
+	}
+	const auditPath = "/api/v1/team/audit-events"
+	auditPayload := request("GET", auditPath, ownerSession.AccessToken, nil, 200)
+	var auditPage audit.Page
+	if err := json.Unmarshal(auditPayload, &auditPage); err != nil || len(auditPage.Items) != 2 {
+		t.Fatalf("tenant confirmation audit: %+v, %v", auditPage.Items, err)
+	}
+	wantTargets := map[string]bool{firstPublicID: true, secondPublicID: true}
+	for _, event := range auditPage.Items {
+		if event.Action != "channel_mapping.confirm" || event.Actor != owner.UserID || !event.Success || !wantTargets[event.Target] {
+			t.Fatalf("unexpected confirmation audit event: %+v", event)
+		}
+		delete(wantTargets, event.Target)
+	}
+	for _, private := range []string{secret, version, live, "-1000000000345"} {
+		if bytes.Contains(auditPayload, []byte(private)) {
+			t.Fatal("confirmation audit exposed raw mapping parameters")
+		}
+	}
+	if err := json.Unmarshal(request("GET", auditPath, other.AccessToken, nil, 200), &auditPage); err != nil || len(auditPage.Items) != 0 {
+		t.Fatalf("another tenant saw confirmation audit events: %+v, %v", auditPage.Items, err)
 	}
 	if err := raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM managed_chats WHERE tenant_id=?`, tenant.DefaultTenantID).Scan(&assets); err != nil || assets != 3 {
 		t.Fatalf("confirmation modified assets: %d, %v", assets, err)

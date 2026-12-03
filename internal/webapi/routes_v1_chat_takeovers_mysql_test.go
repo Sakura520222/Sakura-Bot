@@ -13,6 +13,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/audit"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
@@ -57,15 +58,20 @@ func TestMySQLManagedChatCreatorTakeover(t *testing.T) {
 	const botID, applicant, chatID = 123456, 4242, -1002000000121
 	asset, err := repo.BindManagedChat(sourceCtx, source.CommunityID, chatID, tenant.ChatTypeSupergroup, "Private old title", "")
 	must(err)
-	challenge, err := onboarding.CreateBindChallenge(targetCtx, target.CommunityID, botID, "SampleBot")
-	must(err)
-	picker, err := onboarding.OpenPicker(ctx, botID, applicant, challenge.Token)
-	must(err)
-	selected, err := onboarding.RecordChatSelection(ctx, botID, applicant, picker.RequestID, chatID)
-	must(err)
-	if !selected {
-		t.Fatal("selection was not recorded")
+	prepare := func(scope context.Context, community string) string {
+		t.Helper()
+		challenge, err := onboarding.CreateBindChallenge(scope, community, botID, "SampleBot")
+		must(err)
+		picker, err := onboarding.OpenPicker(ctx, botID, applicant, challenge.Token)
+		must(err)
+		selected, err := onboarding.RecordChatSelection(ctx, botID, applicant, picker.RequestID, chatID)
+		must(err)
+		if !selected {
+			t.Fatal("selection was not recorded")
+		}
+		return challenge.Token
 	}
+	token := prepare(targetCtx, target.CommunityID)
 	creator := false
 	verifies := 0
 	verify := takeoverVerifierFunc(func(_ context.Context, chat, user int64) (tenantstore.VerifiedChat, error) {
@@ -76,7 +82,7 @@ func TestMySQLManagedChatCreatorTakeover(t *testing.T) {
 		return tenantstore.VerifiedChat{Type: tenant.ChatTypeSupergroup, Title: "Live Telegram title", Creator: creator}, nil
 	})
 	request := func() (tenantstore.ChatTakeover, error) {
-		return onboarding.RequestChatTakeover(targetCtx, target.CommunityID, challenge.Token, botID, verify)
+		return onboarding.RequestChatTakeover(targetCtx, target.CommunityID, token, botID, verify)
 	}
 	if _, err := request(); !errors.Is(err, tenantstore.ErrChatTakeoverIdentity) || verifies != 0 {
 		t.Fatalf("unlinked identity was used: %v, Telegram calls=%d", err, verifies)
@@ -87,6 +93,19 @@ func TestMySQLManagedChatCreatorTakeover(t *testing.T) {
 		t.Fatalf("ordinary administrator initiated a takeover: %v", err)
 	}
 	creator = true
+	exec(`CREATE TRIGGER reject_incoming_takeover_audit BEFORE INSERT ON audit_events FOR EACH ROW
+		BEGIN IF NEW.action='chat.takeover.received' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='audit fixture unavailable'; END IF; END`)
+	if _, err := request(); err == nil {
+		t.Fatal("takeover committed without the receiving tenant audit")
+	}
+	exec(`DROP TRIGGER reject_incoming_takeover_audit`)
+	auditPage, err := audit.ListTenant(targetCtx, m.PlatformDB(), "")
+	must(err)
+	requests, err := onboarding.ListChatTakeovers(targetCtx, target.CommunityID)
+	must(err)
+	if len(auditPage.Items) != 0 || len(requests) != 0 {
+		t.Fatal("failed audit write left an outgoing event or request")
+	}
 	first, err := request()
 	must(err)
 	again, err := request()
@@ -135,11 +154,41 @@ func TestMySQLManagedChatCreatorTakeover(t *testing.T) {
 	if count != 2 {
 		t.Fatalf("expected one audit record per side, got %d", count)
 	}
+	assertAudit := func(scope context.Context, id, action, actor string) {
+		t.Helper()
+		page, err := audit.ListTenant(scope, m.PlatformDB(), "")
+		must(err)
+		matches := 0
+		for _, event := range page.Items {
+			if event.Target != id {
+				continue
+			}
+			matches++
+			if event.Action != action || event.Actor != actor || !event.Success {
+				t.Fatalf("unexpected takeover audit event: %+v", event)
+			}
+		}
+		if matches != 1 {
+			t.Fatalf("expected one event for takeover %s, got %+v", id, page.Items)
+		}
+	}
+	assertAudit(targetCtx, first.ID, "chat.takeover.requested", target.ActorID)
+	assertAudit(sourceCtx, first.ID, "chat.takeover.received", "system")
 	must(repo.RemoveManagedChat(sourceCtx, source.CommunityID, asset.ID))
 	assertList(targetCtx, target, "outgoing", "released")
 	_, err = repo.BindManagedChat(targetCtx, target.CommunityID, chatID, tenant.ChatTypeSupergroup, "Rebound group", "")
 	must(err)
 	assertList(targetCtx, target, "outgoing", "bound")
+
+	// Moving between communities of one tenant creates just one audit event
+	// for that tenant, although the two community projections are distinct.
+	alternate := target
+	alternate.CommunityID = database.NewUUIDv7Hex()
+	exec(`INSERT INTO communities(id,tenant_id,slug,name) VALUES(?,?,'alternate','Alternate')`, alternate.CommunityID, alternate.TenantID)
+	alternateCtx := tenant.WithContext(ctx, alternate)
+	crossCommunity, err := onboarding.RequestChatTakeover(alternateCtx, alternate.CommunityID, prepare(alternateCtx, alternate.CommunityID), botID, verify)
+	must(err)
+	assertAudit(targetCtx, crossCommunity.ID, "chat.takeover.requested", target.ActorID)
 }
 
 func TestMySQLTakeoverNoticesDetachAtV72(t *testing.T) {

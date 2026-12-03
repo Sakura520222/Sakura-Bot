@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/audit"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
@@ -199,6 +200,17 @@ func (o *OnboardingService) recordChatTakeover(ctx context.Context, tc tenant.Co
 			(?,'chat.takeover.received','system',?,'{}',TRUE,'Takeover request available for review')`,
 			tc.TenantID, tc.ActorID, requestID, sourceTenant, requestID); err != nil {
 			return ChatTakeover{}, err
+		}
+		if err := audit.AppendTenantTx(ctx, tx, audit.Entry{Action: "chat.takeover.requested", Actor: tc.ActorID, Target: requestID, Success: true}); err != nil {
+			return ChatTakeover{}, err
+		}
+		if sourceTenant != tc.TenantID {
+			// The locked binding determines the receiving tenant. The outgoing
+			// applicant's identity is private to their own tenant.
+			sourceCtx := tenant.WithContext(ctx, tenant.Context{TenantID: sourceTenant, CommunityID: sourceCommunity})
+			if err := audit.AppendTenantTx(sourceCtx, tx, audit.Entry{Action: "chat.takeover.received", Actor: "system", Target: requestID, Success: true}); err != nil {
+				return ChatTakeover{}, err
+			}
 		}
 	} else if err != nil {
 		return ChatTakeover{}, err
