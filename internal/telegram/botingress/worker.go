@@ -393,8 +393,12 @@ func (r *Runtime) prune(ctx context.Context) error {
 		return err
 	}
 	if r.account == "assistant" {
-		//nolint:tenantsql // Platform maintenance removes expired scheduling metadata or expired protected responses.
-		if _, err := r.db.Raw().ExecContext(ctx, `DELETE FROM assistant_replies WHERE bot_id=? AND expires_at<=?`, r.botID, r.now().UnixMilli()); err != nil {
+		//nolint:tenantsql // Bot-wide retention removes expired reply headers and their cascading parts.
+		q := `DELETE FROM assistant_replies WHERE bot_id=? AND expires_at<=?`
+		if r.dialect == database.DialectMySQL {
+			q += " ORDER BY expires_at,tenant_id,update_id LIMIT 32"
+		}
+		if _, err := r.db.Raw().ExecContext(ctx, q, r.botID, r.now().UnixMilli()); err != nil {
 			return err
 		}
 		//nolint:tenantsql // Platform maintenance removes expired scheduling metadata or expired protected responses.

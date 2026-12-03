@@ -92,3 +92,72 @@ func TestMySQLAssistantReplyStorage(t *testing.T) {
 		}
 	})
 }
+
+func TestMySQLAssistantReplyCheckpoint(t *testing.T) {
+	withMySQLIngress(t, func(t *testing.T, db *sql.DB, dialect database.Dialect) {
+		clock := time.Now().UTC()
+		r := &Runtime{db: database.NewPlatformDB(db), dialect: dialect, account: "assistant", botID: 43, now: func() time.Time { return clock }}
+		e := entry{id: 410, tenant: tenant.DefaultTenantID, lease: database.NewUUIDv7Hex()}
+		ctx := tenant.WithContext(t.Context(), tenant.Context{TenantID: e.tenant})
+		exec := func(query string, args ...any) {
+			t.Helper()
+			if _, err := db.ExecContext(ctx, query, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec(`INSERT INTO telegram_webhook_inbox(account_id,bot_id,update_id,tenant_id,kind,payload,partition_key,status,lease_id,available_at,created_at)
+			VALUES(?,?,?,?,'assistant','{}','fixture','working',?,?,?)`, r.account, r.botID, e.id, e.tenant, e.lease, clock.Add(time.Minute).UnixMilli(), clock.UnixMilli())
+		callID := database.NewUUIDv7Hex()
+		key := "completion:" + r.assistantRequestKey(e)
+		const text = "checkpoint answer 😊"
+		refs := []knowledgearchive.Source{{MessageID: 55, Revision: 7}}
+		checkpoint := func(snapshot entry) error {
+			return r.db.Scoped().WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+				now := clock.Format("2006-01-02 15:04:05.000000")
+				if _, err := tx.ExecContext(ctx, `INSERT INTO billing_exposures(id,tenant_id,idempotency_key,model,reserved_micros,status,expires_at,created_at,updated_at)
+					VALUES(?,?,?,'fixture',0,'open',?,?,?)`, callID, e.tenant, key, now, now, now); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO billing_inference_calls(id,tenant_id,billing_mode,provider,model,state,retry_at,created_at,updated_at)
+					VALUES(?,?,'byok','fixture','fixture','ready',?,?,?)`, callID, e.tenant, now, now, now); err != nil {
+					return err
+				}
+				return r.assistantCheckpoint(snapshot)(ctx, tx, callID, text, refs)
+			})
+		}
+		stale := e
+		stale.lease = database.NewUUIDv7Hex()
+		if err := checkpoint(stale); !errors.Is(err, ErrAssistantConflict) {
+			t.Fatalf("unowned checkpoint lease: %v", err)
+		}
+		if claimed, _, err := r.assistantAccounting(ctx, e); err != nil || claimed {
+			t.Fatalf("ledger survived rejected checkpoint: %t %v", claimed, err)
+		}
+		if err := checkpoint(e); err != nil {
+			t.Fatal(err)
+		}
+		var marker string
+		if err := db.QueryRowContext(ctx, `SELECT chunks FROM assistant_replies WHERE tenant_id=? AND bot_id=? AND update_id=?`, e.tenant, r.botID, e.id).Scan(&marker); err != nil || marker != "null" {
+			t.Fatalf("checkpoint must not be deliverable by a V78 worker: %q %v", marker, err)
+		}
+		if reply, exists, err := r.loadReply(ctx, e); err != nil || !exists || !reply.awaitingLedger || reply.text != "" {
+			t.Fatalf("ready reply leaked before settlement: found=%t waiting=%t err=%v", exists, reply.awaitingLedger, err)
+		}
+		exec(`UPDATE billing_inference_calls SET state='settled' WHERE tenant_id=? AND id=?`, e.tenant, callID)
+		if reply, exists, err := r.loadReply(ctx, e); err != nil || !exists || reply.awaitingLedger || reply.text != text || reply.count != 1 {
+			t.Fatalf("settled reply did not resume: found=%t count=%d err=%v", exists, reply.count, err)
+		}
+		exec(`DELETE FROM billing_inference_calls WHERE tenant_id=? AND id=?`, e.tenant, callID)
+		if _, exists, err := r.loadReply(ctx, e); !exists || !errors.Is(err, errInvalidAssistantReply) {
+			t.Fatalf("checkpoint without settlement must fail closed: found=%t err=%v", exists, err)
+		}
+		clock = clock.Add(24 * time.Hour)
+		if err := r.prune(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var parts int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM assistant_reply_parts WHERE tenant_id=? AND bot_id=? AND update_id=?`, e.tenant, r.botID, e.id).Scan(&parts); err != nil || parts != 0 {
+			t.Fatalf("expired reply parts=%d err=%v", parts, err)
+		}
+	})
+}

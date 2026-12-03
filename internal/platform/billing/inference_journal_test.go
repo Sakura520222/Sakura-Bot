@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +18,122 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
+
+func TestChannelResultCheckpointPreservesAdmissionAndRecovery(t *testing.T) {
+	pdb, svc := openBillingTestDB(t)
+	tc := tenant.DefaultSelfHostedContext("fixture-owner", "en-US")
+	ctx := tenant.WithContext(t.Context(), tc)
+	chat := tenant.ManagedChat{ID: "fixture-channel", TenantID: tc.TenantID, CommunityID: tc.CommunityID, ChatType: tenant.ChatTypeChannel, Enabled: true}
+	enabled := true
+	if _, err := svc.UpdateAccountSettings(ctx, AccountSettingsPatch{AIEnabled: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	const initial int64 = 100_000
+	if _, _, err := svc.CreditTopUp(ctx, initial, LedgerTypeTopUp, "seed", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	price := ModelPrice{Model: "fixture-model", Provider: "platform", PriceVersion: "v1",
+		InputMicrosPer1M: MicrosPerUSD, OutputMicrosPer1M: 2 * MicrosPerUSD, MinReserveMicros: DefaultMinReserveMicros}
+	if err := svc.PublishModelPrice(ctx, price); err != nil {
+		t.Fatal(err)
+	}
+	var dispatched atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dispatched.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			http.Error(w, "could not read request", http.StatusInternalServerError)
+			return
+		}
+		if strings.Contains(string(body), `"stream_options"`) {
+			http.Error(w, `{"error":{"message":"unsupported stream_options"}}`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"content":"reply"},"finish_reason":"length"}],"usage":{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}}`)
+		fmt.Fprintln(w, "data: [DONE]")
+	}))
+	defer provider.Close()
+	model := llm.AIConfig{BaseURL: provider.URL, Model: price.Model, APIKey: "fixture-platform"}
+	req := CompletionRequest{Prompt: "question", PriceVersion: price.PriceVersion}
+	prepare := func(context.Context) ([]llm.Message, error) {
+		return []llm.Message{{Role: "user", Content: llm.Str(req.Prompt)}}, nil
+	}
+	db := pdb.Raw()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE assistant_checkpoint_fixture(tenant_id TEXT NOT NULL,call_id TEXT PRIMARY KEY,content TEXT NOT NULL);
+		CREATE TRIGGER hold_checkpoint_settlement BEFORE INSERT ON ai_usage_records BEGIN SELECT RAISE(FAIL,'fixture'); END`); err != nil {
+		t.Fatal(err)
+	}
+	var callID string
+	save := func(saveCtx context.Context, tx *database.TenantTx, id string, result Completion) error {
+		callID = id
+		if result.Content != "reply" || result.FinishReason != "length" || result.Usage.PromptTokens != 11 ||
+			result.Usage.CompletionTokens != 3 || result.Settlement != nil {
+			return fmt.Errorf("unexpected checkpoint result: %+v", result)
+		}
+		_, err := tx.ExecContext(saveCtx, `INSERT INTO assistant_checkpoint_fixture(tenant_id,call_id,content) VALUES(?,?,?)`, tc.TenantID, id, result.Content)
+		return err
+	}
+	const key = "tg-assistant-201-25"
+	if _, err := svc.CompleteChannel(ctx, nil, model, req, key, chat, ChannelQuestion, prepare, save); !errors.Is(err, ErrInferenceAccounting) {
+		t.Fatalf("expected settlement to fail after staging the checkpoint: %v", err)
+	}
+	var state, content, billingKey string
+	if err := db.QueryRowContext(ctx, `SELECT c.state,r.content,e.idempotency_key FROM billing_inference_calls c
+		JOIN assistant_checkpoint_fixture r ON r.tenant_id=c.tenant_id AND r.call_id=c.id
+		JOIN billing_exposures e ON e.tenant_id=c.tenant_id AND e.id=c.id
+		WHERE c.tenant_id=? AND c.id=?`, tc.TenantID, callID).Scan(&state, &content, &billingKey); err != nil || state != "ready" || content != "reply" || billingKey != "completion:"+key {
+		t.Fatalf("staged result or historical key lost: %s %s %s, %v", state, content, billingKey, err)
+	}
+	if _, err := svc.CompleteChannel(ctx, nil, model, req, key, chat, ChannelQuestion, prepare); !errors.Is(err, ErrCallAlreadyClaimed) {
+		t.Fatalf("pre-checkpoint caller could reuse the request: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DROP TRIGGER hold_checkpoint_settlement`); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewService(pdb, database.DialectSQLite)
+	for range 2 {
+		if err := restarted.RecoverInference(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	account, err := restarted.GetAccount(ctx)
+	if err != nil || account.AvailableBalanceMicros != initial-17 || account.ReservedExposureMicros != 0 || dispatched.Load() != 2 {
+		t.Fatalf("compatibility retry or recovery changed the ledger: %+v, dispatches=%d, %v", account, dispatched.Load(), err)
+	}
+
+	writeFailure := errors.New("checkpoint storage unavailable")
+	if _, err := svc.CompleteChannel(ctx, nil, model, req, "failed-checkpoint", chat, ChannelQuestion, prepare,
+		func(ctx context.Context, tx *database.TenantTx, id string, result Completion) error {
+			if err := save(ctx, tx, id, result); err != nil {
+				return err
+			}
+			return writeFailure
+		}); !errors.Is(err, ErrInferenceAccounting) || !errors.Is(err, writeFailure) {
+		t.Fatalf("checkpoint callback failure lost its typed error: %v", err)
+	}
+	var saved bool
+	if err := db.QueryRowContext(ctx, `SELECT state,EXISTS(SELECT 1 FROM assistant_checkpoint_fixture r
+		WHERE r.tenant_id=c.tenant_id AND r.call_id=c.id) FROM billing_inference_calls c
+		WHERE c.tenant_id=? AND c.id=?`, tc.TenantID, callID).Scan(&state, &saved); err != nil || state != "sending" || saved {
+		t.Fatalf("failed checkpoint staged the journal or leaked a result: %s %v, %v", state, saved, err)
+	}
+
+	job := database.NewUUIDv7Hex()
+	if _, err := svc.CompleteWiki(ctx, nil, model, req, job, chat.ID, "generate", prepare,
+		func(context.Context, *database.TenantTx, string, string) error {
+			return errors.New("Wiki wrote a checkpoint after a rejected model request")
+		}); !errors.Is(err, ErrInferenceProvider) {
+		t.Fatalf("Wiki attempted a compatibility retry: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT e.idempotency_key,c.state FROM billing_exposures e
+		JOIN billing_inference_calls c ON c.id=e.id AND c.tenant_id=e.tenant_id
+		WHERE e.tenant_id=? AND c.feature_code='wiki_generate'`, tc.TenantID).Scan(&billingKey, &state); err != nil ||
+		billingKey != WikiCallKey(job, "generate") || state != "voided" || dispatched.Load() != 5 {
+		t.Fatalf("Wiki key or single-attempt policy changed: %s %s, dispatches=%d, %v", billingKey, state, dispatched.Load(), err)
+	}
+}
 
 func TestInferenceJournalRecoversAcrossCrashBoundaries(t *testing.T) {
 	pdb, svc := openBillingTestDB(t)

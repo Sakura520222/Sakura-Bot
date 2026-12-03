@@ -31,9 +31,13 @@ import (
 )
 
 type AssistantEngine interface {
-	AnswerTelegram(context.Context, AssistantGrant, string, string, string, func(context.Context) error) (string, []knowledgearchive.Source, error)
+	AnswerTelegram(context.Context, AssistantGrant, string, string, string, func(context.Context) error, AssistantReplyCheckpoint) error
 	CheckTelegramSource(context.Context, int64) error
 }
+
+type AssistantReplyCheckpoint func(context.Context, *database.TenantTx, string, string, []knowledgearchive.Source) error
+
+const assistantAccountingRetry = 15 * time.Second
 
 func (r *Runtime) UseAssistantEngine(e AssistantEngine) { r.assistantEngine = e }
 func NewAssistant(cfg *config.Config, pdb *database.PlatformDB, d database.Dialect, api *tg.DirectBotAPI, logger *slog.Logger) (*Runtime, error) {
@@ -332,10 +336,17 @@ func (r *Runtime) runAssistant(parent context.Context, e entry) error {
 	}
 	ctx = tenant.WithContext(ctx, tc)
 	reply, exists, err := r.loadReply(ctx, e)
-	if err != nil {
-		return r.retry(parent, e)
-	}
-	if !exists {
+	if !exists && err == nil {
+		claimed, waiting, err := r.assistantAccounting(ctx, e)
+		if err != nil {
+			return r.retry(parent, e)
+		}
+		if waiting {
+			return r.deferEntry(parent, e, assistantAccountingRetry, false)
+		}
+		if claimed {
+			return r.finish(parent, e, "unknown")
+		}
 		if r.assistantEngine == nil {
 			return r.retry(parent, e)
 		}
@@ -348,31 +359,45 @@ func (r *Runtime) runAssistant(parent context.Context, e entry) error {
 			ctx = tenant.WithContext(ctx, tc)
 		}
 		verify := func(check context.Context) error { _, _, err := r.assistantGrant(check, e); return err }
-		text, refs, err := r.assistantEngine.AnswerTelegram(ctx, g, e.body.Command, e.body.Question, "tg-assistant-"+formatID(r.botID)+"-"+formatID(e.id), verify)
-		if err != nil {
-			if errors.Is(err, billing.ErrCallAlreadyClaimed) {
-				return r.finish(parent, e, "unknown")
-			}
-			if denied(err) {
+		answerErr := r.assistantEngine.AnswerTelegram(ctx, g, e.body.Command, e.body.Question, r.assistantRequestKey(e), verify, r.assistantCheckpoint(e))
+		waitForAccounting := errors.Is(answerErr, billing.ErrInferenceAccounting) || errors.Is(answerErr, billing.ErrCallAlreadyClaimed)
+		if answerErr != nil && !waitForAccounting {
+			if denied(answerErr) {
 				return r.finish(parent, e, "rejected")
 			}
 			key := "assistant.failure"
-			if errors.Is(err, knowledgearchive.ErrNoSources) {
+			if errors.Is(answerErr, knowledgearchive.ErrNoSources) {
 				key = "assistant.no_sources"
 			}
-			if errors.Is(err, billing.ErrPriceChanged) {
+			if errors.Is(answerErr, billing.ErrPriceChanged) {
 				key = "assistant.price_changed"
 			}
-			reply, err = r.storeReply(ctx, e, i18n.TLang(tc.Locale, key, nil), nil)
-		} else {
-			if len(refs) == 0 {
-				return r.finish(parent, e, "rejected")
+			if _, err := r.storeReply(ctx, e, i18n.TLang(tc.Locale, key, nil), nil); err != nil {
+				return r.retry(parent, e)
 			}
-			reply, err = r.storeReply(ctx, e, text, refs)
 		}
-		if err != nil {
-			return r.retry(parent, e)
+		reply, exists, err = r.loadReply(ctx, e)
+		if err == nil && !exists && waitForAccounting {
+			_, waiting, err := r.assistantAccounting(ctx, e)
+			if err != nil {
+				return r.retry(parent, e)
+			}
+			if waiting {
+				return r.deferEntry(parent, e, assistantAccountingRetry, false)
+			}
 		}
+	}
+	if errors.Is(err, errInvalidAssistantReply) {
+		return r.finish(parent, e, "unknown")
+	}
+	if err != nil {
+		return r.retry(parent, e)
+	}
+	if !exists {
+		return r.finish(parent, e, "unknown")
+	}
+	if reply.awaitingLedger {
+		return r.deferEntry(parent, e, assistantAccountingRetry, false)
 	}
 	return r.deliverAssistant(ctx, parent, e, reply)
 }

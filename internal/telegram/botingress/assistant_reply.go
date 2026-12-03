@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 )
 
@@ -19,41 +20,77 @@ const (
 	// Older workers reject the cursor of an empty inline list. This keeps a
 	// rollback from treating a sharded reply as absent or already delivered.
 	assistantShardedReply = "[]"
+	// V78 can read the [] marker. Use a distinct invalid legacy cursor so an
+	// older worker cannot deliver a checkpoint before its call is settled.
+	assistantBilledReply = "null"
 )
 
+var errInvalidAssistantReply = errors.New("invalid assistant reply checkpoint")
+
 type savedReply struct {
-	text        string
-	refs        []knowledgearchive.Source
-	part, count int
+	text           string
+	refs           []knowledgearchive.Source
+	part, count    int
+	awaitingLedger bool
+}
+
+func (r *Runtime) assistantRequestKey(e entry) string {
+	return "tg-assistant-" + formatID(r.botID) + "-" + formatID(e.id)
 }
 
 func (r *Runtime) loadReply(ctx context.Context, e entry) (savedReply, bool, error) {
 	var data, src string
+	var callID, billingState sql.NullString
 	var out savedReply
 	db := r.db.Raw()
-	err := db.QueryRowContext(ctx, `SELECT chunks,evidence,next_part FROM assistant_replies WHERE tenant_id=? AND bot_id=? AND update_id=?`,
-		e.tenant, r.botID, e.id).Scan(&data, &src, &out.part)
+	err := db.QueryRowContext(ctx, `SELECT r.chunks,r.evidence,r.next_part,r.billing_call_id,c.state
+		FROM assistant_replies r
+		LEFT JOIN billing_exposures b ON b.tenant_id=r.tenant_id AND b.id=r.billing_call_id AND b.idempotency_key=?
+		LEFT JOIN billing_inference_calls c ON c.tenant_id=b.tenant_id AND c.id=b.id
+		WHERE r.tenant_id=? AND r.bot_id=? AND r.update_id=?`, "completion:"+r.assistantRequestKey(e),
+		e.tenant, r.botID, e.id).Scan(&data, &src, &out.part, &callID, &billingState)
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, false, nil
 	}
 	if err != nil {
 		return out, false, err
 	}
-	if err = json.Unmarshal([]byte(src), &out.refs); err != nil {
-		return out, false, err
+	if callID.Valid {
+		if data != assistantBilledReply || !billingState.Valid {
+			return out, true, errInvalidAssistantReply
+		}
+		switch billingState.String {
+		case "ready":
+			out.awaitingLedger = true
+			return out, true, nil
+		case "settled":
+		default:
+			return out, true, errInvalidAssistantReply
+		}
+	} else if data == assistantBilledReply {
+		return out, true, errInvalidAssistantReply
 	}
-	if data == assistantShardedReply {
+	if err = json.Unmarshal([]byte(src), &out.refs); err != nil {
+		return out, true, errInvalidAssistantReply
+	}
+	if callID.Valid && len(out.refs) == 0 {
+		return out, true, errInvalidAssistantReply
+	}
+	if data == assistantShardedReply || data == assistantBilledReply {
 		// Load the current part only. Reading all pending parts for every send
 		// would make a large answer repeatedly consume database bandwidth.
 		err = db.QueryRowContext(ctx, `SELECT part_text,part_count FROM assistant_reply_parts
 			WHERE tenant_id=? AND bot_id=? AND update_id=? AND part_number=?`, e.tenant, r.botID, e.id, out.part).Scan(&out.text, &out.count)
+		if errors.Is(err, sql.ErrNoRows) {
+			return out, true, errInvalidAssistantReply
+		}
 		if err != nil {
-			return out, false, err
+			return out, true, err
 		}
 	} else {
 		var chunks []string
 		if err = json.Unmarshal([]byte(data), &chunks); err != nil {
-			return out, false, err
+			return out, true, errInvalidAssistantReply
 		}
 		out.count = len(chunks)
 		if out.part >= 0 && out.part < out.count {
@@ -61,9 +98,30 @@ func (r *Runtime) loadReply(ctx context.Context, e entry) (savedReply, bool, err
 		}
 	}
 	if out.part < 0 || out.part >= out.count || out.text == "" {
-		return out, false, errors.New("invalid assistant reply cursor")
+		return out, true, errInvalidAssistantReply
 	}
 	return out, true, nil
+}
+
+// A claimed exposure without a reply can belong to a pre-V79 worker or to
+// an interrupted checkpoint. The receipt can be missing in either case.
+func (r *Runtime) assistantAccounting(ctx context.Context, e entry) (claimed, pending bool, err error) {
+	var state sql.NullString
+	err = r.db.Raw().QueryRowContext(ctx, `SELECT c.state FROM billing_exposures b
+		LEFT JOIN billing_inference_calls c ON c.tenant_id=b.tenant_id AND c.id=b.id
+		WHERE b.tenant_id=? AND b.idempotency_key=?`, e.tenant, "completion:"+r.assistantRequestKey(e)).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	switch state.String {
+	case "admitted", "sending", "ready", "voiding":
+		return true, true, nil
+	default:
+		return true, false, nil
+	}
 }
 
 func splitTelegram(s string) []string {
@@ -109,63 +167,112 @@ func inlineAssistantReply(chunks []string) ([]byte, error) {
 	return append(data, ']'), nil
 }
 
-func (r *Runtime) storeReply(ctx context.Context, e entry, text string, refs []knowledgearchive.Source) (savedReply, error) {
-	chunks := splitTelegram(text)
-	if len(chunks) == 0 {
-		return savedReply{}, errors.New("empty assistant answer")
+type assistantReplyWrite struct {
+	reply    savedReply
+	inline   string
+	evidence string
+	parts    []string
+}
+
+func prepareAssistantReply(text string, refs []knowledgearchive.Source, billed bool) (assistantReplyWrite, error) {
+	parts := splitTelegram(text)
+	if len(parts) == 0 || billed && len(refs) == 0 {
+		return assistantReplyWrite{}, errInvalidAssistantReply
 	}
-	out := savedReply{text: chunks[0], count: len(chunks)}
+	out := assistantReplyWrite{reply: savedReply{text: parts[0], count: len(parts)}, inline: assistantShardedReply, parts: parts}
 	for _, v := range refs {
-		out.refs = append(out.refs, knowledgearchive.Source{MessageID: v.MessageID, Revision: v.Revision})
+		out.reply.refs = append(out.reply.refs, knowledgearchive.Source{MessageID: v.MessageID, Revision: v.Revision})
 	}
-	var msg []byte
-	if len(text) <= assistantInlineReplyBytes {
-		var err error
-		msg, err = inlineAssistantReply(chunks)
+	if billed {
+		out.inline = assistantBilledReply
+	} else if len(text) <= assistantInlineReplyBytes {
+		msg, err := inlineAssistantReply(parts)
 		if err != nil {
 			return out, err
 		}
+		if msg != nil {
+			out.inline, out.parts = string(msg), nil
+		}
 	}
-	sources, err := json.Marshal(out.refs)
+	sources, err := json.Marshal(out.reply.refs)
+	out.evidence = string(sources)
+	return out, err
+}
+
+func (r *Runtime) writeReply(ctx context.Context, exec func(context.Context, string, ...any) (sql.Result, error), e entry, reply assistantReplyWrite, callID any) error {
+	res, err := exec(ctx, `INSERT INTO assistant_replies(tenant_id,bot_id,update_id,chunks,evidence,next_part,expires_at,billing_call_id)
+		SELECT tenant_id,bot_id,update_id,?,?,0,?,? FROM telegram_webhook_inbox
+		WHERE tenant_id=? AND account_id=? AND bot_id=? AND update_id=? AND status='working' AND lease_id=?`,
+		reply.inline, reply.evidence, r.now().Add(24*time.Hour).UnixMilli(), callID, e.tenant, r.account, r.botID, e.id, e.lease)
 	if err != nil {
-		return out, err
-	}
-	writeReply := func(exec func(context.Context, string, ...any) (sql.Result, error), inline string) error {
-		res, err := exec(ctx, `INSERT INTO assistant_replies(tenant_id,bot_id,update_id,chunks,evidence,next_part,expires_at)
-			SELECT tenant_id,bot_id,update_id,?,?,0,? FROM telegram_webhook_inbox
-			WHERE tenant_id=? AND account_id=? AND bot_id=? AND update_id=? AND status='working' AND lease_id=?`,
-			inline, string(sources), r.now().Add(24*time.Hour).UnixMilli(), e.tenant, r.account, r.botID, e.id, e.lease)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if n != 1 && err == nil {
-			return ErrAssistantConflict
-		}
 		return err
 	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrAssistantConflict
+	}
+	for first := 0; first < len(reply.parts); first += assistantPartWriteBatch {
+		parts := reply.parts[first:min(first+assistantPartWriteBatch, len(reply.parts))]
+		args := make([]any, 0, len(parts)*6)
+		for i, part := range parts {
+			args = append(args, e.tenant, r.botID, e.id, first+i, len(reply.parts), part)
+		}
+		if _, err := exec(ctx, `INSERT INTO assistant_reply_parts(tenant_id,bot_id,update_id,part_number,part_count,part_text)
+			VALUES (?,?,?,?,?,?)`+strings.Repeat(",(?,?,?,?,?,?)", len(parts)-1), args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) storeReply(ctx context.Context, e entry, text string, refs []knowledgearchive.Source) (savedReply, error) {
+	out, err := prepareAssistantReply(text, refs, false)
+	if err != nil {
+		return savedReply{}, err
+	}
 	db := r.db.Raw()
-	if msg != nil {
-		return out, writeReply(db.ExecContext, string(msg))
+	if len(out.parts) == 0 {
+		return out.reply, r.writeReply(ctx, db.ExecContext, e, out, nil)
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return out, err
+		return savedReply{}, err
 	}
 	defer tx.Rollback()
-	if err := writeReply(tx.ExecContext, assistantShardedReply); err != nil {
-		return out, err
+	if err := r.writeReply(ctx, tx.ExecContext, e, out, nil); err != nil {
+		return savedReply{}, err
 	}
-	for first := 0; first < len(chunks); first += assistantPartWriteBatch {
-		parts := chunks[first:min(first+assistantPartWriteBatch, len(chunks))]
-		args := make([]any, 0, len(parts)*6)
-		for i, part := range parts {
-			args = append(args, e.tenant, r.botID, e.id, first+i, len(chunks), part)
+	return out.reply, tx.Commit()
+}
+
+func (r *Runtime) assistantCheckpoint(e entry) AssistantReplyCheckpoint {
+	return func(ctx context.Context, tx *database.TenantTx, callID, text string, refs []knowledgearchive.Source) error {
+		if tx == nil || tx.TenantID() != e.tenant || len(callID) != 32 {
+			return errInvalidAssistantReply
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO assistant_reply_parts(tenant_id,bot_id,update_id,part_number,part_count,part_text)
-			VALUES (?,?,?,?,?,?)`+strings.Repeat(",(?,?,?,?,?,?)", len(parts)-1), args...); err != nil {
-			return out, err
+		reply, err := prepareAssistantReply(text, refs, true)
+		if err != nil {
+			return err
 		}
+		const checkLease = `SELECT 1 FROM telegram_webhook_inbox
+			WHERE tenant_id=? AND account_id=? AND bot_id=? AND update_id=? AND status='working' AND lease_id=? AND available_at>?`
+		query := checkLease
+		if r.dialect == database.DialectMySQL {
+			query += " FOR UPDATE"
+		}
+		row, err := tx.QueryRowContext(ctx, query, e.tenant, r.account, r.botID, e.id, e.lease, r.now().UnixMilli())
+		if err != nil {
+			return err
+		}
+		var active int
+		if err := row.Scan(&active); errors.Is(err, sql.ErrNoRows) {
+			return ErrAssistantConflict
+		} else if err != nil {
+			return err
+		}
+		return r.writeReply(ctx, tx.ExecContext, e, reply, callID)
 	}
-	return out, tx.Commit()
 }

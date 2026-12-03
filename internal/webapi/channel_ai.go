@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
@@ -253,7 +254,9 @@ func (s *Server) channelSources(ctx context.Context, c tenant.ManagedChat, p kno
 
 var errChannelEvidenceChanged = errors.New("channel source changed during generation")
 
-func (s *Server) completeAuthorizedChannel(ctx context.Context, c tenant.ManagedChat, p knowledgearchive.ChannelAISettings, question bool, input, price string, limit int, key string, authorize func(context.Context) error) (*billing.Completion, []knowledgearchive.Source, string, error) {
+type channelReplyCheckpoint func(context.Context, *database.TenantTx, string, billing.Completion, []knowledgearchive.Source) error
+
+func (s *Server) completeAuthorizedChannel(ctx context.Context, c tenant.ManagedChat, p knowledgearchive.ChannelAISettings, question bool, input, price string, limit int, key string, authorize func(context.Context) error, save channelReplyCheckpoint) (*billing.Completion, []knowledgearchive.Source, string, error) {
 	if authorize == nil || s.billingSvc == nil {
 		return nil, nil, "", billing.ErrInferenceConfig
 	}
@@ -267,6 +270,12 @@ func (s *Server) completeAuthorizedChannel(ctx context.Context, c tenant.Managed
 	req := billing.CompletionRequest{Prompt: prompt, CredentialID: p.CredentialID, Model: p.Model, PriceVersion: price}
 	var sources []knowledgearchive.Source
 	var method string
+	var checkpoint billing.ChannelResultCheckpoint
+	if save != nil {
+		checkpoint = func(ctx context.Context, tx *database.TenantTx, callID string, reply billing.Completion) error {
+			return save(ctx, tx, callID, reply, sources)
+		}
+	}
 	var model llm.AIConfig
 	if p.CredentialID == "" {
 		model = s.channelPlatformModel(p.Model, question)
@@ -288,9 +297,14 @@ func (s *Server) completeAuthorizedChannel(ctx context.Context, c tenant.Managed
 		}
 		user, _ := tenant.FromContext(call)
 		return channelPrompt(question, prompt, user.Locale, sources)
-	})
+	}, checkpoint)
 	if err != nil {
 		return nil, nil, "", err
+	}
+	if save != nil {
+		// Telegram workers recheck authorization and source revisions before each
+		// part is delivered. The checkpoint only stores the private reply.
+		return result, sources, method, nil
 	}
 	if err := authorize(ctx); err != nil {
 		return nil, nil, "", err
@@ -368,7 +382,7 @@ func (s *Server) handleChannelAI(w http.ResponseWriter, r *http.Request) {
 			return tenant.ErrCrossTenantAccess
 		}
 		return nil
-	})
+	}, nil)
 	if err != nil {
 		s.channelAIError(w, err)
 		return

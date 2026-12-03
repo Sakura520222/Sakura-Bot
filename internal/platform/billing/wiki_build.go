@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -21,5 +22,12 @@ func (s *Service) CompleteWiki(ctx context.Context, vault *BYOKStore, platform l
 	if tc.CommunityID == "" || len(jobID) != 32 || asset == "" || prepare == nil || save == nil || stage != "generate" && stage != "review" {
 		return nil, ErrInferenceInput
 	}
-	return s.complete(ctx, vault, platform, req, WikiCallKey(jobID, stage), SettleRequest{FeatureCode: "wiki_" + stage, CommunityID: tc.CommunityID, ManagedChatID: asset}, prepare, nil, nil, save)
+	opts := completionOptions{
+		exactKey:      true,
+		singleAttempt: true,
+		checkpoint: func(ctx context.Context, tx *database.TenantTx, id string, result Completion) error {
+			return save(ctx, tx, id, result.Content)
+		},
+	}
+	return s.complete(ctx, vault, platform, req, WikiCallKey(jobID, stage), SettleRequest{FeatureCode: "wiki_" + stage, CommunityID: tc.CommunityID, ManagedChatID: asset}, prepare, nil, nil, opts)
 }

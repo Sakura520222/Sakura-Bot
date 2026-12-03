@@ -5,7 +5,12 @@ package webapi
 import (
 	"context"
 	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -13,9 +18,6 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/go-telegram/bot/models"
-	"net/http"
-	"strconv"
-	"strings"
 )
 
 // A grant only exposes the main Bot's currently authorized source. The
@@ -44,42 +46,53 @@ func (s *Server) CheckTelegramSource(ctx context.Context, chatID int64) error {
 	return botingress.ErrAssistantGrant
 }
 
-func (s *Server) AnswerTelegram(ctx context.Context, g botingress.AssistantGrant, operation, prompt, key string, verify func(context.Context) error) (string, []knowledgearchive.Source, error) {
+func (s *Server) AnswerTelegram(ctx context.Context, g botingress.AssistantGrant, operation, prompt, key string, verify func(context.Context) error, save botingress.AssistantReplyCheckpoint) error {
+	if save == nil {
+		return billing.ErrInferenceConfig
+	}
 	ctx = knowledgearchive.ForTelegram(ctx)
 	tc, err := tenant.RequireContext(ctx)
 	if err != nil || tc.TenantID != g.Tenant || tc.CommunityID != g.Community {
-		return "", nil, tenant.ErrCrossTenantAccess
+		return tenant.ErrCrossTenantAccess
 	}
 	c := tenant.ManagedChat{ID: g.Source, CommunityID: g.Community, TenantID: g.Tenant, ChatType: tenant.ChatTypeChannel, TelegramChatID: g.SourceChat, Enabled: true}
 	p, err := s.deps.KnowledgeArchive.ChannelAI(ctx, c)
 	if err != nil {
-		return "", nil, err
+		return err
 	}
 	question := operation == "ask"
 	if err := s.CheckTelegramSource(ctx, g.SourceChat); err != nil {
-		return "", nil, err
+		return err
 	}
 	if !p.Archived || p.Version != g.ChannelVersion || question && (!g.Ask || !p.Assistant) || !question && (operation != "summary" || !g.Summary || !p.Summary) {
-		return "", nil, botingress.ErrAssistantGrant
+		return botingress.ErrAssistantGrant
 	}
 	limit := 20
 	if question {
 		limit = 6
 	}
-	res, sources, _, err := s.completeAuthorizedChannel(ctx, c, p, question, prompt, g.PriceVersion, limit, key, verify)
-	if err != nil {
-		return "", nil, err
-	}
+	_, _, _, err = s.completeAuthorizedChannel(ctx, c, p, question, prompt, g.PriceVersion, limit, key, verify,
+		func(ctx context.Context, tx *database.TenantTx, callID string, reply billing.Completion, sources []knowledgearchive.Source) error {
+			if len(sources) == 0 {
+				return knowledgearchive.ErrNoSources
+			}
+			text := formatTelegramAssistantReply(reply, g.Locale, c.TelegramChatID, sources)
+			return save(ctx, tx, callID, text, sources)
+		})
+	return err
+}
+
+func formatTelegramAssistantReply(res billing.Completion, locale string, chatID int64, sources []knowledgearchive.Source) string {
 	var answer strings.Builder
 	answer.WriteString(res.Content)
 	switch res.FinishReason {
 	case "length", "content_filter":
 		answer.WriteString("\n\n")
-		answer.WriteString(i18n.TLang(g.Locale, "ai.completion.finish."+res.FinishReason, nil))
+		answer.WriteString(i18n.TLang(locale, "ai.completion.finish."+res.FinishReason, nil))
 	}
 	answer.WriteString("\n\n")
-	answer.WriteString(i18n.TLang(g.Locale, "assistant.sources", nil))
-	raw, ok := strings.CutPrefix(strconv.FormatInt(c.TelegramChatID, 10), "-100")
+	answer.WriteString(i18n.TLang(locale, "assistant.sources", nil))
+	raw, ok := strings.CutPrefix(strconv.FormatInt(chatID, 10), "-100")
 	for _, src := range sources {
 		answer.WriteString("\n[")
 		id := strconv.FormatInt(src.MessageID, 10)
@@ -92,7 +105,7 @@ func (s *Server) AnswerTelegram(ctx context.Context, g botingress.AssistantGrant
 			answer.WriteString(id)
 		}
 	}
-	return answer.String(), sources, nil
+	return answer.String()
 }
 func (s *Server) registerAssistantGrants(mux *http.ServeMux) {
 	const p = "/api/v1/communities/{community_id}/managed-chats/{asset_id}/assistant"
