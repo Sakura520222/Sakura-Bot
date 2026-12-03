@@ -523,6 +523,13 @@ func (s *Server) handleGetCommands(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleExecuteCommand(w http.ResponseWriter, r *http.Request) {
 	opID := strings.TrimSpace(r.PathValue("operation_id"))
+	if s.deployMode() == deployModeSaaS {
+		switch opID {
+		case "restart", "shutdown", "update", "db_clear":
+			writeHTTPError(w, http.StatusForbidden, "SaaS 托管模式禁止通过命令执行宿主机进程操作或清空数据库")
+			return
+		}
+	}
 	if s.deps.CommandRouter == nil {
 		writeHTTPError(w, http.StatusServiceUnavailable, "命令路由器未初始化")
 		return

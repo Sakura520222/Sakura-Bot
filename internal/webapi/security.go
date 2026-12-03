@@ -228,7 +228,7 @@ func (s *Server) canManageOriginalWiki(u WebUIUser, tc tenant.Context) bool {
 // 只读的运行状态探针除外，它由工作台总览展示给默认租户管理者。
 func (s *Server) isPlatformOperationRequest(r *http.Request) bool {
 	path := r.URL.Path
-	if isLegacyDatabaseTablePath(path) {
+	if isLegacyDatabaseTablePath(path) || path == "/api/commands" || strings.HasPrefix(path, "/api/commands/") {
 		return true
 	}
 	return strings.HasPrefix(path, "/api/system/") && path != "/api/system/status"
