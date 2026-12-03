@@ -25,6 +25,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/audit"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
 )
@@ -709,12 +710,23 @@ func writeUserBotOperation(w http.ResponseWriter, result mtproto.JoinLeaveResult
 }
 
 func (s *Server) recordAudit(r *http.Request, action, target, paramsSummary string, success bool, message string, durationMS int) {
-	if s.deps.DB == nil {
+	if s.deps.DB == nil || s.deps.DB.DB == nil {
 		return
 	}
 	actor := "unknown"
 	if u, ok := UserFromContext(r.Context()); ok && u.UserID != "" {
 		actor = u.UserID
+	}
+	if s.deployMode() == deployModeSaaS {
+		entry := audit.Entry{Action: action, Actor: actor, Target: target, Success: success}
+		appendAudit := audit.AppendTenant
+		if s.platformAuditRequest(r) {
+			appendAudit = audit.AppendPlatform
+		}
+		if err := appendAudit(r.Context(), s.deps.DB.PlatformDB(), entry); err != nil && s.logger != nil {
+			s.logger.WarnContext(r.Context(), "无法写入 SaaS 审计记录", "action", action, "error_type", fmt.Sprintf("%T", err))
+		}
+		return
 	}
 	_ = s.deps.DB.RecordAuditLog(r.Context(), db.AuditEntry{
 		Action:        action,
@@ -725,4 +737,12 @@ func (s *Server) recordAudit(r *http.Request, action, target, paramsSummary stri
 		Message:       message,
 		DurationMs:    durationMS,
 	})
+}
+
+func (s *Server) platformAuditRequest(r *http.Request) bool {
+	path := r.URL.Path
+	// These legacy AI routes use the platform-owner gate in authMiddleware.
+	return strings.HasPrefix(path, "/api/v1/admin/") || s.isPlatformOperationRequest(r) ||
+		path == "/api/ai/config" || path == "/api/ai/profiles" ||
+		path == "/api/ai/providers" || strings.HasPrefix(path, "/api/ai/providers/")
 }

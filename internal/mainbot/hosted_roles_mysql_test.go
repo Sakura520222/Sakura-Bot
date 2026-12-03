@@ -5,11 +5,13 @@ package mainbot
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/audit"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/automation"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
@@ -130,8 +133,11 @@ func TestMySQLHostedPlatformRoles(t *testing.T) {
 		t.Fatal("Web service was not ready")
 		return nil, ""
 	}
-	cfg, _ := web()
-	_, _ = web()
+	cfg, first := web()
+	_, second := web()
+	t.Run("fresh control plane audit and analytics", func(t *testing.T) {
+		exerciseFreshControlPlaneAudit(t, ctx, cfg, rawDB, first, second)
+	})
 	uid := database.NewUUIDv7Hex()
 	tid, cid := tenant.DefaultTenantID, tenant.DefaultCommunityID
 	for _, q := range []string{"INSERT INTO platform_users(id,username,display_name) VALUES('" + uid + "','" + uid + "','fixture')", "INSERT INTO tenant_members(tenant_id,user_id,role,status) VALUES('" + tid + "','" + uid + "','tenant_owner','active')"} {
@@ -182,4 +188,143 @@ func TestMySQLHostedPlatformRoles(t *testing.T) {
 		time.Sleep(75 * time.Millisecond)
 	}
 	t.Fatal("headless worker did not complete the queued work")
+}
+
+func exerciseFreshControlPlaneAudit(t *testing.T, ctx context.Context, cfg *config.Config, db *sql.DB, first, second string) {
+	t.Helper()
+	const ownerName, ownerPassword = "roleauditowner", "SyntheticRoleOwner2026!"
+	const tenantName, tenantPassword = "roleaudituser", "SyntheticRoleUser2026!"
+	const inviteCode = "ROLE-AUDIT-FIXTURE"
+	const auditPath = "/api/v1/admin/audit-events"
+	passwordPath := filepath.Join(t.TempDir(), "owner-password")
+	if err := os.WriteFile(passwordPath, []byte(ownerPassword+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := BootstrapOwner(ctx, cfg, ownerName, passwordPath); err != nil {
+		t.Fatal(err)
+	}
+	var legacySummaries int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.TABLES
+		WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='summaries'`).Scan(&legacySummaries); err != nil || legacySummaries != 0 {
+		t.Fatalf("standalone fixture unexpectedly has legacy summaries: %d %v", legacySummaries, err)
+	}
+	newClient := func() *http.Client {
+		t.Helper()
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &http.Client{Jar: jar, Timeout: 5 * time.Second}
+	}
+	request := func(client *http.Client, origin, method, path, body string, want int) json.RawMessage {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, origin+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", origin)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		var response struct {
+			Code string
+			Data json.RawMessage
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&response); err != nil || resp.StatusCode != want {
+			t.Fatalf("%s %s: status %d code %s, want %d: %v", method, path, resp.StatusCode, response.Code, want, err)
+		}
+		if want < 400 && response.Code != "OK" {
+			t.Fatalf("%s %s returned code %s", method, path, response.Code)
+		}
+		return response.Data
+	}
+	type principal struct {
+		UserID          string `json:"user_id"`
+		TenantID        string `json:"tenant_id"`
+		IsPlatformOwner bool   `json:"is_platform_owner"`
+	}
+	login := func(client *http.Client, origin, user, password string) principal {
+		t.Helper()
+		payload := fmt.Sprintf(`{"username":%q,"password":%q}`, user, password)
+		var p principal
+		if err := json.Unmarshal(request(client, origin, http.MethodPost, "/api/v1/auth/login", payload, http.StatusOK), &p); err != nil || p.UserID == "" || p.TenantID == "" {
+			t.Fatalf("missing identity after password login: %v", err)
+		}
+		return p
+	}
+	owner := newClient()
+	ownerPrincipal := login(owner, first, ownerName, ownerPassword)
+	if !ownerPrincipal.IsPlatformOwner || ownerPrincipal.TenantID != tenant.DefaultTenantID {
+		t.Fatal("bootstrapped owner lacks the platform role")
+	}
+	var ownerSession struct {
+		principal
+		Authenticated     bool `json:"authenticated"`
+		LegacyAdminAccess bool `json:"legacy_admin_access"`
+	}
+	if err := json.Unmarshal(request(owner, second, http.MethodGet, "/api/v1/auth/session", "", http.StatusOK), &ownerSession); err != nil ||
+		!ownerSession.Authenticated || ownerSession.principal != ownerPrincipal || ownerSession.LegacyAdminAccess {
+		t.Fatalf("standalone replica did not recognize the owner session or exposed legacy administration: %v", err)
+	}
+	invite := fmt.Sprintf(`{"code":%q,"max_uses":1,"ttl_hours":1}`, inviteCode)
+	request(owner, second, http.MethodPost, "/api/v1/admin/invites", invite, http.StatusCreated)
+
+	member := newClient()
+	register := fmt.Sprintf(`{"invite_code":%q,"username":%q,"password":%q,"display_name":"Audit fixture","tenant_name":"Audit fixture","locale":"en-US"}`,
+		inviteCode, tenantName, tenantPassword)
+	request(member, second, http.MethodPost, "/api/v1/auth/register", register, http.StatusCreated)
+	memberPrincipal := login(member, first, tenantName, tenantPassword)
+	if memberPrincipal.IsPlatformOwner || memberPrincipal.TenantID == ownerPrincipal.TenantID {
+		t.Fatal("invited user did not get an independent ordinary tenant")
+	}
+	var metrics struct {
+		Days        int
+		Communities []struct{ ID string }
+	}
+	if err := json.Unmarshal(request(member, second, http.MethodGet, "/api/v1/analytics", "", http.StatusOK), &metrics); err != nil ||
+		metrics.Days != 30 || len(metrics.Communities) != 1 || metrics.Communities[0].ID == "" || metrics.Communities[0].ID == tenant.DefaultCommunityID {
+		t.Fatalf("fresh tenant analytics returned the wrong scope: %+v %v", metrics, err)
+	}
+	if data := request(member, second, http.MethodGet, auditPath, "", http.StatusForbidden); len(data) != 0 {
+		t.Fatal("ordinary tenant received platform audit data")
+	}
+
+	const tenantOnlyAction = "fixture.tenant_only"
+	scoped := tenant.WithContext(ctx, tenant.Context{TenantID: memberPrincipal.TenantID, ActorID: memberPrincipal.UserID})
+	if err := audit.AppendTenant(scoped, database.NewPlatformDB(db), audit.Entry{Action: tenantOnlyAction, Actor: memberPrincipal.UserID, Success: true}); err != nil {
+		t.Fatal(err)
+	}
+	var events audit.Page
+	if err := json.Unmarshal(request(owner, second, http.MethodGet, auditPath, "", http.StatusOK), &events); err != nil {
+		t.Fatal(err)
+	}
+	wanted := map[string]bool{"auth.login": false, "platform_invite.create": false}
+	for _, event := range events.Items {
+		if event.Action == tenantOnlyAction {
+			t.Fatal("tenant audit event appeared on the platform feed")
+		}
+		if _, relevant := wanted[event.Action]; !relevant || event.Actor != ownerPrincipal.UserID {
+			continue
+		}
+		if wanted[event.Action] || event.ID == "" || event.CreatedAt.IsZero() || !event.Success {
+			t.Fatalf("invalid platform audit event for %s", event.Action)
+		}
+		var persisted int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_events WHERE event_id=? AND tenant_id IS NULL
+			AND scope='platform' AND actor_id=? AND action=? AND success=TRUE`, event.ID, ownerPrincipal.UserID, event.Action).
+			Scan(&persisted); err != nil || persisted != 1 {
+			t.Fatalf("platform audit event %s was not stored with platform scope: %d %v", event.Action, persisted, err)
+		}
+		wanted[event.Action] = true
+	}
+	for action, seen := range wanted {
+		if !seen {
+			t.Fatalf("missing platform audit event %s", action)
+		}
+	}
 }

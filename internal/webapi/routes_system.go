@@ -19,6 +19,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
 	"github.com/Sakura520222/Sakura-Bot/internal/process"
 	"github.com/Sakura520222/Sakura-Bot/internal/version"
 )
@@ -86,7 +87,12 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		cacheSize = len(selectedClient.LinkedChatCacheChannels())
 	}
 	audit := map[string]any{"recent_count": 0}
-	if store := s.deps.DB; store != nil && store.DB != nil {
+	showAudit := true
+	if s.deployMode() == deployModeSaaS {
+		w.Header().Set("Cache-Control", "no-store")
+		showAudit = rbac.Authorize(s.rbacSubject(r), rbac.PermPlatformAdmin, rbac.Resource{}) == nil
+	}
+	if store := s.deps.DB; showAudit && store != nil && store.DB != nil {
 		rows, err := store.ListAuditLogs(r.Context(), 5)
 		if err != nil {
 			s.logger.Warn("无法读取运维审计摘要", "error", err)
@@ -420,6 +426,10 @@ func (s *Server) handleSystemDatabaseStatus(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleSystemCleanup(action, label string, cleanup func(*db.Manager, context.Context, int) (int64, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if action == "audit_logs" && s.deployMode() == deployModeSaaS {
+			writeHTTPError(w, http.StatusForbidden, "SaaS 禁止清理旧审计记录")
+			return
+		}
 		start := time.Now()
 		body := struct {
 			Days int `json:"days"`
@@ -540,6 +550,9 @@ func recentLogLines(path string, count int, level, keyword string) ([]string, er
 }
 
 func (s *Server) handleSystemAuditLogs(w http.ResponseWriter, r *http.Request) {
+	if s.deployMode() == deployModeSaaS {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	query := wikiQuery{request: r}
 	limit := query.number("limit", 50, 1, 200)
 	if !query.valid(w) {

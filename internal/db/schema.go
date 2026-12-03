@@ -20,23 +20,10 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 )
 
-const systemAuditDDL = `CREATE TABLE IF NOT EXISTS system_audit_logs (
-                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    tenant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '` + tenant.DefaultTenantID + `',
-                    action VARCHAR(100) NOT NULL,
-                    actor VARCHAR(100) NOT NULL,
-                    target VARCHAR(500),
-                    params_summary TEXT,
-                    success BOOLEAN DEFAULT TRUE,
-                    message TEXT,
-                    duration_ms INT DEFAULT 0,
-                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                    INDEX idx_system_audit_created (created_at DESC),
-                    INDEX idx_system_audit_action (action),
-                    INDEX idx_system_audit_actor (actor)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+const systemAuditDDL = tenantstore.SystemAuditCompatDDL
 
 // EnsureAuditSchema also supports a control plane deployed without the legacy bot schema.
 func (m *Manager) EnsureAuditSchema(ctx context.Context) error {

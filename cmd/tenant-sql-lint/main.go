@@ -77,6 +77,7 @@ var tenantScopedTables = map[string]struct{}{
 	"business_role_grants":            {},
 	"business_role_audit":             {},
 	"team_audit_events":               {},
+	"audit_events":                    {},
 	"managed_chats":                   {},
 	"managed_chat_takeover_requests":  {},
 	"managed_chat_takeover_notices":   {},

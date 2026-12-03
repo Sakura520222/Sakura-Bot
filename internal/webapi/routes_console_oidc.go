@@ -168,6 +168,7 @@ func (s *Server) finishConsoleOIDC(w http.ResponseWriter, r *http.Request, cfg w
 		fail("unavailable")
 		return
 	}
+	s.recordAuthAudit(r, &sess.Principal, "auth.telegram", true)
 	s.setSessionCookie(w, r, sess.AccessToken, int(identity.AccessTokenTTL.Seconds()))
 	s.setRefreshCookie(w, r, sess.RefreshToken, int(identity.RefreshTokenTTL.Seconds()))
 	target := "/login"

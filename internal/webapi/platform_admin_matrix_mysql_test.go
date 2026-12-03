@@ -17,6 +17,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/botcmd"
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/audit"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/breakglass"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -26,6 +27,21 @@ import (
 func TestMySQLTenantOwnerDeniedPlatformAdminMatrix(t *testing.T) {
 	ctx := t.Context()
 	raw := isolatedMySQLWikiStore(t).DB
+	mgr := &db.Manager{DB: raw}
+	const auditMarker = "legacy-audit-sensitive-fixture"
+	if err := mgr.EnsureAuditSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	legacyRow, err := raw.ExecContext(ctx, `INSERT INTO system_audit_logs
+		(tenant_id,action,actor,message,created_at) VALUES(?,'fixture.retained','fixture',?,'2000-01-01 00:00:00')`,
+		tenant.DefaultTenantID, auditMarker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyID, err := legacyRow.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
 	migrate, err := database.NewMigrationRunner(tenantstore.P0Migrations()...)
 	if err != nil {
 		t.Fatal(err)
@@ -34,7 +50,6 @@ func TestMySQLTenantOwnerDeniedPlatformAdminMatrix(t *testing.T) {
 	if _, err := migrate.Apply(ctx, raw); err != nil {
 		t.Fatal(err)
 	}
-	mgr := &db.Manager{DB: raw}
 	pltf := mgr.PlatformDB()
 	repo := tenantstore.NewRepository(pltf)
 	ident := identity.NewService(pltf, database.DialectMySQL)
@@ -119,6 +134,86 @@ func TestMySQLTenantOwnerDeniedPlatformAdminMatrix(t *testing.T) {
 	}
 	checkTenantSession(foreignSession, tenant.RoleTenantOwner, false)
 	checkTenantSession(defaultAdminSession, tenant.RoleTenantAdmin, true)
+
+	t.Run("legacy audit remains owner only", func(t *testing.T) {
+		const statusPath = "/api/system/status"
+		const historyPath = "/api/system/audit-logs"
+
+		w := request(t, http.MethodGet, statusPath, "", defaultAdminSession)
+		var status struct {
+			Data struct {
+				Status string
+				Audit  struct {
+					RecentCount int `json:"recent_count"`
+					Recent      []db.AuditRow
+				}
+			}
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &status) != nil || status.Data.Status == "" {
+			t.Fatalf("default tenant admin could not read the working status endpoint: %d %s", w.Code, w.Body)
+		}
+		if status.Data.Audit.RecentCount != 0 || len(status.Data.Audit.Recent) != 0 || strings.Contains(w.Body.String(), auditMarker) {
+			t.Fatalf("status exposed historical audit data to the default tenant admin: %s", w.Body)
+		}
+
+		w = request(t, http.MethodGet, historyPath, "", defaultAdminSession)
+		if w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), auditMarker) {
+			t.Fatalf("history did not deny the default tenant admin: %d %s", w.Code, w.Body)
+		}
+		w = request(t, http.MethodGet, historyPath, "", platformSession)
+		var history struct {
+			Data struct{ Items []db.AuditRow }
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &history) != nil ||
+			!slices.ContainsFunc(history.Data.Items, func(row db.AuditRow) bool {
+				return row.ID == legacyID && row.Message == auditMarker
+			}) {
+			t.Fatalf("platform owner could not read the historical audit row: %d %s", w.Code, w.Body)
+		}
+
+		w = request(t, http.MethodPost, "/api/system/database/cleanup/audit-logs", `{"days":1}`, platformSession)
+		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "SaaS 禁止清理旧审计记录") {
+			t.Fatalf("SaaS did not deny the platform owner's legacy audit cleanup: %d %s", w.Code, w.Body)
+		}
+		var message string
+		if err := raw.QueryRowContext(ctx, "SELECT message FROM system_audit_logs WHERE id=? AND tenant_id=?",
+			legacyID, tenant.DefaultTenantID).Scan(&message); err != nil || message != auditMarker {
+			t.Fatalf("denied cleanup did not preserve the historical row: %q, %v", message, err)
+		}
+	})
+
+	t.Run("team audit is tenant scoped", func(t *testing.T) {
+		samples := []struct {
+			session *identity.SessionTokens
+			entry   audit.Entry
+		}{
+			{defaultAdminSession, audit.Entry{Action: "fixture.default", Actor: defaultAdminSession.Principal.UserID, Target: database.NewUUIDv7Hex(), Success: true}},
+			{foreignSession, audit.Entry{Action: "fixture.foreign", Actor: foreignSession.Principal.UserID, Target: database.NewUUIDv7Hex(), Success: true}},
+		}
+		for _, sample := range samples {
+			p := sample.session.Principal
+			scoped := tenant.WithContext(ctx, tenant.Context{TenantID: p.TenantID, ActorID: p.UserID})
+			if err := audit.AppendTenant(scoped, pltf, sample.entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := audit.AppendPlatform(ctx, pltf, audit.Entry{Action: "fixture.platform", Actor: platform.UserID, Success: true}); err != nil {
+			t.Fatal(err)
+		}
+		for _, sample := range samples {
+			w := request(t, http.MethodGet, "/api/v1/team/audit-events", "", sample.session)
+			var feed struct{ Data audit.Page }
+			if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" ||
+				json.Unmarshal(w.Body.Bytes(), &feed) != nil || len(feed.Data.Items) != 1 || feed.Data.Next != "" {
+				t.Fatalf("%s did not receive exactly one scoped audit item: %d %s", sample.session.Principal.Username, w.Code, w.Body)
+			}
+			item := feed.Data.Items[0]
+			if item.ID == "" || item.CreatedAt.IsZero() || item.Action != sample.entry.Action ||
+				item.Actor != sample.entry.Actor || item.Target != sample.entry.Target || item.Success != sample.entry.Success {
+				t.Fatalf("%s received an unexpected audit item: %+v", sample.session.Principal.Username, item)
+			}
+		}
+	})
 
 	// Use a real ticket for the intentionally indistinguishable Break-Glass 404s.
 	defaultOwner := tenant.WithContext(ctx, tenant.DefaultSelfHostedContext(platform.UserID, "en-US"))

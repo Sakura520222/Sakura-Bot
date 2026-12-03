@@ -68,6 +68,7 @@ func responseRequestID(w http.ResponseWriter) string {
 
 func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	s.registerWikiSpaceRoutes(mux)
+	s.registerOperationAudit(mux)
 	// 健康探针（RFC §15.3：区分 liveness 与 readiness）
 	mux.HandleFunc("GET /api/health/live", s.handleHealthLive)
 	mux.HandleFunc("GET /api/health/ready", s.handleHealthReady)
@@ -429,6 +430,7 @@ func (s *Server) handleV1AuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeV1Error(w, http.StatusInternalServerError, "SESSION_ISSUE_FAILED", "管理员已创建但签发会话失败，请直接登录", nil)
 		return
 	}
+	s.recordAuthAudit(r, &sess.Principal, "auth.setup", true)
 	s.setSessionCookie(w, r, sess.AccessToken, int(identity.AccessTokenTTL.Seconds()))
 	s.setRefreshCookie(w, r, sess.RefreshToken, int(identity.RefreshTokenTTL.Seconds()))
 	writeV1OK(w, http.StatusCreated, map[string]any{
@@ -469,9 +471,11 @@ func (s *Server) handleV1AuthLogin(w http.ResponseWriter, r *http.Request) {
 				writeV1Error(w, http.StatusForbidden, "NO_TENANT_MEMBERSHIP", err.Error(), nil)
 				return
 			}
+			s.recordAuthAudit(r, nil, "auth.login", false)
 			writeV1Error(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "用户名或密码错误", nil)
 			return
 		}
+		s.recordAuthAudit(r, &sess.Principal, "auth.login", true)
 		s.setSessionCookie(w, r, sess.AccessToken, int(identity.AccessTokenTTL.Seconds()))
 		s.setRefreshCookie(w, r, sess.RefreshToken, int(identity.RefreshTokenTTL.Seconds()))
 		writeV1OK(w, http.StatusOK, map[string]any{
@@ -538,10 +542,15 @@ func (s *Server) handleV1AuthLogout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	access, refresh := extractSessionCookie(r), extractRefreshCookie(r)
 	if s.identitySvc != nil && (access != "" || refresh != "") {
+		var principal *identity.Principal
+		if s.deployMode() == deployModeSaaS && access != "" {
+			principal, _ = s.identitySvc.VerifyAccessSession(r.Context(), access)
+		}
 		if err := s.identitySvc.RevokePresentedSessions(r.Context(), access, refresh); err != nil {
 			writeSessionRevokeError(w)
 			return
 		}
+		s.recordAuthAudit(r, principal, "auth.logout", true)
 	}
 	s.clearSessionCookies(w, r)
 	writeV1OK(w, http.StatusOK, map[string]any{"logged_out": true}, "已安全退出")

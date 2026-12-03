@@ -84,6 +84,7 @@ func (s *Server) handleV1AuthRefresh(w http.ResponseWriter, r *http.Request) {
 		writeV1Error(w, http.StatusUnauthorized, "SESSION_INVALID", "会话已失效，请重新登录", nil)
 		return
 	}
+	s.recordAuthAudit(r, &sess.Principal, "auth.refresh", true)
 	s.setSessionCookie(w, r, sess.AccessToken, int(identity.AccessTokenTTL.Seconds()))
 	s.setRefreshCookie(w, r, sess.RefreshToken, int(identity.RefreshTokenTTL.Seconds()))
 	writeV1OK(w, http.StatusOK, map[string]any{
@@ -110,6 +111,10 @@ func (s *Server) handleV1AuthLogoutAll(w http.ResponseWriter, r *http.Request) {
 			writeSessionRevokeError(w)
 			return
 		}
+		tc, _ := tenant.FromContext(r.Context())
+		s.recordAuthAudit(r, &identity.Principal{
+			UserID: u.UserID, TenantID: tc.TenantID, IsPlatformOwner: u.IsPlatformOwner,
+		}, "auth.logout_all", true)
 	}
 	s.clearSessionCookies(w, r)
 	writeV1OK(w, http.StatusOK, map[string]any{"logged_out_all": true}, "已全端安全登出")
@@ -159,6 +164,7 @@ func (s *Server) handleV1AuthRegister(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.recordAuthAudit(r, &sess.Principal, "auth.register", true)
 	s.setSessionCookie(w, r, sess.AccessToken, int(identity.AccessTokenTTL.Seconds()))
 	s.setRefreshCookie(w, r, sess.RefreshToken, int(identity.RefreshTokenTTL.Seconds()))
 	writeV1OK(w, http.StatusCreated, map[string]any{
