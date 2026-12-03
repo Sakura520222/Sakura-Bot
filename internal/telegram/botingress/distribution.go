@@ -140,6 +140,9 @@ func (r *Runtime) RunOriginalDistribution(ctx context.Context) error {
 	for range 2 {
 		workers.Go(func() error { return r.runDistribution(work, r.distribution.ClaimOriginal) })
 	}
+	if r.originalMedia != nil {
+		workers.Go(func() error { return r.runDistribution(work, r.distribution.ClaimOriginalWithoutMediaRelay) })
+	}
 	return workers.Wait()
 }
 

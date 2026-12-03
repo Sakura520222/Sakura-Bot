@@ -23,6 +23,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/originalwebhook"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 )
 
@@ -33,7 +34,8 @@ func TestMySQLMainInboxIsolatesBusyTenant(t *testing.T) {
 }
 
 func TestMySQLMixedForwardingAndGuardIsolation(t *testing.T) {
-	exerciseMainInboxIsolatesBusyTenant(t, "main-native", true)
+	t.Run("main-native", func(t *testing.T) { exerciseMainInboxIsolatesBusyTenant(t, "main-native", true) })
+	t.Run("main-webhook", func(t *testing.T) { exerciseMainInboxIsolatesBusyTenant(t, "main", true) })
 }
 
 func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForwarding bool) {
@@ -45,6 +47,11 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 		const busyTarget int64 = -1001234567092
 		const busyMessage = 61
 		const deliveredMessage = 1061
+		const webhookPath = "/webhooks/telegram/bot/main"
+		const webhookURL = "https://console.example.test" + webhookPath
+		const webhookSecret = "inbox-isolation"
+		mainWebhook := mixedForwarding && account == "main"
+		useAppeal := account == "main-native" || mainWebhook
 		botID := int64(99)
 		var redisRuntime *Runtime
 		if mixedForwarding && os.Getenv("SAKURA_TEST_REDIS_URL") != "" {
@@ -57,6 +64,7 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 		quietEffects := make(chan string, 2)
 		forwardingEntered := make(chan struct{}, 1)
 		releaseForwarding := make(chan struct{})
+		webhookRegistered := make(chan struct{}, 1)
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			var payload struct {
 				Chat int64 `json:"chat_id"`
@@ -65,6 +73,23 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 				ID   int64 `json:"message_id"`
 			}
 			switch req.URL.Path {
+			case botPrefix + "/setWebhook":
+				var registration struct {
+					URL    string `json:"url"`
+					Secret string `json:"secret_token"`
+					Drop   bool   `json:"drop_pending_updates"`
+				}
+				if !mainWebhook || json.NewDecoder(req.Body).Decode(&registration) != nil ||
+					registration.URL != webhookURL || registration.Secret != webhookSecret || registration.Drop {
+					t.Error("unexpected main Webhook registration")
+					http.Error(w, "unexpected main Webhook registration", http.StatusBadRequest)
+					return
+				}
+				fmt.Fprint(w, `{"ok":true,"result":true}`)
+				select {
+				case webhookRegistered <- struct{}{}:
+				default:
+				}
 			case botPrefix + "/getMe":
 				fmt.Fprintf(w, `{"ok":true,"result":{"id":%d,"is_bot":true,"username":"FixtureBot"}}`, botID)
 			case botPrefix + "/getChat":
@@ -81,7 +106,7 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 				status := "member"
 				if payload.User == botID || payload.Chat == quietGroup && payload.User == quietModerator {
 					status = "administrator"
-				} else if account == "main-native" && payload.Chat == quietGroup && payload.User == quietUser {
+				} else if useAppeal && payload.Chat == quietGroup && payload.User == quietUser {
 					status = "kicked"
 				}
 				fmt.Fprintf(w, `{"ok":true,"result":{"user":{"id":%d,"is_bot":%t},"status":%q,"can_delete_messages":true,"can_post_messages":true}}`, payload.User, payload.User == botID, status)
@@ -145,7 +170,10 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 
 		dir := t.TempDir()
 		env := filepath.Join(dir, ".env")
-		settings := fmt.Sprintf("TELEGRAM_BOT_TOKEN=%d:isolation\nTELEGRAM_WEBHOOK_SECRET=inbox-isolation\n", botID)
+		settings := fmt.Sprintf("TELEGRAM_BOT_TOKEN=%d:isolation\nTELEGRAM_WEBHOOK_SECRET=%s\n", botID, webhookSecret)
+		if mainWebhook {
+			settings += "SAKURA_DEPLOY_MODE=saas\nSAKURA_IN_PLACE=true\nSAKURA_MAIN_TRANSPORT=webhook\nTELEGRAM_WEBHOOK_PUBLIC_URL=" + webhookURL + "\n"
+		}
 		if err := os.WriteFile(env, []byte(settings), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -163,6 +191,28 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
+		mux := http.NewServeMux()
+		if r.Handler != nil {
+			mux.Handle("POST /webhooks/telegram/bot/{account_id}", r.Handler)
+		}
+		postWebhook := func(body, secret string, want int) {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodPost, webhookPath, strings.NewReader(body)).WithContext(ctx)
+			req.Header.Set(botapi.HeaderSecretToken, secret)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req)
+			if w.Code != want {
+				t.Fatalf("Webhook HTTP %d, want %d: %s", w.Code, want, w.Body)
+			}
+		}
+		if mainWebhook {
+			// Come up after cutover so this fixture tests the original receiver's
+			// live Webhook route without taking over an actual Bot.
+			if _, err := db.ExecContext(ctx, `INSERT INTO main_bot_transport(bot_id,mode,changed_ms) VALUES(?,'webhook',?)`, botID, time.Now().UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			r.UseOriginalQueue(originalwebhook.New(database.NewPlatformDB(db), botID, nil, originalwebhook.Policy{}))
+		}
 		newTenant := func(slug string) (context.Context, string) {
 			t.Helper()
 			tenantRecord, community, err := r.repo.CreateTenant(ctx, slug, slug, "en-US", "UTC")
@@ -190,7 +240,21 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := r.NativeMessage(ctx, &mtproto.IncomingMessage{
+			if mainWebhook {
+				body := fmt.Sprintf(`{"update_id":%d,"channel_post":{"message_id":%d,"date":%d,"chat":{"type":"channel","id":%d},"text":"busy forwarding fixture"}}`,
+					busyMessage, busyMessage, time.Now().Add(2*time.Second).Unix(), busySource)
+				postWebhook(body, "wrong-secret", http.StatusUnauthorized)
+				var rejected int
+				if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM original_main_updates WHERE bot_id=? AND update_id=?`, botID, busyMessage).Scan(&rejected); err != nil || rejected != 0 {
+					t.Fatalf("bad Webhook secret left a durable receipt: %d %v", rejected, err)
+				}
+				postWebhook(body, webhookSecret, http.StatusOK)
+				var pinned int
+				if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM original_main_updates WHERE bot_id=? AND update_id=?
+					AND tenant_id=? AND asset_id=? AND status='ignored' AND body IS NULL`, botID, busyMessage, source.TenantID, source.ID).Scan(&pinned); err != nil || pinned != 1 {
+					t.Fatalf("channel post did not pass through the original main Webhook receipt: %d %v", pinned, err)
+				}
+			} else if err := r.NativeMessage(ctx, &mtproto.IncomingMessage{
 				ID: busyMessage, ChatID: busySource, Text: "busy forwarding fixture", Date: time.Now().Add(2 * time.Second), IsBroadcast: true,
 			}, false, false); err != nil {
 				t.Fatal(err)
@@ -220,9 +284,7 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 		}
 		quietAsset := bindGuard(quiet, quietCommunity, quietGroup)
 		interactive := "/start " + managedguard.ManagedAppealStartPrefix + quietAsset.ID
-		mux := http.NewServeMux()
-		if r.Handler != nil {
-			mux.Handle("POST /webhooks/telegram/bot/{account_id}", r.Handler)
+		if !useAppeal {
 			challenge, err := r.onboarding.CreateBindChallenge(quiet, quietCommunity, r.botID, "FixtureBot")
 			if err != nil {
 				t.Fatal(err)
@@ -244,13 +306,7 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 			}
 			body := fmt.Sprintf(`{"update_id":%d,"message":{"message_id":%d,"date":%d,"chat":{"type":%q,"id":%d},"from":{"id":%d},"text":%q}}`,
 				id, id, date.Unix(), chatType, chatID, user, message)
-			req := httptest.NewRequest("POST", "/webhooks/telegram/bot/main", strings.NewReader(body)).WithContext(ctx)
-			req.Header.Set(botapi.HeaderSecretToken, "inbox-isolation")
-			w := httptest.NewRecorder()
-			mux.ServeHTTP(w, req)
-			if w.Code != http.StatusOK {
-				t.Fatalf("enqueue %d: HTTP %d", id, w.Code)
-			}
+			postWebhook(body, webhookSecret, http.StatusOK)
 		}
 
 		otherAccount := "main-native"
@@ -270,6 +326,13 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 				t.Error(err)
 			}
 		}()
+		if mainWebhook {
+			select {
+			case <-webhookRegistered:
+			case <-ctx.Done():
+				t.Fatal("original main Webhook was not registered")
+			}
+		}
 		var forwardingDone chan struct{}
 		var forwarded bool
 		var forwardingErr error
@@ -349,7 +412,8 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForw
 			for {
 				var completed int
 				if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM telegram_webhook_inbox
-					WHERE account_id=? AND bot_id=? AND tenant_id=? AND kind IN ('guard',?) AND status='done'`,
+					WHERE account_id=? AND bot_id=? AND tenant_id=? AND status='done'
+					AND ((update_id=7 AND kind='guard') OR (update_id=8 AND kind=?))`,
 					account, r.botID, quietTenant, appealStart).Scan(&completed); err != nil {
 					t.Fatal(err)
 				}

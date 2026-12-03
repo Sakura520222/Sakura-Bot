@@ -394,16 +394,26 @@ func albumMappings(ctx context.Context, tx *database.TenantTx, r Rule, m Mapping
 }
 
 func (s *Store) Claim(ctx context.Context, bot int64) (*Batch, error) {
-	return s.claimDelivery(ctx, bot, "", "", false)
+	return s.claimDelivery(ctx, bot, "", "", false, false)
 }
 
 // ClaimOriginal keeps copies collected by the local UserBot on the process
 // that can verify its connection. Shared workers still recover expired fences.
 func (s *Store) ClaimOriginal(ctx context.Context, bot int64) (*Batch, error) {
+	return s.claimOriginal(ctx, bot, false)
+}
+
+// ClaimOriginalWithoutMediaRelay reserves ordinary delivery capacity while the
+// original workers prepare large attachments under their existing leases.
+func (s *Store) ClaimOriginalWithoutMediaRelay(ctx context.Context, bot int64) (*Batch, error) {
+	return s.claimOriginal(ctx, bot, true)
+}
+
+func (s *Store) claimOriginal(ctx context.Context, bot int64, withoutMediaRelay bool) (*Batch, error) {
 	if s.originalUserBot == nil || !s.originalUserBot() {
 		return nil, nil
 	}
-	return s.claimDelivery(ctx, bot, tenant.DefaultTenantID, OriginalUserBotID, false)
+	return s.claimDelivery(ctx, bot, tenant.DefaultTenantID, OriginalUserBotID, false, withoutMediaRelay)
 }
 
 func (s *Store) ClaimNative(ctx context.Context, bot int64, collector string) (*Batch, error) {
@@ -422,7 +432,7 @@ func (s *Store) ClaimNative(ctx context.Context, bot int64, collector string) (*
 			return nil, nil
 		}
 	}
-	return s.claimDelivery(ctx, bot, tid, collector, true)
+	return s.claimDelivery(ctx, bot, tid, collector, true, false)
 }
 
 const nativePublicationSQL = `(r.external_source IS NOT NULL AND r.mode='native' AND m.target_message_id=0 AND m.source_deleted=FALSE)`
@@ -460,10 +470,13 @@ func NativeWorkerDue(bot int64, clock string) string {
    AND m.bot_id=` + strconv.FormatInt(bot, 10) + ` AND m.sync_status IN ('pending','working') AND m.due_at<=` + clock + deliveryReadySQL + deliveryTargetIdleSQL(clock) + ")"
 }
 
-func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collector string, native bool) (*Batch, error) {
+type deliveryCandidate struct {
+	tenant, community, rule string
+	message                 int64
+}
+
+func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collector string, native, withoutMediaRelay bool) (*Batch, error) {
 	now := s.now().UnixMilli()
-	var tid, community, id string
-	var msg int64
 	selector := "(m.sync_status='sending' OR (COALESCE(r.source_userbot,'')<>? AND NOT " + nativePublicationSQL + "))"
 	args := []any{bot, now, OriginalUserBotID}
 	if collector != "" {
@@ -481,20 +494,63 @@ func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collecto
 	}
 	args = append(args, now)
 	// Platform routing only selects IDs. Content and both assets are then locked at tenant scope.
-	err := s.db.Raw().QueryRowContext(ctx, `SELECT m.tenant_id,m.community_id,m.rule_id,m.source_message_id FROM forward_message_mappings m JOIN forwarding_rules r ON r.id=m.rule_id AND r.tenant_id=m.tenant_id
-      JOIN tenants tn ON tn.id=r.tenant_id AND tn.status='active'`+sourceJoins+`
+	routing := ` FROM forward_message_mappings m JOIN forwarding_rules r ON r.id=m.rule_id AND r.tenant_id=m.tenant_id
+      JOIN tenants tn ON tn.id=r.tenant_id AND tn.status='active'` + sourceJoins + `
       JOIN managed_chats dst ON dst.id=r.target_asset AND dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.enabled=TRUE AND dst.chat_type='channel'
-      WHERE `+usableSource+` AND m.bot_id=? AND (r.enabled=TRUE OR m.sync_status='sending') AND m.sync_status IN ('pending','working','sending') AND m.due_at<=?
-      AND (`+selector+`)`+deliveryReadySQL+deliveryTargetIdleSQL("?")+` ORDER BY m.due_at,m.id LIMIT 1`, args...).Scan(&tid, &community, &id, &msg)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+      WHERE ` + usableSource + ` AND m.bot_id=? AND (r.enabled=TRUE OR m.sync_status='sending') AND m.sync_status IN ('pending','working','sending') AND m.due_at<=?
+	  AND (` + selector + `)` + deliveryReadySQL + deliveryTargetIdleSQL("?")
+	const fields = "m.tenant_id,m.community_id,m.rule_id,m.source_message_id"
+	if !withoutMediaRelay {
+		var next deliveryCandidate
+		err := s.db.Raw().QueryRowContext(ctx, "SELECT "+fields+routing+` ORDER BY m.due_at,m.id LIMIT 1`, args...).Scan(&next.tenant, &next.community, &next.rule, &next.message)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return s.claimDeliveryCandidate(ctx, next, bot, now, collector, native, false)
 	}
+
+	// Inspect only the first eligible batch for each destination. A relay at
+	// the head keeps later work for that destination in the original workers.
+	rows, err := s.db.Raw().QueryContext(ctx, `SELECT tenant_id,community_id,rule_id,source_message_id FROM (
+	  SELECT `+fields+`,m.due_at,m.id,ROW_NUMBER() OVER (
+	    PARTITION BY m.tenant_id,m.community_id,m.bot_id,m.target_chat_id ORDER BY m.due_at,m.id
+	  ) AS target_rank`+routing+`
+	) AS targets WHERE target_rank=1 ORDER BY due_at,id`, args...)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
+	var candidates []deliveryCandidate
+	for rows.Next() {
+		var next deliveryCandidate
+		if err := rows.Scan(&next.tenant, &next.community, &next.rule, &next.message); err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, next)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, next := range candidates {
+		batch, err := s.claimDeliveryCandidate(ctx, next, bot, now, collector, native, true)
+		if batch != nil || err != nil {
+			return batch, err
+		}
+	}
+	return nil, nil
+}
+
+func (s *Store) claimDeliveryCandidate(ctx context.Context, next deliveryCandidate, bot, now int64, collector string, native, withoutMediaRelay bool) (*Batch, error) {
+	tid, community, id, msg := next.tenant, next.community, next.rule, next.message
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid, CommunityID: community})
 	var batch *Batch
-	err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+	err := s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
 		r, err := s.lockedForDelivery(ctx, tx, community, id)
 		if errors.Is(err, ErrMissing) {
 			return nil
@@ -577,8 +633,12 @@ func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collecto
 				return err
 			}
 		}
+		usesMediaRelay := b.UsesOriginalMediaRelay()
+		if withoutMediaRelay && usesMediaRelay {
+			return nil
+		}
 		leaseDuration := time.Minute
-		if r.Mode == "smart" || b.UsesOriginalMediaRelay() {
+		if r.Mode == "smart" || usesMediaRelay {
 			leaseDuration = 4 * time.Minute
 		}
 		for _, item := range b.Items {

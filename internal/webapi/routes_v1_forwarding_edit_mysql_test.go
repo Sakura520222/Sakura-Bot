@@ -261,25 +261,27 @@ func TestMySQLOriginalUserBotDeliveryClaims(t *testing.T) {
 		}
 		sameTarget := addCopy(copyRule.Target, -1001789045604, "otheroriginalfixture")
 		independent := addCopy(independentTarget.ID, copyRule.SourceChat, copyRule.External.Username)
-		insert := func(rule distribution.Rule, messageID, due int64) {
+		insert := func(rule distribution.Rule, messageID, due int64, item distribution.Content) {
 			t.Helper()
-			content, err := json.Marshal(distribution.Content{ID: messageID, Kind: "text", Text: "fixture"})
+			item.ID = messageID
+			content, err := json.Marshal(item)
 			if err != nil {
 				t.Fatal(err)
 			}
 			_, err = raw.ExecContext(ctx, `INSERT INTO forward_message_mappings
-				(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,target_chat_id,
+				(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,source_grouped_id,target_chat_id,
 				 bot_id,source_time,source_update,desired_json,applied_json,sync_status,updated_at,due_at)
-				VALUES(?,?,?,?,?,?,?,?,1,1,?,'','pending',1,?)`, database.NewUUIDv7Hex(), rule.Tenant, rule.Community,
-				rule.ID, rule.SourceChat, messageID, rule.TargetChat, botID, string(content), due)
+				VALUES(?,?,?,?,?,?,?,?,?,1,1,?,'','pending',1,?)`, database.NewUUIDv7Hex(), rule.Tenant, rule.Community,
+				rule.ID, rule.SourceChat, messageID, item.Album, rule.TargetChat, botID, string(content), due)
 			if err != nil {
 				t.Fatal(err)
 			}
 		}
-		insert(copyRule, 20, 1)
-		insert(sameTarget, 19, 2)
-		insert(copyRule, 21, 3)
-		insert(independent, 19, 4)
+		text := distribution.Content{Kind: "text", Text: "fixture"}
+		insert(copyRule, 20, 1, text)
+		insert(sameTarget, 19, 2, text)
+		insert(copyRule, 21, 3, text)
+		insert(independent, 19, 4, text)
 
 		claim := func(worker *distribution.Store, rule distribution.Rule, messageID int64) *distribution.Batch {
 			t.Helper()
@@ -295,7 +297,7 @@ func TestMySQLOriginalUserBotDeliveryClaims(t *testing.T) {
 				t.Fatalf("a second claim for the busy destination was not blocked: %+v %v", batch, err)
 			}
 		}
-		finish := func(worker *distribution.Store, batch *distribution.Batch, targetID int64, during func()) {
+		finish := func(worker *distribution.Store, batch *distribution.Batch, targetIDs []int64, during func()) {
 			t.Helper()
 			called := false
 			err := worker.Dispatch(ctx, *batch, distribution.Outcome{}, func(context.Context, distribution.Batch) distribution.Outcome {
@@ -303,7 +305,7 @@ func TestMySQLOriginalUserBotDeliveryClaims(t *testing.T) {
 				if during != nil {
 					during()
 				}
-				return distribution.Outcome{Status: "sent", IDs: []int64{targetID}}
+				return distribution.Outcome{Status: "sent", IDs: targetIDs}
 			})
 			if err != nil || !called {
 				t.Fatalf("claimed delivery did not reach its transport: %v", err)
@@ -311,14 +313,51 @@ func TestMySQLOriginalUserBotDeliveryClaims(t *testing.T) {
 		}
 
 		first := claim(store, copyRule, 20)
-		finish(store, first, 75, func() {
+		finish(store, first, []int64{75}, func() {
 			separate := claim(other, independent, 19)
-			finish(other, separate, 74, nil)
+			finish(other, separate, []int64{74}, nil)
 			assertTargetBlocked()
 		})
 		queued := claim(other, sameTarget, 19)
 		assertTargetBlocked()
-		finish(other, queued, 76, nil)
-		finish(store, claim(store, copyRule, 21), 77, nil)
+		finish(other, queued, []int64{76}, nil)
+		finish(store, claim(store, copyRule, 21), []int64{77}, nil)
+
+		secondRelayTarget, err := repo.BindManagedChat(ctx, copyRule.Community, -1001789045605, tenant.ChatTypeChannel, "Second relay target", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		secondRelay := addCopy(secondRelayTarget.ID, copyRule.SourceChat, copyRule.External.Username)
+		insert(copyRule, 22, 5, distribution.Content{Kind: "photo", Album: "relay-album", Media: distribution.Media{Unique: "small-photo", Size: 2 << 20}})
+		insert(copyRule, 23, 6, distribution.Content{Kind: "video", Album: "relay-album", Media: distribution.Media{Unique: "large-video", Size: 80 << 20}})
+		insert(secondRelay, 19, 7, distribution.Content{Kind: "video", Media: distribution.Media{Unique: "another-large-video", Size: 80 << 20}})
+		insert(sameTarget, 20, 8, text)
+		insert(independent, 20, 9, text)
+		claimOrdinary := func(rule distribution.Rule, messageID int64) *distribution.Batch {
+			t.Helper()
+			batch, err := other.ClaimOriginalWithoutMediaRelay(ctx, botID)
+			if err != nil || batch == nil || batch.Rule.ID != rule.ID || len(batch.Items) != 1 || batch.Items[0].SourceID != messageID {
+				t.Fatalf("want ordinary claim for rule %s message %d, got %+v (%v)", rule.ID, messageID, batch, err)
+			}
+			return batch
+		}
+		finish(other, claimOrdinary(independent, 20), []int64{78}, nil)
+		if batch, err := other.ClaimOriginalWithoutMediaRelay(ctx, botID); err != nil || batch != nil {
+			t.Fatalf("ordinary claim bypassed a relay at the head of its destination: %+v %v", batch, err)
+		}
+		album, err := store.ClaimOriginal(ctx, botID)
+		if err != nil || album == nil || album.Rule.ID != copyRule.ID || len(album.Items) != 2 ||
+			album.Items[0].SourceID != 22 || album.Items[1].SourceID != 23 || !album.UsesOriginalMediaRelay() {
+			t.Fatalf("original worker did not obtain the whole relay album: %+v %v", album, err)
+		}
+		second := claim(other, secondRelay, 19)
+		insert(independent, 21, 10, text)
+		finish(other, claimOrdinary(independent, 21), []int64{79}, nil)
+		if batch, err := other.ClaimOriginalWithoutMediaRelay(ctx, botID); err != nil || batch != nil {
+			t.Fatalf("ordinary claim bypassed a working relay at its destination: %+v %v", batch, err)
+		}
+		finish(store, album, []int64{80, 81}, nil)
+		finish(other, claimOrdinary(sameTarget, 20), []int64{82}, nil)
+		finish(other, second, []int64{83}, nil)
 	})
 }
