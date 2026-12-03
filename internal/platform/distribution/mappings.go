@@ -7,10 +7,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
+	"strings"
+	"time"
+
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
-	"strconv"
-	"time"
 )
 
 type Mapping struct {
@@ -439,25 +441,40 @@ const nativePublicationSQL = `(r.external_source IS NOT NULL AND r.mode='native'
 
 // Initial publications retain source-message order. Edits and deletions of
 // existing targets use the order in which their source changes were accepted.
-const deliveryReadySQL = `
- AND (m.sync_status='sending' OR (m.media_pending=FALSE AND (m.target_message_id>0 OR m.source_grouped_id='' OR NOT EXISTS (
-   SELECT 1 FROM forward_message_mappings album WHERE album.tenant_id=m.tenant_id AND album.rule_id=m.rule_id AND album.bot_id=m.bot_id
-    AND album.source_grouped_id=m.source_grouped_id AND album.media_pending=TRUE AND album.sync_status IN ('pending','working')))))
- AND (m.sync_status='sending' OR m.target_message_id>0 OR m.source_deleted=TRUE OR NOT EXISTS (
-   SELECT 1 FROM forward_reconciliation f WHERE f.tenant_id=m.tenant_id AND f.rule_id=m.rule_id AND f.bot_id=m.bot_id AND f.side='source' AND (f.status='catching_up' OR f.backfill_pts>0)))
- AND (m.sync_status='sending' OR NOT EXISTS (
-   SELECT 1 FROM forward_message_mappings prev WHERE prev.tenant_id=m.tenant_id AND prev.rule_id=m.rule_id AND prev.bot_id=m.bot_id
+func deliveryReadySQL(mapping, clock string) string {
+	return strings.ReplaceAll(`
+ AND @mapping.sync_status IN ('pending','working','sending') AND @mapping.due_at<=`+clock+`
+ AND (@mapping.sync_status='sending' OR (@mapping.media_pending=FALSE AND (@mapping.target_message_id>0 OR @mapping.source_grouped_id='' OR NOT EXISTS (
+   SELECT 1 FROM forward_message_mappings album WHERE album.tenant_id=@mapping.tenant_id AND album.rule_id=@mapping.rule_id AND album.bot_id=@mapping.bot_id
+    AND album.source_grouped_id=@mapping.source_grouped_id AND album.media_pending=TRUE AND album.sync_status IN ('pending','working')))))
+ AND (@mapping.sync_status='sending' OR @mapping.target_message_id>0 OR @mapping.source_deleted=TRUE OR NOT EXISTS (
+   SELECT 1 FROM forward_reconciliation f WHERE f.tenant_id=@mapping.tenant_id AND f.rule_id=@mapping.rule_id AND f.bot_id=@mapping.bot_id AND f.side='source' AND (f.status='catching_up' OR f.backfill_pts>0)))
+ AND (@mapping.sync_status='sending' OR NOT EXISTS (
+   SELECT 1 FROM forward_message_mappings prev WHERE prev.tenant_id=@mapping.tenant_id AND prev.rule_id=@mapping.rule_id AND prev.bot_id=@mapping.bot_id
    AND prev.sync_status IN ('pending','working','sending') AND (
-    (m.target_message_id=0 AND prev.target_message_id=0 AND prev.source_message_id<m.source_message_id
-     AND (m.source_grouped_id='' OR prev.source_grouped_id<>m.source_grouped_id))
-    OR (m.target_message_id>0 AND prev.target_message_id>0 AND
-     (prev.mutation_seq<m.mutation_seq OR (prev.mutation_seq=m.mutation_seq AND prev.source_message_id<m.source_message_id))))))`
+    (@mapping.target_message_id=0 AND prev.target_message_id=0 AND prev.source_message_id<@mapping.source_message_id
+     AND (@mapping.source_grouped_id='' OR prev.source_grouped_id<>@mapping.source_grouped_id))
+    OR (@mapping.target_message_id>0 AND prev.target_message_id>0 AND
+     (prev.mutation_seq<@mapping.mutation_seq OR (prev.mutation_seq=@mapping.mutation_seq AND prev.source_message_id<@mapping.source_message_id))))))`, "@mapping.", mapping+".")
+}
 
 func deliveryTargetIdleSQL(clock string) string {
 	return ` AND (m.sync_status='sending' OR NOT EXISTS (
    SELECT 1 FROM forward_message_mappings active WHERE active.tenant_id=m.tenant_id AND active.community_id=m.community_id
     AND active.bot_id=m.bot_id AND active.target_chat_id=m.target_chat_id
     AND active.sync_status IN ('working','sending') AND active.due_at>` + clock + `))`
+}
+
+// All transports use the same due item for a destination. Future retries and
+// paused or incomplete work do not take the head away from another rule.
+func deliveryTargetHeadSQL(clock string) string {
+	return ` AND NOT EXISTS (
+ SELECT 1 FROM forward_message_mappings head
+ JOIN forwarding_rules r ON r.tenant_id=head.tenant_id AND r.community_id=head.community_id AND r.id=head.rule_id` + sourceJoins + `
+ JOIN managed_chats dst ON dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.id=r.target_asset AND dst.enabled=TRUE AND dst.chat_type='channel'
+ WHERE head.tenant_id=m.tenant_id AND head.community_id=m.community_id AND head.bot_id=m.bot_id AND head.target_chat_id=m.target_chat_id
+   AND (head.due_at<m.due_at OR (head.due_at=m.due_at AND head.id<m.id))
+   AND (r.enabled=TRUE OR head.sync_status='sending') AND ` + usableSource + deliveryReadySQL("head", clock) + ")"
 }
 
 // NativeWorkerDue is used inside the UserBot account scheduler (account alias a).
@@ -467,7 +484,7 @@ func NativeWorkerDue(bot int64, clock string) string {
  JOIN forwarding_rules r ON r.tenant_id=m.tenant_id AND r.community_id=m.community_id AND r.id=m.rule_id` + sourceJoins + `
  JOIN managed_chats dst ON dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.id=r.target_asset AND dst.enabled=TRUE AND dst.chat_type='channel'
  WHERE m.tenant_id=a.tenant_id AND r.source_userbot=a.id AND r.enabled=TRUE AND ` + usableSource + ` AND ` + nativePublicationSQL + `
-   AND m.bot_id=` + strconv.FormatInt(bot, 10) + ` AND m.sync_status IN ('pending','working') AND m.due_at<=` + clock + deliveryReadySQL + deliveryTargetIdleSQL(clock) + ")"
+   AND m.bot_id=` + strconv.FormatInt(bot, 10) + ` AND m.sync_status<>'sending'` + deliveryReadySQL("m", clock) + deliveryTargetIdleSQL(clock) + deliveryTargetHeadSQL(clock) + ")"
 }
 
 type deliveryCandidate struct {
@@ -492,13 +509,13 @@ func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collecto
 			selector += " AND NOT " + nativePublicationSQL
 		}
 	}
-	args = append(args, now)
+	args = append(args, now, now)
 	// Platform routing only selects IDs. Content and both assets are then locked at tenant scope.
-	routing := ` FROM forward_message_mappings m JOIN forwarding_rules r ON r.id=m.rule_id AND r.tenant_id=m.tenant_id
+	routing := ` FROM forward_message_mappings m JOIN forwarding_rules r ON r.id=m.rule_id AND r.tenant_id=m.tenant_id AND r.community_id=m.community_id
       JOIN tenants tn ON tn.id=r.tenant_id AND tn.status='active'` + sourceJoins + `
       JOIN managed_chats dst ON dst.id=r.target_asset AND dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.enabled=TRUE AND dst.chat_type='channel'
-      WHERE ` + usableSource + ` AND m.bot_id=? AND (r.enabled=TRUE OR m.sync_status='sending') AND m.sync_status IN ('pending','working','sending') AND m.due_at<=?
-	  AND (` + selector + `)` + deliveryReadySQL + deliveryTargetIdleSQL("?")
+	  WHERE ` + usableSource + ` AND m.bot_id=? AND (r.enabled=TRUE OR m.sync_status='sending')` + deliveryReadySQL("m", "?") + `
+	  AND (` + selector + `)` + deliveryTargetIdleSQL("?") + deliveryTargetHeadSQL("?")
 	const fields = "m.tenant_id,m.community_id,m.rule_id,m.source_message_id"
 	if !withoutMediaRelay {
 		var next deliveryCandidate
@@ -514,11 +531,7 @@ func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collecto
 
 	// Inspect only the first eligible batch for each destination. A relay at
 	// the head keeps later work for that destination in the original workers.
-	rows, err := s.db.Raw().QueryContext(ctx, `SELECT tenant_id,community_id,rule_id,source_message_id FROM (
-	  SELECT `+fields+`,m.due_at,m.id,ROW_NUMBER() OVER (
-	    PARTITION BY m.tenant_id,m.community_id,m.bot_id,m.target_chat_id ORDER BY m.due_at,m.id
-	  ) AS target_rank`+routing+`
-	) AS targets WHERE target_rank=1 ORDER BY due_at,id`, args...)
+	rows, err := s.db.Raw().QueryContext(ctx, "SELECT "+fields+routing+` ORDER BY m.due_at,m.id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -561,8 +574,8 @@ func (s *Store) claimDeliveryCandidate(ctx context.Context, next deliveryCandida
 		// The destination row is locked above. A competing rule may
 		// have claimed it after the routing query, so recheck under that lock.
 		row, err := tx.QueryRowContext(ctx, "SELECT "+mapFields+` FROM forward_message_mappings m
- WHERE m.tenant_id=? AND m.rule_id=? AND m.source_message_id=? AND m.due_at<=?`+
-			deliveryReadySQL+deliveryTargetIdleSQL("?")+s.lockSuffix(), tid, id, msg, now, now)
+ WHERE m.tenant_id=? AND m.rule_id=? AND m.source_message_id=?`+
+			deliveryReadySQL("m", "?")+deliveryTargetIdleSQL("?")+deliveryTargetHeadSQL("?")+s.lockSuffix(), tid, id, msg, now, now, now)
 		if err != nil {
 			return err
 		}

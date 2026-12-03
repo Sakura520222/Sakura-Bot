@@ -360,4 +360,110 @@ func TestMySQLOriginalUserBotDeliveryClaims(t *testing.T) {
 		finish(other, claimOrdinary(sameTarget, 20), []int64{82}, nil)
 		finish(other, second, []int64{83}, nil)
 	})
+
+	t.Run("cross-lane destination heads preserve order", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		other := distribution.New(manager.PlatformDB(), database.DialectMySQL, guard)
+		other.UseOriginalUserBot(func() bool { return true })
+		addRule := func(target, mode, username string, source int64) distribution.Rule {
+			t.Helper()
+			rule, err := store.Save(ctx, copyRule.Community, distribution.Rule{
+				Target: target, Mode: mode, Delete: "keep", Enabled: true,
+				External: &distribution.ExternalSource{ChatID: source, Username: username, UserBot: distribution.OriginalUserBotID},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return rule
+		}
+		nativeSameTarget := addRule(copyRule.Target, "native", "originallaneprimary", -1001789045606)
+		copyIndependent := addRule(native.Target, "copy", "originallanefallback", -1001789045607)
+		type queued struct {
+			rule                distribution.Rule
+			sourceID, due, sent int64
+		}
+		insert := func(item queued) {
+			t.Helper()
+			payload, err := json.Marshal(distribution.Content{ID: item.sourceID, Kind: "text", Text: "cross-lane fixture"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = raw.ExecContext(ctx, `INSERT INTO forward_message_mappings
+				(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,target_chat_id,
+				 bot_id,source_time,source_update,desired_json,applied_json,sync_status,updated_at,due_at)
+				VALUES(?,?,?,?,?,?,?,?,1,1,?,'','pending',1,?)`, database.NewUUIDv7Hex(), item.rule.Tenant, item.rule.Community,
+				item.rule.ID, item.rule.SourceChat, item.sourceID, item.rule.TargetChat, botID, string(payload), item.due)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		claim := func(worker *distribution.Store, mode string, ordinaryOnly bool) (*distribution.Batch, error) {
+			if mode == "native" {
+				return worker.ClaimNative(ctx, botID, distribution.OriginalUserBotID)
+			}
+			if ordinaryOnly {
+				return worker.ClaimOriginalWithoutMediaRelay(ctx, botID)
+			}
+			return worker.ClaimOriginal(ctx, botID)
+		}
+		claimItem := func(worker *distribution.Store, item queued, ordinaryOnly bool) *distribution.Batch {
+			t.Helper()
+			batch, err := claim(worker, item.rule.Mode, ordinaryOnly)
+			if err != nil || batch == nil || !batch.Publish || batch.Rule.ID != item.rule.ID || len(batch.Items) != 1 || batch.Items[0].SourceID != item.sourceID {
+				t.Fatalf("expected %s claim at target %d for source %d: %+v %v", item.rule.Mode, item.rule.TargetChat, item.sourceID, batch, err)
+			}
+			return batch
+		}
+		assertBlocked := func(mode string) {
+			t.Helper()
+			checks := []bool{false}
+			if mode == "copy" {
+				checks = append(checks, true)
+			}
+			for _, ordinaryOnly := range checks {
+				if batch, err := claim(other, mode, ordinaryOnly); err != nil || batch != nil {
+					t.Fatalf("%s lane bypassed earlier destination work (without relay=%t): %+v %v", mode, ordinaryOnly, batch, err)
+				}
+			}
+		}
+		finish := func(worker *distribution.Store, batch *distribution.Batch, item queued) {
+			t.Helper()
+			deliver := func(context.Context, distribution.Batch) distribution.Outcome {
+				return distribution.Outcome{Status: "sent", IDs: []int64{item.sent}}
+			}
+			var err error
+			if item.rule.Mode == "native" {
+				err = worker.DispatchNative(ctx, *batch, distribution.Outcome{}, guard, deliver)
+			} else {
+				err = worker.Dispatch(ctx, *batch, distribution.Outcome{}, deliver)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var state string
+			var receipt int64
+			if err := raw.QueryRowContext(ctx, `SELECT sync_status,target_message_id FROM forward_message_mappings
+				WHERE tenant_id=? AND rule_id=? AND source_message_id=?`, item.rule.Tenant, item.rule.ID, item.sourceID).Scan(&state, &receipt); err != nil || state != "sent" || receipt != item.sent {
+				t.Fatalf("missing simulated %s receipt for source %d: %s %d %v", item.rule.Mode, item.sourceID, state, receipt, err)
+			}
+		}
+		for _, scenario := range []struct{ head, waiting, independent queued }{
+			{queued{nativeSameTarget, 100, 11, 84}, queued{copyRule, 90, 12, 85}, queued{copyIndependent, 110, 13, 86}},
+			{queued{copyRule, 91, 14, 87}, queued{nativeSameTarget, 101, 15, 88}, queued{native, 111, 16, 89}},
+		} {
+			insert(scenario.head)
+			insert(scenario.waiting)
+			insert(scenario.independent)
+			// Ask the later lane first, while the other lane's head is still pending.
+			independent := claimItem(other, scenario.independent, scenario.waiting.rule.Mode == "copy")
+			finish(other, independent, scenario.independent)
+			assertBlocked(scenario.waiting.rule.Mode)
+			head := claimItem(store, scenario.head, false)
+			assertBlocked(scenario.waiting.rule.Mode)
+			finish(store, head, scenario.head)
+			waiting := claimItem(other, scenario.waiting, false)
+			finish(other, waiting, scenario.waiting)
+		}
+	})
 }
