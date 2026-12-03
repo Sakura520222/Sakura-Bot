@@ -161,9 +161,30 @@ type qdrantCollection struct {
 
 var scopeFields = [...]string{"tenant_id", "community_id", "managed_chat_id", "visibility"}
 
+// In a cluster, collection metadata can become visible before a shard can
+// serve its details. Retry only the metadata read while the shards settle.
+func (q *Qdrant) readCollectionInfo(ctx context.Context, path string, info *qdrantCollection, afterCreate bool) error {
+	delays := [...]time.Duration{100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond, time.Second}
+	for attempt := 0; ; attempt++ {
+		err := q.call(ctx, http.MethodGet, path, nil, info)
+		unavailable := statusIs(err, http.StatusInternalServerError, http.StatusServiceUnavailable)
+		creating := afterCreate && statusIs(err, http.StatusNotFound)
+		if attempt == len(delays) || !(unavailable || creating) {
+			return err
+		}
+		timer := time.NewTimer(delays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 func (q *Qdrant) ensureCollection(ctx context.Context, path string, model Model) error {
 	var info qdrantCollection
-	err := q.call(ctx, http.MethodGet, path, nil, &info)
+	err := q.readCollectionInfo(ctx, path, &info, false)
 	want := qdrantVectorSpec{Size: model.Dimension, Distance: "Cosine"}
 	if statusIs(err, http.StatusNotFound) {
 		createErr := q.call(ctx, http.MethodPut, path, map[string]any{"vectors": want}, nil)
@@ -172,7 +193,7 @@ func (q *Qdrant) ensureCollection(ctx context.Context, path string, model Model)
 		}
 		// Concurrent app replicas may race to create the same
 		// collection. Always read the actual schema after creation.
-		err = q.call(ctx, http.MethodGet, path, nil, &info)
+		err = q.readCollectionInfo(ctx, path, &info, true)
 	}
 	if err != nil {
 		return err
@@ -198,7 +219,7 @@ func (q *Qdrant) ensureCollection(ctx context.Context, path string, model Model)
 		if statusIs(err, http.StatusConflict, http.StatusBadRequest) {
 			// Treat a duplicate index creation as success only after
 			// checking that the expected index really exists.
-			if err := q.call(ctx, http.MethodGet, path, nil, &info); err != nil {
+			if err := q.readCollectionInfo(ctx, path, &info, false); err != nil {
 				return err
 			}
 			if info.PayloadSchema[key].DataType == "keyword" {

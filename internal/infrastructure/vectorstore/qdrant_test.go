@@ -4,13 +4,125 @@
 package vectorstore
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
+
+func TestQdrantCollectionInfoRecoversAfterCreation(t *testing.T) {
+	const collectionInfo = `{"status":"ok","result":{
+		"config":{"params":{"vectors":{"size":2,"distance":"Cosine"}}},
+		"payload_schema":{"tenant_id":{"data_type":"keyword"},"community_id":{"data_type":"keyword"},
+			"managed_chat_id":{"data_type":"keyword"},"visibility":{"data_type":"keyword"}}
+	}}`
+	for _, tc := range []struct {
+		name         string
+		createStatus int
+	}{
+		{"created", http.StatusOK},
+		{"created_by_another_client", http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := Model{ID: "fixture", Dimension: 2}
+			ctx, scope := scopedChat(t, "tenant-a", "community", "chat", model)
+			path := collectionPath(model)
+			var reads, creates, writes atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == path:
+					switch reads.Add(1) {
+					case 1, 2:
+						w.WriteHeader(http.StatusNotFound)
+					case 3:
+						w.WriteHeader(http.StatusInternalServerError)
+					default:
+						_, _ = io.WriteString(w, collectionInfo)
+					}
+				case r.Method == http.MethodPut && r.URL.Path == path:
+					creates.Add(1)
+					w.WriteHeader(tc.createStatus)
+					_, _ = io.WriteString(w, `{"status":"ok","result":true}`)
+				case r.Method == http.MethodPut && r.URL.Path == path+"/points":
+					if reads.Load() != 4 {
+						t.Error("point write preceded a successful collection read")
+					}
+					writes.Add(1)
+					_, _ = io.WriteString(w, `{"status":"ok","result":{"status":"completed"}}`)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer upstream.Close()
+			q, err := NewQdrant(upstream.URL, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = q.Upsert(ctx, scope, []Point{{ID: "document", Text: "fixture", Vector: []float32{1, 0}}}); err != nil {
+				t.Fatalf("temporary collection status prevented the write: %v", err)
+			}
+			if creates.Load() != 1 || writes.Load() != 1 {
+				t.Fatalf("want one collection creation and one point write, got %d and %d", creates.Load(), writes.Load())
+			}
+		})
+	}
+}
+
+func TestQdrantCollectionInfoFailureSkipsWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		wantRetry bool
+	}{
+		{"persistent_unavailable", http.StatusServiceUnavailable, true},
+		{"unauthorized", http.StatusUnauthorized, false},
+		{"forbidden", http.StatusForbidden, false},
+		{"wrong_dimension", http.StatusOK, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := Model{ID: "fixture", Dimension: 2}
+			ctx, scope := scopedChat(t, "tenant-a", "community", "chat", model)
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			var reads atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != collectionPath(model) {
+					t.Errorf("unexpected request after collection info failure: %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+					return
+				}
+				reads.Add(1)
+				w.WriteHeader(tc.status)
+				if tc.status == http.StatusOK {
+					_, _ = io.WriteString(w, `{"status":"ok","result":{"config":{"params":{"vectors":{"size":3,"distance":"Cosine"}}}}}`)
+				}
+			}))
+			defer upstream.Close()
+			q, err := NewQdrant(upstream.URL, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = q.Upsert(ctx, scope, []Point{{ID: "document", Text: "fixture", Vector: []float32{1, 0}}})
+			if tc.status == http.StatusOK {
+				if err == nil || err.Error() != "incompatible Qdrant collection schema" {
+					t.Fatalf("want a collection schema error, got %v", err)
+				}
+			} else if !statusIs(err, tc.status) {
+				t.Fatalf("want status %d from collection info, got %v", tc.status, err)
+			}
+			if got := reads.Load(); got == 0 || (got > 1) != tc.wantRetry {
+				t.Fatalf("unexpected collection info attempt count: %d", got)
+			}
+		})
+	}
+}
 
 func TestQdrantRejectsPointOutsideScope(t *testing.T) {
 	model := Model{ID: "fixture", Dimension: 2}
