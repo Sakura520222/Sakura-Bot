@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `648cc34a9358`（V76，见 §5.114）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `91fcd9457a2e`（V76，见 §5.115）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
 >
-> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点见 §5.114。
+> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点见 §5.115。
 
 ---
 
@@ -1264,11 +1264,11 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 
 ## 5.111 V76 当前候选的 RFC 验收清单
 
-§5.110 核验的 `9b3713b` 已按 §5.113 完成生产接收器切换，之后按 §5.114 部署 `e7d3c7b` 权限修复。下表列出发布版本及前序版本的验收证据与仍待复核的项目。
+§5.110 核验的 `9b3713b` 已按 §5.113 完成生产接收器切换。§5.114 记录 `e7d3c7b` 权限修复，§5.115 记录当前生产版本 `68aa14c` 的媒体续传修复、双租户回归及全仓 SQL 检查。
 
 | RFC | 已有验证 | 待验收 |
 | --- | --- | --- |
-| §17.1 租户隔离 | §5.108 验证角色、租户头、媒体和调用 Telegram 前的跨租户转发校验。§5.106 验证共享知识隔离。§5.114 的独立路由与作业审查发现并修复了裸库统计根路径漏检。 | 同一版本的完整双租户矩阵，以及平台入口、S3 对象键、Agent 外租户资产参数的剩余审计覆盖。 |
+| §17.1 租户隔离 | §5.114 修复裸库统计根路径漏检。§5.115 在当前发布版本通过会话、租户头、转发资产、账单、私有知识、Guard、媒体及 Agent 的双租户回归，另验证真实版本化 MinIO 和全仓 SQL 检查。 | 平台管理入口的完整路由矩阵、同一应用 HTTP 夹具连接真实 S3、Guard 案件详情入口的双租户补充验证。 |
 | §17.2 Web 与反代 | §5.94 验证公网 CORS 和匿名保护。§5.102–103 验证可信链解析、实际 Caddy 转发和跨副本共享 Redis 限流。§5.113 验证现网入口及当前周期首条主 Bot 鉴权回执。 | 生产 Cloudflare 至应用链路的独立客户端限流。 |
 | §17.3 防抢注与双端权限 | §5.85–86 验证接管和权限复核。§5.108 验证模拟撤权后拒绝已入队解封。 | 授权 Telegram 测试群的实际撤权、匿名操作拦截和托管成员清理。 |
 | §17.4 噪声邻居 | §5.105 验证繁忙转发与群管在途时，另一租户的高优先级回执落库。§5.98 验证不同租户的清理互不阻塞。 | 生产自然混合负载的时延和真实清理并行。 |
@@ -1299,6 +1299,14 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 在 `server` 用 `e7d3c7b` 的精确源码执行定向 HTTP 回归。平台所有者认证后访问 `/api/tables`、表定义和行列表，三项均返回 `403`。同一次回归验证 Webhook Secret 和托管模式的初始化禁用。上一镜像的隔离双租户批次中 `TestMySQLBreakGlassHTTP` 和 `TestMySQLTimedCustomRolesHTTP` 通过，批次在 `TestMySQLGuardTenantSubjects` 运行期间达到 75 秒总时限。其余用例仍待验证。日志分别位于 `/root/sakura-v76-db-gate.fjZNUR/regression.log` 与 `/root/sakura-v76-tenant-audit.tLaXlG/results.log`。
 - 2026-12-04 01:48（北京时间）在原 `server` 服务部署镜像 `sakura-bot:saas-inplace-next-e7d3c7bcedc6`，镜像 ID `sha256:9b876a7d7c2399c3d11ec75d5fa9642a4ac64bb4ffaf8ba63f36e3161ad5b6c7`，运行版本 `648cc34a9358205358e8b89eeacd356ec45dbf62165c3cd5253f156048b0b253`。数据库仍为 V76。回切所需的上一个镜像和 Compose 配置记录在 `/root/Sakura-Bot/backups/db-table-gate-_qxlmmgk`。
 - 公网登录与就绪检查通过，匿名访问 `/api/tables` 返回 `401`。核对了原 WebUI 产物及服务重新创建后的主 Bot 和 QA Webhook，QA 消费连接活跃，Telegram 上游待投递为 0。01:51 复查确认本次启动后的两条自然鉴权更新已经处理，主 Bot 交接检查返回 `0`，容器健康且重启计数为 `0`。当时生产启用 15 条复制与 1 条智能改写规则，原生模式没有启用规则。验证容器和临时部署单元均已退出。
+
+## 5.115 当前版本的媒体续传修复与双租户验收
+
+- `68aa14c` 把续传期限更新限制到刚查出的租户、社区、模块、媒体 ID 和存储对象 ID。定向回归使用同租户不同社区的相同媒体 ID，先模拟存储写入失败，再成功续传。只有当前社区的暂存期限和完成状态发生变化。外租户上传请求返回 `404`，原媒体仍可读取。
+- 当前版本通过 19 个顶层用例。数据库会话、租户切换头、转发双端资产、账单导出、私有向量查询及 Guard 主体与申诉输入均有双租户证据。Agent 使用真实存在于夹具的外租户资产和草稿，在 SQLite 与 MySQL 中分别验证入队拒绝、跨租户草稿删除阻止、无审批以及目标草稿完整保留。局部 HTTP 测试使用 LocalFS，另用真实隔离 MinIO 验证租户 Key、匿名读取拒绝和版本清除。
+- 全仓 `tenant-sql-lint` 返回 `0`。在 `server` 串行执行验收。全仓分析复用了编译缓存，隔离 MySQL 8.4.13 使用 tmpfs 且关闭 binlog。此前达到批次时限的 `TestMySQLGuardTenantSubjects` 本轮通过，耗时 4.18 秒。日志位于 `/root/sakura-v76-tenant-fix.N4aQxS/` 的 `tenant-sql.log`、`matrix-local.log`、`matrix-mysql.log` 与 `matrix-s3.log`。
+- 2026-12-04 02:10（北京时间）在 `server` 原服务部署 `sakura-bot:saas-inplace-next-68aa14ca7c43`。镜像 ID `sha256:40dc987922935dcdeef6a491ce53b2e5f3e682409dddaff98b890022a6e6de40`，运行版本 `91fcd9457a2ed49f889e955075edb35e4ab9f7db5f6913501d47860401005d4a`，数据库仍为 V76。上一个镜像和 Compose 配置的回滚点位于 `/root/Sakura-Bot/backups/media-staging-scope-xkfd4lay`。
+- 公网登录页返回 `200`，运行版本匹配镜像，MySQL、Redis 和 Qdrant 均就绪。QA 消费连接活跃，主 Bot 的 Telegram 上游待投递为 0。02:12 复查确认本次启动周期已有自然鉴权回执，交接检查返回 `0`，容器健康且重启计数为 `0`。验收容器和临时部署单元均已退出。
 
 ## 6. 验证命令速查（供接手者复核）
 
