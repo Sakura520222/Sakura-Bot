@@ -1173,6 +1173,12 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 服务器候选目录为 `/root/sakura-v73-acceptance.86Wi6gqw/run/`，`resumed-live-readback.json` 保存该次自然流量元数据。主 Bot 的交接配置保存在同目录的权限 `0600` 私有文件 `main-webhook.env`。应用继续使用原配置。带候选镜像及私有配置的正式 `--check` 返回 2，上游待投递 590 条，连续观察 57,984 秒。通过 §5.37 条件后再执行正式交接。
 - 未携带密钥的入口探测经公网和 8081 均返回原应用的 404，公网探测未遇到 Cloudflare 挑战。结果保存在 `handover-https-preflight.json`。正式交接完成仍须收到第一条已鉴权的主 Bot 回执。
 
+## 5.97 托管群已销号成员扫描候选
+
+- 「成员与名单」提供托管群只读扫描。租户所有者或管理员选择自己已授权的 UserBot 并确认后，可扫描已核验的群组、查看进度或取消。每个租户同时处理至多一页，保存游标前复核群绑定、账号和任务租约。WebUI 只展示状态和统计，实际移除阶段仍待实现。
+- 提交 `c685768` 仅在 `server` 上构建。隔离 MySQL 8.4.13 通过 V74 迁移、双租户同时扫描、取消后拒绝旧进度、UserBot 兼容回归和托管群路由权限回归。改动包租户 SQL 检查、四项前端检查及 WebUI 构建通过。验证服务已停止，临时容器数为零。候选保存在 `/root/sakura-managed-scan.f5lA0Jlk/run-next/`，镜像 `sakura-bot:saas-inplace-next-c685768a2eeb`，ID `sha256:9ef01a92320e15d65e235d1facd111b6314253c371e7983ba4ff5d278b130eb3`。
+- 本次只读预检记录 V73 生产容器健康、重启 0 次、主 Bot 仍用 MTProto、QA Webhook 活跃。Telegram 上游待投递 658 条，连续观察 59,309 秒，未达到 §5.37 交接条件。`@zaihuapd` 在 2026-12-02 07:17:06 UTC 创建的增量 Wiki 更新于 07:52:10 UTC 进入 `published`。
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash
