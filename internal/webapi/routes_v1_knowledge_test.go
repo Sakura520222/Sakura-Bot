@@ -4,14 +4,24 @@
 package webapi
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/embedder"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
+	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
@@ -134,5 +144,173 @@ func TestPrivateKnowledgeSelectsDeploymentBackend(t *testing.T) {
 	index, err := newPrivateKnowledge(cfg)
 	if err != nil || index == nil || index.backend != "qdrant" {
 		t.Fatalf("configured SaaS index did not select Qdrant: %v", err)
+	}
+}
+
+type fixtureEmbeddingTransport func(*http.Request) (*http.Response, error)
+
+func (f fixtureEmbeddingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestQdrantArchiveIndexIsolatesTenantBYOKDimensions(t *testing.T) {
+	endpoint := os.Getenv("QDRANT_TEST_URL")
+	if endpoint == "" {
+		t.Skip("QDRANT_TEST_URL is not configured")
+	}
+	var raw *sql.DB
+	env := "SAKURA_DEPLOY_MODE=saas\nQDRANT_URL=" + endpoint +
+		"\nQDRANT_API_KEY=" + os.Getenv("QDRANT_TEST_API_KEY") +
+		"\nSAKURA_MASTER_KEK=" + strings.Repeat("17", 32) + "\n"
+	server := openP1WrapupServer(t, env, nil, nil, func(db *sql.DB) {
+		raw = db
+		if _, err := raw.Exec(`CREATE TABLE ai_byok_credentials (
+			id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL,
+			provider TEXT NOT NULL, base_url TEXT NOT NULL, encrypted_api_key TEXT NOT NULL,
+			key_hint TEXT NOT NULL, context_window INTEGER NOT NULL, enabled BOOLEAN NOT NULL,
+			created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(tenant_id, name)
+		)`); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Cleanup(server.ClosePrivateKnowledge)
+	private := server.privateIndex
+	if private == nil || private.backend != "qdrant" {
+		t.Fatal("SaaS archive must use the isolated Qdrant backend")
+	}
+	platform := database.NewPlatformDB(raw)
+	archive := server.deps.KnowledgeArchive
+	vault := billing.NewBYOKStore(platform.Scoped(), resolveBYOKKeyRing(server.deps.Config, netpolicy.DeployModeSaaS), netpolicy.DeployModeSaaS)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	model := "fixture-byok-" + database.NewUUIDv7Hex()
+
+	type tenantFixture struct {
+		slug, host, key, source, query, vector string
+		dimension                              int
+		owner                                  context.Context
+		chat                                   tenant.ManagedChat
+		settings                               knowledgearchive.IndexSettings
+		indexRequests, queryRequests           int
+	}
+	fixtures := []tenantFixture{
+		{slug: "alpha", source: "First tenant archive fixture", vector: "[1,0]", dimension: 2},
+		{slug: "beta", source: "Second tenant archive fixture", vector: "[0,1,0]", dimension: 3},
+	}
+	providers := make(map[string]*tenantFixture, len(fixtures))
+	// Replace only network I/O. Credential resolution, the embeddings HTTP
+	// request, vector validation, and the archive index are production code.
+	client := &http.Client{Transport: fixtureEmbeddingTransport(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		f := providers[r.URL.Host]
+		if f == nil || r.Method != http.MethodPost || r.URL.Scheme != "https" || r.URL.Path != "/v1/embeddings" ||
+			r.Header.Get("Authorization") != "Bearer "+f.key {
+			t.Error("embedding request used the wrong provider or tenant credential")
+			return nil, errors.New("invalid fixture embedding request")
+		}
+		var body struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != model || len(body.Input) != 1 {
+			t.Error("embedding request did not contain the selected model and one input")
+			return nil, errors.New("invalid fixture embedding body")
+		}
+		switch body.Input[0] {
+		case f.source:
+			f.indexRequests++
+		case f.query:
+			f.queryRequests++
+		default:
+			t.Error("source or search input reached the other tenant's provider")
+			return nil, errors.New("unexpected fixture embedding input")
+		}
+		response := `{"data":[{"index":0,"embedding":` + f.vector + `}]}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(response))}, nil
+	})}
+	indexer := knowledgearchive.NewIndexer(archive, platform, private.store,
+		func(c context.Context, settings knowledgearchive.IndexSettings, text string) ([]float32, error) {
+			resolved, err := private.resolveEmbedding(c, settings)
+			if err != nil {
+				return nil, err
+			}
+			return embedder.RequestPrivateVector(c, resolved, client, text)
+		})
+	var configured []*tenantFixture
+	t.Cleanup(func() {
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer stop()
+		for _, f := range configured {
+			owner := tenant.WithContext(cleanup, tenant.Context{TenantID: f.chat.TenantID, CommunityID: f.chat.CommunityID})
+			if _, err := indexer.Configure(owner, f.chat, f.settings, false); err != nil {
+				t.Error("retire fixture archive index:", err)
+			}
+		}
+		for range configured {
+			if worked, err := indexer.ProcessOne(cleanup); !worked || err != nil {
+				t.Error("clear fixture archive vectors:", worked, err)
+			}
+		}
+	})
+
+	for i := range fixtures {
+		f := &fixtures[i]
+		f.host = f.slug + ".embedding-fixture.test"
+		f.key = "credential-fixture-" + f.slug
+		f.query = "find " + f.slug
+		providers[f.host] = f
+		account, community, err := server.tenantRepo.CreateTenant(ctx, f.slug, f.slug, "en-US", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.owner = tenant.WithContext(ctx, tenant.Context{TenantID: account.ID, CommunityID: community.ID, ActorID: "fixture-owner"})
+		chat, err := server.tenantRepo.BindManagedChat(f.owner, community.ID, -1007450321010-int64(i), tenant.ChatTypeChannel, f.slug, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.chat = *chat
+		credential, err := vault.SaveCredential(f.owner, "fixture", "openai_compatible", "https://"+f.host+"/v1", f.key, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.settings = knowledgearchive.IndexSettings{
+			CredentialID: credential.ID, Model: vectorstore.Model{ID: model, Dimension: f.dimension},
+		}
+		if _, err := archive.SetEnabled(f.owner, f.chat, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := archive.Apply(f.owner, f.chat, 1, []knowledgearchive.Mutation{{
+			MessageID: 1, PublishedAt: time.Now().Unix() + 1, Text: f.source,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := indexer.Configure(f.owner, f.chat, f.settings, true); err != nil {
+			t.Fatal(err)
+		}
+		configured = append(configured, f)
+	}
+
+	for range fixtures {
+		if worked, err := indexer.ProcessOne(ctx); !worked || err != nil {
+			t.Fatalf("index did not accept the tenant's embedding dimension: worked=%v err=%v", worked, err)
+		}
+	}
+	for i, f := range fixtures {
+		other := fixtures[1-i]
+		results, err := indexer.Search(f.owner, f.chat, f.query, 4)
+		if err != nil || len(results) != 1 || results[0].MessageID != 1 || results[0].Text != f.source {
+			t.Fatalf("tenant %s did not retrieve only its own archive: %v", f.slug, err)
+		}
+		if _, err := private.resolveEmbedding(f.owner, other.settings); !errors.Is(err, billing.ErrBYOKNotFound) {
+			t.Fatalf("tenant %s was not denied the other tenant's credential: %v", f.slug, err)
+		}
+		if hits, err := indexer.Search(f.owner, other.chat, f.query, 4); !errors.Is(err, tenant.ErrCrossTenantAccess) || len(hits) != 0 {
+			t.Fatalf("tenant %s was not denied the other tenant's archive: %v", f.slug, err)
+		}
+	}
+	for _, f := range fixtures {
+		if f.indexRequests != 1 || f.queryRequests != 1 {
+			t.Fatalf("tenant %s: index and query embedding requests = %d and %d", f.slug, f.indexRequests, f.queryRequests)
+		}
 	}
 }

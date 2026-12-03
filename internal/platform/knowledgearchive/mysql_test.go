@@ -145,7 +145,11 @@ func TestMySQLQdrantSharedGrantWithdrawalAcrossReplicas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	readerVectors, err := vectorstore.NewQdrant(endpoint, key)
+	replicaEndpoint := os.Getenv("QDRANT_TEST_REPLICA_URL")
+	if replicaEndpoint == "" {
+		replicaEndpoint = endpoint
+	}
+	readerVectors, err := vectorstore.NewQdrant(replicaEndpoint, key)
 	if err != nil {
 		t.Fatal(err)
 	}
