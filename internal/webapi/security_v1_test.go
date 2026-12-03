@@ -251,6 +251,72 @@ func TestTrustedProxiesRealClientIP(t *testing.T) {
 	}
 }
 
+func TestForwardedHTTPSRequiresTrustedProxyInSaaS(t *testing.T) {
+	newServer := func(settings string) *Server {
+		return New(Deps{Config: newTestConfigWithEnv(t, settings), Logger: webTestLogger()})
+	}
+	const proxy = "192.168.32.1:30123"
+	trusted := newServer("SAKURA_DEPLOY_MODE=saas\nTRUSTED_PROXIES=192.168.32.1/32\n")
+	untrusted := newServer("SAKURA_DEPLOY_MODE=saas\nTRUSTED_PROXIES=\n")
+	selfHosted := newServer("SAKURA_DEPLOY_MODE=self_hosted\nTRUSTED_PROXIES=\n")
+	for _, tc := range []struct {
+		name   string
+		server *Server
+		proto  []string
+		want   bool
+	}{
+		{"SaaS untrusted private peer", untrusted, []string{"https"}, false},
+		{"SaaS trusted proxy", trusted, []string{"https"}, true},
+		{"duplicate forwarded protocol fields", trusted, []string{"https", "https"}, false},
+		{"comma-separated forwarded protocols", trusted, []string{"https, http"}, false},
+		{"self-hosted private peer", selfHosted, []string{"https"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "http://console.example.test/api/v1/auth/session", nil)
+			r.RemoteAddr = proxy
+			for _, value := range tc.proto {
+				r.Header.Add("X-Forwarded-Proto", value)
+			}
+			if got := tc.server.isRequestHTTPS(r); got != tc.want {
+				t.Fatalf("HTTPS = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSameOriginFallbackMatchesSchemeHostAndEffectivePort(t *testing.T) {
+	const allowlisted = "https://operator.example.test:9443"
+	cfg := newTestConfigWithEnv(t, "SAKURA_DEPLOY_MODE=saas\nTRUSTED_PROXIES=192.168.32.1/32\nALLOWED_ORIGINS="+allowlisted+"\n")
+	server := New(Deps{Config: cfg, Logger: webTestLogger()})
+	for _, tc := range []struct {
+		name, host, proto, origin string
+		want                      bool
+	}{
+		{"trusted HTTPS proxy", "console.example.test", "https", "https://console.example.test", true},
+		{"explicit default HTTPS origin port", "console.example.test", "https", "https://console.example.test:443", true},
+		{"explicit default HTTPS request port", "console.example.test:443", "https", "https://console.example.test", true},
+		{"explicit default HTTP port", "console.example.test", "http", "http://console.example.test:80", true},
+		{"same non-default port", "console.example.test:8443", "https", "https://console.example.test:8443", true},
+		{"same host but different scheme", "console.example.test", "https", "http://console.example.test", false},
+		{"same scheme and host but different port", "console.example.test:8443", "https", "https://console.example.test", false},
+		{"same scheme and port but different host", "console.example.test:8443", "https", "https://elsewhere.example.test:8443", false},
+		{"explicitly allowed origin", "console.example.test", "https", allowlisted, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "http://"+tc.host+"/api/v1/auth/logout", nil)
+			r.RemoteAddr = "192.168.32.1:30123"
+			r.Header.Set("X-Forwarded-Proto", tc.proto)
+			r.Header.Set("Origin", tc.origin)
+			if tc.origin == allowlisted {
+				r.Header.Set("Sec-Fetch-Site", "cross-site")
+			}
+			if got := server.isSameOriginRequest(r); got != tc.want {
+				t.Fatalf("same-origin check = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 type oneLoginPerProxyClient map[string]int
 
 func (g oneLoginPerProxyClient) Allow(_ context.Context, group, client string, _ int, _ time.Duration) (bool, error) {

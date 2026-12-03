@@ -186,15 +186,14 @@ func (s *Server) isRequestHTTPS(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	// 在可信反代或自部署本机反代后识别 X-Forwarded-Proto: https。
-	proto := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")))
-	if proto == "https" {
-		sockIP := clientSocketIP(r)
-		if s.trustedProxies.Contains(sockIP) || isPrivateOrLoopbackIP(sockIP) {
-			return true
-		}
+	// SaaS requires the immediate proxy to be explicitly trusted. Preserve
+	// the legacy private reverse-proxy setup for self-hosted installations.
+	proto := r.Header.Values("X-Forwarded-Proto")
+	if len(proto) != 1 || !strings.EqualFold(strings.TrimSpace(proto[0]), "https") {
+		return false
 	}
-	return false
+	sockIP := clientSocketIP(r)
+	return s.trustedProxies.Contains(sockIP) || s.deployMode() == deployModeSelfHosted && isPrivateOrLoopbackIP(sockIP)
 }
 
 // canAccessLegacyAdminAPI 判断当前会话能否访问 2.x 遗留的单租户管理接口（非 /api/v1/）。
@@ -266,15 +265,29 @@ func (s *Server) isSameOriginRequest(r *http.Request) bool {
 	if s.isOriginAllowed(origin) {
 		return true
 	}
+	scheme := "http"
+	if s.isRequestHTTPS(r) {
+		scheme = "https"
+	}
 	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Scheme != scheme || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return false
 	}
-	reqHost := strings.TrimSpace(r.Host)
-	if reqHost == "" {
+	destination, err := url.Parse(scheme + "://" + strings.TrimSpace(r.Host))
+	if err != nil || destination.Hostname() == "" || destination.User != nil || destination.Path != "" || destination.RawQuery != "" || destination.ForceQuery || destination.Fragment != "" {
 		return false
 	}
-	return strings.EqualFold(u.Host, reqHost)
+	return strings.EqualFold(u.Hostname(), destination.Hostname()) && originPort(u) == originPort(destination)
+}
+
+func originPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, maxAgeSeconds int) {
