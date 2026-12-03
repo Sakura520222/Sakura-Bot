@@ -17,6 +17,33 @@ import (
 	"time"
 )
 
+func TestPaymentRetirementReviewRequiresOwnerConfirmation(t *testing.T) {
+	server := &Server{billingSvc: &billing.Service{}, paymentRouter: &billing.PaymentRouter{}}
+	mux := http.NewServeMux()
+	server.registerRecurringRoutes(mux)
+	for _, tc := range []struct {
+		name, role, body, code string
+		platformOwner          bool
+		status                 int
+	}{
+		{"tenant owner", tenant.RoleTenantOwner, `{"action":"retirement_reconciled","confirm":true,"evidence":"fixture"}`, "FORBIDDEN", false, 403},
+		{"owner role without verified flag", tenant.RolePlatformOwner, `{"action":"retirement_reconciled","confirm":true,"evidence":"fixture"}`, "PLATFORM_ADMIN_REQUIRED", false, 403},
+		{"missing confirmation", tenant.RolePlatformOwner, `{"action":"retirement_reconciled","evidence":"fixture"}`, "CONFIRMATION_REQUIRED", true, 400},
+		{"blank evidence", tenant.RolePlatformOwner, `{"action":"retirement_reconciled","confirm":true,"evidence":"  "}`, "CONFIRMATION_REQUIRED", true, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/admin/billing/payment-reviews/retire-fixture", strings.NewReader(tc.body))
+			ctx := tenant.WithContext(r.Context(), tenant.Context{TenantID: tenant.DefaultTenantID, Roles: []string{tc.role}})
+			ctx = ContextWithUser(ctx, WebUIUser{UserID: "fixture", IsPlatformOwner: tc.platformOwner})
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r.WithContext(ctx))
+			if w.Code != tc.status || !strings.Contains(w.Body.String(), `"code":"`+tc.code+`"`) {
+				t.Fatalf("status=%d body=%s, want %d %s", w.Code, w.Body.String(), tc.status, tc.code)
+			}
+		})
+	}
+}
+
 func TestTenantBillingNoticesAndExport(t *testing.T) {
 	var db *sql.DB
 	s, _ := openP2BillingServer(t, netpolicy.DeployModeSaaS, func(raw *sql.DB) { db = raw })

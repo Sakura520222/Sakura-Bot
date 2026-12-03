@@ -41,6 +41,7 @@ type Service struct {
 	vectors                vectorstore.TenantEraser
 	vectorID               string
 	eraseTelegramCache     func(context.Context, string, []int64) error
+	retirePayments         func(context.Context, string) error
 	now                    func() time.Time
 }
 
@@ -50,6 +51,12 @@ func New(db *database.PlatformDB, dialect database.Dialect, obj storage.ObjectSt
 
 func (s *Service) UseTelegramCacheEraser(erase func(context.Context, string, []int64) error) {
 	s.eraseTelegramCache = erase
+}
+
+// UsePaymentRetirement installs the idempotent payment reconciliation step. It
+// runs outside a SQL transaction after the erasure lease is verified.
+func (s *Service) UsePaymentRetirement(retire func(context.Context, string) error) {
+	s.retirePayments = retire
 }
 
 func (s *Service) lock() string {
@@ -345,10 +352,10 @@ func (s *Service) pruneFinances(ctx context.Context, logger *slog.Logger) {
 }
 func errorCode(err error) string {
 	switch {
-	case errors.Is(err, ErrUnavailable):
-		return "storage_unavailable"
 	case errors.Is(err, errFinance):
 		return "finance_review"
+	case errors.Is(err, ErrUnavailable):
+		return "storage_unavailable"
 	case errors.Is(err, errOwnership):
 		return "ownership_review"
 	default:

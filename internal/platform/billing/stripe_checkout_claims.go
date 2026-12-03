@@ -101,7 +101,7 @@ func (c stripeCheckoutRow) matches(amount int64, plan *planQuote) bool {
 	return c.amount == amount && c.plan.Code == plan.Code && c.plan.Months == plan.Months
 }
 
-func (r *PaymentRouter) stripeCheckoutTenant(ctx context.Context, tx *database.TenantTx, tid string, receipt bool) error {
+func (r *PaymentRouter) requireCheckoutTenant(ctx context.Context, tx *database.TenantTx, tid string, receipt bool) error {
 	var status, owner string
 	row, err := tx.QueryRowContext(ctx, `SELECT status,id AS tenant_id FROM tenants WHERE id=?`+r.billing.forUpdateSuffix(), tid)
 	if err != nil {
@@ -142,7 +142,7 @@ func (r *PaymentRouter) stripeRelayCheckout(ctx context.Context, tid, key string
 		return nil, err
 	}
 	defer tx.Rollback()
-	if err = r.stripeCheckoutTenant(ctx, tx, tid, false); err != nil {
+	if err = r.requireCheckoutTenant(ctx, tx, tid, false); err != nil {
 		return nil, err
 	}
 	claim, err := readStripeCheckout(ctx, tx, tid, key, r.billing.forUpdateSuffix())
@@ -203,7 +203,7 @@ func (r *PaymentRouter) reserveStripeCheckout(ctx context.Context, p *StripeChec
 		return claim, nil, err
 	}
 	defer tx.Rollback()
-	if err = r.stripeCheckoutTenant(ctx, tx, tid, false); err != nil {
+	if err = r.requireCheckoutTenant(ctx, tx, tid, false); err != nil {
 		return claim, nil, err
 	}
 	legacy, err := r.existingStripeRelayQuote(ctx, tx, tid, key, amount, plan)
@@ -278,7 +278,7 @@ func (r *PaymentRouter) bindStripeCheckout(ctx context.Context, tid, key, sessio
 		return nil, err
 	}
 	defer tx.Rollback()
-	if err = r.stripeCheckoutTenant(ctx, tx, tid, event != nil); err != nil {
+	if err = r.requireCheckoutTenant(ctx, tx, tid, event != nil); err != nil {
 		return nil, err
 	}
 	claim, err := readStripeCheckout(ctx, tx, tid, key, r.billing.forUpdateSuffix())
@@ -302,6 +302,19 @@ func (r *PaymentRouter) bindStripeCheckout(ctx context.Context, tid, key, sessio
 			return nil, nil
 		}
 		return claim.result()
+	}
+	if r.billing.dialect == database.DialectMySQL {
+		row, err := tx.QueryRowContext(ctx, `SELECT retirement_closed_at FROM billing_stripe_checkouts WHERE tenant_id=? AND request_key=?`, tid, key)
+		if err != nil {
+			return nil, err
+		}
+		var closedAt int64
+		if err := row.Scan(&closedAt); err != nil {
+			return nil, err
+		}
+		if closedAt != 0 {
+			return nil, ErrPaymentOrderMismatch
+		}
 	}
 	if event == nil && (claim.lease != lease || claim.until <= r.billing.nowFn().UnixMilli()) {
 		return nil, ErrCheckoutPending

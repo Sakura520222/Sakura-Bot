@@ -42,7 +42,17 @@ func (r *PaymentRouter) Reviews(ctx context.Context) ([]PaymentReview, error) {
 		}
 		out = append(out, v)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if r.billing.dialect != database.DialectMySQL {
+		return out, nil
+	}
+	pending, err := r.retirementReviews(ctx)
+	return append(pending, out...), err
 }
 func (r *PaymentRouter) RetryAdjustment(ctx context.Context, id string) error {
 	if OwnStarsInvoice(id) {

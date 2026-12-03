@@ -193,9 +193,10 @@ export async function resolveFinancialReview(
   action: string,
   evidence: string,
   confirmed_cents?: number,
+  confirm?: boolean,
 ) {
   await api.post(
     "/v1/admin/billing/payment-reviews/" + encodeURIComponent(row.id),
-    { action, evidence, revision: row.revision, confirmed_cents },
+    { action, evidence, revision: row.revision, confirmed_cents, confirm },
   );
 }

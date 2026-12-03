@@ -5,10 +5,12 @@ package billing
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,9 +29,17 @@ func TestMySQLStarsHistoryRecovery(t *testing.T) {
 		var history []map[string]any
 		failSecondPage := false
 		var requested []int
+		var invoiceCalls atomic.Int32
+		lateInvoice := make(chan struct{})
+		finishInvoice := make(chan struct{})
+		releaseInvoice := sync.OnceFunc(func() { close(finishInvoice) })
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			switch req.URL.Path {
 			case "/bot123:test/createInvoiceLink":
+				if invoiceCalls.Add(1) == 3 {
+					close(lateInvoice)
+					<-finishInvoice
+				}
 				fmt.Fprint(w, `{"ok":true,"result":"https://t.me/$fixture-history"}`)
 			case "/bot123:test/answerPreCheckoutQuery":
 				fmt.Fprint(w, `{"ok":true,"result":true}`)
@@ -56,6 +66,7 @@ func TestMySQLStarsHistoryRecovery(t *testing.T) {
 			}
 		}))
 		defer server.Close()
+		defer releaseInvoice()
 		p, err := NewStarsCheckout("123:test", `{"pro":{"1":600}}`, "Fixture support", "", tg.NewDirectBotAPI(tg.WithDirectBaseURL(server.URL)))
 		if err != nil {
 			t.Fatal(err)
@@ -174,6 +185,37 @@ func TestMySQLStarsHistoryRecovery(t *testing.T) {
 		reviews, err = r.Reviews(ctx)
 		if err != nil || len(reviews) != 0 {
 			t.Fatalf("settlement did not clear review: %+v %v", reviews, err)
+		}
+
+		const coolingKey = "stars-invoice-during-cooling"
+		finished := make(chan error, 1)
+		go func() {
+			order, err := r.CreateStarsPlanCheckout(ctx, coolingKey, "pro", 1, 990, 600)
+			if order != nil {
+				err = fmt.Errorf("checkout published during cooling: status=%q", order.Status)
+			}
+			finished <- err
+		}()
+		select {
+		case <-lateInvoice:
+		case <-time.After(5 * time.Second):
+			t.Fatal("late invoice did not reach Telegram")
+		}
+		if _, err := db.Raw().ExecContext(ctx, `UPDATE tenants SET status='cooling' WHERE id=?`, tenant.DefaultTenantID); err != nil {
+			t.Fatal(err)
+		}
+		releaseInvoice()
+		if err := <-finished; !errors.Is(err, ErrCheckoutPending) {
+			t.Fatalf("late invoice was not fenced: %v", err)
+		}
+		for _, key := range []string{"stars-history-first", "stars-cooling-new-order"} {
+			if order, err := r.CreateStarsPlanCheckout(ctx, key, "pro", 1, 990, 600); order != nil || !errors.Is(err, ErrCheckoutPending) || invoiceCalls.Load() != 3 {
+				t.Fatalf("invoice available during cooling: %v", err)
+			}
+		}
+		var unstored int
+		if err := db.Raw().QueryRowContext(ctx, `SELECT COUNT(*) FROM billing_stars_checkouts WHERE tenant_id=? AND checkout_url='' AND link_claim=''`, tenant.DefaultTenantID).Scan(&unstored); err != nil || unstored != 1 {
+			t.Fatalf("late invoice was not discarded and its claim released: %d %v", unstored, err)
 		}
 		mu.Lock()
 		defer mu.Unlock()

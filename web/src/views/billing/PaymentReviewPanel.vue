@@ -14,7 +14,15 @@
       ><n-list-item v-for="row in items" :key="row.id">
         <n-space vertical :size="4"
           ><strong
-            >{{ row.kind === "paddle_adjustment" ? "Paddle" : row.kind === "stars_history" ? "Telegram Stars" : row.kind }} · {{ formatPaymentMicros(row.amount_micros, row.currency) }}</strong
+            >{{
+              row.kind === "checkout_retirement"
+                ? t("pay.retirement.review")
+                : row.kind === "paddle_adjustment"
+                  ? "Paddle"
+                  : row.kind === "stars_history"
+                    ? "Telegram Stars"
+                    : row.kind
+            }} · {{ formatPaymentMicros(row.amount_micros, row.currency) }}</strong
           ><n-text depth="3">{{ row.tenant_id }} · {{ row.id }}</n-text>
           <n-button size="small" secondary @click="open(row)">{{
             t("ai.review.process")
@@ -42,16 +50,17 @@
         <n-form-item v-if="requiresEvidence" :label="t('ai.review.reference')"
           ><n-input v-model:value="evidence" placeholder="INV-2026-001"
         /></n-form-item>
+        <n-form-item v-if="confirmingRetirement">
+          <n-checkbox v-model:checked="retirementConfirmed">
+            {{ t("pay.retirement.attestation") }}
+          </n-checkbox>
+        </n-form-item>
         <n-alert v-if="error" type="error">{{ error }}</n-alert>
         <n-button
           attr-type="submit"
           type="primary"
           :loading="busy"
-          :disabled="
-            !action ||
-            (requiresEvidence && !evidence.trim()) ||
-            (action === 'confirm_adjustment' && confirmed === null)
-          "
+          :disabled="!canSubmit"
           >{{ t("ai.review.confirm") }}</n-button
         >
       </n-form>
@@ -74,10 +83,14 @@ const { t } = useI18n(),
   action = ref<string | null>(null),
   evidence = ref(""),
   confirmed = ref<number | null>(null),
+  retirementConfirmed = ref(false),
   error = ref(""),
   busy = ref(false);
 const actions = computed(() => {
   const row = selected.value;
+  if (row?.kind === "checkout_retirement") {
+    return [{ value: "retirement_reconciled", label: t("pay.action.retirement_reconciled") }];
+  }
   return (
     row?.kind === "subscription"
       ? ["honor", "end"]
@@ -88,8 +101,15 @@ const actions = computed(() => {
           : ["retry"]
   ).map((value) => ({ value, label: t("pay.action." + value) }));
 });
+const confirmingRetirement = computed(() => action.value === "retirement_reconciled");
 const requiresEvidence = computed(() =>
-  ["honor", "end", "confirm_adjustment"].includes(action.value || ""),
+  ["honor", "end", "confirm_adjustment", "retirement_reconciled"].includes(action.value || ""),
+);
+const canSubmit = computed(() =>
+  !!action.value &&
+  (!requiresEvidence.value || !!evidence.value.trim()) &&
+  (action.value !== "confirm_adjustment" || confirmed.value !== null) &&
+  (!confirmingRetirement.value || retirementConfirmed.value),
 );
 function report(e: unknown) {
   error.value =
@@ -112,13 +132,14 @@ function open(row: FinancialReview) {
   action.value = null;
   evidence.value = "";
   confirmed.value = null;
+  retirementConfirmed.value = false;
   error.value = "";
 }
 function close(show: boolean) {
   if (!show && !busy.value) selected.value = null;
 }
 async function submit() {
-  if (!selected.value || !action.value || busy.value) return;
+  if (!selected.value || !action.value || !canSubmit.value || busy.value) return;
   busy.value = true;
   error.value = "";
   try {
@@ -127,6 +148,7 @@ async function submit() {
       action.value,
       evidence.value.trim(),
       confirmed.value === null ? undefined : Math.round(confirmed.value * 100),
+      confirmingRetirement.value ? retirementConfirmed.value : undefined,
     );
     selected.value = null;
     await load();

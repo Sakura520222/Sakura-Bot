@@ -134,13 +134,13 @@ func (r *PaymentRouter) RecordStarsReceipt(ctx context.Context, bot, buyer int64
 	}
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid})
 	s := r.billing
-	if !refund {
-		if _, err = s.EnsureAccount(ctx); err != nil {
-			return err
-		}
-	}
 	amount := receipt.Total * starsMicros
 	return s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		if s.dialect == database.DialectMySQL {
+			if err := r.lockPaymentTenant(ctx, tx, tid, false); err != nil {
+				return err
+			}
+		}
 		row, err := tx.QueryRowContext(ctx, `SELECT o.id,o.status,c.payer_id,c.charge_id,c.refunded_charge_id,c.refund_micros,c.revision
 			FROM payment_orders o JOIN billing_stars_checkouts c ON c.tenant_id=o.tenant_id AND c.order_id=o.id
 			WHERE o.tenant_id=? AND o.provider='telegram_stars' AND o.external_order_id=? AND o.currency='XTR'

@@ -56,6 +56,8 @@ func TestMySQLPaddleCheckout(t *testing.T) {
 		createdByAPI := make(chan created, 4)
 		release := make(chan struct{})
 		releaseFirst := sync.OnceFunc(func() { close(release) })
+		finishLate := make(chan struct{})
+		releaseLate := sync.OnceFunc(func() { close(finishLate) })
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			var body struct {
 				Collection string `json:"collection_mode"`
@@ -88,10 +90,16 @@ func TestMySQLPaddleCheckout(t *testing.T) {
 				fmt.Fprintf(w, `{"data":{"id":%q,"status":"draft","currency_code":"USD","checkout":{"url":%q}}}`, id, target(id))
 				return
 			}
+			if call == 3 {
+				<-finishLate
+				fmt.Fprintf(w, `{"data":{"id":%q,"status":"draft","currency_code":"USD","checkout":{"url":%q}}}`, id, target(id))
+				return
+			}
 			http.Error(w, "response lost after creation", http.StatusBadGateway)
 		}))
 		defer upstream.Close()
 		defer releaseFirst()
+		defer releaseLate()
 		p.apiOrigin = upstream.URL
 		signed := func(body []byte, delta time.Duration) string {
 			return paddleTestSignature(cfg.WebhookSecret, now.Add(delta), body)
@@ -175,6 +183,32 @@ func TestMySQLPaddleCheckout(t *testing.T) {
 		sub, err := service.GetSubscription(ctx)
 		if err != nil || sub.PlanCode != "pro" || sub.CurrentPeriodEnd == nil {
 			t.Fatalf("prepaid term was not activated: %+v %v", sub, err)
+		}
+
+		const lateKey = "paddle-checkout-during-cooling"
+		go func() {
+			order, err := router.CreatePlanCheckout(ctx, p.Name(), lateKey, "pro", 1, 990)
+			complete <- outcome{order: order, err: err}
+		}()
+		late := receive()
+		if _, err := db.Raw().ExecContext(ctx, `UPDATE tenants SET status='cooling' WHERE id=?`, tenant.DefaultTenantID); err != nil {
+			t.Fatal(err)
+		}
+		releaseLate()
+		got = <-complete
+		if !errors.Is(got.err, ErrCheckoutPending) || got.order != nil {
+			t.Fatalf("in-flight checkout released a link after cooling: %+v %v", got.order, got.err)
+		}
+		if got, err := router.CreatePlanCheckout(ctx, p.Name(), "paddle-cooling-new-order", "pro", 1, 990); !errors.Is(err, ErrCheckoutPending) || got != nil || calls.Load() != 3 {
+			t.Fatalf("new checkout during cooling: %+v %v", got, err)
+		}
+		latePaid := event("transaction.completed", "completed", "990", 4, late)
+		res, err := router.HandleWebhook(ctx, p.Name(), latePaid, signed(latePaid, 0))
+		if err != nil || res == nil || res.AlreadyProcessed {
+			t.Fatalf("late signed payment during cooling: %+v %v", res, err)
+		}
+		if got, err := router.CreatePlanCheckout(ctx, p.Name(), lateKey, "pro", 1, 990); err != nil || got == nil || got.ID != res.OrderID || got.Status != "paid" || got.URL != "" || calls.Load() != 3 {
+			t.Fatalf("paid checkout retry returned an active link: %+v %v", got, err)
 		}
 	})
 }

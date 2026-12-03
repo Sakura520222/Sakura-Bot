@@ -122,24 +122,34 @@ func (s *Service) EnsureAccount(ctx context.Context) (*Account, error) {
 	unlock := s.lockIfSQLite()
 	defer unlock()
 
+	if err := s.ensureAccount(ctx, s.scoped, tenantID); err != nil {
+		return nil, err
+	}
+	return s.GetAccount(ctx)
+}
+
+func (s *Service) ensureAccount(ctx context.Context, q interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, tenantID string) error {
 	nowStr := s.nowFn().Format("2006-01-02 15:04:05.000000")
+	var err error
 	if s.dialect == database.DialectSQLite {
-		_, err = s.scoped.ExecContext(ctx, `
+		_, err = q.ExecContext(ctx, `
 			INSERT OR IGNORE INTO billing_accounts
 				(tenant_id, available_balance_micros, reserved_exposure_micros, credit_limit_micros, credit_tier, max_inflight_platform, ai_enabled, auto_topup_enabled, auto_topup_threshold_micros, auto_topup_amount_micros, low_balance_alert_micros, updated_at)
 			VALUES (?, 0, 0, 0, 'prepaid', 4, FALSE, FALSE, 0, 0, 1000000, ?)
 		`, tenantID, nowStr)
 	} else {
-		_, err = s.scoped.ExecContext(ctx, `
+		_, err = q.ExecContext(ctx, `
 			INSERT IGNORE INTO billing_accounts
 				(tenant_id, available_balance_micros, reserved_exposure_micros, credit_limit_micros, credit_tier, max_inflight_platform, ai_enabled, auto_topup_enabled, auto_topup_threshold_micros, auto_topup_amount_micros, low_balance_alert_micros, updated_at)
 			VALUES (?, 0, 0, 0, 'prepaid', 4, FALSE, FALSE, 0, 0, 1000000, ?)
 		`, tenantID, nowStr)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("初始化账务账户失败: %w", err)
+		return fmt.Errorf("初始化账务账户失败: %w", err)
 	}
-	return s.GetAccount(ctx)
+	return nil
 }
 
 // GetAccount 读取当前租户账务账户状态。

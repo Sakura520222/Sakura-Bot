@@ -166,10 +166,15 @@ func (r *PaymentRouter) CreateStarsPlanCheckout(ctx context.Context, requestKey,
 	claim := database.NewUUIDv7Hex()
 	order := CheckoutOrder{ExternalID: payload}
 	s := r.billing
-	now := s.nowFn().Unix()
 	var owned bool
 	err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
-		var err error
+		status, err := s.lockCheckoutTenant(ctx, tx, tc.TenantID)
+		if err != nil {
+			return err
+		}
+		if status != string(tenant.TenantStatusActive) {
+			return ErrCheckoutPending
+		}
 		order.ID, err = r.recordQuoteInTx(ctx, tx, tc.TenantID, p.Name(), payload, "XTR", amount*starsMicros, plan)
 		if err != nil {
 			return err
@@ -196,6 +201,7 @@ func (r *PaymentRouter) CreateStarsPlanCheckout(ctx context.Context, requestKey,
 			}
 			return nil
 		}
+		now := s.nowFn().Unix()
 		lease, err := tx.ExecContext(ctx, `UPDATE billing_stars_checkouts SET link_claim=?,link_until=?
 			WHERE tenant_id=? AND order_id=? AND checkout_url='' AND link_until<=?`, claim, now+45, tc.TenantID, order.ID, now)
 		if err != nil {
@@ -225,13 +231,29 @@ func (r *PaymentRouter) CreateStarsPlanCheckout(ctx context.Context, requestKey,
 	if err != nil {
 		order.URL = ""
 	}
-	res, persist := s.scoped.ExecContext(save, `UPDATE billing_stars_checkouts SET checkout_url=?,link_claim='',link_until=0
-		WHERE tenant_id=? AND order_id=? AND link_claim=? AND checkout_url=''`, order.URL, tc.TenantID, order.ID, claim)
+	persist := s.scoped.WithTenantTx(save, nil, func(tx *database.TenantTx) error {
+		status, dbErr := s.lockCheckoutTenant(save, tx, tc.TenantID)
+		if dbErr != nil {
+			return dbErr
+		}
+		if status != string(tenant.TenantStatusActive) {
+			order.URL = ""
+		}
+		res, dbErr := tx.ExecContext(save, `UPDATE billing_stars_checkouts SET checkout_url=?,link_claim='',link_until=0
+			WHERE tenant_id=? AND order_id=? AND link_claim=? AND checkout_url=''`, order.URL, tc.TenantID, order.ID, claim)
+		if dbErr != nil {
+			return dbErr
+		}
+		if n, dbErr := res.RowsAffected(); dbErr != nil || n != 1 {
+			return errors.Join(ErrCheckoutPending, dbErr)
+		}
+		return nil
+	})
 	if err != nil || persist != nil {
 		return nil, errors.Join(err, persist)
 	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		return nil, errors.Join(ErrCheckoutPending, err)
+	if order.URL == "" {
+		return nil, ErrCheckoutPending
 	}
 	return &order, nil
 }

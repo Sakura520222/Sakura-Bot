@@ -68,6 +68,9 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 	if err != nil {
 		return accounts, err
 	}
+	if life != nil && deps.Payments != nil {
+		life.UsePaymentRetirement(deps.Payments.ReconcileTenantRetirement)
+	}
 	deps.TenantLifecycle = life
 	if inPlace && !cfg.MainWebhookTransport() {
 		accounts.main, err = botingress.NewNativeMain(cfg, db, database.DialectMySQL, deps.DirectBotAPI, deps.Logger)

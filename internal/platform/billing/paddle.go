@@ -275,6 +275,44 @@ func (r *PaymentRouter) PaddleCheckoutEnabled() bool {
 	return ok
 }
 
+func (s *Service) lockCheckoutTenant(ctx context.Context, tx *database.TenantTx, tid string) (string, error) {
+	row, err := tx.QueryRowContext(ctx, `SELECT status,id AS tenant_id FROM tenants WHERE id=?`+s.forUpdateSuffix(), tid)
+	if err != nil {
+		return "", err
+	}
+	var status, owner string
+	if err = row.Scan(&status, &owner); errors.Is(err, sql.ErrNoRows) {
+		return "", ErrCheckoutPending
+	} else if err != nil {
+		return "", err
+	}
+	if owner != tid {
+		return "", ErrCheckoutPending
+	}
+	return status, nil
+}
+
+func (p *PaddleCheckout) checkoutResult(order CheckoutOrder, active bool) (*CheckoutOrder, error) {
+	if !paddleTransactionID.MatchString(order.ExternalID) {
+		return nil, ErrPaymentOrderMismatch
+	}
+	switch order.Status {
+	case "paid", "failed", "cancelled":
+		order.URL = ""
+	case "pending":
+		if !active {
+			return nil, ErrCheckoutPending
+		}
+		if !p.validCheckoutURL(order.URL, order.ExternalID) {
+			return nil, ErrPaymentOrderMismatch
+		}
+		order.Status = ""
+	default:
+		return nil, ErrPaymentOrderMismatch
+	}
+	return &order, nil
+}
+
 // The persisted claim precedes the single external POST. An ambiguous response
 // retains its claim, since Paddle has no API idempotency header for creates.
 func (r *PaymentRouter) createPaddleCheckout(ctx context.Context, p *PaddleCheckout, key string, cents int64, plan *planQuote) (*CheckoutOrder, error) {
@@ -290,40 +328,8 @@ func (r *PaymentRouter) createPaddleCheckout(ctx context.Context, p *PaddleCheck
 	defer cancel()
 	amount := cents * 10_000
 	claim := database.NewUUIDv7Hex()
-	insert := `INSERT INTO billing_paddle_checkouts(tenant_id,request_key,claim,amount_micros,plan_code,months,monthly_grant_micros,grace_days,order_id,transaction_id,checkout_url,created_at)
-		VALUES(?,?,?,?,?,?,?,?,'','','',?)`
-	if r.billing.dialect == database.DialectMySQL {
-		insert += " ON DUPLICATE KEY UPDATE request_key=request_key"
-	} else {
-		insert += " ON CONFLICT(tenant_id,request_key) DO NOTHING"
-	}
-	_, err = r.billing.scoped.ExecContext(ctx, insert, tc.TenantID, key, claim, amount, plan.Code, plan.Months, plan.Grant, plan.Grace, r.billing.nowFn().Format(callTimeLayout))
-	if err != nil {
-		return nil, err
-	}
-	var existing CheckoutOrder
-	var storedClaim, code string
-	var storedAmount int64
-	var months int
-	row, err := r.billing.scoped.QueryRowContext(ctx, `SELECT claim,amount_micros,plan_code,months,order_id,transaction_id,checkout_url
-		FROM billing_paddle_checkouts WHERE tenant_id=? AND request_key=?`, tc.TenantID, key)
-	if err != nil {
-		return nil, err
-	}
-	if err = row.Scan(&storedClaim, &storedAmount, &code, &months, &existing.ID, &existing.ExternalID, &existing.URL); err != nil {
-		return nil, err
-	}
-	if storedAmount != amount || code != plan.Code || months != plan.Months {
-		return nil, ErrPaymentOrderMismatch
-	}
-	if existing.ID != "" {
-		if !paddleTransactionID.MatchString(existing.ExternalID) || !p.validCheckoutURL(existing.URL, existing.ExternalID) {
-			return nil, ErrPaymentOrderMismatch
-		}
-		return &existing, nil
-	}
-	if storedClaim != claim {
-		return nil, ErrCheckoutPending
+	if existing, err := r.reservePaddleCheckout(ctx, p, tc.TenantID, key, claim, amount, plan); err != nil || existing != nil {
+		return existing, err
 	}
 
 	external, checkout, err := p.create(ctx, cents, claim, plan)
@@ -334,10 +340,58 @@ func (r *PaymentRouter) createPaddleCheckout(ctx context.Context, p *PaddleCheck
 		}
 		return nil, errors.Join(ErrCheckoutPending, err)
 	}
-	return r.finishPaddleCheckout(ctx, p, tc.TenantID, claim, external, checkout, amount)
+	return r.finishPaddleCheckout(ctx, p, tc.TenantID, claim, external, checkout, amount, false)
 }
 
-func (r *PaymentRouter) finishPaddleCheckout(ctx context.Context, p *PaddleCheckout, tid, claim, external, checkout string, observedAmount int64) (*CheckoutOrder, error) {
+func (r *PaymentRouter) reservePaddleCheckout(ctx context.Context, p *PaddleCheckout, tid, key, claim string, amount int64, plan *planQuote) (*CheckoutOrder, error) {
+	s := r.billing
+	unlock := s.lockIfSQLite()
+	defer unlock()
+	var result *CheckoutOrder
+	err := s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		status, err := s.lockCheckoutTenant(ctx, tx, tid)
+		if err != nil {
+			return err
+		}
+		active := status == string(tenant.TenantStatusActive)
+		var order CheckoutOrder
+		var storedAmount int64
+		var code string
+		var months int
+		row, err := tx.QueryRowContext(ctx, `SELECT c.amount_micros,c.plan_code,c.months,c.order_id,c.transaction_id,c.checkout_url,COALESCE(o.status,'')
+			FROM billing_paddle_checkouts c LEFT JOIN payment_orders o ON o.tenant_id=c.tenant_id AND o.id=c.order_id
+			WHERE c.tenant_id=? AND c.request_key=?`+s.forUpdateSuffix(), tid, key)
+		if err != nil {
+			return err
+		}
+		err = row.Scan(&storedAmount, &code, &months, &order.ID, &order.ExternalID, &order.URL, &order.Status)
+		if !errors.Is(err, sql.ErrNoRows) {
+			if err != nil {
+				return err
+			}
+			if storedAmount != amount || code != plan.Code || months != plan.Months {
+				return ErrPaymentOrderMismatch
+			}
+			if order.ID == "" {
+				return ErrCheckoutPending
+			}
+			result, err = p.checkoutResult(order, active)
+			return err
+		}
+		if !active {
+			return ErrCheckoutPending
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO billing_paddle_checkouts(tenant_id,request_key,claim,amount_micros,plan_code,months,monthly_grant_micros,grace_days,order_id,transaction_id,checkout_url,created_at)
+			VALUES(?,?,?,?,?,?,?,?,'','','',?)`, tid, key, claim, amount, plan.Code, plan.Months, plan.Grant, plan.Grace, s.nowFn().Format(callTimeLayout))
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (r *PaymentRouter) finishPaddleCheckout(ctx context.Context, p *PaddleCheckout, tid, claim, external, checkout string, observedAmount int64, webhook bool) (*CheckoutOrder, error) {
 	unlock := r.billing.lockIfSQLite()
 	defer unlock()
 	tx, err := r.billing.scoped.BeginTenantTx(ctx, nil)
@@ -345,15 +399,29 @@ func (r *PaymentRouter) finishPaddleCheckout(ctx context.Context, p *PaddleCheck
 		return nil, err
 	}
 	defer tx.Rollback()
-	row, err := tx.QueryRowContext(ctx, `SELECT amount_micros,plan_code,months,monthly_grant_micros,grace_days,order_id,transaction_id,checkout_url
-		FROM billing_paddle_checkouts WHERE tenant_id=? AND claim=?`+r.billing.forUpdateSuffix(), tid, claim)
+	status, err := r.billing.lockCheckoutTenant(ctx, tx, tid)
 	if err != nil {
 		return nil, err
 	}
-	var amount int64
+	active := status == string(tenant.TenantStatusActive)
+	if !active && status != "cooling" {
+		return nil, ErrCheckoutPending
+	}
+	// SQLite checkout fixtures use the legacy claim schema.
+	closedAtColumn := "0"
+	if r.billing.dialect == database.DialectMySQL {
+		closedAtColumn = "c.retirement_closed_at"
+	}
+	row, err := tx.QueryRowContext(ctx, `SELECT c.amount_micros,c.plan_code,c.months,c.monthly_grant_micros,c.grace_days,c.order_id,c.transaction_id,c.checkout_url,COALESCE(o.status,''),`+closedAtColumn+`
+		FROM billing_paddle_checkouts c LEFT JOIN payment_orders o ON o.tenant_id=c.tenant_id AND o.id=c.order_id
+		WHERE c.tenant_id=? AND c.claim=?`+r.billing.forUpdateSuffix(), tid, claim)
+	if err != nil {
+		return nil, err
+	}
+	var amount, closedAt int64
 	var plan planQuote
 	var order CheckoutOrder
-	if err = row.Scan(&amount, &plan.Code, &plan.Months, &plan.Grant, &plan.Grace, &order.ID, &order.ExternalID, &order.URL); err != nil {
+	if err = row.Scan(&amount, &plan.Code, &plan.Months, &plan.Grant, &plan.Grace, &order.ID, &order.ExternalID, &order.URL, &order.Status, &closedAt); err != nil {
 		return nil, err
 	}
 	if observedAmount != 0 && observedAmount != amount {
@@ -363,20 +431,26 @@ func (r *PaymentRouter) finishPaddleCheckout(ctx context.Context, p *PaddleCheck
 		if order.ExternalID != external {
 			return nil, ErrPaymentOrderMismatch
 		}
-		return &order, tx.Commit()
+	} else {
+		if closedAt > 0 || !paddleTransactionID.MatchString(external) || !p.validCheckoutURL(checkout, external) {
+			return nil, ErrPaymentOrderMismatch
+		}
+		id, err := r.recordQuoteInTx(ctx, tx, tid, p.Name(), external, "USD", amount, &plan)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE billing_paddle_checkouts SET order_id=?,transaction_id=?,checkout_url=? WHERE tenant_id=? AND claim=?`,
+			id, external, checkout, tid, claim); err != nil {
+			return nil, err
+		}
+		order = CheckoutOrder{ID: id, ExternalID: external, URL: checkout, Status: "pending"}
 	}
-	if !paddleTransactionID.MatchString(external) || !p.validCheckoutURL(checkout, external) {
-		return nil, ErrPaymentOrderMismatch
-	}
-	id, err := r.recordQuoteInTx(ctx, tx, tid, p.Name(), external, "USD", amount, &plan)
-	if err != nil {
+	// Preserve the provider identity for reconciliation even if the tenant
+	// entered cooling while the provider request was in flight.
+	if err = tx.Commit(); err != nil || webhook {
 		return nil, err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE billing_paddle_checkouts SET order_id=?,transaction_id=?,checkout_url=? WHERE tenant_id=? AND claim=?`,
-		id, external, checkout, tid, claim); err != nil {
-		return nil, err
-	}
-	return &CheckoutOrder{ID: id, ExternalID: external, URL: checkout}, tx.Commit()
+	return p.checkoutResult(order, active)
 }
 
 func (r *PaymentRouter) handlePaddleEvent(ctx context.Context, p *PaddleCheckout, ev *PaymentWebhookEvent) (*PaymentProcessResult, error) {
@@ -394,7 +468,7 @@ func (r *PaymentRouter) handlePaddleEvent(ctx context.Context, p *PaddleCheckout
 		}
 		if err == nil {
 			scoped := tenant.WithContext(ctx, tenant.Context{TenantID: tid})
-			if _, err = r.finishPaddleCheckout(scoped, p, tid, ev.checkoutClaim, ev.ExternalOrderID, ev.checkoutURL, ev.AmountMicros); err != nil {
+			if _, err = r.finishPaddleCheckout(scoped, p, tid, ev.checkoutClaim, ev.ExternalOrderID, ev.checkoutURL, ev.AmountMicros, true); err != nil {
 				return nil, err
 			}
 		}

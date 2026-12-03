@@ -278,6 +278,11 @@ func (r *PaymentRouter) recordQuote(ctx context.Context, provider, externalID st
 		return "", err
 	}
 	defer tx.Rollback()
+	if r.billing.dialect == database.DialectMySQL {
+		if err := r.requireCheckoutTenant(ctx, tx, tc.TenantID, false); err != nil {
+			return "", err
+		}
+	}
 	id, err := r.recordQuoteInTx(ctx, tx, tc.TenantID, provider, externalID, "USD", amount, plan)
 	if err != nil {
 		return "", err
@@ -351,9 +356,6 @@ func (r *PaymentRouter) ApplyPaidEvent(ctx context.Context, ev PaymentWebhookEve
 		return nil, ErrPaymentOrderMismatch
 	}
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: ev.TenantID})
-	if _, err := r.billing.EnsureAccount(ctx); err != nil {
-		return nil, err
-	}
 	if _, err := r.RecordOrder(ctx, ev.Provider, ev.ExternalOrderID, ev.AmountMicros); err != nil {
 		return nil, err
 	}
@@ -381,9 +383,6 @@ func (r *PaymentRouter) settleOrderWithIntent(ctx context.Context, provider, ext
 		return nil, err
 	}
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid})
-	if _, err := r.billing.EnsureAccount(ctx); err != nil {
-		return nil, err
-	}
 	unlock := r.billing.lockIfSQLite()
 	defer unlock()
 	var options *sql.TxOptions
@@ -395,6 +394,11 @@ func (r *PaymentRouter) settleOrderWithIntent(ctx context.Context, provider, ext
 		return nil, err
 	}
 	defer tx.Rollback() //nolint:errcheck
+	if r.billing.dialect == database.DialectMySQL {
+		if err := r.lockPaymentTenant(ctx, tx, tid, false); err != nil {
+			return nil, err
+		}
+	}
 	result, err := r.settleOrderInTx(ctx, tx, tid, provider, externalID, eventID, paid, currency, note, false)
 	if err != nil {
 		return nil, err
@@ -426,6 +430,9 @@ func (r *PaymentRouter) settleOrderInTx(ctx context.Context, tx *database.Tenant
 	if externalID != canonicalID || paid != expected || !strings.EqualFold(currency, unit) || credits < 0 ||
 		(credits != 0 && unit != "USD") || (status != "pending" && status != "paid") {
 		return nil, ErrPaymentOrderMismatch
+	}
+	if err := r.billing.ensureAccount(ctx, tx, tid); err != nil {
+		return nil, err
 	}
 	// Replays for one order are valid. A provider event cannot settle a second order.
 	insert := `INSERT INTO payment_event_receipts (tenant_id, provider, event_id, order_id) VALUES (?, ?, ?, ?)`

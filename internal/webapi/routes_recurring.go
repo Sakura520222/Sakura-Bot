@@ -3,11 +3,13 @@ package webapi
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
-	"net/http"
-	"time"
 )
 
 func (s *Server) registerRecurringRoutes(m *http.ServeMux) {
@@ -173,6 +175,7 @@ func (s *Server) decidePaymentReview(w http.ResponseWriter, r *http.Request) {
 		Evidence  string `json:"evidence"`
 		Revision  int    `json:"revision"`
 		Confirmed *int64 `json:"confirmed_cents"`
+		Confirm   bool   `json:"confirm"`
 	}
 	if readJSONStrict(r, &b, 4096) != nil {
 		s.payProblem(w, billing.ErrInvalidQuote)
@@ -194,6 +197,17 @@ func (s *Server) decidePaymentReview(w http.ResponseWriter, r *http.Request) {
 		err = s.paymentRouter.RetryAdjustment(r.Context(), id)
 	case "inspect", "cancel":
 		err = s.paymentRouter.ReviewAutoCharge(r.Context(), id, b.Action == "cancel", true)
+	case "retirement_reconciled":
+		if !u.IsPlatformOwner {
+			writeV1Error(w, http.StatusForbidden, "PLATFORM_ADMIN_REQUIRED", "需要平台所有者权限", nil)
+			return
+		}
+		evidence := strings.TrimSpace(b.Evidence)
+		if !b.Confirm || evidence == "" {
+			writeV1Error(w, http.StatusBadRequest, "CONFIRMATION_REQUIRED", "请确认已在付款渠道核对并填写依据", nil)
+			return
+		}
+		err = s.paymentRouter.ConfirmPaymentRetirement(r.Context(), id, u.UserID, evidence)
 	default:
 		err = billing.ErrInvalidQuote
 	}

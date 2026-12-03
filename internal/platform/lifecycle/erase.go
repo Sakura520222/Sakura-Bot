@@ -102,6 +102,17 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 	if j.phase == "vectors" || j.phase == "objects" {
 		return s.eraseStorage(ctx, j)
 	}
+	if s.retirePayments != nil && (j.phase == "cooling" || j.phase == "sql") {
+		current, err := s.currentErasure(ctx, s.db, j, "")
+		if err != nil || !current {
+			return err
+		}
+		// Provider reconciliation may do I/O. The transaction below rechecks
+		// this lease and all local financial gates before deleting anything.
+		if err := s.retirePayments(ctx, j.tid); err != nil {
+			return errors.Join(errFinance, err)
+		}
+	}
 	cat, err := s.catalog(ctx)
 	if err != nil {
 		return err
@@ -637,20 +648,25 @@ func (s *Service) clearRouting(ctx context.Context, tx *sql.Tx, c catalogue, tid
 	return nil
 }
 func (s *Service) recordFinances(ctx context.Context, tx *sql.Tx, c catalogue, j eraseJob) error {
-	for _, pending := range []struct{ table, condition string }{
-		{"billing_auto_charges", "state IN ('new','creating','prepared','confirming','pending','review')"},
-		{"billing_stripe_adjustments", "state IN ('pending','review')"}, {"billing_stripe_links", "term_state='review'"},
-		{"billing_paddle_adjustments", "(state IN ('pending','review') OR term_state='review')"},
-		{"billing_stars_checkouts", "(term_state='review' OR (refunded_charge_id IS NOT NULL AND charge_id IS NULL))"},
-		{"billing_stars_history_reviews", "1=1"},
+	for _, pending := range []struct{ table, column, condition string }{
+		{"billing_auto_charges", "tenant_id", "state IN ('new','creating','prepared','confirming','pending','review')"},
+		{"billing_stripe_adjustments", "tenant_id", "state IN ('pending','review')"},
+		{"billing_stripe_links", "tenant_id", "term_state='review'"},
+		{"billing_paddle_adjustments", "tenant_id", "(state IN ('pending','review') OR term_state='review')"},
+		{"billing_stars_checkouts", "tenant_id", "(term_state='review' OR (refunded_charge_id IS NOT NULL AND charge_id IS NULL))"},
+		{"billing_stars_history_reviews", "tenant_id", "1=1"},
+		{"payment_orders", "retirement_closed_at", "status IN ('pending','failed') AND retirement_closed_at=0"},
+		{"billing_stripe_checkouts", "retirement_closed_at", "order_id='' AND retirement_closed_at=0"},
+		{"billing_paddle_checkouts", "retirement_closed_at", "order_id='' AND retirement_closed_at=0"},
 	} {
-		if c[pending.table]["tenant_id"] {
+		if c[pending.table]["tenant_id"] && c[pending.table][pending.column] {
 			var n int
-			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+ident(pending.table)+" WHERE tenant_id=? AND "+pending.condition, j.tid).Scan(&n); err != nil {
-				return err
-			}
-			if n > 0 {
+			err := tx.QueryRowContext(ctx, "SELECT 1 FROM "+ident(pending.table)+" WHERE tenant_id=? AND "+pending.condition+" LIMIT 1", j.tid).Scan(&n)
+			if err == nil {
 				return errFinance
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
 			}
 		}
 	}
