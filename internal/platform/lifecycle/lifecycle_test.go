@@ -229,7 +229,7 @@ func exerciseExportRetry(t *testing.T, svc *Service, owner, other context.Contex
 	}
 }
 
-func seedS3ErasureResidue(t *testing.T, ctx context.Context, opt storage.S3Options, tid string) func() {
+func seedS3ErasureResidue(t *testing.T, ctx, other context.Context, opt storage.S3Options, tid string) func() {
 	t.Helper()
 	endpoint, err := url.Parse(opt.Endpoint)
 	if err != nil {
@@ -275,31 +275,49 @@ func seedS3ErasureResidue(t *testing.T, ctx context.Context, opt storage.S3Optio
 			t.Fatalf("invalid S3 fixture: delete marker=%t, previous versions=%d", marker, versions)
 		}
 	}
-	key, err := storage.BuildTenantObjectKey(ctx, "orphan", "incomplete-upload")
-	if err != nil {
-		t.Fatal(err)
+	const partData = "incomplete fixture part"
+	assertPart := func(ctx context.Context, key, upload string) {
+		t.Helper()
+		result, err := s3.ListObjectParts(ctx, opt.Bucket, key, upload, 0, 1)
+		if err != nil || len(result.ObjectParts) != 1 || result.ObjectParts[0].PartNumber != 1 || result.ObjectParts[0].Size != int64(len(partData)) {
+			t.Fatalf("expected S3 multipart fixture part: parts=%d err=%v", len(result.ObjectParts), err)
+		}
 	}
-	upload, err := s3.NewMultipartUpload(ctx, opt.Bucket, key, minio.PutObjectOptions{})
-	if err != nil || upload == "" {
-		t.Fatalf("initiate S3 multipart fixture: %v", err)
+	startUpload := func(ctx context.Context) (key, upload string) {
+		t.Helper()
+		key, err := storage.BuildTenantObjectKey(ctx, "orphan", "incomplete-upload")
+		if err != nil {
+			t.Fatal(err)
+		}
+		upload, err = s3.NewMultipartUpload(ctx, opt.Bucket, key, minio.PutObjectOptions{})
+		if err != nil || upload == "" {
+			t.Fatalf("initiate S3 multipart fixture: %v", err)
+		}
+		t.Cleanup(func() {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if err := s3.AbortMultipartUpload(cleanup, opt.Bucket, key, upload); err != nil && minio.ToErrorResponse(err).Code != "NoSuchUpload" {
+				t.Errorf("abort S3 multipart fixture: %v", err)
+			}
+		})
+		part := strings.NewReader(partData)
+		if _, err = s3.PutObjectPart(ctx, opt.Bucket, key, upload, 1, part, part.Size(), minio.PutObjectPartOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		assertPart(ctx, key, upload)
+		return key, upload
 	}
-	part := strings.NewReader("incomplete fixture part")
-	if _, err = s3.PutObjectPart(ctx, opt.Bucket, key, upload, 1, part, part.Size(), minio.PutObjectPartOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	incomplete, err := s3.ListMultipartUploads(ctx, opt.Bucket, prefix, "", "", "", 1)
-	if err != nil || len(incomplete.Uploads) != 1 || incomplete.Uploads[0].Key != key || incomplete.Uploads[0].UploadID != upload {
-		t.Fatalf("S3 fixture multipart upload was not present: %v", err)
-	}
+	key, upload := startUpload(ctx)
+	otherKey, otherUpload := startUpload(other)
 	return func() {
 		for entry := range s3.Client.ListObjects(ctx, opt.Bucket, objects) {
 			t.Fatalf("S3 object, version or delete marker remains after tenant erasure: marker=%t err=%v", entry.IsDeleteMarker, entry.Err)
 		}
-		incomplete, err := s3.ListMultipartUploads(ctx, opt.Bucket, prefix, "", "", "", 1)
-		if err != nil || len(incomplete.Uploads) != 0 || incomplete.IsTruncated {
-			t.Fatalf("S3 multipart inventory after tenant erasure: uploads=%d err=%v", len(incomplete.Uploads), err)
+		if result, err := s3.ListObjectParts(ctx, opt.Bucket, key, upload, 0, 1); minio.ToErrorResponse(err).Code != "NoSuchUpload" {
+			t.Fatalf("S3 multipart upload after tenant erasure: want NoSuchUpload, parts=%d err=%v", len(result.ObjectParts), err)
 		}
-		t.Logf("S3 tenant object inventory empty (include versions=%t), no incomplete multipart uploads", objects.WithVersions)
+		assertPart(other, otherKey, otherUpload)
+		t.Logf("S3 tenant object inventory empty (include versions=%t), retired upload gone and other tenant upload intact", objects.WithVersions)
 	}
 }
 
@@ -459,7 +477,7 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	}
 	var checkS3Erasure func()
 	if s3Options != nil {
-		checkS3Erasure = seedS3ErasureResidue(t, a, *s3Options, tid)
+		checkS3Erasure = seedS3ErasureResidue(t, a, b, *s3Options, tid)
 	}
 	sum := sha256.Sum256(blob)
 	_, err = db.Exec(`INSERT INTO media_objects(tenant_id,community_id,module,id,object_id,backend,name,content_type,size_bytes,digest,status,created_ms,due_ms) VALUES(?,?,'community-media',?,?,'fixture-object','private.bin','application/octet-stream',?,?,'ready',0,0)`, tid, cid, foo, foo, len(blob), hex.EncodeToString(sum[:]))

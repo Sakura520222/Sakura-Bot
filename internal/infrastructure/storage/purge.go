@@ -5,10 +5,11 @@ package storage
 import (
 	"context"
 	"errors"
-	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
-	"github.com/minio/minio-go/v7"
 	"os"
 	"strings"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+	"github.com/minio/minio-go/v7"
 )
 
 // TenantEraser is intentionally separate from single-object access. Callers
@@ -53,7 +54,8 @@ func (s *S3) PurgeModule(ctx context.Context, module string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return s.purgePrefix(ctx, strings.TrimSuffix(key, "part"))
+	prefix := strings.TrimSuffix(key, "part")
+	return s.purgePrefix(ctx, prefix, prefix)
 }
 
 func (l *LocalFSStorage) PurgeTenant(ctx context.Context) (bool, error) {
@@ -113,9 +115,11 @@ func (s *S3) PurgeTenant(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	prefix := "tenants/" + tid + "/"
-	return s.purgePrefix(ctx, prefix)
+	// MinIO can require an exact object key when listing multipart uploads
+	// with a non-empty prefix. Enumerate the bucket and only abort this tenant's uploads.
+	return s.purgePrefix(ctx, prefix, "")
 }
-func (s *S3) purgePrefix(ctx context.Context, prefix string) (bool, error) {
+func (s *S3) purgePrefix(ctx context.Context, prefix, multipartPrefix string) (bool, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ver, err := s.client.GetBucketVersioning(ctx, s.bucket)
@@ -146,21 +150,35 @@ func (s *S3) purgePrefix(ctx context.Context, prefix string) (bool, error) {
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	for o := range s.client.ListIncompleteUploads(ctx, s.bucket, prefix, true) {
-		if o.Err != nil {
-			return false, o.Err
-		}
-		if !strings.HasPrefix(o.Key, prefix) {
-			return false, ErrInvalidObjectPath
-		}
-		if err := s.client.RemoveIncompleteUpload(ctx, s.bucket, o.Key); err != nil {
+	core := minio.Core{Client: s.client}
+	var keyMarker, uploadMarker string
+	for {
+		page, err := core.ListMultipartUploads(ctx, s.bucket, multipartPrefix, keyMarker, uploadMarker, "", 128)
+		if err != nil {
 			return false, err
 		}
-		n++
-		if n >= 128 {
-			return false, nil
+		for _, upload := range page.Uploads {
+			if !strings.HasPrefix(upload.Key, prefix) {
+				if multipartPrefix != "" {
+					return false, ErrInvalidObjectPath
+				}
+				continue
+			}
+			if err := core.AbortMultipartUpload(ctx, s.bucket, upload.Key, upload.UploadID); err != nil && minio.ToErrorResponse(err).Code != "NoSuchUpload" {
+				return false, err
+			}
+			n++
+			if n >= 128 {
+				return false, nil
+			}
 		}
+		if !page.IsTruncated {
+			// Perform an empty verification pass after any removals.
+			return n == 0 && ctx.Err() == nil, ctx.Err()
+		}
+		if page.NextKeyMarker == keyMarker && page.NextUploadIDMarker == uploadMarker {
+			return false, errors.New("S3 multipart inventory did not advance")
+		}
+		keyMarker, uploadMarker = page.NextKeyMarker, page.NextUploadIDMarker
 	}
-	// Perform an empty verification pass after any removals.
-	return n == 0 && ctx.Err() == nil, ctx.Err()
 }
