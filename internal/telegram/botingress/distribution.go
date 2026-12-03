@@ -15,6 +15,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/ratelimit"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/go-telegram/bot/models"
+	"golang.org/x/sync/errgroup"
 )
 
 func (r *Runtime) Distribution() *distribution.Store                 { return r.distribution }
@@ -132,7 +133,14 @@ func (r *Runtime) RunDistribution(ctx context.Context) error {
 }
 
 func (r *Runtime) RunOriginalDistribution(ctx context.Context) error {
-	return r.runDistribution(ctx, r.distribution.ClaimOriginal)
+	if r.distribution == nil {
+		return nil
+	}
+	workers, work := errgroup.WithContext(ctx)
+	for range 2 {
+		workers.Go(func() error { return r.runDistribution(work, r.distribution.ClaimOriginal) })
+	}
+	return workers.Wait()
 }
 
 func (r *Runtime) runDistribution(ctx context.Context, claim func(context.Context, int64) (*distribution.Batch, error)) error {

@@ -236,4 +236,89 @@ func TestMySQLOriginalUserBotDeliveryClaims(t *testing.T) {
 	if err != nil || len(records) != 1 || records[0].Status != "sent" || records[0].TargetID != 73 {
 		t.Fatalf("original native receipt was not saved: %+v %v", records, err)
 	}
+
+	t.Run("parallel targets preserve destination order", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		other := distribution.New(manager.PlatformDB(), database.DialectMySQL, guard)
+		other.UseOriginalUserBot(func() bool { return true })
+		independentTarget, err := repo.BindManagedChat(ctx, copyRule.Community, -1001789045603, tenant.ChatTypeChannel, "Independent target", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addCopy := func(target string, source int64, username string) distribution.Rule {
+			t.Helper()
+			rule, err := store.Save(ctx, copyRule.Community, distribution.Rule{
+				Target: target, Mode: "copy", Delete: "keep", Enabled: true,
+				External: &distribution.ExternalSource{
+					ChatID: source, Username: username, Title: "Fixture source", UserBot: distribution.OriginalUserBotID,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return rule
+		}
+		sameTarget := addCopy(copyRule.Target, -1001789045604, "otheroriginalfixture")
+		independent := addCopy(independentTarget.ID, copyRule.SourceChat, copyRule.External.Username)
+		insert := func(rule distribution.Rule, messageID, due int64) {
+			t.Helper()
+			content, err := json.Marshal(distribution.Content{ID: messageID, Kind: "text", Text: "fixture"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = raw.ExecContext(ctx, `INSERT INTO forward_message_mappings
+				(id,tenant_id,community_id,rule_id,source_chat_id,source_message_id,target_chat_id,
+				 bot_id,source_time,source_update,desired_json,applied_json,sync_status,updated_at,due_at)
+				VALUES(?,?,?,?,?,?,?,?,1,1,?,'','pending',1,?)`, database.NewUUIDv7Hex(), rule.Tenant, rule.Community,
+				rule.ID, rule.SourceChat, messageID, rule.TargetChat, botID, string(content), due)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		insert(copyRule, 20, 1)
+		insert(sameTarget, 19, 2)
+		insert(copyRule, 21, 3)
+		insert(independent, 19, 4)
+
+		claim := func(worker *distribution.Store, rule distribution.Rule, messageID int64) *distribution.Batch {
+			t.Helper()
+			batch, err := worker.ClaimOriginal(ctx, botID)
+			if err != nil || batch == nil || batch.Rule.ID != rule.ID || len(batch.Items) != 1 || batch.Items[0].SourceID != messageID {
+				t.Fatalf("want rule %s message %d, got %+v (%v)", rule.ID, messageID, batch, err)
+			}
+			return batch
+		}
+		assertTargetBlocked := func() {
+			t.Helper()
+			if batch, err := other.ClaimOriginal(ctx, botID); err != nil || batch != nil {
+				t.Fatalf("a second claim for the busy destination was not blocked: %+v %v", batch, err)
+			}
+		}
+		finish := func(worker *distribution.Store, batch *distribution.Batch, targetID int64, during func()) {
+			t.Helper()
+			called := false
+			err := worker.Dispatch(ctx, *batch, distribution.Outcome{}, func(context.Context, distribution.Batch) distribution.Outcome {
+				called = true
+				if during != nil {
+					during()
+				}
+				return distribution.Outcome{Status: "sent", IDs: []int64{targetID}}
+			})
+			if err != nil || !called {
+				t.Fatalf("claimed delivery did not reach its transport: %v", err)
+			}
+		}
+
+		first := claim(store, copyRule, 20)
+		finish(store, first, 75, func() {
+			separate := claim(other, independent, 19)
+			finish(other, separate, 74, nil)
+			assertTargetBlocked()
+		})
+		queued := claim(other, sameTarget, 19)
+		assertTargetBlocked()
+		finish(other, queued, 76, nil)
+		finish(store, claim(store, copyRule, 21), 77, nil)
+	})
 }

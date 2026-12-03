@@ -120,8 +120,20 @@ func (s *Store) scanRule(row scanner) (Rule, error) {
 	return r, err
 }
 func (s *Store) locked(ctx context.Context, tx *database.TenantTx, c, id string) (Rule, error) {
+	return s.lockedRule(ctx, tx, c, id, s.lockSuffix())
+}
+
+func (s *Store) lockedForDelivery(ctx context.Context, tx *database.TenantTx, c, id string) (Rule, error) {
+	if s.dialect == database.DialectMySQL {
+		// Different destinations can read the same source binding during a send.
+		return s.lockedRule(ctx, tx, c, id, " FOR UPDATE OF r,t FOR SHARE OF src,ext")
+	}
+	return s.locked(ctx, tx, c, id)
+}
+
+func (s *Store) lockedRule(ctx context.Context, tx *database.TenantTx, c, id, locks string) (Rule, error) {
 	tid, _ := tenant.RequireTenantID(ctx)
-	row, err := tx.QueryRowContext(ctx, ruleSelect+" WHERE r.tenant_id=? AND r.community_id=? AND r.id=?"+s.lockSuffix(), tid, c, id)
+	row, err := tx.QueryRowContext(ctx, ruleSelect+" WHERE r.tenant_id=? AND r.community_id=? AND r.id=?"+locks, tid, c, id)
 	if err != nil {
 		return Rule{}, err
 	}

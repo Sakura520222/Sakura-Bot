@@ -429,6 +429,13 @@ const deliveryReadySQL = `
    AND prev.source_message_id<m.source_message_id AND prev.sync_status IN ('pending','working','sending')
    AND (m.source_grouped_id='' OR prev.source_grouped_id<>m.source_grouped_id))`
 
+func deliveryTargetIdleSQL(clock string) string {
+	return ` AND (m.sync_status='sending' OR NOT EXISTS (
+   SELECT 1 FROM forward_message_mappings active WHERE active.tenant_id=m.tenant_id AND active.community_id=m.community_id
+    AND active.bot_id=m.bot_id AND active.target_chat_id=m.target_chat_id
+    AND active.sync_status IN ('working','sending') AND active.due_at>` + clock + `))`
+}
+
 // NativeWorkerDue is used inside the UserBot account scheduler (account alias a).
 func NativeWorkerDue(bot int64, clock string) string {
 	return ` OR EXISTS (
@@ -436,7 +443,7 @@ func NativeWorkerDue(bot int64, clock string) string {
  JOIN forwarding_rules r ON r.tenant_id=m.tenant_id AND r.community_id=m.community_id AND r.id=m.rule_id` + sourceJoins + `
  JOIN managed_chats dst ON dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.id=r.target_asset AND dst.enabled=TRUE AND dst.chat_type='channel'
  WHERE m.tenant_id=a.tenant_id AND r.source_userbot=a.id AND r.enabled=TRUE AND ` + usableSource + ` AND ` + nativePublicationSQL + `
-   AND m.bot_id=` + strconv.FormatInt(bot, 10) + ` AND m.sync_status IN ('pending','working') AND m.due_at<=` + clock + deliveryReadySQL + ")"
+   AND m.bot_id=` + strconv.FormatInt(bot, 10) + ` AND m.sync_status IN ('pending','working') AND m.due_at<=` + clock + deliveryReadySQL + deliveryTargetIdleSQL(clock) + ")"
 }
 
 func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collector string, native bool) (*Batch, error) {
@@ -458,12 +465,13 @@ func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collecto
 			selector += " AND NOT " + nativePublicationSQL
 		}
 	}
+	args = append(args, now)
 	// Platform routing only selects IDs. Content and both assets are then locked at tenant scope.
 	err := s.db.Raw().QueryRowContext(ctx, `SELECT m.tenant_id,m.community_id,m.rule_id,m.source_message_id FROM forward_message_mappings m JOIN forwarding_rules r ON r.id=m.rule_id AND r.tenant_id=m.tenant_id
       JOIN tenants tn ON tn.id=r.tenant_id AND tn.status='active'`+sourceJoins+`
       JOIN managed_chats dst ON dst.id=r.target_asset AND dst.tenant_id=r.tenant_id AND dst.community_id=r.community_id AND dst.enabled=TRUE AND dst.chat_type='channel'
       WHERE `+usableSource+` AND m.bot_id=? AND (r.enabled=TRUE OR m.sync_status='sending') AND m.sync_status IN ('pending','working','sending') AND m.due_at<=?
-      AND (`+selector+`)`+deliveryReadySQL+` ORDER BY m.due_at,m.id LIMIT 1`, args...).Scan(&tid, &community, &id, &msg)
+      AND (`+selector+`)`+deliveryReadySQL+deliveryTargetIdleSQL("?")+` ORDER BY m.due_at,m.id LIMIT 1`, args...).Scan(&tid, &community, &id, &msg)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -473,22 +481,27 @@ func (s *Store) claimDelivery(ctx context.Context, bot int64, tenantID, collecto
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid, CommunityID: community})
 	var batch *Batch
 	err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
-		r, err := s.locked(ctx, tx, community, id)
+		r, err := s.lockedForDelivery(ctx, tx, community, id)
 		if errors.Is(err, ErrMissing) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		m, err := getMapping(ctx, tx, r, msg)
+		// The destination row is locked above. A competing rule may
+		// have claimed it after the routing query, so recheck under that lock.
+		row, err := tx.QueryRowContext(ctx, "SELECT "+mapFields+` FROM forward_message_mappings m
+ WHERE m.tenant_id=? AND m.rule_id=? AND m.source_message_id=? AND m.due_at<=?`+
+			deliveryReadySQL+deliveryTargetIdleSQL("?")+s.lockSuffix(), tid, id, msg, now, now)
+		if err != nil {
+			return err
+		}
+		m, err := scanMap(row)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
-		}
-		if m.Due > now {
-			return nil
 		}
 		if m.Status == "sending" {
 			_, err = tx.ExecContext(ctx, `UPDATE forward_message_mappings SET sync_status='unknown',reason_code='unconfirmed_send',lease_id='' WHERE tenant_id=? AND rule_id=? AND lease_id=? AND sync_status='sending'`, tid, id, m.Lease)

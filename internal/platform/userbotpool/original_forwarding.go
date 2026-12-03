@@ -16,6 +16,8 @@ import (
 	"github.com/gotd/td/tgerr"
 )
 
+const originalForwardingIdle = 2 * time.Second
+
 // RunOriginalForwarding uses the already connected original account to consume
 // the managed distribution queue. It owns neither the MTProto connection nor
 // the session storage.
@@ -35,7 +37,18 @@ func RunOriginalForwarding(ctx context.Context, rules *distribution.Store, media
 			hints.Add(map[int64]int64{ev.ChatID: int64(ev.ChannelPTS)})
 		}
 	})()
-	ticker := time.NewTicker(2 * time.Second)
+	mediaWake := make(chan struct{}, 1)
+	mediaCtx, stopMedia := context.WithCancel(ctx)
+	mediaDone := make(chan struct{})
+	go func() {
+		defer close(mediaDone)
+		runOriginalForwardingMedia(mediaCtx, rules, media, botID, current, mediaWake, log)
+	}()
+	defer func() {
+		stopMedia()
+		<-mediaDone
+	}()
+	ticker := time.NewTicker(originalForwardingIdle)
 	defer ticker.Stop()
 	peers := make(map[string]Peer)
 	targets := make(map[string]Peer)
@@ -53,14 +66,7 @@ func RunOriginalForwarding(ctx context.Context, rules *distribution.Store, media
 				clear(targets)
 				nativeAfter = time.Time{}
 			}
-			guard := func(c context.Context, _ *database.TenantTx) error {
-				scope, err := tenant.RequireContext(c)
-				if err != nil || scope.TenantID != tenant.DefaultTenantID || scope.CommunityID != tenant.DefaultCommunityID ||
-					current() != client || !client.IsConnected() || client.SelfID() != id {
-					return distribution.ErrConflict
-				}
-				return nil
-			}
+			guard := originalForwardingGuard(current, client, id)
 			if changes := hints.Take(); len(changes) != 0 {
 				if err := rules.WakeUserBotSources(ctx, distribution.OriginalUserBotID, botID, changes, guard); err != nil && ctx.Err() == nil {
 					log.Warn("唤醒原实例 UserBot 转发失败", "error", err)
@@ -69,6 +75,12 @@ func RunOriginalForwarding(ctx context.Context, rules *distribution.Store, media
 			collected, err := collectOriginalSource(ctx, rules, client, botID, peers, guard)
 			if err != nil && !errors.Is(err, distribution.ErrConflict) && ctx.Err() == nil {
 				log.Warn("原实例 UserBot 频道采集失败", "error", err)
+			}
+			if collected && err == nil {
+				select {
+				case mediaWake <- struct{}{}:
+				default:
+				}
 			}
 			var published bool
 			var nativeErr error
@@ -82,11 +94,7 @@ func RunOriginalForwarding(ctx context.Context, rules *distribution.Store, media
 					log.Warn("UserBot 原生转发稍后重试", "error", nativeErr)
 				}
 			}
-			staged, mediaErr := collectOriginalMedia(ctx, rules, media, client, botID, peers, guard)
-			if mediaErr != nil && !errors.Is(mediaErr, distribution.ErrConflict) && ctx.Err() == nil {
-				log.Warn("原实例 UserBot 媒体采集失败", "error", mediaErr)
-			}
-			if (collected || staged || published) && err == nil && mediaErr == nil && nativeErr == nil {
+			if (collected || published) && err == nil && nativeErr == nil {
 				continue
 			}
 		}
@@ -97,6 +105,61 @@ func RunOriginalForwarding(ctx context.Context, rules *distribution.Store, media
 		}
 	}
 	return nil
+}
+
+func originalForwardingGuard(current func() *mtproto.Client, client *mtproto.Client, id int64) func(context.Context, *database.TenantTx) error {
+	return func(ctx context.Context, _ *database.TenantTx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		scope, err := tenant.RequireContext(ctx)
+		if err != nil || scope.TenantID != tenant.DefaultTenantID || scope.CommunityID != tenant.DefaultCommunityID ||
+			current() != client || !client.IsConnected() || client.SelfID() != id {
+			return distribution.ErrConflict
+		}
+		return nil
+	}
+}
+
+// Ordinary attachments have no per-item claim before download. Keep exactly
+// one media consumer and leave the source/native lane free during transfers.
+func runOriginalForwardingMedia(ctx context.Context, rules *distribution.Store, media *mediaassets.Store, botID int64,
+	current func() *mtproto.Client, wake <-chan struct{}, log *slog.Logger) {
+	ticker := time.NewTicker(originalForwardingIdle)
+	defer ticker.Stop()
+	peers := make(map[string]Peer)
+	var previous *mtproto.Client
+	var account int64
+	var mediaAfter time.Time
+	for ctx.Err() == nil {
+		client := current()
+		if client != nil && client.IsConnected() && client.SelfID() > 0 {
+			id := client.SelfID()
+			if previous != client || account != id {
+				previous, account = client, id
+				clear(peers)
+				mediaAfter = time.Time{}
+			}
+			if !time.Now().Before(mediaAfter) {
+				staged, wait, err := collectOriginalMedia(ctx, rules, media, client, botID, peers, originalForwardingGuard(current, client, id))
+				if wait > 0 {
+					mediaAfter = time.Now().Add(wait)
+				}
+				if err != nil && !errors.Is(err, distribution.ErrConflict) && ctx.Err() == nil {
+					log.Warn("原实例 UserBot 媒体采集失败", "error", err)
+				}
+				if staged && err == nil && wait == 0 {
+					continue
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-wake:
+		}
+	}
 }
 
 func publishOriginalNative(ctx context.Context, rules *distribution.Store, client *mtproto.Client, botID int64,
@@ -167,13 +230,16 @@ func collectOriginalSource(ctx context.Context, rules *distribution.Store, clien
 }
 
 func collectOriginalMedia(ctx context.Context, rules *distribution.Store, media *mediaassets.Store, client *mtproto.Client, botID int64,
-	peers map[string]Peer, guard func(context.Context, *database.TenantTx) error) (bool, error) {
+	peers map[string]Peer, guard func(context.Context, *database.TenantTx) error) (bool, time.Duration, error) {
+	if err := guard(ctx, nil); err != nil {
+		return false, 0, err
+	}
 	work, err := rules.NextExternalMedia(ctx, distribution.OriginalUserBotID, botID)
 	if err != nil || work == nil {
-		return false, err
+		return false, 0, err
 	}
 	if work.Rule.Community != tenant.DefaultCommunityID {
-		return false, distribution.ErrConflict
+		return false, 0, distribution.ErrConflict
 	}
 	var asset mediaassets.Asset
 	limit := distribution.ExternalMediaLimit(work.Mapping.Desired.Kind)
@@ -188,18 +254,23 @@ func collectOriginalMedia(ctx context.Context, rules *distribution.Store, media 
 		page, readErr := readForwardingMediaPage(call, client, *work, peers[work.Rule.External.ID], limit)
 		err = readErr
 		if err == nil {
+			if err := guard(call, nil); err != nil {
+				return true, 0, err
+			}
 			peers[work.Rule.External.ID] = page.account.peer
 			asset, err = media.StageForwarding(call, work.Rule.Community, page.filename, page.data)
 		}
 	}
 	var outcome distribution.Outcome
+	var mediaWait time.Duration
 	if err != nil {
 		outcome = forwardingMediaFailure(err, work.Mapping.Attempts)
 		if wait, ok := tgerr.AsFloodWait(err); ok {
-			outcome.Delay = max(time.Second, wait)
+			mediaWait = max(time.Second, wait)
+			outcome.Delay = mediaWait
 		}
 	}
-	return true, rules.FinishExternalMedia(ctx, *work, asset.ID, outcome, func(c context.Context, tx *database.TenantTx) error {
+	return true, mediaWait, rules.FinishExternalMedia(ctx, *work, asset.ID, outcome, func(c context.Context, tx *database.TenantTx) error {
 		if err := guard(c, tx); err != nil || asset.ID == "" {
 			return err
 		}

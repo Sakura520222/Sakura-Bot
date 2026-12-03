@@ -21,7 +21,7 @@ type Outcome struct {
 type Deliver func(context.Context, Batch) Outcome
 
 func (s *Store) validateBatch(ctx context.Context, tx *database.TenantTx, b Batch, want string) (bool, error) {
-	r, err := s.locked(ctx, tx, b.Rule.Community, b.Rule.ID)
+	r, err := s.lockedForDelivery(ctx, tx, b.Rule.Community, b.Rule.ID)
 	if errors.Is(err, ErrMissing) {
 		return false, nil
 	}
