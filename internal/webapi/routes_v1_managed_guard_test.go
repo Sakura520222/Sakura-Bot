@@ -125,7 +125,11 @@ CREATE TABLE managed_guard_policies(tenant_id TEXT,community_id TEXT,managed_cha
 	if body := req(owner, "GET", scans, "", 503); !strings.Contains(body, "DELETED_MEMBER_SCAN_DISABLED") {
 		t.Fatal("disabled scan endpoint returned the wrong error", body)
 	}
+	removal := scans + "/00000000000000000000000000000001/removal"
+	req(tenant.Context{TenantID: "other", Roles: owner.Roles}, "GET", removal, "", 404)
+	req(groupRole("c", tenant.RoleModerator), "POST", removal+"/prepare", "", 403)
+	req(owner, "POST", removal+"/confirm", `{"confirm":true}`, 503)
 	if checked.Load() != before {
-		t.Fatal("disabled or unauthorized scan reached Telegram")
+		t.Fatal("disabled or unauthorized scan or removal reached Telegram")
 	}
 }

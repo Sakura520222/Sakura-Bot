@@ -26,10 +26,11 @@ var ErrCleanupRosterIncomplete = errors.New("Telegram group roster page is incom
 
 // CleanupScanPage contains the deleted members found in a verified roster page.
 type CleanupScanPage struct {
-	Seen       int
-	NextOffset int
-	Done       bool
-	DeletedIDs []int64
+	Seen                int
+	NextOffset          int
+	Done                bool
+	DeletedIDs          []int64
+	DeletedAccessHashes map[int64]int64
 }
 
 // ScanDeletedMembers reads one page from an enabled managed group using its leased UserBot session.
@@ -130,8 +131,9 @@ func readCleanupBasicGroup(ctx context.Context, api *tg.Client, chatID, actorID 
 			active[id] = struct{}{}
 		}
 	}
+	ids, hashes := cleanupDeletedUserRefs(full.Users, active, actorID)
 	return CleanupScanPage{Seen: next - offset, NextOffset: next, Done: next == len(roster.Participants),
-		DeletedIDs: cleanupDeletedIDs(full.Users, active, actorID)}, nil
+		DeletedIDs: ids, DeletedAccessHashes: hashes}, nil
 }
 
 func readCleanupSupergroup(ctx context.Context, api *tg.Client, chatID, actorID int64, offset int) (CleanupScanPage, error) {
@@ -169,8 +171,9 @@ func readCleanupSupergroup(ctx context.Context, api *tg.Client, chatID, actorID 
 			active[id] = struct{}{}
 		}
 	}
+	ids, hashes := cleanupDeletedUserRefs(roster.Users, active, actorID)
 	return CleanupScanPage{Seen: seen, NextOffset: next, Done: next == roster.Count,
-		DeletedIDs: cleanupDeletedIDs(roster.Users, active, actorID)}, nil
+		DeletedIDs: ids, DeletedAccessHashes: hashes}, nil
 }
 
 func joinedCleanupSupergroup(ctx context.Context, api *tg.Client, chatID int64) (*tg.InputChannel, error) {
@@ -227,8 +230,9 @@ func verifyCleanupSupergroupAdmin(ctx context.Context, api *tg.Client, channel *
 	return ErrProtected
 }
 
-func cleanupDeletedIDs(users []tg.UserClass, active map[int64]struct{}, actorID int64) []int64 {
+func cleanupDeletedUserRefs(users []tg.UserClass, active map[int64]struct{}, actorID int64) ([]int64, map[int64]int64) {
 	var ids []int64
+	hashes := make(map[int64]int64)
 	for _, entry := range users {
 		user, ok := entry.(*tg.User)
 		if !ok || user == nil || !user.Deleted || user.ID == actorID {
@@ -236,9 +240,12 @@ func cleanupDeletedIDs(users []tg.UserClass, active map[int64]struct{}, actorID 
 		}
 		if _, current := active[user.ID]; current {
 			ids = append(ids, user.ID)
+			if hash, present := user.GetAccessHash(); !user.Min && present && hash != 0 {
+				hashes[user.ID] = hash
+			}
 			delete(active, user.ID)
 		}
 	}
 	slices.Sort(ids)
-	return ids
+	return ids, hashes
 }

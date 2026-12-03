@@ -147,7 +147,7 @@ func exerciseLiveForwarding(t *testing.T, db *sql.DB, store, standby *Store, own
 	if err != nil || active.key == "" {
 		t.Fatalf("live lease missing %v", err)
 	}
-	if _, ok, err := standby.take(ctx, true, false); err != nil || ok {
+	if _, ok, err := standby.take(ctx, true, false, false); err != nil || ok {
 		t.Fatalf("another worker acquired a concurrently live account: %v", err)
 	}
 	var pts, revision, due, earliest int64

@@ -95,7 +95,7 @@ func (s *Store) workLiveForwarding(ctx context.Context, l lease, access Access, 
 	if flushErr := flush(ctx); flushErr != nil {
 		return true, errors.Join(err, flushErr)
 	}
-	if errors.Is(err, errDeletedMemberScanDeferred) {
+	if errors.Is(err, errDeletedMemberWorkDeferred) {
 		return true, nil
 	}
 	if err != nil {
@@ -118,6 +118,7 @@ func (s *Store) runLiveForwardingWork(ctx context.Context, l lease, access Acces
 	start := 0
 	checkpoint, _ := api.(interface{ checkpointLiveSession(context.Context) error })
 	_, scanDeletedMembers := api.(deletedMemberScanTransport)
+	_, removeDeletedMembers := api.(deletedMemberRemovalTransport)
 	for ctx.Err() == nil {
 		if checkpoint != nil {
 			if err := checkpoint.checkpointLiveSession(ctx); err != nil {
@@ -138,7 +139,7 @@ func (s *Store) runLiveForwardingWork(ctx context.Context, l lease, access Acces
 				}
 				return err
 			}
-			waiting, err := s.otherReadyAccount(ctx, l.id, scanDeletedMembers)
+			waiting, err := s.otherReadyAccount(ctx, l.id, scanDeletedMembers, removeDeletedMembers)
 			if err != nil || waiting {
 				return err
 			}
@@ -182,14 +183,14 @@ func (s *Store) liveAccountDelay(ctx context.Context, l lease) (time.Duration, e
 	return time.Duration(wait) * time.Millisecond, err
 }
 
-func (s *Store) otherReadyAccount(ctx context.Context, account string, scanDeletedMembers bool) (bool, error) {
+func (s *Store) otherReadyAccount(ctx context.Context, account string, scanDeletedMembers, removeDeletedMembers bool) (bool, error) {
 	// Platform scheduling reads an existence flag and keeps the existing
 	// tenant, account status and owner predicates from take.
 	var pending bool
 	clock := s.clockSQL()
 	//nolint:tenantsql // Platform scheduling checks only whether an eligible account is waiting.
 	err := s.db.Raw().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tenant_userbots a WHERE a.id<>? AND a.next_ms<=`+
-		clock+" AND a.lease_until<="+clock+" AND "+s.eligible(true, scanDeletedMembers)+")", account).Scan(&pending)
+		clock+" AND a.lease_until<="+clock+" AND "+s.eligible(true, scanDeletedMembers, removeDeletedMembers)+")", account).Scan(&pending)
 	return pending, err
 }
 

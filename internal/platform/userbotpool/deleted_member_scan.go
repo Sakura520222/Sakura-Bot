@@ -305,7 +305,8 @@ func (s *Store) deletedMemberScanDue() string {
 		AND j.account_generation=a.generation AND j.state='queued' AND j.next_ms<=` + clock +
 		" AND " + deletedMemberTargetExists + " AND " + s.deletedMemberBotCurrent() +
 		`) AND NOT EXISTS(SELECT 1 FROM userbot_deleted_member_scans q
-			WHERE q.tenant_id=a.tenant_id AND q.state='queued' AND q.claim_until>` + clock + "))"
+				WHERE q.tenant_id=a.tenant_id AND q.state='queued' AND q.claim_until>` + clock +
+		") AND NOT " + s.deletedMemberRemovalBusy("a.tenant_id") + ")"
 }
 
 func (s *Store) deletedMemberWorkSQL() string {
@@ -358,7 +359,8 @@ func (s *Store) nextDeletedMemberScan(ctx context.Context, l lease) (deletedMemb
 		}
 		// The tenant row serializes this check across all of its UserBot workers.
 		query := s.deletedMemberWorkSQL() + ` AND j.next_ms<=` + s.clockSQL() +
-			" AND NOT " + s.deletedMemberScanBusy("a.tenant_id") + ` ORDER BY j.next_ms,j.id LIMIT 1` + s.lock()
+			" AND NOT " + s.deletedMemberScanBusy("a.tenant_id") + " AND NOT " + s.deletedMemberRemovalBusy("a.tenant_id") +
+			` ORDER BY j.next_ms,j.id LIMIT 1` + s.lock()
 		row, err := tx.QueryRowContext(ctx, query, l.args()...)
 		if err != nil {
 			return err
@@ -402,6 +404,11 @@ func validateDeletedMemberPage(offset int, page CleanupScanPage) error {
 		}
 		seen[id] = true
 	}
+	for id, hash := range page.DeletedAccessHashes {
+		if !seen[id] || hash == 0 {
+			return ErrInput
+		}
+	}
 	return nil
 }
 
@@ -434,16 +441,20 @@ func (s *Store) lockDeletedMemberWork(ctx context.Context, tx *database.TenantTx
 	return err
 }
 
-func (s *Store) insertDeletedMemberIDs(ctx context.Context, tx *database.TenantTx, id string, users []int64) (int, error) {
+func (s *Store) insertDeletedMemberIDs(ctx context.Context, tx *database.TenantTx, id string, users []int64, sealed map[int64]string) (int, error) {
 	if len(users) == 0 {
 		return 0, nil
 	}
 	scope := tx.TenantID()
 	lookup := []any{scope, id}
-	values := make([]any, 0, 3*len(users))
+	values := make([]any, 0, 4*len(users))
 	for _, user := range users {
 		lookup = append(lookup, user)
-		values = append(values, scope, id, user)
+		var box any
+		if sealed[user] != "" {
+			box = sealed[user]
+		}
+		values = append(values, scope, id, user, box)
 	}
 	row, err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM userbot_deleted_member_scan_items
 		WHERE tenant_id=? AND scan_id=? AND telegram_user_id IN (?`+strings.Repeat(",?", len(users)-1)+")", lookup...)
@@ -454,12 +465,12 @@ func (s *Store) insertDeletedMemberIDs(ctx context.Context, tx *database.TenantT
 	if err := row.Scan(&prior); err != nil {
 		return 0, err
 	}
-	insert := `INSERT INTO userbot_deleted_member_scan_items (tenant_id,scan_id,telegram_user_id) VALUES(?,?,?)` +
-		strings.Repeat(",(?,?,?)", len(users)-1)
+	insert := `INSERT INTO userbot_deleted_member_scan_items (tenant_id,scan_id,telegram_user_id,access_box) VALUES(?,?,?,?)` +
+		strings.Repeat(",(?,?,?,?)", len(users)-1)
 	if s.dialect == database.DialectMySQL {
-		insert += " ON DUPLICATE KEY UPDATE telegram_user_id=telegram_user_id"
+		insert += " ON DUPLICATE KEY UPDATE access_box=COALESCE(access_box,VALUES(access_box))"
 	} else {
-		insert += " ON CONFLICT(tenant_id,scan_id,telegram_user_id) DO NOTHING"
+		insert += " ON CONFLICT(tenant_id,scan_id,telegram_user_id) DO UPDATE SET access_box=COALESCE(access_box,excluded.access_box)"
 	}
 	_, err = tx.ExecContext(ctx, insert, values...)
 	return len(users) - prior, err
@@ -476,12 +487,19 @@ func (s *Store) storeDeletedMemberPage(ctx context.Context, l lease, work delete
 	if err != nil {
 		return err
 	}
+	sealed := make(map[int64]string, len(page.DeletedAccessHashes))
+	for user, hash := range page.DeletedAccessHashes {
+		sealed[user], err = s.keys.EncryptString(strconv.FormatInt(hash, 10), deletedMemberAccessScope(l, work.job.ID, user))
+		if err != nil {
+			return err
+		}
+	}
 	ctx = l.ctx(ctx)
 	return s.db.Scoped().WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
 		if err := s.lockDeletedMemberWork(ctx, tx, l, work); err != nil {
 			return err
 		}
-		added, err := s.insertDeletedMemberIDs(ctx, tx, work.job.ID, page.DeletedIDs)
+		added, err := s.insertDeletedMemberIDs(ctx, tx, work.job.ID, page.DeletedIDs, sealed)
 		if err != nil {
 			return err
 		}

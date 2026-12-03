@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,9 +29,18 @@ func (m mockDeletedMemberScanner) ScanDeletedMembers(ctx context.Context, access
 	return m.scan(ctx, access, chat, offset)
 }
 
+type mockDeletedMemberRemover struct {
+	mockTransport
+	remove func(context.Context, Access, tenant.ManagedChat, int64, int64) (RemovalOutcome, []byte, error)
+}
+
+func (m mockDeletedMemberRemover) RemoveDeletedMember(ctx context.Context, access Access, chat tenant.ManagedChat, user, hash int64) (RemovalOutcome, []byte, error) {
+	return m.remove(ctx, access, chat, user, hash)
+}
+
 func TestMySQLHostedDeletedMemberScanIsolation(t *testing.T) {
 	db, fixture := openUserBotMySQLFixture(t)
-	ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, stop := context.WithTimeout(t.Context(), 25*time.Second)
 	defer stop()
 	migrations, err := database.NewMigrationRunner(tenantstore.P0Migrations()...)
 	if err != nil {
@@ -131,7 +141,10 @@ func TestMySQLHostedDeletedMemberScanIsolation(t *testing.T) {
 			if err := access.Guard(ctx); err != nil {
 				return CleanupScanPage{}, nil, err
 			}
-			return CleanupScanPage{Seen: 2, NextOffset: 2, Done: true, DeletedIDs: []int64{87654321}}, []byte(session), nil
+			return CleanupScanPage{
+				Seen: 2, NextOffset: 2, Done: true, DeletedIDs: []int64{87654321},
+				DeletedAccessHashes: map[int64]int64{87654321: -196347421},
+			}, []byte(session), nil
 		},
 	}
 	resultA := make(chan error, 1)
@@ -181,4 +194,111 @@ func TestMySQLHostedDeletedMemberScanIsolation(t *testing.T) {
 	if result.State != "cancelled" || result.Seen != 0 || result.Found != 0 {
 		t.Fatalf("cancelled scan committed stale progress: %+v", result)
 	}
+
+	t.Run("confirmed removal fences", func(t *testing.T) {
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Resume with a new completed scan for A after the cancellation above.
+		jobA, err := s.StartDeletedMemberScan(a, chatA, accountA, "cleanup-a-new-request")
+		check(err)
+		fresh := mock
+		fresh.scan = func(ctx context.Context, access Access, chat tenant.ManagedChat, offset int) (CleanupScanPage, []byte, error) {
+			if err := access.Guard(ctx); err != nil {
+				return CleanupScanPage{}, nil, err
+			}
+			return CleanupScanPage{Seen: 1, NextOffset: 1, Done: true, DeletedIDs: []int64{87654321},
+				DeletedAccessHashes: map[int64]int64{87654321: -196347421}}, []byte(session), nil
+		}
+		if worked, err := s.Step(ctx, fresh); err != nil || !worked {
+			t.Fatalf("fresh scan: worked=%v err=%v", worked, err)
+		}
+		if _, err := standby.PrepareDeletedMemberRemoval(b, chatB, jobA.ID); err == nil {
+			t.Fatal("another tenant prepared a removal for a foreign scan")
+		}
+		previewA, err := s.PrepareDeletedMemberRemoval(a, chatA, jobA.ID)
+		check(err)
+		if previewA.Count != 1 || previewA.Ticket == "" {
+			t.Fatal("prepare did not return the exact candidate count and a ticket")
+		}
+		var calls atomic.Int32
+		removalAStarted, finishRemovalA := make(chan struct{}), make(chan struct{})
+		remover := mockDeletedMemberRemover{mockTransport: login, remove: func(ctx context.Context, access Access, chat tenant.ManagedChat, id, hash int64) (RemovalOutcome, []byte, error) {
+			calls.Add(1)
+			if err := access.Guard(ctx); err != nil {
+				return RemovalReview, nil, err
+			}
+			if id != 87654321 || hash != -196347421 || string(access.Session) != session {
+				return RemovalReview, nil, errors.New("removal did not use the pinned peer and session")
+			}
+			if chat.ID == chatB.ID && access.Expected == 51002 {
+				return RemovalRemoved, []byte(session), nil
+			}
+			if chat.ID != chatA.ID || access.Expected != 51001 {
+				return RemovalReview, nil, errors.New("removal used the wrong tenant or identity")
+			}
+			close(removalAStarted)
+			select {
+			case <-ctx.Done():
+				return RemovalReview, nil, ctx.Err()
+			case <-finishRemovalA:
+			}
+			return RemovalReview, nil, errors.New("synthetic lost Telegram receipt")
+		}}
+		if worked, err := s.Step(ctx, remover); err != nil || worked || calls.Load() != 0 {
+			t.Fatalf("unconfirmed preview was dispatched: worked=%v calls=%d err=%v", worked, calls.Load(), err)
+		}
+		if _, err := standby.ConfirmDeletedMemberRemoval(b, chatB, jobB.ID, previewA.Ticket); err == nil {
+			t.Fatal("another tenant reused a foreign confirmation ticket")
+		}
+		_, err = s.ConfirmDeletedMemberRemoval(a, chatA, jobA.ID, previewA.Ticket)
+		check(err)
+		_, err = s.ConfirmDeletedMemberRemoval(a, chatA, jobA.ID, previewA.Ticket)
+		check(err)
+		outcomeA := make(chan error, 1)
+		go func() {
+			worked, err := s.Step(ctx, remover)
+			if !worked && err == nil {
+				err = errors.New("confirmed removal was not claimed")
+			}
+			outcomeA <- err
+		}()
+		select {
+		case <-removalAStarted:
+		case err := <-outcomeA:
+			t.Fatalf("first removal did not reach Telegram: %v", err)
+		case <-ctx.Done():
+			t.Fatal("first removal timed out")
+		}
+		previewB, err := standby.PrepareDeletedMemberRemoval(b, chatB, jobB.ID)
+		check(err)
+		_, err = standby.ConfirmDeletedMemberRemoval(b, chatB, jobB.ID, previewB.Ticket)
+		check(err)
+		if worked, err := standby.Step(ctx, remover); err != nil || !worked || calls.Load() != 2 {
+			t.Fatalf("second tenant removal: worked=%v calls=%d err=%v", worked, calls.Load(), err)
+		}
+		resultB, err := standby.GetDeletedMemberRemoval(b, chatB, jobB.ID)
+		check(err)
+		if resultB.State != "completed" || resultB.Removed != 1 {
+			t.Fatalf("second tenant removal did not complete: state=%s", resultB.State)
+		}
+		close(finishRemovalA)
+		select {
+		case err := <-outcomeA:
+			check(err)
+		case <-ctx.Done():
+			t.Fatal("first removal did not settle")
+		}
+		resultA, err := s.GetDeletedMemberRemoval(a, chatA, jobA.ID)
+		check(err)
+		if resultA.State != "review" || resultA.Review != 1 {
+			t.Fatalf("uncertain dispatch is not under review: state=%s", resultA.State)
+		}
+		if worked, err := standby.Step(ctx, remover); err != nil || worked || calls.Load() != 2 {
+			t.Fatalf("terminal removals were replayed: worked=%v calls=%d err=%v", worked, calls.Load(), err)
+		}
+	})
 }

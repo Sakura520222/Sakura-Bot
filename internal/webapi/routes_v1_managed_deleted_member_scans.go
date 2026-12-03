@@ -26,48 +26,61 @@ func (s *Server) registerManagedDeletedMemberScans(mux *http.ServeMux, guardPath
 	path := guardPath + "/deleted-member-scans"
 	mux.HandleFunc("GET "+path, s.managedDeletedMemberScans)
 	mux.HandleFunc("POST "+path, s.managedDeletedMemberScans)
-	mux.HandleFunc("GET "+path+"/{scan_id}", s.managedDeletedMemberScans)
-	mux.HandleFunc("POST "+path+"/{scan_id}/cancel", s.managedDeletedMemberScans)
+	scan := path + "/{scan_id}"
+	mux.HandleFunc("GET "+scan, s.managedDeletedMemberScans)
+	mux.HandleFunc("POST "+scan+"/cancel", s.managedDeletedMemberScans)
+	mux.HandleFunc("GET "+scan+"/removal", s.managedDeletedMemberRemoval)
+	mux.HandleFunc("POST "+scan+"/removal/prepare", s.prepareManagedDeletedMemberRemoval)
+	mux.HandleFunc("POST "+scan+"/removal/confirm", s.confirmManagedDeletedMemberRemoval)
 }
 
-func (s *Server) managedDeletedMemberScans(w http.ResponseWriter, r *http.Request) {
+func (s *Server) managedDeletedMemberScope(w http.ResponseWriter, r *http.Request) (*tenant.ManagedChat, context.Context, int64) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	chat, ok := s.guardAsset(w, r, rbac.PermGuardModerate)
 	if !ok {
-		return
+		return nil, nil, 0
 	}
 	tc, _ := tenant.RequireContext(r.Context())
 	u, authenticated := UserFromContext(r.Context())
 	if !authenticated || u.CSRFToken == "" || u.UserID != tc.ActorID || !tc.HasRole(tenant.RoleTenantOwner, tenant.RoleTenantAdmin) {
 		writeDeletedMemberScanError(w, userbotpool.ErrIdentity)
-		return
+		return nil, nil, 0
 	}
 	if !s.isRequestHTTPS(r) {
-		writeV1Error(w, http.StatusForbidden, "HTTPS_REQUIRED", "UserBot 扫描需要 HTTPS", nil)
-		return
+		writeV1Error(w, http.StatusForbidden, "HTTPS_REQUIRED", "UserBot 群组管理需要 HTTPS", nil)
+		return nil, nil, 0
 	}
-	p := s.deps.HostedUserBots
 	cfg := s.deps.Config
-	if p == nil || !cfg.HostedUserBotsEnabled() || !cfg.IsSaaSMode() || s.deps.DB == nil || s.deps.DB.DB == nil {
+	if s.deps.HostedUserBots == nil || !cfg.HostedUserBotsEnabled() || !cfg.IsSaaSMode() || s.deps.DB == nil || s.deps.DB.DB == nil {
 		writeV1Error(w, http.StatusServiceUnavailable, "DELETED_MEMBER_SCAN_DISABLED", "此部署暂未提供已销号成员扫描", nil)
-		return
+		return nil, nil, 0
 	}
 	id := r.PathValue("scan_id")
 	if id != "" && !deletedMemberScanID.MatchString(id) {
 		writeDeletedMemberScanError(w, userbotpool.ErrInput)
-		return
+		return nil, nil, 0
 	}
 	tc.CommunityID = chat.CommunityID
 	ctx := tenant.WithContext(r.Context(), tc)
 	actor, err := managedguard.LinkedTelegramActor(ctx, s.deps.DB.PlatformDB().Scoped(), tc.ActorID)
 	if err != nil {
 		writeDeletedMemberScanError(w, err)
-		return
+		return nil, nil, 0
 	}
 	if actor <= 0 {
 		writeDeletedMemberScanError(w, userbotpool.ErrIdentity)
+		return nil, nil, 0
+	}
+	return chat, ctx, actor
+}
+
+func (s *Server) managedDeletedMemberScans(w http.ResponseWriter, r *http.Request) {
+	chat, ctx, actor := s.managedDeletedMemberScope(w, r)
+	if chat == nil {
 		return
 	}
+	p := s.deps.HostedUserBots
+	id := r.PathValue("scan_id")
 	read := r.Method == http.MethodGet || r.Method == http.MethodHead
 	switch {
 	case read && id == "":
@@ -115,7 +128,7 @@ func (s *Server) startManagedDeletedMemberScan(w http.ResponseWriter, r *http.Re
 		return
 	}
 	ctx := r.Context()
-	if !s.checkDeletedMemberScanRights(ctx, w, chat, actor) {
+	if !s.checkManagedDeletedMemberRights(ctx, w, chat, actor, false) {
 		return
 	}
 	scan, err := s.deps.HostedUserBots.StartDeletedMemberScan(ctx, chat, input.Account, keys[0])
@@ -127,7 +140,7 @@ func (s *Server) startManagedDeletedMemberScan(w http.ResponseWriter, r *http.Re
 	writeV1OK(w, http.StatusAccepted, viewDeletedMemberScan(scan), "")
 }
 
-func (s *Server) checkDeletedMemberScanRights(ctx context.Context, w http.ResponseWriter, chat tenant.ManagedChat, actor int64) bool {
+func (s *Server) checkManagedDeletedMemberRights(ctx context.Context, w http.ResponseWriter, chat tenant.ManagedChat, actor int64, requireRestriction bool) bool {
 	botID, _, token, err := s.managedChatBot(ctx, chat.ID)
 	if err != nil || s.deps.DirectBotAPI == nil || botID <= 0 || token == "" {
 		writeV1Error(w, http.StatusServiceUnavailable, "DELETED_MEMBER_SCAN_UNAVAILABLE", "群组 Bot 暂时不可用", nil)
@@ -135,12 +148,24 @@ func (s *Server) checkDeletedMemberScanRights(ctx context.Context, w http.Respon
 	}
 	verifier := directBotBindVerifier{api: s.deps.DirectBotAPI, token: token, botID: botID}
 	self, err := verifier.botMembership(ctx, chat.TelegramChatID)
-	switch {
-	case errors.Is(err, tenantstore.ErrBotNotReady), err == nil && !mapTelegramMemberStatus(self).IsAdmin():
-		writeV1Error(w, http.StatusConflict, "MEMBER_BOT_ADMIN_REQUIRED", "请先将群组 Bot 设为管理员", nil)
-		return false
-	case err != nil:
+	if err != nil && !errors.Is(err, tenantstore.ErrBotNotReady) {
 		writeV1Error(w, http.StatusBadGateway, "TELEGRAM_PERMISSIONS_UNAVAILABLE", "暂时无法校验 Telegram 群组权限", nil)
+		return false
+	}
+	botStatus := mapTelegramMemberStatus(self)
+	if requireRestriction {
+		var verifiedBot bool
+		if self != nil {
+			profile := activeMemberProfile(self)
+			verifiedBot = profile != nil && profile.ID == botID && profile.IsBot
+		}
+		if !verifiedBot || !botStatus.IsAdmin() || !botStatus.CanRestrictMembers {
+			writeV1Error(w, http.StatusConflict, "MEMBER_BOT_RESTRICT_REQUIRED", "群组 Bot 需要封禁成员权限", nil)
+			return false
+		}
+	}
+	if !botStatus.IsAdmin() {
+		writeV1Error(w, http.StatusConflict, "MEMBER_BOT_ADMIN_REQUIRED", "请先将群组 Bot 设为管理员", nil)
 		return false
 	}
 	member, err := s.deps.DirectBotAPI.GetChatMember(ctx, token, chat.TelegramChatID, actor)
@@ -149,7 +174,13 @@ func (s *Server) checkDeletedMemberScanRights(ctx context.Context, w http.Respon
 		return false
 	}
 	profile := activeMemberProfile(member)
-	if !mapTelegramMemberStatus(member).CanModerate() || profile == nil || profile.ID != actor || profile.IsBot {
+	actorStatus := mapTelegramMemberStatus(member)
+	verified := profile != nil && profile.ID == actor && !profile.IsBot
+	if requireRestriction && (!verified || !actorStatus.IsAdmin() || !actorStatus.CanRestrictMembers) {
+		writeV1Error(w, http.StatusForbidden, "TELEGRAM_RESTRICT_REQUIRED", "关联的 Telegram 账号需要此群的封禁成员权限", nil)
+		return false
+	}
+	if !verified || !actorStatus.CanModerate() {
 		writeV1Error(w, http.StatusForbidden, "TELEGRAM_ADMIN_REQUIRED", "关联的 Telegram 账号需要此群的管理权限", nil)
 		return false
 	}

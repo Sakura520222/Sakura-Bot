@@ -136,6 +136,9 @@ var tenantScopedTables = map[string]struct{}{
 
 	"userbot_deleted_member_scans":      {},
 	"userbot_deleted_member_scan_items": {},
+
+	"userbot_deleted_member_removals":      {},
+	"userbot_deleted_member_removal_items": {},
 }
 
 var (
