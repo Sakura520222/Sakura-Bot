@@ -63,13 +63,21 @@ func publishNativeOnClient(ctx context.Context, client *mtproto.Client, batch di
 	if err != nil {
 		return result, err
 	}
-	if batch.Rule.RequiresReview() {
+	reviewed := batch.Rule.RequiresReview()
+	if reviewed || batch.Rule.Filters != nil {
+		matches := distribution.Mapping.MatchesNativeSource
+		if reviewed {
+			matches = distribution.Mapping.MatchesReviewedSource
+		}
 		for _, m := range batch.Items {
-			if !m.MatchesReviewedSource(origin[m.SourceID]) {
+			if !matches(m, origin[m.SourceID]) {
 				result.outcome = distribution.Outcome{Status: "pending", Code: "review_source_changed", Delay: 30 * time.Second}
 				return result, nil
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
 	}
 	result.attempted = true
 	receipts, err := client.ForwardChannel(ctx,

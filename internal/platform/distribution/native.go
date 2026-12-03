@@ -46,6 +46,12 @@ func FromNativeMTProto(msg *mtproto.IncomingMessage) (Content, bool) {
 	return content, true
 }
 
+// MatchesNativeSource verifies that a queued filter decision still covers the current MTProto post.
+func (m Mapping) MatchesNativeSource(observed Content) bool {
+	return observed.ID == m.SourceID && observed.Changed == m.Changed &&
+		m.Desired.sourceHash() == observed.sourceHash()
+}
+
 func (s *Store) WantsNativeEvent(ctx context.Context, ch tenant.ManagedChat, msgID int64, edited bool) (bool, error) {
 	row, e := s.scoped.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM forwarding_rules WHERE tenant_id=? AND community_id=? AND source_asset=? AND enabled=TRUE)
 	 OR (? AND EXISTS(SELECT 1 FROM forward_message_mappings WHERE tenant_id=? AND community_id=? AND target_chat_id=? AND target_message_id=?))`, ch.TenantID, ch.CommunityID, ch.ID, edited, ch.TenantID, ch.CommunityID, ch.TelegramChatID, msgID)

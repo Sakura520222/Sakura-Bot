@@ -59,6 +59,7 @@ func exerciseHostedNative(t *testing.T, db *sql.DB, cfg *config.Config, first, s
 	dialogs, forwards, markers := 0, 0, 0
 	currentTarget := false
 	lostReceipt := false
+	var cancelSourceRead context.CancelFunc
 	var idsUsed []int64
 	clientFor := func(user int64) *mtproto.Client {
 		return mtproto.NewClientFromTG(tg.NewClient(telegram.InvokeFunc(func(ctx context.Context, input bin.Encoder, out bin.Decoder) error {
@@ -104,6 +105,9 @@ func exerciseHostedNative(t *testing.T, db *sql.DB, cfg *config.Config, first, s
 					}
 				}
 				out.(*tg.MessagesMessagesBox).Messages = result
+				if ch.ChannelID == sourceRaw && cancelSourceRead != nil {
+					cancelSourceRead()
+				}
 			case *tg.MessagesForwardMessagesRequest:
 				forwards++
 				from := req.FromPeer.(*tg.InputPeerChannel)
@@ -310,6 +314,63 @@ func exerciseHostedNative(t *testing.T, db *sql.DB, cfg *config.Config, first, s
 		t.Fatalf("new source protection was ignored: %+v", m)
 	}
 	step(second, false)
+	if err := dist.Remove(owner, community, rule.ID, rule.Revision); err != nil {
+		t.Fatal(err)
+	}
+
+	rule, err = dist.Save(owner, community, distribution.Rule{
+		External: &origin, Target: target.ID, Mode: "native", Delete: "mark", Enabled: true,
+		Filters: &distribution.RuleFilters{Keywords: []string{"permit"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor = int(rule.Since + 1)
+	source[15], source[16] = makeSource(15, "first image", true), makeSource(16, "permit this album", true)
+	publishSnapshot := func(pts int64) {
+		t.Helper()
+		posts, err := nativeSourcePosts(t.Context(), clientFor(1001), sourceID, "nativefixture", []int64{15, 16})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var changes []distribution.ReconciliationChange
+		for _, id := range []int64{15, 16} {
+			content := posts[id]
+			content.SourcePTS = pts
+			changes = append(changes, distribution.ReconciliationChange{Content: content})
+		}
+		publish(pts, changes...)
+	}
+	publishSnapshot(105)
+	// A same-second edit removes the only qualifying caption before the collector sees it.
+	source[16].Message = "caption removed"
+	source[16].SetEditDate(anchor)
+	forwardsBefore := forwards
+	step(second, true)
+	for _, id := range []int64{15, 16} {
+		if m := mapping(id); m.Status != "pending" || m.Reason != "review_source_changed" || m.TargetID != 0 || forwards != forwardsBefore {
+			t.Fatalf("stale album reached Telegram or was permanently blocked: %+v, forwards=%d", m, forwards)
+		}
+	}
+
+	source[16].Message = "permit the updated album"
+	source[16].SetEditDate(anchor + 1)
+	publishSnapshot(106)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancelSourceRead = cancel
+	result, err := publishNativeOnClient(ctx, clientFor(1001), distribution.Batch{
+		Rule: rule, Publish: true, Items: []distribution.Mapping{mapping(15), mapping(16)},
+	}, Peer{}, Peer{})
+	cancelSourceRead = nil
+	cancel()
+	if !errors.Is(err, context.Canceled) || result.attempted || forwards != forwardsBefore {
+		t.Fatalf("cancelled snapshot led to a send attempt: %+v, %v", result, err)
+	}
+	step(second, true)
+	if a, b := mapping(15), mapping(16); a.Status != "sent" || a.TargetID != 1015 || b.Status != "sent" ||
+		b.TargetID != 1016 || b.Applied.Text != "permit the updated album" || forwards != forwardsBefore+1 {
+		t.Fatalf("updated qualifying album did not send exactly once: %+v %+v, forwards=%d", a, b, forwards)
+	}
 	if err := dist.Remove(owner, community, rule.ID, rule.Revision); err != nil {
 		t.Fatal(err)
 	}
