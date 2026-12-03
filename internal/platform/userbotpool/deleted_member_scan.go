@@ -54,11 +54,12 @@ const deletedMemberMaxTries = 5
 const deletedMemberSummary = `j.id,j.account_id,j.managed_chat_id,j.community_id,
 	j.state,j.last_error,j.seen_count,j.found_count,j.created_ms,j.updated_ms`
 
-const deletedMemberTargetScope = `c.tenant_id=j.tenant_id AND c.community_id=j.community_id
+const deletedMemberVerifiedGroup = `c.community_id=j.community_id
 	AND c.id=j.managed_chat_id AND c.telegram_chat_id=j.telegram_chat_id
 	AND c.enabled=TRUE AND c.verified_at IS NOT NULL AND c.chat_type IN ('group','supergroup')`
 
-const deletedMemberTarget = ` JOIN managed_chats c ON ` + deletedMemberTargetScope
+const deletedMemberTarget = ` JOIN managed_chats c ON c.tenant_id=j.tenant_id AND ` + deletedMemberVerifiedGroup
+const deletedMemberTargetExists = `EXISTS(SELECT 1 FROM managed_chats c WHERE c.tenant_id=j.tenant_id AND ` + deletedMemberVerifiedGroup + `)`
 
 const deletedMemberAccount = ` JOIN tenant_userbots a ON a.tenant_id=j.tenant_id AND a.id=j.account_id
 	AND a.owner_id=j.actor_id`
@@ -302,7 +303,7 @@ func (s *Store) deletedMemberScanDue() string {
 	return ` OR (EXISTS(SELECT 1 FROM userbot_deleted_member_scans j
 		WHERE j.tenant_id=a.tenant_id AND j.account_id=a.id AND j.actor_id=a.owner_id
 		AND j.account_generation=a.generation AND j.state='queued' AND j.next_ms<=` + clock +
-		" AND EXISTS(SELECT 1 FROM managed_chats c WHERE " + deletedMemberTargetScope + ") AND " + s.deletedMemberBotCurrent() +
+		" AND " + deletedMemberTargetExists + " AND " + s.deletedMemberBotCurrent() +
 		`) AND NOT EXISTS(SELECT 1 FROM userbot_deleted_member_scans q
 			WHERE q.tenant_id=a.tenant_id AND q.state='queued' AND q.claim_until>` + clock + "))"
 }
@@ -561,7 +562,7 @@ func (s *Store) cleanupDeletedMemberScans(ctx context.Context) error {
 		WHERE j.state='queued' AND NOT EXISTS(SELECT 1 FROM tenant_userbots a
 		WHERE a.tenant_id=j.tenant_id AND a.id=j.account_id AND a.generation=j.account_generation
 		AND a.owner_id=j.actor_id AND a.state='ready' AND a.session_box IS NOT NULL
-		AND EXISTS(SELECT 1 FROM managed_chats c WHERE %s) AND `, s.clockSQL(), deletedMemberTargetScope)
+		AND %s AND `, s.clockSQL(), deletedMemberTargetExists)
 	_, err := s.db.Raw().ExecContext(ctx, query+tenantActive+" AND "+ownerEligible+" AND "+s.deletedMemberBotCurrent()+")")
 	return err
 }
