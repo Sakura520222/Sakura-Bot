@@ -67,37 +67,37 @@ func verifiedPublicChannel(ctx context.Context, api *tg.Client, origin distribut
 	if kind != mtproto.PeerKindChannel || rawID <= 0 {
 		return nil, "", Peer{}, ErrProtected
 	}
-	peer := cached
-	if peer.ID != rawID || peer.Hash == 0 {
-		resolved, err := api.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: origin.Username})
-		if tgerr.Is(err, "USERNAME_NOT_OCCUPIED", "USERNAME_INVALID") {
-			return nil, "", Peer{}, ErrProtected
-		}
-		if err != nil {
-			return nil, "", Peer{}, err
-		}
-		if mtproto.PeerMarkedID(resolved.Peer) != origin.ChatID {
-			return nil, "", Peer{}, ErrProtected
-		}
-		peer = Peer{}
-		for _, v := range resolved.Chats {
-			if ch, ok := v.(*tg.Channel); ok && ch.ID == rawID && !ch.Min {
-				h, _ := ch.GetAccessHash()
-				peer = Peer{ID: rawID, Hash: h}
-				break
-			}
+	if cached.ID == rawID && cached.Hash != 0 {
+		channel, name, peer, err := checkPublicChannel(ctx, api, cached)
+		if !invalidCachedChannelPeer(err) {
+			return channel, name, peer, err
 		}
 	}
+	resolved, err := api.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: origin.Username})
+	if tgerr.Is(err, "USERNAME_NOT_OCCUPIED", "USERNAME_INVALID") {
+		return nil, "", Peer{}, ErrProtected
+	}
+	if err != nil {
+		return nil, "", Peer{}, err
+	}
+	if resolved == nil || mtproto.PeerMarkedID(resolved.Peer) != origin.ChatID {
+		return nil, "", Peer{}, ErrProtected
+	}
+	peer := channelPeerFromChats(resolved.Chats, rawID)
 	if peer.Hash == 0 {
 		return nil, "", Peer{}, ErrProtected
 	}
-	res, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{&tg.InputChannel{ChannelID: rawID, AccessHash: peer.Hash}})
+	return checkPublicChannel(ctx, api, peer)
+}
+
+func checkPublicChannel(ctx context.Context, api *tg.Client, peer Peer) (*tg.Channel, string, Peer, error) {
+	res, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{&tg.InputChannel{ChannelID: peer.ID, AccessHash: peer.Hash}})
 	if err != nil {
 		return nil, "", Peer{}, err
 	}
 	for _, v := range res.GetChats() {
 		ch, ok := v.(*tg.Channel)
-		if !ok || ch.ID != rawID {
+		if !ok || ch == nil || ch.ID != peer.ID {
 			continue
 		}
 		name := distribution.PublicChannelUsername(ch.Username)

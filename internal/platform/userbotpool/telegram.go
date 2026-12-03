@@ -25,6 +25,7 @@ import (
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/telegram/auth/qrlogin"
+	"github.com/gotd/td/telegram/query/dialogs"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 )
@@ -187,47 +188,108 @@ func verifiedChannel(ctx context.Context, api *tg.Client, chat tenant.ManagedCha
 	if kind != mtproto.PeerKindChannel || rawID <= 0 {
 		return Peer{}, ErrProtected
 	}
-	if peer.ID != rawID || peer.Hash == 0 {
-		peer = Peer{}
-		if chat.Username != "" {
-			res, e := api.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: strings.TrimPrefix(chat.Username, "@")})
-			if e != nil && !tgerr.Is(e, "USERNAME_NOT_OCCUPIED", "USERNAME_INVALID") {
-				return peer, classify(e)
-			}
-			if res != nil {
-				for _, v := range res.Chats {
-					if ch, ok := v.(*tg.Channel); ok && ch.ID == rawID && !ch.Min {
-						if hash, ok := ch.GetAccessHash(); ok {
-							peer = Peer{ch.ID, hash}
-						}
-					}
-				}
-			}
+	recovering := peer.ID == rawID && peer.Hash != 0
+	if recovering {
+		checked, err := checkHistoryChannel(ctx, api, peer)
+		if !invalidCachedChannelPeer(err) {
+			return checked, classify(err)
 		}
-		if peer.Hash == 0 && invite != "" {
-			v, e := api.MessagesCheckChatInvite(ctx, invite)
-			if e != nil {
-				return peer, classify(e)
-			}
-			if joined, ok := v.(*tg.ChatInviteAlready); ok {
-				if ch, ok := joined.Chat.(*tg.Channel); ok && ch.ID == rawID && !ch.Min {
-					if hash, ok := ch.GetAccessHash(); ok {
-						peer = Peer{ch.ID, hash}
-					}
-				}
-			}
+	}
+	peer, err := resolveHistoryPeer(ctx, api, chat, rawID, invite)
+	if err != nil && (!recovering || !tgerr.Is(err, "INVITE_HASH_EXPIRED", "INVITE_HASH_INVALID")) {
+		return Peer{}, classify(err)
+	}
+	if peer.Hash == 0 && recovering {
+		peer, err = findJoinedHistoryPeer(ctx, api, rawID)
+		if err != nil {
+			return Peer{}, classify(err)
 		}
 	}
 	if peer.Hash == 0 {
 		return Peer{}, ErrProtected
 	}
-	res, e := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{&tg.InputChannel{ChannelID: rawID, AccessHash: peer.Hash}})
-	if e != nil {
-		return Peer{}, classify(e)
+	peer, err = checkHistoryChannel(ctx, api, peer)
+	return peer, classify(err)
+}
+
+func invalidCachedChannelPeer(err error) bool {
+	return tgerr.Is(err, "CHANNEL_INVALID", "PEER_ID_INVALID", "ACCESS_HASH_INVALID")
+}
+
+func channelPeerFromChats(chats []tg.ChatClass, id int64) Peer {
+	for _, v := range chats {
+		if ch, ok := v.(*tg.Channel); ok && ch != nil && ch.ID == id && !ch.Min {
+			if hash, ok := ch.GetAccessHash(); ok && hash != 0 {
+				return Peer{ID: id, Hash: hash}
+			}
+		}
+	}
+	return Peer{}
+}
+
+func resolveHistoryPeer(ctx context.Context, api *tg.Client, chat tenant.ManagedChat, rawID int64, invite string) (Peer, error) {
+	if chat.Username != "" {
+		res, err := api.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: strings.TrimPrefix(chat.Username, "@")})
+		if err != nil && !tgerr.Is(err, "USERNAME_NOT_OCCUPIED", "USERNAME_INVALID") {
+			return Peer{}, err
+		}
+		if err == nil && res != nil && mtproto.PeerMarkedID(res.Peer) == chat.TelegramChatID {
+			if peer := channelPeerFromChats(res.Chats, rawID); peer.Hash != 0 {
+				return peer, nil
+			}
+		}
+	}
+	if invite != "" {
+		res, err := api.MessagesCheckChatInvite(ctx, invite)
+		if err != nil {
+			return Peer{}, err
+		}
+		if joined, ok := res.(*tg.ChatInviteAlready); ok && joined != nil {
+			return channelPeerFromChats([]tg.ChatClass{joined.Chat}, rawID), nil
+		}
+	}
+	return Peer{}, nil
+}
+
+func findJoinedHistoryPeer(ctx context.Context, api *tg.Client, id int64) (Peer, error) {
+	const maxDialogsPerFolder = 1000
+	// Search only existing main/archive dialogs of the authenticated account.
+	for _, folder := range []int{0, 1} {
+		iter := dialogs.NewQueryBuilder(api).GetDialogs().FolderID(folder).Iter()
+		for i := 0; i < maxDialogsPerFolder && iter.Next(ctx); i++ {
+			entry := iter.Value()
+			dialogue, ok := entry.Dialog.(*tg.Dialog)
+			if !ok || dialogue == nil {
+				continue
+			}
+			peer, ok := dialogue.Peer.(*tg.PeerChannel)
+			if !ok || peer == nil || peer.ChannelID != id {
+				continue
+			}
+			ch, ok := entry.Entities.Channel(id)
+			if !ok || ch == nil || ch.Left || !ch.Broadcast {
+				return Peer{}, ErrProtected
+			}
+			if peer := channelPeerFromChats([]tg.ChatClass{ch}, id); peer.Hash != 0 {
+				return peer, nil
+			}
+			return Peer{}, ErrProtected
+		}
+		if err := iter.Err(); err != nil {
+			return Peer{}, err
+		}
+	}
+	return Peer{}, ErrProtected
+}
+
+func checkHistoryChannel(ctx context.Context, api *tg.Client, peer Peer) (Peer, error) {
+	res, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{&tg.InputChannel{ChannelID: peer.ID, AccessHash: peer.Hash}})
+	if err != nil {
+		return Peer{}, err
 	}
 	for _, v := range res.GetChats() {
 		ch, ok := v.(*tg.Channel)
-		if !ok || ch.ID != rawID {
+		if !ok || ch == nil || ch.ID != peer.ID {
 			continue
 		}
 		rights, admin := ch.GetAdminRights()
