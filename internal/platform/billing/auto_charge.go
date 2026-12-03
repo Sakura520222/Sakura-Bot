@@ -139,7 +139,8 @@ func (r *PaymentRouter) observeIntent(ctx context.Context, c autoCharge, pi stri
 		if pi.Received != c.amount || string(pi.Method) != c.m.method {
 			return r.quarantineCharge(ctx, c)
 		}
-		if _, err := r.settleOrder(ctx, PaymentProviderStripe, "auto_"+c.order, "auto_paid_"+c.order, pi.Received*10_000, "USD", "自动充值"); err != nil {
+		result, err := r.settleOrder(ctx, PaymentProviderStripe, "auto_"+c.order, "auto_paid_"+c.order, pi.Received*10_000, "USD", "自动充值")
+		if err != nil || result.ReviewRequired {
 			return err
 		}
 		if err := r.linkStripePayment(ctx, c.order, pi.ID); err != nil {

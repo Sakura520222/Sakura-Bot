@@ -136,12 +136,14 @@ func (r *PaymentRouter) RecordStarsReceipt(ctx context.Context, bot, buyer int64
 	s := r.billing
 	amount := receipt.Total * starsMicros
 	return s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		closedAtColumn := "0"
 		if s.dialect == database.DialectMySQL {
 			if err := r.lockPaymentTenant(ctx, tx, tid, false); err != nil {
 				return err
 			}
+			closedAtColumn = "o.retirement_closed_at"
 		}
-		row, err := tx.QueryRowContext(ctx, `SELECT o.id,o.status,c.payer_id,c.charge_id,c.refunded_charge_id,c.refund_micros,c.revision
+		row, err := tx.QueryRowContext(ctx, `SELECT o.id,o.status,c.payer_id,c.charge_id,c.refunded_charge_id,c.refund_micros,c.revision,`+closedAtColumn+`
 			FROM payment_orders o JOIN billing_stars_checkouts c ON c.tenant_id=o.tenant_id AND c.order_id=o.id
 			WHERE o.tenant_id=? AND o.provider='telegram_stars' AND o.external_order_id=? AND o.currency='XTR'
 			AND o.amount_micros=? AND o.credits_micros=0 AND c.bot_id=? AND c.query_id<>''`+s.forUpdateSuffix(),
@@ -150,17 +152,23 @@ func (r *PaymentRouter) RecordStarsReceipt(ctx context.Context, bot, buyer int64
 			return err
 		}
 		var order, status string
-		var payer, refunded int64
+		var payer, refunded, closedAt int64
 		var charged, reverse sql.NullString
 		var revision int
-		if err = row.Scan(&order, &status, &payer, &charged, &reverse, &refunded, &revision); errors.Is(err, sql.ErrNoRows) {
+		if err = row.Scan(&order, &status, &payer, &charged, &reverse, &refunded, &revision, &closedAt); errors.Is(err, sql.ErrNoRows) {
 			return ErrPaymentOrderMismatch
 		} else if err != nil {
 			return err
 		}
 		if payer <= 0 || (!refund || buyer > 0) && payer != buyer ||
-			charged.Valid && charged.String != receipt.ChargeID || reverse.Valid && reverse.String != receipt.ChargeID ||
-			(status != "pending" && status != "paid") {
+			charged.Valid && charged.String != receipt.ChargeID || reverse.Valid && reverse.String != receipt.ChargeID {
+			return ErrPaymentOrderMismatch
+		}
+		if !refund && closedAt > 0 && (status == "pending" || status == "failed") {
+			_, err := r.retainLateRetirementPayment(ctx, tx, tid, order, p.Name(), receipt.InvoicePayload, receipt.Currency, amount)
+			return err
+		}
+		if status != "pending" && status != "paid" {
 			return ErrPaymentOrderMismatch
 		}
 		if refund {

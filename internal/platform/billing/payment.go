@@ -213,6 +213,7 @@ type PaymentProcessResult struct {
 	OrderID            string `json:"order_id"`
 	AlreadyProcessed   bool   `json:"already_processed"`
 	BalanceAfterMicros int64  `json:"balance_after_micros"`
+	ReviewRequired     bool   `json:"review_required,omitempty"`
 }
 
 // HandleWebhook 校验指定支付渠道的回调签名并幂等入账 Credits（重复投递绝不二次入账）。
@@ -403,7 +404,7 @@ func (r *PaymentRouter) settleOrderWithIntent(ctx context.Context, provider, ext
 	if err != nil {
 		return nil, err
 	}
-	if intent != "" {
+	if intent != "" && !result.ReviewRequired {
 		if err = r.linkStripePaymentInTx(ctx, tx, tid, result.OrderID, intent); errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrPaymentOrderMismatch
 		} else if err != nil {
@@ -414,21 +415,31 @@ func (r *PaymentRouter) settleOrderWithIntent(ctx context.Context, provider, ext
 }
 
 func (r *PaymentRouter) settleOrderInTx(ctx context.Context, tx *database.TenantTx, tid, provider, externalID, eventID string, paid int64, currency, note string, skipTerm bool) (*PaymentProcessResult, error) {
-	row, err := tx.QueryRowContext(ctx, `SELECT id, external_order_id, amount_micros, currency, credits_micros, status FROM payment_orders
+	closedAtColumn := "0"
+	if r.billing.dialect == database.DialectMySQL {
+		closedAtColumn = "retirement_closed_at"
+	}
+	row, err := tx.QueryRowContext(ctx, `SELECT id, external_order_id, amount_micros, currency, credits_micros, status, `+closedAtColumn+` FROM payment_orders
 		WHERE tenant_id = ? AND provider = ? AND external_order_id = ?`+r.billing.forUpdateSuffix(), tid, provider, externalID)
 	if err != nil {
 		return nil, err
 	}
 	var id, canonicalID, unit, status string
-	var expected, credits int64
-	if err := row.Scan(&id, &canonicalID, &expected, &unit, &credits, &status); err != nil {
+	var expected, credits, closedAt int64
+	if err := row.Scan(&id, &canonicalID, &expected, &unit, &credits, &status, &closedAt); err != nil {
 		return nil, err
+	}
+	if externalID != canonicalID || paid != expected || !strings.EqualFold(currency, unit) || credits < 0 ||
+		(credits != 0 && unit != "USD") {
+		return nil, ErrPaymentOrderMismatch
+	}
+	if closedAt > 0 && (status == "pending" || status == "failed") {
+		return r.retainLateRetirementPayment(ctx, tx, tid, id, provider, canonicalID, unit, paid)
 	}
 	if status == "failed" && provider == PaymentProviderStripe {
 		status = "pending"
 	} // A later authenticated success wins an out-of-order failure.
-	if externalID != canonicalID || paid != expected || !strings.EqualFold(currency, unit) || credits < 0 ||
-		(credits != 0 && unit != "USD") || (status != "pending" && status != "paid") {
+	if status != "pending" && status != "paid" {
 		return nil, ErrPaymentOrderMismatch
 	}
 	if err := r.billing.ensureAccount(ctx, tx, tid); err != nil {

@@ -140,6 +140,36 @@ func (r *PaymentRouter) lockPaymentTenant(ctx context.Context, tx *database.Tena
 	return ErrPaymentOrderMismatch
 }
 
+// retainLateRetirementPayment stores verified evidence alongside the erasure
+// receipt. The caller already holds the tenant and order locks.
+func (r *PaymentRouter) retainLateRetirementPayment(ctx context.Context, tx *database.TenantTx, tid, order, provider, externalID, currency string, paid int64) (*PaymentProcessResult, error) {
+	receipt, err := r.lockRetirementTenant(ctx, tx, tid)
+	if err != nil {
+		return nil, err
+	}
+	result := &PaymentProcessResult{OrderID: order, ReviewRequired: true}
+	row, err := tx.QueryRowContext(ctx, `SELECT available_balance_micros FROM billing_accounts WHERE tenant_id=?`, tid)
+	if err != nil {
+		return nil, err
+	}
+	if err := row.Scan(&result.BalanceAfterMicros); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	digest := sha256.Sum256([]byte(receipt + "\x00late_payment_review\x00" + provider + "\x00" + externalID))
+	//nolint:tenantsql // This evidence lives under the same anonymous retirement receipt as other retained financial records.
+	insert, err := tx.ExecContext(ctx, `INSERT INTO erased_financial_records
+		(receipt,category,record_ref,event_time,event_type,amount_micros,balance_micros,currency,provider)
+		VALUES(?,'checkout_review',?,?,'late_payment_review',?,0,?,?)
+		ON DUPLICATE KEY UPDATE record_ref=record_ref`,
+		receipt, hex.EncodeToString(digest[:]), r.billing.nowFn().UTC().Format(callTimeLayout), paid, currency, provider)
+	if err != nil {
+		return nil, err
+	}
+	n, err := insert.RowsAffected()
+	result.AlreadyProcessed = n == 0
+	return result, err
+}
+
 var retirementReviewReference = regexp.MustCompile(`^[a-f0-9]{32}([a-f0-9]{32})?$`)
 
 func (r *PaymentRouter) retirementReviews(ctx context.Context) ([]PaymentReview, error) {

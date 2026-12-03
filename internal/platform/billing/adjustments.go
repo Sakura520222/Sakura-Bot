@@ -118,8 +118,12 @@ func (r *PaymentRouter) adjustmentOrder(ctx context.Context, p *StripeCheckout, 
 		if cs.Paid != "paid" || cs.Currency != "usd" || cs.Total < 100 || cs.Total > 1_000_000 {
 			return "", "", ErrPaymentOrderMismatch
 		}
-		if _, err = r.settleOrderWithIntent(ctx, PaymentProviderStripe, cs.ID, "cs_reconcile_"+order, cs.Total*10_000, "USD", "", pi); err != nil {
+		result, err := r.settleOrderWithIntent(ctx, PaymentProviderStripe, cs.ID, "cs_reconcile_"+order, cs.Total*10_000, "USD", "", pi)
+		if err != nil {
 			return "", "", err
+		}
+		if result.ReviewRequired {
+			return "", "", ErrPaymentOrderMismatch
 		}
 		return tid, order, nil
 	}
