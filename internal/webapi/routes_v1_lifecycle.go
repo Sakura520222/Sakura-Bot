@@ -151,7 +151,7 @@ func (s *Server) handleLifecycle(w http.ResponseWriter, r *http.Request) {
 		data = map[string]string{"url": "/api/v1/tenant/lifecycle/exports/" + r.PathValue("id") + "/download?ticket=" + token}
 	case "GET /api/v1/tenant/lifecycle/exports/{id}/download":
 		var d lifecycle.Download
-		d, err = svc.Download(r.Context(), r.PathValue("id"), r.URL.Query().Get("ticket"))
+		d, err = svc.DownloadForSession(r.Context(), r.PathValue("id"), r.URL.Query().Get("ticket"), u.sessionID)
 		if err == nil {
 			w.Header().Set("Content-Type", "application/zip")
 			w.Header().Set("Content-Length", strconv.FormatInt(d.Size, 10))

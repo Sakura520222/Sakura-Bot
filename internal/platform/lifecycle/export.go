@@ -19,6 +19,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/storage"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/configstore"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
@@ -52,8 +53,7 @@ var exportFields = map[string]string{
 	"wiki_space_graph_items":    "community_id space_id revision_id ordinal evidence_ordinal kind label target_slug event_date",
 	"wiki_space_publications":   "id community_id space_id previous_id action created_ms actor_id",
 	"wiki_space_manifest":       "community_id space_id publication_id slug revision_id",
-	"wiki_page_revisions":       "id channel_id page_id title content markdown search_text approved rejected created_at", "wiki_revisions": "id page_id content markdown created_at",
-	"system_audit_logs":          "id action actor success duration_ms created_at",
+	"wiki_page_revisions":       "id channel_id page_id title document content markdown search_text approved rejected created_at", "wiki_revisions": "id page_id content markdown created_at",
 	"tenant_userbots":            "id owner_id telegram_user_id state generation consented_ms",
 	"private_knowledge_archives": "community_id managed_chat_id enabled enabled_since revision", "private_knowledge_sources": "community_id managed_chat_id telegram_message_id published_at deleted content revision",
 	"private_channel_ai_settings": "community_id managed_chat_id enabled model billing_mode", "private_archive_indexes": "id community_id managed_chat_id model_id dimension cursor_revision",
@@ -93,10 +93,13 @@ var exportFields = map[string]string{
 	"break_glass_tickets":   "id community_id asset_id resource_kind message_id operator_id reason created_at expires_at",
 	"break_glass_decisions": "ticket_id state approved_by resource_revision decided_at",
 	"wiki_space_builds":     "id community_id space_id slug title state reason revision_id created_at updated_at",
+
+	"billing_plan_purchases":    "order_id plan_code months monthly_grant_micros grace_days starts_at ends_at next_grant_at grants_posted",
+	"billing_payment_movements": "id order_id revision kind amount_micros wallet_change created_at",
 }
 var safeConfigFields = map[string]bool{"enabled": true, "locale": true, "language": true, "timezone": true, "model": true, "temperature": true, "interval": true, "max_workers": true, "retention_days": true, "message_filter": true, "summary_type": true, "visibility": true, "mode": true}
 
-func filteredConfig(raw []byte) any {
+func filteredConfig(namespace string, raw []byte) any {
 	var obj map[string]any
 	if json.Unmarshal(raw, &obj) != nil {
 		return map[string]any{}
@@ -107,6 +110,21 @@ func filteredConfig(raw []byte) any {
 			switch v.(type) {
 			case bool, float64, string:
 				out[key] = v
+			}
+		}
+	}
+	// The imported forwarding domain wraps these two legacy boolean settings.
+	// It can also contain free-form rules and credentials, so project only the flags.
+	if namespace == configstore.NamespaceLegacyConfig || namespace == configstore.NamespaceForwarding {
+		if forwarding, ok := obj["forwarding"].(map[string]any); ok {
+			flags := map[string]bool{}
+			for _, name := range []string{"enabled", "show_default_footer"} {
+				if flag, ok := forwarding[name].(bool); ok {
+					flags[name] = flag
+				}
+			}
+			if len(flags) > 0 {
+				out["forwarding"] = flags
 			}
 		}
 	}
@@ -209,6 +227,12 @@ func (s *Service) build(ctx context.Context, tid, id, gen string) (parts int, si
 				predicate += " AND EXISTS (SELECT 1 FROM wiki_pages p WHERE p.id=wiki_page_revisions.page_id AND p.channel_id=wiki_page_revisions.channel_id)"
 			}
 		}
+		switch table {
+		case "audit_events":
+			predicate += " AND scope='tenant'"
+		case "billing_plan_purchases", "billing_payment_movements":
+			predicate += " AND EXISTS (SELECT 1 FROM payment_orders p WHERE p.id=" + ident(table) + ".order_id AND p.tenant_id=" + ident(table) + ".tenant_id)"
+		}
 		query := "SELECT " + strings.Join(selected, ",") + " FROM " + ident(table) + " WHERE " + predicate
 		args := []any{tid}
 		if table == "workflow_runs" && cat["workflow_event_archive"]["tenant_id"] {
@@ -239,10 +263,18 @@ func (s *Service) build(ctx context.Context, tid, id, gen string) (parts int, si
 				if b, ok := v.([]byte); ok {
 					v = string(b)
 				}
-				if names[i] == "payload" && table == "tenant_configs" {
-					v = filteredConfig([]byte(fmt.Sprint(v)))
+				if names[i] == "document" && table == "wiki_page_revisions" {
+					if raw, ok := v.(string); ok && json.Valid([]byte(raw)) {
+						v = json.RawMessage(raw)
+					}
 				}
 				item[names[i]] = v
+			}
+			if table == "tenant_configs" {
+				if raw, ok := item["payload"].(string); ok {
+					namespace, _ := item["namespace"].(string)
+					item["payload"] = filteredConfig(namespace, []byte(raw))
+				}
 			}
 			if err = enc.Encode(item); err != nil {
 				break
@@ -413,45 +445,117 @@ type Download struct {
 	stream func(io.Writer) error
 }
 
+type downloadState struct {
+	generation, backend string
+	parts, size         int64
+}
+
 func (d Download) Stream(w io.Writer) error { return d.stream(w) }
+
 func (s *Service) Download(ctx context.Context, id, ticket string) (Download, error) {
+	return s.download(ctx, id, ticket, "")
+}
+
+// DownloadForSession rechecks the console session as well as export ownership
+// for the lifetime of the response.
+func (s *Service) DownloadForSession(ctx context.Context, id, ticket, sessionID string) (Download, error) {
+	if sessionID == "" {
+		return Download{}, ErrDenied
+	}
+	return s.download(ctx, id, ticket, sessionID)
+}
+
+func (s *Service) download(ctx context.Context, id, ticket, sessionID string) (Download, error) {
 	if !hexID.MatchString(id) || len(ticket) != 43 {
 		return Download{}, ErrMissing
 	}
-	tc, status, owner, err := s.membership(ctx, s.db, false)
+	tc, err := tenant.RequireContext(ctx)
 	if err != nil {
 		return Download{}, err
 	}
-	if !owner {
-		return Download{}, ErrDenied
-	}
-	if status != "active" && status != "cooling" {
-		return Download{}, ErrState
-	}
-	var gen, backend string
-	var parts int
-	var size int64
-	now := s.now().Unix()
-	err = s.db.QueryRowContext(ctx, `SELECT generation,backend,parts,byte_count FROM tenant_exports WHERE tenant_id=? AND id=? AND state='ready' AND ticket_hash=? AND ticket_until>? AND expires_at>?`, tc.TenantID, id, tokenDigest(ticket), now, now).Scan(&gen, &backend, &parts, &size)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Download{}, ErrMissing
-	}
+	digest := tokenDigest(ticket)
+	expected, err := s.readDownloadState(ctx, tc, id, digest, sessionID)
 	if err != nil {
 		return Download{}, err
 	}
-	if backend != s.objectID || s.objects == nil {
+	if expected.backend != s.objectID || s.objects == nil || expected.size <= 0 ||
+		expected.parts != (expected.size-1)/partSize+1 {
 		return Download{}, ErrUnavailable
 	}
-	return Download{Size: size, stream: func(w io.Writer) error {
-		for i := 0; i < parts; i++ {
-			b, err := s.objects.Get(ctx, module(id), partKey(gen, i))
+	validate := func() error {
+		current, err := s.readDownloadState(ctx, tc, id, digest, sessionID)
+		if err != nil {
+			return err
+		}
+		if current != expected {
+			return ErrMissing
+		}
+		return nil
+	}
+	return Download{Size: expected.size, stream: func(w io.Writer) error {
+		for i := int64(0); i < expected.parts; i++ {
+			if err := validate(); err != nil {
+				return err
+			}
+			b, err := s.objects.Get(ctx, module(id), partKey(expected.generation, int(i)))
 			if err != nil {
 				return err
 			}
-			if _, err = w.Write(b); err != nil {
+			if int64(len(b)) != min(int64(partSize), expected.size-i*partSize) {
+				return ErrUnavailable
+			}
+			if err := validate(); err != nil {
 				return err
+			}
+			n, err := w.Write(b)
+			if err != nil {
+				return err
+			}
+			if n != len(b) {
+				return io.ErrShortWrite
 			}
 		}
 		return nil
 	}}, nil
+}
+
+func (s *Service) readDownloadState(ctx context.Context, tc tenant.Context, id, digest, sessionID string) (downloadState, error) {
+	now := s.now()
+	query := `SELECT t.status,m.role,e.generation,e.backend,e.parts,e.byte_count
+		FROM tenants t JOIN tenant_members m ON m.tenant_id=t.id AND m.user_id=? AND m.status='active'
+		LEFT JOIN tenant_exports e ON e.tenant_id=t.id AND e.id=? AND e.state='ready'
+		  AND e.ticket_hash=? AND e.ticket_until>? AND e.expires_at>?
+		WHERE t.id=?`
+	args := []any{tc.ActorID, id, digest, now.Unix(), now.Unix(), tc.TenantID}
+	if sessionID != "" {
+		query += ` AND EXISTS(SELECT 1 FROM auth_sessions a
+			JOIN platform_users u ON u.id=a.user_id AND u.status='active'
+			WHERE a.tenant_id=t.id AND a.user_id=m.user_id AND a.id=? AND a.revoked_at IS NULL AND a.access_until>?)`
+		args = append(args, sessionID, now.UTC().Format("2006-01-02 15:04:05.000000"))
+	}
+	var status, role string
+	var generation, backend sql.NullString
+	var parts, size sql.NullInt64
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(&status, &role, &generation, &backend, &parts, &size)
+	if errors.Is(err, sql.ErrNoRows) {
+		return downloadState{}, ErrDenied
+	}
+	if err != nil {
+		return downloadState{}, err
+	}
+	if role != tenant.RoleTenantOwner {
+		return downloadState{}, ErrDenied
+	}
+	if status != "active" && status != "cooling" {
+		return downloadState{}, ErrState
+	}
+	if !generation.Valid || !backend.Valid || !parts.Valid || !size.Valid {
+		return downloadState{}, ErrMissing
+	}
+	return downloadState{
+		generation: generation.String,
+		backend:    backend.String,
+		parts:      parts.Int64,
+		size:       size.Int64,
+	}, nil
 }

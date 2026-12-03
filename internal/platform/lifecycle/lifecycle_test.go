@@ -22,6 +22,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/storage"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/audit"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -343,6 +344,34 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 		}
 	}
 	if dialect == database.DialectMySQL {
+		for _, scope := range []context.Context{a, b} {
+			if err := audit.AppendTenant(scope, base, audit.Entry{Action: "fixture.tenant", Actor: "system", Success: true}); err != nil {
+				t.Fatal(err)
+			}
+			tc, err := tenant.RequireContext(scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			session := database.NewUUIDv7Hex()
+			until := time.Now().UTC().Add(time.Hour)
+			if _, err := db.ExecContext(scope, `INSERT INTO auth_sessions
+				(id,user_id,tenant_id,access_hash,refresh_hash,csrf_token,access_until,refresh_until)
+				VALUES (?,?,?,?,?,?,?,?)`, session, tc.ActorID, tc.TenantID, tokenDigest("access-"+session),
+				tokenDigest("refresh-"+session), session, until, until); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(scope, `INSERT INTO assistant_replies(tenant_id,bot_id,update_id,chunks,evidence,expires_at)
+				VALUES (?,456,901,'[]','[]',?)`, tc.TenantID, until.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(scope, `INSERT INTO assistant_reply_parts
+				(tenant_id,bot_id,update_id,part_number,part_count,part_text) VALUES (?,456,901,0,1,'queued private answer')`, tc.TenantID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := audit.AppendPlatform(t.Context(), base, audit.Entry{Action: "fixture.platform.retained", Actor: "system", Success: true}); err != nil {
+			t.Fatal(err)
+		}
 		spaces := wikispaces.New(base, dialect, billing.NewService(base, dialect))
 		archive := knowledgearchive.NewStore(base.Scoped(), dialect)
 		for i, site := range []struct {
@@ -679,16 +708,20 @@ func exerciseLifecycle(t *testing.T, db *sql.DB, dialect database.Dialect) {
 	}
 	var keep int
 	if dialect == database.DialectMySQL {
-		for _, table := range []string{"wiki_spaces", "wiki_space_slugs", "wiki_publication_policies", "wiki_space_revisions", "wiki_space_evidence", "wiki_space_graph_items"} {
+		for _, table := range []string{"wiki_spaces", "wiki_space_slugs", "wiki_publication_policies", "wiki_space_revisions", "wiki_space_evidence", "wiki_space_graph_items",
+			"audit_events", "auth_sessions", "assistant_replies", "assistant_reply_parts"} {
 			for _, v := range []struct {
 				tid  string
 				want int
 			}{{tid, 0}, {bid, 1}} {
 				var n int
 				if e := db.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE tenant_id=?", v.tid).Scan(&n); e != nil || n != v.want {
-					t.Fatalf("Wiki erasure %s: %d %v", table, n, e)
+					t.Fatalf("tenant erasure %s: count=%d want=%d err=%v", table, n, v.want, e)
 				}
 			}
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE tenant_id IS NULL AND scope='platform' AND action='fixture.platform.retained'`).Scan(&keep); err != nil || keep != 1 {
+			t.Fatalf("platform audit removed during tenant erasure: count=%d err=%v", keep, err)
 		}
 	}
 	if err = db.QueryRow("SELECT COUNT(*) FROM future_scoped_fixture WHERE tenant_id=?", bid).Scan(&keep); err != nil || keep != 1 {
