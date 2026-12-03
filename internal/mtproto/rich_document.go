@@ -80,6 +80,8 @@ func RichDocumentProjection(doc *tg.RichMessage) (string, []EntitySpan) {
 			if units > start {
 				spans = append(spans, EntitySpan{Kind: "spoiler", Offset: start, Length: units - start})
 			}
+		case *tg.TextCustomEmoji:
+			write(v.Alt)
 		case interface{ GetText() tg.RichTextClass }:
 			walkText(v.GetText())
 		case interface{ GetText() string }:

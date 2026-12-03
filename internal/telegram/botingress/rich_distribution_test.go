@@ -48,13 +48,14 @@ func TestNativeRichDistributionPreservesBlocks(t *testing.T) {
 			&tl.TextURL{Text: &tl.TextPlain{Text: "Source article"}, URL: "https://example.test/article"},
 			&tl.TextPlain{Text: " "},
 			&tl.TextSpoiler{Text: &tl.TextPlain{Text: "Hidden notes"}},
+			&tl.TextCustomEmoji{DocumentID: 77, Alt: "💠"},
 		}}},
 	}}
 	raw := &tl.Message{}
 	raw.SetRichMessage(*source)
 	message := &mtproto.IncomingMessage{ID: 10301, Date: time.Unix(1795958258, 0), IsBroadcast: true, Raw: raw}
 	content, ok := distribution.FromMTProto(message, false)
-	if !ok || len(content.Rich) == 0 || !strings.Contains(content.Text, "🚀 Rich headline") || len(content.Entities) != 1 ||
+	if !ok || len(content.Rich) == 0 || !strings.Contains(content.Text, "🚀 Rich headline") || !strings.Contains(content.Text, "Hidden notes💠") || len(content.Entities) != 1 ||
 		content.Entities[0].Type != "spoiler" || !distribution.ValidTextEntities(content.Text, content.Entities) {
 		t.Fatalf("Rich-only source was not captured: %+v", content)
 	}
@@ -68,7 +69,7 @@ func TestNativeRichDistributionPreservesBlocks(t *testing.T) {
 	b := distribution.Batch{Publish: true, ReplyTarget: 15, Rule: distribution.Rule{
 		Mode: "copy", TargetChat: -1002345761655, TargetUsername: "fireflymc",
 		External: &distribution.ExternalSource{Username: "fireflyleak"},
-		Filters:  &distribution.RuleFilters{Keywords: []string{"Source article"}, Footer: "[原帖]({source_link}) @{target_channel}"},
+		Filters:  &distribution.RuleFilters{Keywords: []string{"💠"}, Footer: "[原帖]({source_link}) @{target_channel}"},
 	}, Items: []distribution.Mapping{{SourceID: 10301, Desired: content}}}
 	if x := b.FilterSource(); x.Status != "" {
 		t.Fatalf("Rich source text did not reach the filters: %+v", x)
@@ -94,6 +95,9 @@ func TestNativeRichDistributionPreservesBlocks(t *testing.T) {
 	if nodes[0].(*tl.TextURL).URL != "https://example.test/article" || nodes[2].(*tl.TextSpoiler).Text.(*tl.TextPlain).Text != "Hidden notes" {
 		t.Fatal("original link or spoiler was lost")
 	}
+	if emoji, ok := nodes[3].(*tl.TextCustomEmoji); !ok || emoji.DocumentID != 77 || emoji.Alt != "💠" {
+		t.Fatal("native custom emoji was lost")
+	}
 	footer := pub.sent.Blocks[2].(*tl.PageBlockParagraph).Text.(*tl.TextConcat).Texts
 	mention, ok := footer[len(footer)-1].(*tl.TextURL)
 	if footer[0].(*tl.TextURL).URL != "https://t.me/fireflyleak/10301" ||
@@ -104,6 +108,11 @@ func TestNativeRichDistributionPreservesBlocks(t *testing.T) {
 	observed, _ := distribution.FromMTProto(message, false)
 	if conflict := distribution.TargetContentConflict(out.Applied[0], observed); conflict != "" {
 		t.Fatalf("receipt disagreed with the real rich block shape: %s", conflict)
+	}
+	legacy := out.Applied[0]
+	legacy.Text = strings.ReplaceAll(legacy.Text, "💠", "")
+	if conflict := distribution.TargetContentConflict(legacy, observed); conflict != "" {
+		t.Fatalf("an older stored Rich projection was mistaken for a manual edit: %s", conflict)
 	}
 	// Changing only the heading level on Telegram must be detected as an edit.
 	pub.sent.Blocks[0] = &tl.PageBlockHeading2{Text: &tl.TextPlain{Text: "🚀 Rich headline"}}
