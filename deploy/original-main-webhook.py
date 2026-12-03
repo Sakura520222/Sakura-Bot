@@ -493,6 +493,40 @@ def webhook_delivery_received(plan):
     ) == "1"
 
 
+def report_webhook_processing(plan):
+    # Receipt capture and the two processing paths may complete separately.
+    # This bounded diagnostic must never affect the delivery verdict.
+    original_statuses = {"pending", "dispatching", "delivered", "ignored", "discarded", "uncertain"}
+    managed_statuses = {"pending", "working", "sending", "done", "ignored", "failed", "unknown",
+                        "rejected", "invalid", "expired", "not_recorded"}
+    report = {"sampled": 0, "original": {}, "managed": {}}
+    try:
+        rows = mysql(
+            "SELECT o.status,COALESCE(i.status,'not_recorded'),COUNT(*) FROM ("
+            "SELECT u.bot_id,u.update_id,u.status,t.changed_ms FROM main_bot_transport t "
+            "JOIN original_main_updates u ON u.bot_id=t.bot_id "
+            f"WHERE t.bot_id={plan.bot} AND t.mode='webhook' AND u.created_ms>=t.changed_ms "
+            "ORDER BY u.update_id DESC LIMIT 100) o "
+            "LEFT JOIN telegram_webhook_inbox i ON i.account_id='main' AND i.bot_id=o.bot_id "
+            "AND i.update_id=o.update_id AND i.created_at>=o.changed_ms "
+            "GROUP BY o.status,COALESCE(i.status,'not_recorded')",
+            plan.database,
+        )
+        for row in rows.splitlines():
+            original, managed, raw_count = row.split("\t")
+            count = int(raw_count)
+            if original not in original_statuses or managed not in managed_statuses or count < 1 or report["sampled"] + count > 100:
+                raise ValueError("invalid Webhook processing sample")
+            report["sampled"] += count
+            for family, status in (("original", original), ("managed", managed)):
+                counts = report[family]
+                counts[status] = counts.get(status, 0) + count
+    except (CutoverError, ValueError):
+        print("main_processing_sample=unavailable")
+        return
+    print("main_processing_sample=" + json.dumps(report, sort_keys=True, separators=(",", ":")))
+
+
 def qa_consumer_active(plan):
     # Match activeQAConsumer in internal/telegram/botingress/qa_consumers.go.
     bot = int(BOT_TOKEN.fullmatch(plan.qa_token).group(1))
@@ -635,6 +669,7 @@ def apply(settings, image=None, image_id=None):
             recover(plan, candidate, backup)
             raise
         revision = candidate.revision if candidate else plan.revision
+        report_webhook_processing(plan)
         if delivered:
             print(f"Cutover verified on the original :8081 image {revision}")
             return 0
@@ -663,6 +698,7 @@ def main():
             if candidate and candidate.image_id != plan.container["Image"]:
                 raise CutoverError("the main receiver already uses Webhook; upgrade the image through the original Compose service")
             delivered = webhook_delivery_received(plan)
+            report_webhook_processing(plan)
             print(f"revision={plan.revision} main=webhook pending={check.pending} qa=webhook "
                   f"main_delivery={'received' if delivered else 'awaiting_receipt'}")
             return 0 if delivered else 2

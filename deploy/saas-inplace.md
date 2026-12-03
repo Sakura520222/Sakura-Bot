@@ -76,6 +76,8 @@ python3 deploy/original-main-webhook.py --apply /path/to/main-webhook.env
 
 `--check` 读取当前接收状态。通过后运行 `--apply` 会备份原 `data/.env`，用当前镜像替换原 Compose 服务，并核对原端口、主 Bot 与 QA 的 Telegram 接收状态及 QA 消费连接。返回码 2 表示交接条件仍待满足，或 Webhook 已注册、当前接收器尚未留下经过鉴权的入库回执。后一种情况会显示 `main_delivery=awaiting_receipt`，等正常更新到达后可用 `--check` 再核对。
 
+Webhook 已启用时，`main_processing_sample` 对本次切换后更新编号最大的至多 100 条鉴权回执，按原处理链和托管收件箱分别计数。`original.delivered` 与 `managed.done` 表示对应处理器已结束。`managed.not_recorded` 表示未找到对应的托管队列记录。`ignored` 可以是仅保留元数据的回执。核对具体转发、归档或群管是否生效时，继续查对应的业务回执。处理计数只用于诊断。
+
 要在同一次重建中部署已验收的本地候选镜像，在 `--check` 和 `--apply` 命令中都加入 `--candidate-image <镜像标签> --candidate-id <完整的 sha256 镜像 ID>`。预检核对镜像 ID、运行配置及 Compose 所选的服务镜像。执行时备份两份环境配置、MySQL 和当前实际提供的 WebUI 文件，在原接收器在线时申请交接许可，再用候选镜像重建原服务。
 
 只有主 Bot 的上游 Webhook 地址为空、收件队列已排空且没有启用人工审核的规则时，才允许自动回切旧镜像。回切时一并恢复原环境配置及 WebUI 文件。

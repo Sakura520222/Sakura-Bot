@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 import sys
 import tempfile
@@ -286,6 +287,90 @@ class OriginalMainWebhookTest(unittest.TestCase):
         sleep.assert_not_called()
         self.assertIn("main_delivery=awaiting_receipt", display.call_args.args[0])
 
+    def test_webhook_processing_reports_a_bounded_epoch_sample(self):
+        plan = self.plan()
+        rows = (
+            "pending\tnot_recorded\t4\n"
+            "dispatching\tworking\t1\n"
+            "delivered\tdone\t3\n"
+            "delivered\tpending\t2\n"
+            "delivered\tsending\t1\n"
+            "delivered\tfailed\t2\n"
+            "delivered\trejected\t1\n"
+            "delivered\tinvalid\t1\n"
+            "delivered\texpired\t1\n"
+            "discarded\tignored\t2\n"
+            "ignored\tnot_recorded\t1\n"
+            "uncertain\tunknown\t1"
+        )
+        with patch.object(cutover, "mysql", return_value=rows) as mysql, patch("builtins.print") as display:
+            cutover.report_webhook_processing(plan)
+        mysql.assert_called_once()
+        sql, database = mysql.call_args.args
+        self.assertEqual(database, plan.database)
+        normalized = "".join(sql.lower().split())
+        for condition in (
+            f"t.bot_id={plan.bot}", "t.mode='webhook'", "u.created_ms>=t.changed_ms", "orderbyu.update_iddesclimit100",
+            "leftjointelegram_webhook_inboxi", "i.account_id='main'", "i.bot_id=o.bot_id",
+            "i.update_id=o.update_id", "i.created_at>=o.changed_ms", "coalesce(i.status,'not_recorded')",
+        ):
+            self.assertIn(condition, normalized)
+        for private_column in ("body", "payload", "chat_id"):
+            self.assertNotIn(private_column, normalized)
+        display.assert_called_once()
+        label, _, data = display.call_args.args[0].partition("=")
+        self.assertEqual(label, "main_processing_sample")
+        self.assertEqual(json.loads(data), {
+            "sampled": 20,
+            "original": {"pending": 4, "dispatching": 1, "delivered": 11, "discarded": 2, "ignored": 1, "uncertain": 1},
+            "managed": {"not_recorded": 5, "working": 1, "done": 3, "pending": 2, "sending": 1, "failed": 2,
+                        "rejected": 1, "invalid": 1, "expired": 1, "ignored": 2, "unknown": 1},
+        })
+
+    def test_webhook_processing_reports_an_empty_epoch_sample(self):
+        with patch.object(cutover, "mysql", return_value="") as mysql, patch("builtins.print") as display:
+            cutover.report_webhook_processing(self.plan())
+        mysql.assert_called_once()
+        display.assert_called_once()
+        label, _, data = display.call_args.args[0].partition("=")
+        self.assertEqual(label, "main_processing_sample")
+        self.assertEqual(json.loads(data), {
+            "sampled": 0, "original": {}, "managed": {},
+        })
+
+    def test_webhook_processing_reports_unavailable_for_bad_data_or_query_failure(self):
+        plan = self.plan()
+        for invalid in (
+            "pending\tnot_recorded", "pending\tnot_recorded\tnot-a-count", "pending\tnot_recorded\t-1",
+            "pending\tnot_recorded\t0", "pending\tnot_recorded\t101", "bad-original\tdone\t1", "delivered\tbad-managed\t1",
+        ):
+            with self.subTest(raw=invalid), patch.object(cutover, "mysql", return_value=invalid) as mysql, \
+                    patch("builtins.print") as display:
+                cutover.report_webhook_processing(plan)
+                mysql.assert_called_once()
+                display.assert_called_once()
+                self.assertEqual(display.call_args.args, ("main_processing_sample=unavailable",))
+        with patch.object(cutover, "mysql", side_effect=cutover.CutoverError("private database failure")) as mysql, \
+                patch("builtins.print") as display:
+            cutover.report_webhook_processing(plan)
+            mysql.assert_called_once()
+            display.assert_called_once()
+            self.assertEqual(display.call_args.args, ("main_processing_sample=unavailable",))
+
+    def test_active_webhook_check_reports_processing_without_changing_receipt_status(self):
+        plan = replace(self.plan(), observation=cutover.Observation("webhook", 0, 10, 0))
+        for received, status in ((True, 0), (False, 2)):
+            with self.subTest(received=received), patch.object(sys, "argv", ["script", "--check", "settings.env"]), \
+                    patch.object(cutover.os, "umask"), patch.object(cutover, "private_settings", return_value={}), \
+                    patch.object(cutover, "inspect_plan", return_value=plan), \
+                    patch.object(cutover, "webhook_delivery_received", return_value=received), \
+                    patch.object(cutover, "report_webhook_processing") as processing, \
+                    patch("builtins.print") as display:
+                self.assertEqual(cutover.main(), status)
+                processing.assert_called_once_with(plan)
+                marker = "received" if received else "awaiting_receipt"
+                self.assertIn(f"main_delivery={marker}", display.call_args.args[0])
+
     def test_candidate_configuration_write_rolls_back_a_partial_update(self):
         plan, candidate = self.plan(), self.candidate()
         data_env, compose_env = Path("data/.env"), Path(".env")
@@ -401,6 +486,7 @@ class OriginalMainWebhookTest(unittest.TestCase):
                         patch.object(cutover, "compose", side_effect=lambda *args, **kwargs: events.append(args)), \
                         patch.object(cutover, "wait_for_health", return_value=current) as health, \
                         patch.object(cutover, "wait_for_receivers", return_value=True) as receivers, \
+                        patch.object(cutover, "report_webhook_processing") as processing, \
                         patch.object(cutover, "verify_webui") as verify:
                     self.assertEqual(cutover.apply({}, "sakura-bot:candidate", candidate.image_id), 0)
             finally:
@@ -409,6 +495,7 @@ class OriginalMainWebhookTest(unittest.TestCase):
                                   ("up", "-d", "--no-deps", "--force-recreate", "--no-build", "--pull", "never", cutover.SERVICE)])
         health.assert_called_once_with(plan, candidate)
         receivers.assert_called_once_with(plan, "webhook")
+        processing.assert_called_once_with(plan)
         verify.assert_called_once_with(current)
 
     @staticmethod
