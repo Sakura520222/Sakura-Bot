@@ -14,7 +14,7 @@ export async function saveHostedUserBotSettings(enabled: boolean) {
   return (await api.put<Envelope<HostedUserBotSettings>>(settingsPath, { enabled })).data.data;
 }
 const path=(id:string)=>root+"/"+encodeURIComponent(id);
-export async function hostedBots(){return (await api.get<Envelope<{enabled:boolean;eligible:boolean;items:HostedBot[]}>>(root)).data.data;}
+export async function hostedBots(signal?: AbortSignal){return (await api.get<Envelope<{enabled:boolean;eligible:boolean;items:HostedBot[]}>>(root,{signal})).data.data;}
 export async function startUserBot(){return (await api.post<Envelope<{id:string}>>(root,{consent:true})).data.data.id;}
 export async function stopUserBot(id:string){await api.delete(path(id));}
 export async function userBotPrompt(id:string){return (await api.get<Envelope<LoginPrompt>>(path(id)+"/prompt")).data.data;}

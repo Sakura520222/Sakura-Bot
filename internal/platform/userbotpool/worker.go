@@ -40,13 +40,19 @@ type Transport interface {
 	Logout(context.Context, Access) error
 }
 
+type deletedMemberScanTransport interface {
+	ScanDeletedMembers(context.Context, Access, tenant.ManagedChat, int) (CleanupScanPage, []byte, error)
+}
+
+var errDeletedMemberScanDeferred = errors.New("deleted member scan deferred")
+
 func (s *Store) clockSQL() string {
 	if s.dialect == database.DialectMySQL {
 		return "CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)"
 	}
 	return "CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)"
 }
-func (s *Store) eligible(online bool) string {
+func (s *Store) eligible(online, scanDeletedMembers bool) string {
 	jobs := `EXISTS(SELECT 1 FROM userbot_history_jobs j WHERE j.tenant_id=a.tenant_id AND j.account_id=a.id AND j.state='queued')`
 	if s.distribution != nil {
 		jobs += s.forwardingDue()
@@ -56,14 +62,18 @@ func (s *Store) eligible(online bool) string {
 			jobs += liveSourcesDue
 		}
 	}
+	if scanDeletedMembers {
+		jobs += s.deletedMemberScanDue()
+	}
 	return tenantActive + " AND " + ownerEligible + ` AND (a.state='authorizing' AND a.deadline_ms>` + s.clockSQL() +
 		` OR a.state='revoking' OR (a.state='ready' AND ( ` + jobs + ` )))`
 }
 
-func (s *Store) take(ctx context.Context, online bool) (lease, bool, error) {
+func (s *Store) take(ctx context.Context, online, scanDeletedMembers bool) (lease, bool, error) {
 	var l lease
 	// Platform worker discovers only eligible account IDs and scopes all subsequent use to that account, tenant, generation and random fence.
-	q := `SELECT a.id,a.tenant_id,a.owner_id,a.telegram_user_id,a.generation,a.state,a.deadline_ms FROM tenant_userbots a WHERE a.next_ms<=` + s.clockSQL() + " AND a.lease_until<=" + s.clockSQL() + " AND " + s.eligible(online) + " ORDER BY a.next_ms,a.consented_ms,a.id LIMIT 1"
+	eligible := s.eligible(online, scanDeletedMembers)
+	q := `SELECT a.id,a.tenant_id,a.owner_id,a.telegram_user_id,a.generation,a.state,a.deadline_ms FROM tenant_userbots a WHERE a.next_ms<=` + s.clockSQL() + " AND a.lease_until<=" + s.clockSQL() + " AND " + eligible + " ORDER BY a.next_ms,a.consented_ms,a.id LIMIT 1"
 	e := s.db.Raw().QueryRowContext(ctx, q).Scan(&l.id, &l.tid, &l.owner, &l.tgID, &l.generation, &l.kind, &l.deadline)
 	if errors.Is(e, sql.ErrNoRows) {
 		return l, false, nil
@@ -74,7 +84,7 @@ func (s *Store) take(ctx context.Context, online bool) (lease, bool, error) {
 	l.key = database.NewUUIDv7Hex()
 	q = fmt.Sprintf(`UPDATE tenant_userbots AS a SET fence=?, lease_until=%s+45000, prompt_box=NULL,proof_box=NULL,prompt_kind='',prompt_nonce='',prompt_until=0
 		WHERE a.tenant_id=? AND a.id=? AND a.generation=? AND a.state=? AND a.next_ms<=%s AND a.lease_until<=%s AND %s`,
-		s.clockSQL(), s.clockSQL(), s.clockSQL(), s.eligible(online))
+		s.clockSQL(), s.clockSQL(), s.clockSQL(), eligible)
 	res, e := s.db.Raw().ExecContext(ctx, q, l.key, l.tid, l.id, l.generation, l.kind)
 	if e != nil {
 		return l, false, e
@@ -301,16 +311,22 @@ func (s *Store) work(ctx context.Context, l lease, api Transport) error {
 	return e
 }
 
-// A live account alternates reconciliation, delivery, media and archive work.
+// A live account alternates reconciliation, delivery, media, archive and roster scans.
 // Single-operation sessions retain their original ordering.
 func (s *Store) readyWork(ctx context.Context, l lease, acc Access, api Transport, start int) (int, bool, error) {
-	const kinds = 4
+	scanner, scanDeletedMembers := api.(deletedMemberScanTransport)
+	kinds := 4
+	if scanDeletedMembers {
+		kinds++
+	}
 	for i := range kinds {
 		kind := (start + i) % kinds
 		var handled bool
 		var err error
 		if kind == 3 {
 			handled, err = s.readHistoryWork(ctx, l, acc, api)
+		} else if kind == 4 {
+			handled, err = s.scanDeletedMembersWork(ctx, l, acc, scanner)
 		} else if s.distribution != nil {
 			switch kind {
 			case 0:
@@ -332,6 +348,51 @@ func (s *Store) readyWork(ctx context.Context, l lease, acc Access, api Transpor
 		}
 	}
 	return start, false, nil
+}
+
+func (s *Store) scanDeletedMembersWork(ctx context.Context, l lease, acc Access, scanner deletedMemberScanTransport) (bool, error) {
+	work, ok, err := s.nextDeletedMemberScan(ctx, l)
+	if err != nil || !ok {
+		return false, err
+	}
+	if err = s.bill.CheckResourceEntitlement(l.ctx(ctx), "userbots", 1); err != nil {
+		if errors.Is(err, billing.ErrEntitlementExceeded) || errors.Is(err, billing.ErrSubscriptionReadOnly) {
+			return true, s.retryDeletedMemberScan(ctx, l, work, err)
+		}
+		return true, err
+	}
+	acc.Guard = func(c context.Context) error { return s.guardDeletedMemberScan(c, l, work.job.ID) }
+	scanCtx := tenant.WithContext(ctx, tenant.Context{
+		TenantID: l.tid, CommunityID: work.chat.CommunityID, ActorID: l.owner,
+	})
+	if err = acc.Guard(scanCtx); err != nil {
+		return true, err
+	}
+	page, next, err := scanner.ScanDeletedMembers(scanCtx, acc, work.chat, work.offset)
+	if err == nil {
+		err = s.storeDeletedMemberPage(ctx, l, work, page, next)
+		if !errors.Is(err, ErrInput) && !errors.Is(err, ErrReauth) {
+			return true, err
+		}
+	}
+	if ctx.Err() != nil || errors.Is(err, ErrLease) {
+		return true, err
+	}
+	if errors.Is(err, ErrReauth) || errors.Is(err, ErrMismatch) {
+		return true, s.failure(ctx, l, "", err)
+	}
+	if saveErr := s.retryDeletedMemberScan(ctx, l, work, err); saveErr != nil {
+		return true, saveErr
+	}
+	if _, flooded := tgerr.AsFloodWait(err); flooded {
+		// Release the account after recording the backoff, even when its
+		// scanner is running within a long-lived forwarding connection.
+		if err = s.failure(ctx, l, "", err); err != nil {
+			return true, err
+		}
+		return true, errDeletedMemberScanDeferred
+	}
+	return true, nil
 }
 
 func (s *Store) readHistoryWork(ctx context.Context, l lease, acc Access, api Transport) (bool, error) {
@@ -373,7 +434,8 @@ func (s *Store) step(ctx context.Context, api Transport, logger *slog.Logger) (w
 		}
 	}()
 	_, online := api.(liveForwardingTransport)
-	l, ok, e := s.take(ctx, online)
+	_, scanDeletedMembers := api.(deletedMemberScanTransport)
+	l, ok, e := s.take(ctx, online, scanDeletedMembers)
 	if e != nil || !ok {
 		return ok, e
 	}
@@ -403,7 +465,7 @@ func (s *Store) step(ctx context.Context, api Transport, logger *slog.Logger) (w
 	release, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer done()
 	_, releaseErr := s.db.Raw().ExecContext(release, `UPDATE tenant_userbots SET fence='',lease_until=0,prompt_box=NULL,proof_box=NULL,prompt_kind='',prompt_nonce='',prompt_until=0 WHERE tenant_id=? AND id=? AND fence=? AND generation=?`, l.tid, l.id, l.key, l.generation)
-	if errors.Is(e, ErrLease) {
+	if errors.Is(e, ErrLease) || errors.Is(e, errDeletedMemberScanDeferred) {
 		e = nil
 	}
 	return true, errors.Join(e, releaseErr)
@@ -413,12 +475,18 @@ func (s *Store) Run(ctx context.Context, api Transport, logger *slog.Logger) err
 		logger = slog.Default()
 	}
 	g, work := errgroup.WithContext(ctx)
+	_, scanDeletedMembers := api.(deletedMemberScanTransport)
 	g.Go(func() error {
 		t := time.NewTicker(15 * time.Second)
 		defer t.Stop()
 		for {
 			if e := s.cleanup(work); e != nil && work.Err() == nil {
 				logger.Warn("UserBot 状态清理暂缓")
+			}
+			if scanDeletedMembers && work.Err() == nil {
+				if e := s.cleanupDeletedMemberScans(work); e != nil && work.Err() == nil {
+					logger.Warn("UserBot 已销号成员扫描清理暂缓")
+				}
 			}
 			select {
 			case <-work.Done():

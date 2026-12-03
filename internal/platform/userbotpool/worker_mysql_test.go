@@ -163,11 +163,11 @@ func TestMySQLHostedUserBotLifecycle(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	stale, ok, e := s.take(ctx, false)
+	stale, ok, e := s.take(ctx, false, false)
 	if e != nil || !ok {
 		t.Fatalf("first lease %v", e)
 	}
-	if _, ok, e := worker2.take(ctx, false); e != nil || ok {
+	if _, ok, e := worker2.take(ctx, false, false); e != nil || ok {
 		t.Fatalf("concurrent lease %v", e)
 	}
 	if e := s.publish(ctx, stale, Prompt{Kind: "qr", QR: []byte("old-qr"), Until: time.Now().Add(time.Minute).UnixMilli()}); e != nil {

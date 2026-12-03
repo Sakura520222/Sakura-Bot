@@ -28,6 +28,7 @@ func (s *Server) registerManagedGuard(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+path+"/subjects/{kind}", s.guardSubjects)
 	mux.HandleFunc("PUT "+path+"/subjects/{kind}/{user}", s.guardSubjects)
 	mux.HandleFunc("POST "+path+"/cases/{case_id}/review", s.reviewManagedGuardCase)
+	s.registerManagedDeletedMemberScans(mux, path)
 }
 func (s *Server) guardAsset(w http.ResponseWriter, r *http.Request, permission rbac.Permission) (*tenant.ManagedChat, bool) {
 	w.Header().Set("Cache-Control", "no-store")

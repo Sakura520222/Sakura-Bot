@@ -995,7 +995,7 @@ func (g *GuardActions) readParticipants(ctx context.Context, chatID int64, query
 
 		status := make(map[int64]string, len(cp.Participants))
 		for _, pc := range cp.Participants {
-			if uid, admin := chatParticipantActiveUserID(pc); uid > 0 {
+			if uid, admin := ChatParticipantActiveUserID(pc); uid > 0 {
 				_, creator := pc.(*tg.ChatParticipantCreator)
 				switch {
 				case creator:
@@ -1037,7 +1037,7 @@ func (g *GuardActions) readParticipants(ctx context.Context, chatID int64, query
 
 	status := make(map[int64]string, len(cp.Participants))
 	for _, pc := range cp.Participants {
-		if uid := channelParticipantActiveUserID(pc); uid > 0 {
+		if uid := ChannelParticipantActiveUserID(pc); uid > 0 {
 			switch pc.(type) {
 			case *tg.ChannelParticipantCreator:
 				status[uid] = "creator"

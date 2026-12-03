@@ -5,11 +5,12 @@
       <n-tab name="lookup">{{ t("members.lookup") }}</n-tab>
       <n-tab name="lists">{{ t("guardlist.title") }}</n-tab>
       <n-tab name="appeals">{{ t("members.appeal.title") }}</n-tab>
-      <n-tab name="cleanup">{{ t("members.cleanup") }}</n-tab>
+      <n-tab name="cleanup">
+        {{ t(managedCleanupAccess && !session?.legacy_admin_access ? "members.cleanup_scan.title" : "members.cleanup") }}
+      </n-tab>
     </n-tabs>
 
-    <MembersCleanupPanel v-if="tab === 'cleanup'" />
-    <n-card v-else class="mt-md">
+    <n-card v-if="showDirectory" class="mt-md">
       <n-space>
         <n-select
           v-model:value="community" :options="communityOptions" :loading="loadingCommunities"
@@ -28,7 +29,9 @@
       </n-alert>
       <n-empty v-else-if="!loadingCommunities && !loadingGroups && !asset" class="mt-md" :description="t('members.no_groups')" />
       <template v-else-if="base">
-        <ManagedGuardSubjects v-if="tab === 'lists'" :key="base" :base="base" :refresh-key="0" />
+        <ManagedDeletedMemberScanPanel v-if="tab === 'cleanup'" :key="cleanupScope"
+          :base="base" :https="session?.https === true" />
+        <ManagedGuardSubjects v-else-if="tab === 'lists'" :key="base" :base="base" :refresh-key="0" />
         <MemberAppealsPanel v-else-if="tab === 'appeals'" :key="base" :base="base" />
         <template v-else>
           <form class="mt-md" @submit.prevent="lookup">
@@ -56,6 +59,7 @@
         </template>
       </template>
     </n-card>
+    <MembersCleanupPanel v-if="tab === 'cleanup' && (!managedCleanupAccess || session?.legacy_admin_access)" />
   </div>
 </template>
 
@@ -69,6 +73,7 @@ import { listCommunities, listManagedChats, type Community, type ManagedChat } f
 import { useI18n } from "@/i18n";
 import { getChannelName } from "@/utils/formatters";
 import ManagedGuardSubjects from "./communities/ManagedGuardSubjects.vue";
+import ManagedDeletedMemberScanPanel from "./communities/ManagedDeletedMemberScanPanel.vue";
 import MembersCleanupPanel from "./communities/MembersCleanupPanel.vue";
 import MemberAppealsPanel from "./communities/MemberAppealsPanel.vue";
 
@@ -83,6 +88,13 @@ const tab = computed(() => {
   const name = route.query.tab;
   return name === "lists" || name === "appeals" || name === "cleanup" ? name : "lookup";
 });
+const managedCleanupAccess = computed(() => {
+  const current = session.value;
+  return Boolean(current?.authenticated && current.deploy_mode === "saas" && current.csrf_token &&
+    current.tenant_id && current.user_id && current.roles?.some(role => role === "tenant_owner" || role === "tenant_admin"));
+});
+const showDirectory = computed(() => tab.value !== "cleanup" || managedCleanupAccess.value);
+const cleanupScope = computed(() => JSON.stringify([session.value?.tenant_id, session.value?.user_id]));
 function selectTab(value: string) {
   void router.replace({ query: value === "lookup" ? {} : { tab: value } });
 }
@@ -188,16 +200,19 @@ async function lookup() {
 
 watch(community, loadGroups, { flush: "sync" });
 watch([base, query, tab], clearLookup, { flush: "sync" });
-watch(() => session.value?.tenant_id, () => {
+watch([cleanupScope, () => session.value?.authenticated], () => {
+  ++directoryRevision;
   groupRequest?.abort();
   clearLookup();
   communities.value = [];
   community.value = null;
-  if (tab.value !== "cleanup") void loadCommunities();
-  else ++directoryRevision;
-}, { immediate: true });
-watch(tab, (value, previous) => {
-  if (value !== "cleanup" && previous === "cleanup" && !communities.value.length) void loadCommunities();
+  asset.value = null;
+  loadingCommunities.value = false;
+  directoryError.value = false;
+  if (showDirectory.value) void loadCommunities();
+}, { immediate: true, flush: "sync" });
+watch(showDirectory, visible => {
+  if (visible && !communities.value.length && !loadingCommunities.value) void loadCommunities();
 });
 onUnmounted(() => {
   ++directoryRevision;

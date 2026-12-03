@@ -76,7 +76,7 @@ CREATE TABLE managed_guard_policies(tenant_id TEXT,community_id TEXT,managed_cha
 		t.Helper()
 		r := httptest.NewRequest(method, url, strings.NewReader(body))
 		tc.ActorID = "operator"
-		r = r.WithContext(ContextWithUser(tenant.WithContext(r.Context(), tc), WebUIUser{UserID: "operator"}))
+		r = r.WithContext(ContextWithUser(tenant.WithContext(r.Context(), tc), WebUIUser{UserID: "operator", CSRFToken: "fixture"}))
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, r)
 		if w.Code != want {
@@ -116,5 +116,16 @@ CREATE TABLE managed_guard_policies(tenant_id TEXT,community_id TEXT,managed_cha
 	left := req(owner, "GET", members+"/43", "", 200)
 	if !strings.Contains(left, `"status":"left"`) || strings.Contains(left, "outside_member") {
 		t.Fatal("profile data was returned for a non-member", left)
+	}
+	scans := "https://fixture" + path + "/deleted-member-scans"
+	before = checked.Load()
+	req(tenant.Context{TenantID: "other", Roles: owner.Roles}, "GET", scans, "", 404)
+	req(groupRole("different", tenant.RoleModerator), "POST", scans, "", 403)
+	req(groupRole("c", tenant.RoleModerator), "GET", scans, "", 403)
+	if body := req(owner, "GET", scans, "", 503); !strings.Contains(body, "DELETED_MEMBER_SCAN_DISABLED") {
+		t.Fatal("disabled scan endpoint returned the wrong error", body)
+	}
+	if checked.Load() != before {
+		t.Fatal("disabled or unauthorized scan reached Telegram")
 	}
 }

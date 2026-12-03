@@ -553,9 +553,9 @@ func convertServiceMessageToParticipantEvents(svc *tg.MessageService, e tg.Entit
 	return nil
 }
 
-// channelParticipantActiveUserID 对齐 core/moderation/deleted_cleanup.py:participant_user_id：
+// ChannelParticipantActiveUserID 对齐 core/moderation/deleted_cleanup.py:participant_user_id：
 // 普通成员使用 user_id，受限成员使用 peer；已离群、被封禁（view_messages=true）及非用户身份返回 0。
-func channelParticipantActiveUserID(p tg.ChannelParticipantClass) int64 {
+func ChannelParticipantActiveUserID(p tg.ChannelParticipantClass) int64 {
 	switch v := p.(type) {
 	case nil, *tg.ChannelParticipantLeft:
 		return 0
@@ -603,8 +603,8 @@ func convertChannelParticipantUpdate(u *tg.UpdateChannelParticipant, e tg.Entiti
 	prevComp, _ := u.GetPrevParticipant()
 	newComp, _ := u.GetNewParticipant()
 
-	wasPresent := channelParticipantActiveUserID(prevComp) == u.UserID
-	isPresent := channelParticipantActiveUserID(newComp) == u.UserID
+	wasPresent := ChannelParticipantActiveUserID(prevComp) == u.UserID
+	isPresent := ChannelParticipantActiveUserID(newComp) == u.UserID
 	prevRights, _, prevAdmin, _ := inspectChannelParticipant(prevComp)
 	newRights, isBanned, isAdmin, kickedBy := inspectChannelParticipant(newComp)
 
@@ -648,7 +648,8 @@ func convertChannelParticipantUpdate(u *tg.UpdateChannelParticipant, e tg.Entiti
 	}
 }
 
-func chatParticipantActiveUserID(p tg.ChatParticipantClass) (uid int64, isAdmin bool) {
+// ChatParticipantActiveUserID returns the user ID and administrative role of a current basic group member.
+func ChatParticipantActiveUserID(p tg.ChatParticipantClass) (uid int64, isAdmin bool) {
 	switch v := p.(type) {
 	case *tg.ChatParticipant:
 		return v.UserID, false
@@ -666,8 +667,8 @@ func convertChatParticipantUpdate(u *tg.UpdateChatParticipant, e tg.Entities, pe
 	prevComp, _ := u.GetPrevParticipant()
 	newComp, _ := u.GetNewParticipant()
 
-	prevUID, prevAdmin := chatParticipantActiveUserID(prevComp)
-	newUID, isAdmin := chatParticipantActiveUserID(newComp)
+	prevUID, prevAdmin := ChatParticipantActiveUserID(prevComp)
+	newUID, isAdmin := ChatParticipantActiveUserID(newComp)
 	wasPresent := prevUID == u.UserID
 	isPresent := newUID == u.UserID
 

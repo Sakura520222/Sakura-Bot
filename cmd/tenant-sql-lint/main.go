@@ -133,6 +133,9 @@ var tenantScopedTables = map[string]struct{}{
 	"workflow_signals":                {},
 	"workflow_join_receipts":          {},
 	"managed_guard_reports":           {},
+
+	"userbot_deleted_member_scans":      {},
+	"userbot_deleted_member_scan_items": {},
 }
 
 var (
