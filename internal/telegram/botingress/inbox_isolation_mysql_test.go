@@ -19,6 +19,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/guard"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
@@ -27,52 +28,100 @@ import (
 
 func TestMySQLMainInboxIsolatesBusyTenant(t *testing.T) {
 	for _, account := range []string{"main", "main-native"} {
-		t.Run(account, func(t *testing.T) { exerciseMainInboxIsolatesBusyTenant(t, account) })
+		t.Run(account, func(t *testing.T) { exerciseMainInboxIsolatesBusyTenant(t, account, false) })
 	}
 }
 
-func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string) {
+func TestMySQLMixedForwardingAndGuardIsolation(t *testing.T) {
+	exerciseMainInboxIsolatesBusyTenant(t, "main-native", true)
+}
+
+func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string, mixedForwarding bool) {
 	withMySQLIngress(t, func(t *testing.T, db *sql.DB, dialect database.Dialect) {
 		const quietGroup int64 = -1001234567001
 		const quietUser int64 = 701
 		const quietModerator int64 = 702
+		const busySource int64 = -1001234567091
+		const busyTarget int64 = -1001234567092
+		const busyMessage = 61
+		const deliveredMessage = 1061
+		botID := int64(99)
+		var redisRuntime *Runtime
+		if mixedForwarding && os.Getenv("SAKURA_TEST_REDIS_URL") != "" {
+			redisRuntime, _ = redisSendRuntimes(t)
+			botID = redisRuntime.botID
+		}
+		botPrefix := fmt.Sprintf("/bot%d:isolation", botID)
 		busyEntered := make(chan int64, 5)
 		busyEnded := make(chan int64, 5)
 		quietEffects := make(chan string, 2)
+		forwardingEntered := make(chan struct{}, 1)
+		releaseForwarding := make(chan struct{})
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			var payload struct {
 				Chat int64 `json:"chat_id"`
 				User int64 `json:"user_id"`
+				From int64 `json:"from_chat_id"`
+				ID   int64 `json:"message_id"`
 			}
 			switch req.URL.Path {
-			case "/bot99:isolation/getMe":
-				fmt.Fprint(w, `{"ok":true,"result":{"id":99,"is_bot":true,"username":"FixtureBot"}}`)
-			case "/bot99:isolation/getChatMember":
+			case botPrefix + "/getMe":
+				fmt.Fprintf(w, `{"ok":true,"result":{"id":%d,"is_bot":true,"username":"FixtureBot"}}`, botID)
+			case botPrefix + "/getChat":
+				if json.NewDecoder(req.Body).Decode(&payload) != nil || (payload.Chat != busySource && payload.Chat != busyTarget) {
+					t.Error("unexpected forwarding chat check")
+					return
+				}
+				fmt.Fprintf(w, `{"ok":true,"result":{"id":%d,"type":"channel"}}`, payload.Chat)
+			case botPrefix + "/getChatMember":
 				if json.NewDecoder(req.Body).Decode(&payload) != nil {
 					t.Error("invalid membership check")
 					return
 				}
 				status := "member"
-				if payload.User == 99 || payload.Chat == quietGroup && payload.User == quietModerator {
+				if payload.User == botID || payload.Chat == quietGroup && payload.User == quietModerator {
 					status = "administrator"
 				} else if account == "main-native" && payload.Chat == quietGroup && payload.User == quietUser {
 					status = "kicked"
 				}
-				fmt.Fprintf(w, `{"ok":true,"result":{"user":{"id":%d,"is_bot":%t},"status":%q,"can_delete_messages":true}}`, payload.User, payload.User == 99, status)
-			case "/bot99:isolation/deleteMessage":
+				fmt.Fprintf(w, `{"ok":true,"result":{"user":{"id":%d,"is_bot":%t},"status":%q,"can_delete_messages":true,"can_post_messages":true}}`, payload.User, payload.User == botID, status)
+			case botPrefix + "/copyMessage":
+				if json.NewDecoder(req.Body).Decode(&payload) != nil || payload.From != busySource || payload.Chat != busyTarget || payload.ID != busyMessage {
+					t.Error("unexpected forwarding request")
+					return
+				}
+				select {
+				case forwardingEntered <- struct{}{}:
+				default:
+					t.Error("duplicate forwarding request")
+					return
+				}
+				select {
+				case <-releaseForwarding:
+					fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, deliveredMessage)
+				case <-req.Context().Done():
+				}
+			case botPrefix + "/deleteMessage":
 				if json.NewDecoder(req.Body).Decode(&payload) != nil {
 					t.Error("invalid moderation request")
 					return
 				}
 				if payload.Chat != quietGroup {
-					busyEntered <- payload.Chat
+					select {
+					case busyEntered <- payload.Chat:
+					case <-req.Context().Done():
+						return
+					}
 					<-req.Context().Done()
-					busyEnded <- payload.Chat
+					select {
+					case busyEnded <- payload.Chat:
+					default:
+					}
 					return
 				}
 				quietEffects <- "moderation"
 				fmt.Fprint(w, `{"ok":true,"result":true}`)
-			case "/bot99:isolation/sendMessage":
+			case botPrefix + "/sendMessage":
 				if json.NewDecoder(req.Body).Decode(&payload) != nil {
 					t.Error("unexpected interactive reply")
 					return
@@ -96,7 +145,8 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string) {
 
 		dir := t.TempDir()
 		env := filepath.Join(dir, ".env")
-		if err := os.WriteFile(env, []byte("TELEGRAM_BOT_TOKEN=99:isolation\nTELEGRAM_WEBHOOK_SECRET=inbox-isolation\n"), 0600); err != nil {
+		settings := fmt.Sprintf("TELEGRAM_BOT_TOKEN=%d:isolation\nTELEGRAM_WEBHOOK_SECRET=inbox-isolation\n", botID)
+		if err := os.WriteFile(env, []byte(settings), 0600); err != nil {
 			t.Fatal(err)
 		}
 		cfg := config.New(env, filepath.Join(dir, "config.json"))
@@ -107,6 +157,9 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string) {
 		r, err := newRuntime(cfg, database.NewPlatformDB(db), dialect, tg.NewDirectBotAPI(tg.WithDirectBaseURL(upstream.URL)), nil)
 		if err != nil || r == nil || r.account != account || (r.Handler == nil) != (account == "main-native") {
 			t.Fatalf("initialize %s transport: %v", account, err)
+		}
+		if redisRuntime != nil {
+			r.UseRedis(redisRuntime.redisClient)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -121,6 +174,28 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string) {
 		}
 		busy, busyCommunity := newTenant("inbox-busy")
 		quiet, quietCommunity := newTenant("inbox-quiet")
+		var forwardRule distribution.Rule
+		if mixedForwarding {
+			source, err := r.repo.BindManagedChat(busy, busyCommunity, busySource, tenant.ChatTypeChannel, "forward source", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			target, err := r.repo.BindManagedChat(busy, busyCommunity, busyTarget, tenant.ChatTypeChannel, "forward target", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			forwardRule, err = r.distribution.Save(busy, busyCommunity, distribution.Rule{
+				Source: source.ID, Target: target.ID, Mode: "copy", Delete: "keep", Enabled: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.NativeMessage(ctx, &mtproto.IncomingMessage{
+				ID: busyMessage, ChatID: busySource, Text: "busy forwarding fixture", Date: time.Now().Add(2 * time.Second), IsBroadcast: true,
+			}, false, false); err != nil {
+				t.Fatal(err)
+			}
+		}
 		bindGuard := func(scope context.Context, community string, chatID int64) *tenant.ManagedChat {
 			t.Helper()
 			asset, err := r.repo.BindManagedChat(scope, community, chatID, tenant.ChatTypeSupergroup, "guard fixture", "")
@@ -195,6 +270,28 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string) {
 				t.Error(err)
 			}
 		}()
+		var forwardingDone chan struct{}
+		var forwarded bool
+		var forwardingErr error
+		if mixedForwarding {
+			forwardingDone = make(chan struct{})
+			forwardingCtx, stopForwarding := context.WithTimeout(t.Context(), 10*time.Second)
+			go func() {
+				defer close(forwardingDone)
+				forwarded, forwardingErr = r.ProcessDistribution(forwardingCtx)
+			}()
+			defer func() {
+				stopForwarding()
+				<-forwardingDone
+			}()
+			select {
+			case <-forwardingEntered:
+			case <-forwardingDone:
+				t.Fatalf("busy forwarding ended without waiting at Telegram: %v %v", forwarded, forwardingErr)
+			case <-ctx.Done():
+				t.Fatal("busy forwarding did not reach Telegram")
+			}
+		}
 		for i, chat := range busyChats[:4] {
 			enqueue(i+1, chat, 33, "supergroup", "spam from the busy group")
 			select {
@@ -214,6 +311,7 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string) {
 			t.Fatal(err)
 		}
 		enqueue(6, busyChats[4], 33, "supergroup", "more spam")
+		quietQueueStarted := time.Now()
 		enqueue(7, quietGroup, 34, "supergroup", "spam in another tenant")
 		enqueue(8, quietUser, quietUser, "private", interactive)
 
@@ -228,6 +326,8 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string) {
 				t.Fatalf("busy tenant took a fifth slot for chat %d", chat)
 			case chat := <-busyEnded:
 				t.Fatalf("busy chat %d ended before isolation could be verified", chat)
+			case <-forwardingDone:
+				t.Fatalf("busy forwarding ended before the quiet tenant finished: %v %v", forwarded, forwardingErr)
 			case <-deadline.C:
 				t.Fatalf("other tenant's moderation and private reply must run while the busy tenant is blocked, observed %v", observed)
 			}
@@ -241,6 +341,54 @@ func exerciseMainInboxIsolatesBusyTenant(t *testing.T, account string) {
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM telegram_webhook_inbox
 			WHERE account_id=? AND bot_id=? AND tenant_id=? AND kind='guard' AND status='pending'`, account, r.botID, busyTenant).Scan(&waiting); err != nil || waiting != 2 {
 			t.Fatalf("busy tenant should retain its same-group reply and fifth group: %d %v", waiting, err)
+		}
+		if mixedForwarding {
+			quietTenant, _ := tenant.RequireTenantID(quiet)
+			receipts := time.NewTicker(20 * time.Millisecond)
+			defer receipts.Stop()
+			for {
+				var completed int
+				if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM telegram_webhook_inbox
+					WHERE account_id=? AND bot_id=? AND tenant_id=? AND kind IN ('guard',?) AND status='done'`,
+					account, r.botID, quietTenant, appealStart).Scan(&completed); err != nil {
+					t.Fatal(err)
+				}
+				if completed == 2 {
+					break
+				}
+				select {
+				case <-receipts.C:
+				case <-deadline.C:
+					t.Fatalf("quiet tenant did not persist both receipts: %d", completed)
+				case <-ctx.Done():
+					t.Fatal("quiet receipts did not complete")
+				}
+			}
+			select {
+			case <-forwardingDone:
+				t.Fatal("busy forwarding ended before the quiet receipts were saved")
+			case chat := <-busyEnded:
+				t.Fatalf("busy guard chat %d ended before the quiet receipts were saved", chat)
+			default:
+			}
+			limiter := "MySQL"
+			if redisRuntime != nil {
+				limiter = "Redis"
+			}
+			t.Logf("isolated fixture persisted quiet P0 and P1 receipts in %s from enqueue start with busy forwarding and four Guard operations held (%s limiter)", time.Since(quietQueueStarted), limiter)
+			close(releaseForwarding)
+			select {
+			case <-forwardingDone:
+				if !forwarded || forwardingErr != nil {
+					t.Fatalf("busy forwarding did not finish after release: %v %v", forwarded, forwardingErr)
+				}
+			case <-ctx.Done():
+				t.Fatal("busy forwarding did not finish after release")
+			}
+			mappings, err := r.distribution.Mappings(busy, busyCommunity, forwardRule.ID)
+			if err != nil || len(mappings) != 1 || mappings[0].Status != "sent" || mappings[0].TargetID != deliveredMessage {
+				t.Fatalf("busy tenant did not preserve its forwarding receipt: %v %v", mappings, err)
+			}
 		}
 		if account == "main-native" {
 			if err := r.NativeMessage(ctx, &mtproto.IncomingMessage{
