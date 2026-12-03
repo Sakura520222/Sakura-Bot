@@ -78,29 +78,28 @@ func (t *TrustedProxySet) Contains(ipStr string) bool {
 	return false
 }
 
-// RealClientIP 按 RFC §2.5 解析真实客户端 IP：
-// 仅当直连 Socket IP 命中 TRUSTED_PROXIES 时才信任 CF-Connecting-IP 或按右向左顺序解析 X-Forwarded-For。
+// RealClientIP resolves the nearest untrusted hop in the chain supplied by a
+// configured proxy. A Cloudflare client header requires an observed edge hop.
 func (t *TrustedProxySet) RealClientIP(r *http.Request) string {
 	sockIP := clientSocketIP(r)
 	if r == nil || !t.Contains(sockIP) {
 		return sockIP
 	}
-	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-		if addr, err := netip.ParseAddr(cf); err == nil {
-			return addr.Unmap().String()
-		}
+	if cloudflareOriginProxies.Contains(sockIP) {
+		return cloudflareClientIP(r, sockIP)
 	}
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		// 右向左跳过可信反代节点，取首个非可信公网/客户端 IP，防止客户端前置伪造。
-		for i := len(parts) - 1; i >= 0; i-- {
-			cand := strings.TrimSpace(parts[i])
-			if addr, err := netip.ParseAddr(cand); err == nil {
-				norm := addr.Unmap().String()
-				if !t.Contains(norm) {
-					return norm
-				}
-			}
+	xff := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(xff) - 1; i >= 0; i-- {
+		addr, err := netip.ParseAddr(strings.TrimSpace(xff[i]))
+		if err != nil || addr.Zone() != "" {
+			return sockIP
+		}
+		hop := addr.Unmap().String()
+		if cloudflareOriginProxies.Contains(hop) {
+			return cloudflareClientIP(r, hop)
+		}
+		if !t.Contains(hop) {
+			return hop
 		}
 	}
 	return sockIP

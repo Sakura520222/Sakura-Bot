@@ -4,6 +4,7 @@
 import argparse
 from dataclasses import dataclass, field
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ HEALTH = "http://127.0.0.1:8081"
 TRANSPORT = "SAKURA_MAIN_TRANSPORT"
 MAIN_URL = "TELEGRAM_WEBHOOK_PUBLIC_URL"
 MAIN_SECRET = "TELEGRAM_WEBHOOK_SECRET"
+TRUSTED_PROXIES = "TRUSTED_PROXIES"
 COMPOSE_IMAGE = "SAKURA_BOT_IMAGE"
 MYSQL_CONTAINER_ENV = "SAKURA_CUTOVER_MYSQL_CONTAINER"
 SETTINGS = {TRANSPORT, MAIN_URL, MAIN_SECRET}
@@ -100,13 +102,22 @@ def private_settings(path):
     if not path.is_file() or path.is_symlink() or stat.S_IMODE(path.stat().st_mode) != 0o600:
         raise CutoverError("the replacement settings file must be a private regular file (0600)")
     settings = dotenv(path.read_bytes())
-    if set(settings) != SETTINGS or settings[TRANSPORT] != "webhook":
-        raise CutoverError("replacement settings must contain only the three main Bot Webhook keys")
+    if not SETTINGS.issubset(settings) or set(settings) - (SETTINGS | {TRUSTED_PROXIES}) or settings[TRANSPORT] != "webhook":
+        raise CutoverError("replacement settings require the three main Bot Webhook keys and may include TRUSTED_PROXIES")
     endpoint = urlsplit(settings[MAIN_URL])
     if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None or endpoint.query or endpoint.fragment or endpoint.path != "/webhooks/telegram/bot/main":
         raise CutoverError("the main Webhook endpoint must be HTTPS and use /webhooks/telegram/bot/main")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{32,256}", settings[MAIN_SECRET]):
         raise CutoverError("the main Webhook needs a dedicated secret")
+    if TRUSTED_PROXIES in settings:
+        try:
+            values = settings[TRUSTED_PROXIES].split(",")
+            proxies = [ipaddress.ip_network(value.strip(), strict=False) for value in values]
+            if any("%" in value for value in values) or any(proxy.prefixlen == 0 for proxy in proxies):
+                raise ValueError("unbounded or scoped proxy address")
+        except ValueError:
+            raise CutoverError("TRUSTED_PROXIES requires specific proxy IP addresses or CIDRs") from None
+        settings[TRUSTED_PROXIES] = ",".join(dict.fromkeys(str(proxy) for proxy in proxies))
     return settings
 
 
@@ -328,6 +339,8 @@ def inspect_plan(settings):
         "SELECT mode,observed_since_ms,heartbeat_ms,FLOOR(UNIX_TIMESTAMP(NOW(6))*1000) "
         f"FROM main_bot_transport WHERE bot_id={int(bot.group(1))}", database).split()
     already_switched = mode == env.get(TRANSPORT) == "webhook" and main_url == settings[MAIN_URL] and env.get(MAIN_SECRET) == settings[MAIN_SECRET]
+    if already_switched and TRUSTED_PROXIES in settings and env.get(TRUSTED_PROXIES) != settings[TRUSTED_PROXIES]:
+        raise CutoverError("the running Webhook service uses a different TRUSTED_PROXIES setting")
     if not already_switched and (main_url or mode != "mtproto" or env.get(TRANSPORT) != "mtproto"):
         raise CutoverError("the main Bot is outside the original native receive mode")
     since, last, now = map(int, (since, last, now))

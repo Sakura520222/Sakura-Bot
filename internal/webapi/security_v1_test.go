@@ -11,12 +11,14 @@
 package webapi
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -184,22 +186,106 @@ func TestRefreshWithUnavailableStoreKeepsCookies(t *testing.T) {
 }
 
 func TestTrustedProxiesRealClientIP(t *testing.T) {
-	tp := ParseTrustedProxies("127.0.0.1/32,172.16.0.0/12")
-
-	// 1. 不可信公网直连伪造 XFF -> 必须忽略伪造头。
-	spoofed := httptest.NewRequest(http.MethodGet, "/api/health", nil)
-	spoofed.RemoteAddr = "203.0.113.50:54321"
-	spoofed.Header.Set("X-Forwarded-For", "1.1.1.1")
-	if got := tp.RealClientIP(spoofed); got != "203.0.113.50" {
-		t.Fatalf("不可信来源应忽略 XFF，期望 203.0.113.50，实际 %q", got)
+	const edge = "173.245.48.10"
+	const directEdge = "173.245.48.11:443"
+	const caddy = "172.18.0.1:44444"
+	tp := ParseTrustedProxies("127.0.0.1/32,172.16.0.0/12,173.245.48.11/32")
+	for _, tc := range []struct {
+		name, remote, want string
+		xff, cf            []string
+	}{
+		{
+			name: "untrusted direct connection", remote: "203.0.113.50:54321", want: "203.0.113.50",
+			xff: []string{edge}, cf: []string{"198.51.100.33"},
+		},
+		{
+			name: "ordinary Caddy ignores Cloudflare header", remote: caddy, want: "198.51.100.22",
+			xff: []string{edge, "198.51.100.22, 127.0.0.1"}, cf: []string{"198.51.100.33"},
+		},
+		{
+			name: "only Cloudflare header behind Caddy", remote: caddy, want: "172.18.0.1",
+			cf: []string{"198.51.100.33"},
+		},
+		{
+			name: "Cloudflare edge behind Caddy", remote: caddy, want: "198.51.100.22",
+			xff: []string{"203.0.113.5, 198.51.100.22", edge + ", 127.0.0.1"}, cf: []string{"198.51.100.22"},
+		},
+		{
+			name: "IPv6 Cloudflare edge behind Caddy", remote: caddy, want: "2001:db8::22",
+			xff: []string{"2606:4700::10"}, cf: []string{"2001:db8::22"},
+		},
+		{
+			name: "approved direct Cloudflare socket", remote: directEdge, want: "2001:db8::22",
+			cf: []string{"2001:db8::22"},
+		},
+		{
+			name: "Cloudflare socket still requires trusted proxy", remote: edge + ":443", want: edge,
+			cf: []string{"198.51.100.33"},
+		},
+		{
+			name: "multiple Cloudflare IP headers", remote: caddy, want: edge,
+			xff: []string{edge}, cf: []string{"198.51.100.22", "198.51.100.33"},
+		},
+		{
+			name: "invalid Cloudflare IP", remote: caddy, want: edge,
+			xff: []string{edge}, cf: []string{"not-an-ip"},
+		},
+		{
+			name: "malformed forwarded boundary", remote: caddy, want: "172.18.0.1",
+			xff: []string{edge + ", invalid, 127.0.0.1"}, cf: []string{"198.51.100.33"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+			r.RemoteAddr = tc.remote
+			for _, value := range tc.xff {
+				r.Header.Add("X-Forwarded-For", value)
+			}
+			for _, value := range tc.cf {
+				r.Header.Add("CF-Connecting-IP", value)
+			}
+			if got := tp.RealClientIP(r); got != tc.want {
+				t.Fatalf("client IP = %q, want %q", got, tc.want)
+			}
+		})
 	}
+}
 
-	// 2. 可信反代转发多级 XFF -> 按右向左取首个非可信 IP（防止客户端前置注入）。
-	proxied := httptest.NewRequest(http.MethodGet, "/api/health", nil)
-	proxied.RemoteAddr = "172.18.0.1:44444"
-	proxied.Header.Set("X-Forwarded-For", "8.8.8.8, 198.51.100.22, 127.0.0.1")
-	if got := tp.RealClientIP(proxied); got != "198.51.100.22" {
-		t.Fatalf("可信反代应取右向左首个客户端 IP，期望 198.51.100.22，实际 %q", got)
+type oneLoginPerProxyClient map[string]int
+
+func (g oneLoginPerProxyClient) Allow(_ context.Context, group, client string, _ int, _ time.Duration) (bool, error) {
+	key := group + "/" + client
+	g[key]++
+	return g[key] == 1, nil
+}
+
+func TestLoginRateGateUsesAuthoritativeProxyClient(t *testing.T) {
+	gate := oneLoginPerProxyClient{}
+	srv := New(Deps{Config: newTestConfigWithEnv(t, "TRUSTED_PROXIES=127.0.0.1/32\n"), RateGate: gate, Logger: webTestLogger()})
+	for _, tc := range []struct {
+		xff, cf string
+		want    int
+	}{
+		{"198.51.100.22", "203.0.113.31", http.StatusBadRequest},
+		{"198.51.100.22", "203.0.113.32", http.StatusTooManyRequests},
+		{"198.51.100.33", "203.0.113.31", http.StatusBadRequest},
+		{"173.245.48.4", "203.0.113.43", http.StatusBadRequest},
+		{"173.245.48.4", "203.0.113.44", http.StatusBadRequest},
+		{"173.245.48.4", "203.0.113.43", http.StatusTooManyRequests},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader("{"))
+		r.RemoteAddr = "127.0.0.1:8443"
+		r.Header.Set("X-Forwarded-For", tc.xff)
+		r.Header.Set("CF-Connecting-IP", tc.cf)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("login from %s returned %d, want %d", tc.xff, w.Code, tc.want)
+		}
+	}
+	if len(gate) != 4 || gate["auth/198.51.100.22"] != 2 || gate["auth/198.51.100.33"] != 1 ||
+		gate["auth/203.0.113.43"] != 2 || gate["auth/203.0.113.44"] != 1 {
+		t.Fatalf("login requests used incorrect buckets: %v", gate)
 	}
 }
 

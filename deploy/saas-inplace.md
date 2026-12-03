@@ -16,6 +16,12 @@
 
 首次平台所有者由部署者在服务器用 `sakura-main --bootstrap-owner` 建立。自部署如需在 WebUI 创建首个管理员，先在服务端配置至少 32 字符的随机 `WEBUI_SETUP_TOKEN`。已有管理员仍使用原密码登录。
 
+### 核对反向代理与登录限流
+
+将 `TRUSTED_PROXIES` 限定为应用实际连接的代理 IP 或网段。最后一跳代理需用观察到的客户端地址生成 `X-Forwarded-For`，多级代理需依次校验并追加来源。Cloudflare 直接回源时，应用仅在可信链路显示 Cloudflare 边缘节点后读取 `CF-Connecting-IP`。代理已经归一化地址时，直接传递归一化后的 `X-Forwarded-For`。
+
+更换入口后，用两条受控 HTTPS 会话核对客户端地址分别落入各自的限流窗口。将对外访问留在反向代理入口，应用监听端口只供最后一跳代理连接。使用 Tunnel 或其他中继时，在转发之前完成该路径的来源校验。 [Caddy 请求头处理](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#headers) · [Cloudflare 回源地址](https://www.cloudflare.com/ips/)
+
 ### 停用原地 SaaS 的旧管理员登录
 
 先用平台所有者密码或 Telegram OIDC 在新浏览器会话中登录。确认 `/api/v1/auth/session` 返回 `is_platform_owner=true` 和 `legacy_admin_access=true`，并能读取原 Guard 与原 Wiki 的管理信息。保留一份权限受限的原 `data/.env`，然后在同一 Compose 项目的 `data/.env` 加入 `SAKURA_LEGACY_ADMIN_AUTH=false` 并重建原 WebUI 服务。
@@ -65,6 +71,8 @@ docker exec sakura-bot sakura-main --adopt-original-guard-groups="$plan_sha256"
 python3 deploy/original-main-webhook.py --check /path/to/main-webhook.env
 python3 deploy/original-main-webhook.py --apply /path/to/main-webhook.env
 ```
+
+如果已确认反向代理连接地址发生变化，可在同一私有文件中加入 `TRUSTED_PROXIES`，随接收方式和应用镜像一并切换。此项随旧 `data/.env` 备份与回切。
 
 `--check` 读取当前接收状态。通过后运行 `--apply` 会备份原 `data/.env`，用当前镜像替换原 Compose 服务，并核对原端口、主 Bot 与 QA 的 Telegram 接收状态及 QA 消费连接。返回码 2 表示交接条件仍待满足，或 Webhook 已注册、当前接收器尚未留下经过鉴权的入库回执。后一种情况会显示 `main_delivery=awaiting_receipt`，等正常更新到达后可用 `--check` 再核对。
 

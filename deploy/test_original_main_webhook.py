@@ -14,6 +14,12 @@ cutover = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = cutover
 spec.loader.exec_module(cutover)
 
+PRIVATE_WEBHOOK_SETTINGS = (
+    b"SAKURA_MAIN_TRANSPORT=webhook\n"
+    b"TELEGRAM_WEBHOOK_PUBLIC_URL=https://example.test/webhooks/telegram/bot/main\n"
+    b"TELEGRAM_WEBHOOK_SECRET=fixture-webhook-secret-0123456789abcdef\n"
+)
+
 
 class OriginalMainWebhookTest(unittest.TestCase):
     def test_edit_only_main_webhook_keys(self):
@@ -30,6 +36,59 @@ class OriginalMainWebhookTest(unittest.TestCase):
         self.assertEqual(cutover.dotenv(patched)[cutover.TRANSPORT], "webhook")
         with self.assertRaises(cutover.CutoverError):
             cutover.updated_config(original + b"\r\nSAKURA_MAIN_TRANSPORT=mtproto\r\n", settings)
+
+    @unittest.skipUnless(os.name == "posix", "private cutover settings use POSIX file modes")
+    def test_private_webhook_settings_keep_required_keys_and_reject_unsafe_proxies(self):
+        with tempfile.TemporaryDirectory() as work:
+            settings_file = Path(work, "settings.env")
+            settings_file.write_bytes(PRIVATE_WEBHOOK_SETTINGS)
+            settings_file.chmod(0o600)
+            settings = cutover.private_settings(settings_file)
+            self.assertEqual(settings, cutover.dotenv(PRIVATE_WEBHOOK_SETTINGS))
+            self.assertEqual(set(settings), cutover.SETTINGS)
+
+            for invalid in ("", "not-an-ip", "127.0.0.1,", "0.0.0.0/0", "127.0.0.1,::/0", "fe80::1%eth0"):
+                with self.subTest(trusted_proxies=invalid):
+                    settings_file.write_bytes(PRIVATE_WEBHOOK_SETTINGS + f"TRUSTED_PROXIES={invalid}\n".encode())
+                    with self.assertRaisesRegex(cutover.CutoverError, "TRUSTED_PROXIES"):
+                        cutover.private_settings(settings_file)
+
+            settings_file.write_bytes(PRIVATE_WEBHOOK_SETTINGS + b"QA_BOT_TRANSPORT=webhook\n")
+            with self.assertRaises(cutover.CutoverError):
+                cutover.private_settings(settings_file)
+
+    @unittest.skipUnless(os.name == "posix", "atomic cutover replacement preserves POSIX ownership and mode")
+    def test_private_webhook_settings_atomically_replace_existing_trusted_proxies(self):
+        with tempfile.TemporaryDirectory() as work:
+            settings_file = Path(work, "settings.env")
+            settings_file.write_bytes(PRIVATE_WEBHOOK_SETTINGS + b"TRUSTED_PROXIES=127.0.0.1, ::1/128, 192.168.32.1, 127.0.0.1/32\n")
+            settings_file.chmod(0o600)
+            settings = cutover.private_settings(settings_file)
+            normalized = "127.0.0.1/32,::1/128,192.168.32.1/32"
+            self.assertEqual(settings[cutover.TRUSTED_PROXIES], normalized)
+
+            destination = Path(work, "data.env")
+            original = (b"# original proxy\r\nexport TRUSTED_PROXIES='192.0.2.10'\r\nQA_BOT_TRANSPORT=webhook\r\n"
+                        + PRIVATE_WEBHOOK_SETTINGS.replace(b"\n", b"\r\n") + b"LOCAL_FLAG=preserved")
+            destination.write_bytes(original)
+            destination.chmod(0o600)
+            self.assertEqual(cutover.updated_config(original, cutover.dotenv(PRIVATE_WEBHOOK_SETTINGS)), original)
+            expected = original.replace(b"'192.0.2.10'", normalized.encode())
+            replacement = cutover.updated_config(original, settings)
+            real_replace = os.replace
+
+            def expect_atomic_replace(scratch, target):
+                self.assertEqual(target, destination)
+                self.assertEqual(Path(scratch).parent, destination.parent)
+                self.assertEqual(destination.read_bytes(), original)
+                self.assertEqual(Path(scratch).read_bytes(), expected)
+                real_replace(scratch, target)
+
+            with patch.object(cutover.os, "replace", side_effect=expect_atomic_replace) as install:
+                cutover.replace_config(original, replacement, destination)
+                install.assert_called_once()
+            self.assertEqual(destination.read_bytes(), expected)
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
 
     def test_readiness_requires_the_live_original_receiver(self):
         self.assertTrue(cutover.Observation("mtproto", 86400, 1000, 375).ready)
