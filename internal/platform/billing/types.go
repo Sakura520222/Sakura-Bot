@@ -18,7 +18,7 @@ package billing
 
 import (
 	"errors"
-	"math"
+	"math/big"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
@@ -105,16 +105,10 @@ type ModelPrice struct {
 //   - PromptTokens 若包含 CacheReadTokens，按非缓存输入 + 缓存命中折扣价分别计费；
 //   - CompletionTokens 若包含 ReasoningTokens 且配置了独立推理单价，则按推理单价计费，否则按输出单价计费；
 //   - ImageTokens / AudioTokens 是 PromptTokens 的组成部分（供应商在 prompt_tokens_details 等细分字段中给出），
-//     已随 nonCachedInput 按输入单价计入，不再单独加收，否则带图片/音频的请求会被重复计费。
+//     已计入输入费用，避免带图片或音频的请求重复计费。
+//
+// 正费用超过 int64 能表示的范围时，返回负值交由结算流程处理。
 func CalculateCostMicros(u llm.Usage, p ModelPrice) int64 {
-	nonCachedInput := u.PromptTokens - u.CacheReadTokens
-	if nonCachedInput < 0 {
-		nonCachedInput = 0
-	}
-	normalOutput := u.CompletionTokens - u.ReasoningTokens
-	if normalOutput < 0 {
-		normalOutput = 0
-	}
 	reasoningPrice := p.ReasoningMicrosPer1M
 	if reasoningPrice <= 0 {
 		reasoningPrice = p.OutputMicrosPer1M
@@ -128,17 +122,39 @@ func CalculateCostMicros(u llm.Usage, p ModelPrice) int64 {
 		cacheWritePrice = p.InputMicrosPer1M
 	}
 
-	var totalFloat float64
-	totalFloat += float64(nonCachedInput) * float64(p.InputMicrosPer1M) / 1_000_000.0
-	totalFloat += float64(u.CacheReadTokens) * float64(cacheReadPrice) / 1_000_000.0
-	totalFloat += float64(u.CacheWriteTokens) * float64(cacheWritePrice) / 1_000_000.0
-	totalFloat += float64(normalOutput) * float64(p.OutputMicrosPer1M) / 1_000_000.0
-	totalFloat += float64(u.ReasoningTokens) * float64(reasoningPrice) / 1_000_000.0
+	// All price terms have the same denominator. Sum the exact numerator
+	// before dividing and rounding once.
+	var numerator, term, operand big.Int
+	addCost := func(tokens, deductedTokens int, price int64) {
+		term.SetInt64(int64(tokens))
+		operand.SetInt64(int64(deductedTokens))
+		term.Sub(&term, &operand)
+		operand.SetInt64(price)
+		term.Mul(&term, &operand)
+		numerator.Add(&numerator, &term)
+	}
+	if u.PromptTokens > u.CacheReadTokens {
+		addCost(u.PromptTokens, u.CacheReadTokens, p.InputMicrosPer1M)
+	}
+	addCost(u.CacheReadTokens, 0, cacheReadPrice)
+	addCost(u.CacheWriteTokens, 0, cacheWritePrice)
+	if u.CompletionTokens > u.ReasoningTokens {
+		addCost(u.CompletionTokens, u.ReasoningTokens, p.OutputMicrosPer1M)
+	}
+	addCost(u.ReasoningTokens, 0, reasoningPrice)
 
-	if totalFloat <= 0 {
+	if numerator.Sign() <= 0 {
 		return 0
 	}
-	return int64(math.Ceil(totalFloat))
+	const tokensPerPriceUnit = 1_000_000
+	operand.SetInt64(tokensPerPriceUnit - 1)
+	numerator.Add(&numerator, &operand)
+	operand.SetInt64(tokensPerPriceUnit)
+	numerator.Quo(&numerator, &operand)
+	if !numerator.IsInt64() {
+		return -1
+	}
+	return numerator.Int64()
 }
 
 // UsageRecord 表示对外暴露的 AI 用量明细（仅暴露 UUIDv7 public_id，绝不暴露自增整型 ID）。

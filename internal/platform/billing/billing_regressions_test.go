@@ -13,6 +13,7 @@ package billing
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -38,6 +39,56 @@ func TestCalculateCostMicrosDoesNotDoubleChargeMultimodalTokens(t *testing.T) {
 	// 图像/音频 token 已包含在 prompt_tokens 内：计费必须与纯文本请求一致，不能变成 1700 token。
 	if got := CalculateCostMicros(withImageAndAudio, price); got != 1200 {
 		t.Fatalf("多模态 token 不得在 prompt_tokens 之外重复计费：期望 1200，got=%d", got)
+	}
+}
+
+func TestCalculateCostMicrosRoundsExactTotal(t *testing.T) {
+	tests := []struct {
+		name  string
+		usage llm.Usage
+		price ModelPrice
+		want  int64
+	}{
+		{
+			name:  "integer total across input cache and output",
+			usage: llm.Usage{PromptTokens: 22, CacheReadTokens: 15, CacheWriteTokens: 6, CompletionTokens: 1},
+			price: ModelPrice{
+				InputMicrosPer1M: 300_000, CacheReadMicrosPer1M: 30_000,
+				CacheWriteMicrosPer1M: 375_000, OutputMicrosPer1M: 1_200_000,
+			},
+			want: 6,
+		},
+		{
+			name:  "fraction rounds up",
+			usage: llm.Usage{PromptTokens: 1},
+			price: ModelPrice{InputMicrosPer1M: 1_000_001},
+			want:  2,
+		},
+		{
+			name:  "default cache and reasoning rates",
+			usage: llm.Usage{PromptTokens: 3, CacheReadTokens: 1, CacheWriteTokens: 2, CompletionTokens: 4, ReasoningTokens: 3},
+			price: ModelPrice{InputMicrosPer1M: 4_000_000, OutputMicrosPer1M: 2_000_000},
+			want:  25,
+		},
+		{
+			name:  "wide numerator fits after division",
+			usage: llm.Usage{PromptTokens: 1_000_000},
+			price: ModelPrice{InputMicrosPer1M: math.MaxInt64},
+			want:  math.MaxInt64,
+		},
+		{
+			name:  "rounding exceeds int64",
+			usage: llm.Usage{PromptTokens: 1_000_000, CompletionTokens: 1},
+			price: ModelPrice{InputMicrosPer1M: math.MaxInt64, OutputMicrosPer1M: 1},
+			want:  -1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := CalculateCostMicros(tt.usage, tt.price); got != tt.want {
+				t.Fatalf("cost = %d micros, want %d", got, tt.want)
+			}
+		})
 	}
 }
 
