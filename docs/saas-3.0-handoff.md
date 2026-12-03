@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `f0202e376836`（V77，见 §5.125）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `889c6099cd77`（V78，见 §5.126）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
 >
-> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点见 §5.125，回切演练见 §5.122。
+> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点和 V78 迁移演练见 §5.126，完整应用回切演练见 §5.122。
 
 ---
 
@@ -1369,6 +1369,14 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 两个不同公网出口各发出一条 `GET /api/public/wiki/visibility`，两条请求均返回 `200`。通过 `X-Request-ID` 匹配生产应用日志，两个 `client` 分别与各自 Cloudflare `/cdn-cgi/trace` 地址一致。只读检查对应的两条 Redis `wiki_public` 键，两桶各在观测时间窗新增 1 个事件，TTL 仍有效。验收过程使用普通只读请求。登录使用同一个客户端地址解析和独立 `auth` 限流组，其阈值和跨副本累计在隔离回归验证。 [Cloudflare 诊断入口](https://developers.cloudflare.com/fundamentals/reference/cdn-cgi-endpoint/)
 - `57d85e0` 限定 SaaS 的 `X-Forwarded-Proto` 来自已信任的直接反代且只有一个有效值。自部署原有私网反代兼容保留。Cookie 写请求的同源回退同时核对协议、主机和有效端口，显式允许来源继续使用当前配置。真实 Redis 的代理 IP 限流、CORS、Cookie/CSRF 及协议边界七项回归均通过，日志位于 `/root/sakura-v77-proxy-origin.6ug0XN/proxy-origin.log`。
 - 2026-12-04 05:04（北京时间）在 `server` 原服务部署 `sakura-bot:saas-inplace-next-57d85e0317b9`。镜像 ID `sha256:c8c1f1735e3f992c69dcb439b5da647fbdb9fa64f0f852e51e22da56f50ff5a3`，运行版本 `f0202e3768367078ef1d109ebda301987f824a195474736b22edd49fd2cfe77d`，数据库保持 V77。上一镜像和 Compose 回滚点位于 `/root/Sakura-Bot/backups/proxy-origin-6_hyao_h`。公网会话接口回报 `https=true`、`deploy_mode=saas`，登录和就绪均通过。主 Bot 与 QA 上游待投递为零，Telegram 未报告本次启动后的新投递错误，首条自然鉴权回执仍待观察。转发无在途项，历史 #40549 到 #3924 已发送记录仍可查，当前周期暂无新目标频道回执。临时容器与部署单元已回收。
+
+## 5.126 托管助手长回复与 V78 上线
+
+- `3e69594` 将超过 `MEDIUMTEXT` 容量的回复分段入库。回复和分片在同一事务内保存，工作器续领时只读取当前段，完成和过期清理沿用父记录并级联删除分片。普通回复和历史行沿用原格式。WebUI 和托管 Telegram 助手展示模型返回的长度限制或内容过滤原因，保留已生成正文。四语种词典同步更新。
+- RFC §17.5 定向验收使用独立 MySQL 和模拟模型、Telegram。两个独立连接池对单个低余额账户并发发起 200 次请求，只放行 2 次，剩余 198 次拒绝。断开请求、用量兜底、BYOK 零平台费、单次结算和账务恢复检查通过。HTTP 回归验证长提示完整送到模拟上游，三段 SSE 完整进入回答并保留 `finish_reason`。托管助手 Webhook、共享 QA Webhook 和超出单列容量的分片存储、游标恢复及级联清理均通过。全仓租户 SQL 门禁、WebUI 词典与路由测试及构建通过。日志位于 `/root/sakura-v78-assistant-reply.uXv8Da/`。
+- 隔离库用上一生产镜像初始化至 V77，再以候选镜像升级至 V78。父表定义一致，新表外键支持级联，上一镜像执行迁移命令后仍能读取 V78。上一版工作器无法消费分段回复。计划回切前应核对仍待投递或可重试的分段回复，并保留这些记录供新版在原 TTL 内续发。模型账务提交到首次保存回复之间仍有崩溃窗口。真实商户交易和实际 Telegram 长回复仍待授权验收。
+- 2026-12-04 05:30（北京时间）在 `server` 原服务部署 `sakura-bot:saas-inplace-next-3e6959463460`。镜像 ID `sha256:0e1e83e70fda21e8a5bae780660c90d4a57ee25992c70eb66a3d5d4eabbfc27e`，运行版本 `889c6099cd77ee5996aab28b3e8d7933c92202d7ced3ce503491a86df41f85e8`，生产 schema 为 V78。回滚点位于 `/root/Sakura-Bot/backups/assistant-reply-v78-tgyics_l`。公开登录和入口脚本返回 200，MySQL、Redis、Qdrant 就绪，容器重启计数为零。QA Webhook 消费活跃，主 Bot 上游待投递为零，本次启动后尚未观察到自然回执。临时容器和三个作业单元均已回收。
+- 同次生产只读核对确认 `data/.env` 和运行容器的旧 LLM、Embedding、Reranker、DeepSeek、平台模型及 Wiki 审校配置键中，没有非空值。默认租户配置记录的版本为 `ai=2`、`deployment_environment_v1=2`、`runtime_config_v1=14`、`merchant_environment_v1=1`。核对范围为环境键和配置版本。
 
 ## 6. 验证命令速查（供接手者复核）
 
