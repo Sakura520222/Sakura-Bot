@@ -104,8 +104,9 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 	s.byokStore = fin.byokStore
 	local := vectorstore.NewLocal(t.TempDir())
 	defer local.Close()
+	s.privateIndex = &privateKnowledge{store: local, model: vectorstore.Model{ID: "private-fixture", Dimension: 2}, backend: "sqlite"}
 	setTestPurposePool(t, s.deps.Config, up.URL, "chat-key", map[string]string{"assistant": "chat", "summary": "alternate-summary"})
-	sharing := OpenSharedKnowledge(s.deps.Config, database.NewPlatformDB(rawDB), s.deps.KnowledgeArchive, &privateKnowledge{store: local})
+	sharing := OpenSharedKnowledge(s.deps.Config, database.NewPlatformDB(rawDB), s.deps.KnowledgeArchive, s.privateIndex)
 	s.deps.SharedKnowledge = sharing
 	type person struct {
 		ctx     context.Context
@@ -161,7 +162,19 @@ func TestSharedKnowledgeHTTP(t *testing.T) {
 		}
 		return res.Body.Bytes()
 	}
-	path := "/api/v1/communities/" + origin.cid + "/managed-chats/" + c.ID + "/knowledge/archive/sharing"
+	knowledge := "/api/v1/communities/" + origin.cid + "/managed-chats/" + c.ID + "/knowledge"
+	const privateText = "never-shared private vector fixture"
+	query := map[string]any{"model": "private-fixture", "vector": []float32{1, 0}}
+	batch := map[string]any{"model": "private-fixture", "points": []map[string]any{{"id": "private-point", "text": privateText, "vector": []float32{1, 0}}}}
+	request(origin.cookies, "PUT", knowledge+"/vectors", "", batch, 200)
+	if out := string(request(origin.cookies, "POST", knowledge+"/search", "", query, 200)); !strings.Contains(out, privateText) {
+		t.Fatal("the source tenant could not retrieve its private vector", out)
+	}
+	if out := string(request(reader.cookies, "POST", knowledge+"/search", "", query, 404)); !strings.Contains(out, "MANAGED_CHAT_NOT_FOUND") || strings.Contains(out, privateText) {
+		t.Fatal("the other tenant was not refused access to the private vector", out)
+	}
+
+	path := knowledge + "/archive/sharing"
 	request(reader.cookies, "GET", path, "", nil, 404)
 	var state struct {
 		Data knowledgearchive.ShareOwnerState

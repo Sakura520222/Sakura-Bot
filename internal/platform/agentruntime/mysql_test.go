@@ -51,12 +51,25 @@ func TestMySQLAgentExecution(t *testing.T) {
 	}
 	pdb := database.NewPlatformDB(db)
 	repo := tenantstore.NewRepository(pdb)
-	ten, comm, err := repo.CreateTenant(t.Context(), "agent-owner", "Agent fixture", "en-US", "UTC")
+	s := New(pdb, database.DialectMySQL, nil)
+	t.Run("workflow", func(t *testing.T) {
+		exerciseAgent(t, seedMySQLAgentTenant(t, db, s, repo, "agent-owner", -1007778880777))
+	})
+	t.Run("tenant_isolation", func(t *testing.T) {
+		local := seedMySQLAgentTenant(t, db, s, repo, "agent-local", -1007778880778)
+		foreign := seedMySQLAgentTenant(t, db, s, repo, "agent-foreign", -1007778880779)
+		exerciseAgentTenantIsolation(t, local, foreign)
+	})
+}
+
+func seedMySQLAgentTenant(t *testing.T, db *sql.DB, s *Store, repo *tenantstore.Repository, slug string, chatID int64) fixture {
+	t.Helper()
+	ten, comm, err := repo.CreateTenant(t.Context(), slug, "Agent fixture", "en-US", "UTC")
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := fixture{db: db, s: New(pdb, database.DialectMySQL, nil), tid: ten.ID, cid: comm.ID, owner: database.NewUUIDv7Hex(), operator: database.NewUUIDv7Hex(), admin: database.NewUUIDv7Hex()}
-	chat, err := repo.BindManagedChat(f.ctx(f.owner), f.cid, -1007778880777, tenant.ChatTypeChannel, "Agent chat", "")
+	f := fixture{db: db, s: s, tid: ten.ID, cid: comm.ID, owner: database.NewUUIDv7Hex(), operator: database.NewUUIDv7Hex(), admin: database.NewUUIDv7Hex()}
+	chat, err := repo.BindManagedChat(f.ctx(f.owner), f.cid, chatID, tenant.ChatTypeChannel, "Agent chat", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,5 +87,5 @@ func TestMySQLAgentExecution(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exerciseAgent(t, f)
+	return f
 }

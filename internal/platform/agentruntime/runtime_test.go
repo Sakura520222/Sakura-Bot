@@ -223,6 +223,76 @@ func exerciseAgent(t *testing.T, f fixture) {
 }
 func TestAgentRiskWorkflowAndRestart(t *testing.T) { exerciseAgent(t, sqliteFixture(t)) }
 
+func TestAgentTenantIsolation(t *testing.T) {
+	local := sqliteFixture(t)
+	foreign := seedSQLiteAgentTenant(t, local.db, local.s)
+	exerciseAgentTenantIsolation(t, local, foreign)
+}
+
+func exerciseAgentTenantIsolation(t *testing.T, local, foreign fixture) {
+	t.Helper()
+	localVersion := local.configure(t, 5)
+	foreignVersion := foreign.configure(t, 5)
+	foreign.s.plan = func(_ context.Context, in PlanInput) (PlanResult, error) {
+		if in.Run.Step == 1 {
+			return propose("create_draft", `{"title":"Foreign draft","body":"Foreign draft body"}`), nil
+		}
+		return PlanResult{Text: "Draft created"}, nil
+	}
+	foreignRun := foreign.start(t, "create-foreign-draft", foreignVersion)
+	for range 3 {
+		foreign.work(t)
+	}
+	if detail := foreign.detail(t, foreignRun); detail.Run.State != "done" {
+		t.Fatalf("foreign draft setup did not finish: %+v", detail.Run)
+	}
+	foreignOverview, err := foreign.s.Overview(foreign.ctx(foreign.owner), foreign.cid)
+	if err != nil || len(foreignOverview.Drafts) != 1 {
+		t.Fatalf("expected one existing foreign draft, got %d: %v", len(foreignOverview.Drafts), err)
+	}
+	foreignDraft := foreignOverview.Drafts[0]
+
+	plannerCalls := 0
+	local.s.plan = func(_ context.Context, in PlanInput) (PlanResult, error) {
+		plannerCalls++
+		if in.Run.AssetID != local.asset || in.Run.CommunityID != local.cid || in.Run.TenantID != local.tid {
+			t.Fatalf("planner received a run outside the local asset: %+v", in.Run)
+		}
+		return propose("delete_draft", fmt.Sprintf(`{"draft_id":%q}`, foreignDraft.ID)), nil
+	}
+	localCtx := local.ctx(local.operator)
+	id, err := local.s.Start(localCtx, local.cid, "use-foreign-asset", StartRequest{
+		Asset: foreign.asset, Instruction: "Review asset", Version: localVersion, PriceVersion: "v1",
+	})
+	if id != "" || !errors.Is(err, ErrMissing) {
+		t.Fatalf("foreign asset returned id=%q err=%v, want ErrMissing", id, err)
+	}
+	localOverview, err := local.s.Overview(localCtx, local.cid)
+	if err != nil || len(localOverview.Runs) != 0 {
+		t.Fatalf("foreign asset start left %d local runs: %v", len(localOverview.Runs), err)
+	}
+	if worked, err := local.s.ProcessOne(t.Context()); err != nil || worked || plannerCalls != 0 {
+		t.Fatalf("foreign asset made work available: worked=%t plannerCalls=%d err=%v", worked, plannerCalls, err)
+	}
+
+	id = local.start(t, "use-foreign-draft", localVersion)
+	local.work(t)
+	detail := local.detail(t, id)
+	if plannerCalls != 1 || detail.Run.State != "blocked" || detail.Run.Reason != "tool_not_authorized" || detail.Run.Result != "" || len(detail.Steps) != 1 {
+		t.Fatalf("foreign draft plan was not blocked: calls=%d detail=%+v", plannerCalls, detail)
+	}
+	if step := detail.Steps[0]; step.Tool != "delete_draft" || step.State != "blocked" || step.Output != "" || step.Decision != "" {
+		t.Fatalf("blocked draft step returned output or entered approval: %+v", step)
+	}
+	if err = local.s.Decide(local.ctx(local.owner), local.cid, id, 1, true); !errors.Is(err, ErrConflict) {
+		t.Fatalf("blocked draft step was approvable: %v", err)
+	}
+	foreignOverview, err = foreign.s.Overview(foreign.ctx(foreign.owner), foreign.cid)
+	if err != nil || len(foreignOverview.Drafts) != 1 || foreignOverview.Drafts[0] != foreignDraft {
+		t.Fatalf("foreign draft did not remain intact: %+v, %v", foreignOverview.Drafts, err)
+	}
+}
+
 func TestAgentPlannerCapacityIsSharedAcrossTenants(t *testing.T) {
 	busy := sqliteFixture(t)
 	quiet := seedSQLiteAgentTenant(t, busy.db, busy.s)

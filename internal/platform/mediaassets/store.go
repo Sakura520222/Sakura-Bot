@@ -187,7 +187,9 @@ func (s *Store) UploadWithAuthorization(ctx context.Context, community, id, name
 		if a.status == "active" {
 			return a, nil
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE media_objects SET due_ms=? WHERE tenant_id=? AND id=? AND status='staging'`, time.Now().Add(time.Hour).UnixMilli(), tc.TenantID, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE media_objects SET due_ms=?
+			WHERE tenant_id=? AND community_id=? AND module=? AND id=? AND object_id=? AND status='staging'`,
+			time.Now().Add(time.Hour).UnixMilli(), a.tenantID, a.communityID, a.module, a.ID, a.key); err != nil {
 			return Asset{}, err
 		}
 	case errors.Is(err, ErrNotFound):
