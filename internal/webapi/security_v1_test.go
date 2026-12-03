@@ -55,6 +55,7 @@ func setupTestIdentityService(t *testing.T) *identity.Service {
 			access_until TEXT NOT NULL, refresh_until TEXT NOT NULL, revoked_at TEXT NULL,
 			created_at TEXT NOT NULL
 		)`,
+		sqliteOperationAuditDDL,
 		`CREATE TABLE tenant_members (
 			tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL,
 			status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,

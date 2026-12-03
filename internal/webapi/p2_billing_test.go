@@ -73,6 +73,7 @@ func openP2BillingServer(t *testing.T, deployMode netpolicy.DeployMode, setup ..
 			client_ip TEXT NOT NULL DEFAULT '', user_agent TEXT NOT NULL DEFAULT '',
 			access_until TEXT NOT NULL, refresh_until TEXT NOT NULL, revoked_at TEXT NULL, created_at TEXT NOT NULL
 		)`,
+		sqliteOperationAuditDDL,
 		`CREATE TABLE tenant_members (
 			tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member',
 			status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,

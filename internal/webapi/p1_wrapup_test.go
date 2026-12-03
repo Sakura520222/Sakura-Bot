@@ -36,6 +36,13 @@ import (
 
 type webBindVerifierFunc func(context.Context, int64, int64) (tenantstore.VerifiedChat, error)
 
+const sqliteOperationAuditDDL = `CREATE TABLE audit_events (
+	id INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE, tenant_id TEXT, scope TEXT NOT NULL,
+	actor_id TEXT NOT NULL, action TEXT NOT NULL, target_id TEXT, success BOOLEAN NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	CHECK ((scope='tenant' AND tenant_id IS NOT NULL) OR (scope='platform' AND tenant_id IS NULL))
+)`
+
 func (fn webBindVerifierFunc) VerifyChat(ctx context.Context, chatID, userID int64) (tenantstore.VerifiedChat, error) {
 	return fn(ctx, chatID, userID)
 }
@@ -50,6 +57,7 @@ func openP1WrapupServer(t *testing.T, extraEnv string, verifier tenantstore.Chat
 	t.Cleanup(func() { _ = raw.Close() })
 
 	for _, ddl := range []string{
+		sqliteOperationAuditDDL,
 		`CREATE TABLE platform_registration_policy (id INTEGER PRIMARY KEY, public_enabled BOOLEAN, revision INTEGER)`,
 		`INSERT INTO platform_registration_policy VALUES (1, FALSE, 1)`,
 		`CREATE TABLE tenants (
