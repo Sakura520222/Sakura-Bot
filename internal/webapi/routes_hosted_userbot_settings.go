@@ -30,8 +30,13 @@ func (s *Server) handleHostedUserBotSettings(w http.ResponseWriter, r *http.Requ
 	if cfg != nil {
 		state.Enabled = cfg.HostedUserBotsEnabled()
 	}
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		writeV1OK(w, http.StatusOK, state, "")
+		return
+	}
+	if r.Method != http.MethodPut {
+		w.Header().Set("Allow", "GET, HEAD, PUT")
+		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
 	if !state.Editable {

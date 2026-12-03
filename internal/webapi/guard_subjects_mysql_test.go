@@ -14,6 +14,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/db"
 	originalguard "github.com/Sakura520222/Sakura-Bot/internal/db/guard"
+	"github.com/Sakura520222/Sakura-Bot/internal/guard"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/guardstate"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
@@ -153,8 +154,10 @@ func TestMySQLGuardTenantSubjects(t *testing.T) {
 	if count(`SELECT COUNT(*) FROM guard_subject_blocks WHERE tenant_id=? AND user_id=1000`, tenant.DefaultTenantID) != 0 {
 		t.Fatal("stale rollback-era row")
 	}
-	for _, f := range []fixture{a, b} {
+	var legacyCaseIDs [2]string
+	for i, f := range []fixture{a, b} {
 		caseID, appeal := database.NewUUIDv7Hex(), database.NewUUIDv7Hex()
+		legacyCaseIDs[i] = caseID
 		sqlExec(`INSERT INTO moderation_cases(tenant_id,community_id,id,event_key,chat_id,user_id,action,status,payload,created_at,updated_at) VALUES(?,?,?,?,?,?,'ban','pending','{}',NOW(),NOW())`, f.chat.TenantID, f.chat.CommunityID, caseID, caseID, f.chat.TelegramChatID, user)
 		sqlExec(`INSERT INTO moderation_appeals(tenant_id,id,case_id,chat_id,user_id,status,payload,retry_at,created_at,updated_at) VALUES(?,?,?,?,?,'open','{}',NOW(),NOW(),NOW())`, f.chat.TenantID, appeal, caseID, f.chat.TelegramChatID, user)
 		must(legacy.WithLock(f.c, user, func(store *originalguard.Store) error {
@@ -178,4 +181,64 @@ func TestMySQLGuardTenantSubjects(t *testing.T) {
 		defer cancel()
 		return legacy.WithLock(bounded, user, func(_ *originalguard.Store) error { return nil })
 	}))
+
+	t.Run("legacy_record_isolation", func(t *testing.T) {
+		exec := func(query string, args ...any) {
+			t.Helper()
+			if _, err := raw.ExecContext(t.Context(), query, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var verificationIDs [2]string
+		for i, f := range []fixture{a, b} {
+			verificationIDs[i] = database.NewUUIDv7Hex()
+			exec(`INSERT INTO moderation_verification_sessions(tenant_id,id,chat_id,user_id,status,payload,expires_at,updated_at) VALUES(?,?,?,?,'pending','{}',NOW(),NOW())`, f.chat.TenantID, verificationIDs[i], f.chat.TelegramChatID, user)
+			exec(`INSERT INTO moderation_notifications(case_id,target_id,synced_status,retry_at) VALUES(?,?,'pending',NOW())`, legacyCaseIDs[i], f.chat.TelegramChatID)
+		}
+		owner, err := ids.SetupLocalAdmin(t.Context(), "guard-local-owner", "Guard local owner", "Fixture-guard-2026!")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ownerSession, err := ids.IssueSessionForPrincipal(t.Context(), *owner, "192.0.2.1", "fixture")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := newTestConfigWithEnv(t, "SAKURA_DEPLOY_MODE=saas\nSAKURA_IN_PLACE=true\n")
+		logger := webTestLogger()
+		guardService := guard.NewService(legacy, cfg, nil, nil, logger)
+		defer guardService.Stop()
+		srv := New(Deps{DB: manager, Identity: ids, TenantRepo: repo, Guard: guardService, Config: cfg, Logger: logger})
+		read := func(session *identity.SessionTokens, path string, wantStatus int) originalguard.RecordPage {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodGet, "https://guard.example.com/api/guard/records/"+path, nil)
+			req.AddCookie(&http.Cookie{Name: cookieNameHTTPS, Value: session.AccessToken})
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, req)
+			if w.Code != wantStatus {
+				t.Fatalf("%s returned %d, want %d: %s", path, w.Code, wantStatus, w.Body.String())
+			}
+			var page originalguard.RecordPage
+			if wantStatus == http.StatusOK {
+				if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return page
+		}
+		for _, record := range []struct{ table, idField, localID string }{
+			{"cases", "id", legacyCaseIDs[0]},
+			{"verifications", "id", verificationIDs[0]},
+			{"notifications", "case_id", legacyCaseIDs[0]},
+		} {
+			page := read(ownerSession, record.table, http.StatusOK)
+			if page.Total != 1 || len(page.Rows) != 1 || page.Rows[0][record.idField] != record.localID {
+				t.Fatalf("%s did not isolate the original tenant record: %+v", record.table, page)
+			}
+			foreignChatPath := record.table + "?chat_id=" + strconv.FormatInt(b.chat.TelegramChatID, 10)
+			if page := read(ownerSession, foreignChatPath, http.StatusOK); page.Total != 0 || len(page.Rows) != 0 {
+				t.Fatalf("%s returned foreign tenant records: %+v", record.table, page)
+			}
+			read(b.session, record.table, http.StatusForbidden)
+		}
+	})
 }

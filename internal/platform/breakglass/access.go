@@ -188,6 +188,10 @@ func (s *Store) Read(ctx context.Context, a Actor, id string, scopeOverride bool
 		return Result{}, s.deny(ctx, tx, &t, a.User, "read_denied", code, cause)
 	}
 	if a.User != t.Operator {
+		// Only a current support operator may record a denial on someone else's ticket.
+		if _, err := s.operatorEpoch(ctx, tx, a.User, a.OwnerVerified, true); err != nil {
+			return Result{}, err
+		}
 		return refuse("not_assigned", ErrDenied)
 	}
 	if scopeOverride {

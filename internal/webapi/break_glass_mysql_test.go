@@ -161,6 +161,24 @@ func TestMySQLBreakGlassHTTP(t *testing.T) {
 	if data := request("GET", owners+"/tickets", b.owner, nil, 200); bytes.Contains(data, []byte(it.ID)) {
 		t.Fatal("foreign owner can see the ticket")
 	}
+	type auditHead struct {
+		count int
+		hash  string
+	}
+	readHead := func() auditHead {
+		t.Helper()
+		var head auditHead
+		if err := db.QueryRowContext(ctx, `SELECT event_count,head_hash FROM break_glass_decisions WHERE tenant_id=? AND ticket_id=?`, a.context.TenantID, it.ID).
+			Scan(&head.count, &head.hash); err != nil {
+			t.Fatal(err)
+		}
+		return head
+	}
+	before := readHead()
+	read(it, b.owner, nil, 404)
+	if after := readHead(); after != before {
+		t.Fatal("ordinary tenant changed the audit chain of another tenant's ticket")
+	}
 	read(it, op, nil, 404)
 	decide(it, b.owner, "approve", 404)
 	decide(it, admin, "approve", 404)

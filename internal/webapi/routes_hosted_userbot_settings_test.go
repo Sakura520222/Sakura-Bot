@@ -17,12 +17,14 @@ func TestHostedUserBotSettingsOwnerCanApplyOneDeploymentFlag(t *testing.T) {
 	fixture := newDeploymentSettingsFixture(t, original)
 	var restarts []string
 	s := Server{deps: Deps{Config: fixture.cfg, TriggerRestart: func(reason string) { restarts = append(restarts, reason) }}}
+	mux := http.NewServeMux()
+	s.registerV1Routes(mux)
 	request := func(method, input string, owner bool, status int) string {
 		t.Helper()
 		r := httptest.NewRequest(method, hostedUserBotSettingsPath, strings.NewReader(input))
 		r = r.WithContext(ContextWithUser(r.Context(), WebUIUser{UserID: "actor", IsPlatformOwner: owner}))
 		w := httptest.NewRecorder()
-		s.handleHostedUserBotSettings(w, r)
+		mux.ServeHTTP(w, r)
 		if w.Code != status {
 			t.Fatalf("status %d, want %d, body %s", w.Code, status, w.Body.String())
 		}
@@ -32,6 +34,10 @@ func TestHostedUserBotSettingsOwnerCanApplyOneDeploymentFlag(t *testing.T) {
 	request(http.MethodPut, `{"enabled":false,"path":"ignored"}`, true, http.StatusBadRequest)
 	if body := request(http.MethodGet, "", true, http.StatusOK); !strings.Contains(body, `"editable":true,"enabled":false,"running":false`) {
 		t.Fatalf("unexpected initial settings: %s", body)
+	}
+	request(http.MethodHead, `{"enabled":true}`, true, http.StatusOK)
+	if len(restarts) != 0 || fixture.reboot(t).HostedUserBotsEnabled() {
+		t.Fatal("HEAD changed the deployment flag or triggered a restart")
 	}
 	request(http.MethodPut, `{"enabled":true}`, true, http.StatusOK)
 	if len(restarts) != 1 || restarts[0] != config.ApplyDeploymentEnvironment || !fixture.reboot(t).HostedUserBotsEnabled() {

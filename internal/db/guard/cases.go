@@ -799,8 +799,16 @@ func buildGuardRecordQuery(ctx context.Context, table string, filter RecordFilte
 		source = record.ReadTable(scope.OriginalFor(record))
 		clauses = append(clauses, "tenant_id=?")
 		values = append(values, scope.Tenant)
-	} else if scope.Tenant != tenant.DefaultTenantID {
-		return guardRecordQuerySpec{}, tenant.ErrCrossTenantAccess
+	} else {
+		if scope.Tenant != tenant.DefaultTenantID {
+			return guardRecordQuerySpec{}, tenant.ErrCrossTenantAccess
+		}
+		tenantColumn := "tenant_id"
+		if isNotif {
+			tenantColumn = "c.tenant_id"
+		}
+		clauses = append(clauses, tenantColumn+"=?")
+		values = append(values, scope.Tenant)
 	}
 	if filter.ChatID != nil {
 		col := "chat_id"
