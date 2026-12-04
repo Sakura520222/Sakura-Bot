@@ -123,7 +123,7 @@ func (r *PaymentRouter) enqueuePaddleAdjustment(ctx context.Context, ev *Payment
 		JOIN billing_paddle_checkouts c ON c.tenant_id=o.tenant_id AND c.order_id=o.id AND c.transaction_id=o.external_order_id
 		WHERE o.provider='paddle' AND o.external_order_id=?`, ev.ExternalOrderID).Scan(&tid, &order)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return ErrPaymentOrderNotFound
 	}
 	if err != nil {
 		return err

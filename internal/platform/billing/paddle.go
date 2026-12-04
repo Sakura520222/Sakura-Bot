@@ -210,8 +210,12 @@ func (p *PaddleCheckout) VerifyWebhook(payload []byte, signature string) (*Payme
 			TransactionID      string    `json:"transaction_id"`
 			UpdatedAt          time.Time `json:"updated_at"`
 			CurrencyCode       string    `json:"currency_code"`
-			Checkout           struct{ URL string }
-			CustomData         struct {
+			Totals             struct {
+				Total        string `json:"total"`
+				CurrencyCode string `json:"currency_code"`
+			} `json:"totals"`
+			Checkout   struct{ URL string }
+			CustomData struct {
 				Claim string `json:"sakura_checkout"`
 			} `json:"custom_data"`
 			Details struct {
@@ -234,10 +238,31 @@ func (p *PaddleCheckout) VerifyWebhook(payload []byte, signature string) (*Payme
 			!paddleAdjustmentID.MatchString(a.ID) || a.UpdatedAt.IsZero() {
 			return nil, ErrPaymentOrderMismatch
 		}
-		return &PaymentWebhookEvent{
+		event := &PaymentWebhookEvent{
 			Provider: p.Name(), ExternalOrderID: a.TransactionID, ExternalEventID: output.ID,
 			nativeKind: "paddle_adjustment", adjustmentID: a.ID, adjustmentAt: a.UpdatedAt.UnixMicro(),
-		}, nil
+		}
+		if a.Status == "approved" && a.CurrencyCode == "USD" && a.Totals.CurrencyCode == "USD" {
+			cents, err := strconv.ParseInt(a.Totals.Total, 10, 64)
+			if err == nil && cents > 0 && cents <= 1_000_000 {
+				// A reversal is a separate adjustment, not the original
+				// chargeback's later "reversed" status.
+				var kind string
+				switch a.Action {
+				case "refund":
+					kind = "refund"
+				case "chargeback":
+					kind = "dispute"
+				case "chargeback_reverse":
+					kind = "dispute_reversal"
+				}
+				if kind != "" {
+					event.nativeKind = "paddle_adjustment:" + kind
+					event.Currency, event.AmountMicros = "USD", cents*10_000
+				}
+			}
+		}
+		return event, nil
 	}
 	if output.Kind != "transaction.created" && output.Kind != "transaction.completed" {
 		return nil, nil
@@ -454,8 +479,15 @@ func (r *PaymentRouter) finishPaddleCheckout(ctx context.Context, p *PaddleCheck
 }
 
 func (r *PaymentRouter) handlePaddleEvent(ctx context.Context, p *PaddleCheckout, ev *PaymentWebhookEvent) (*PaymentProcessResult, error) {
-	if ev.nativeKind == "paddle_adjustment" {
-		return nil, r.enqueuePaddleAdjustment(ctx, ev)
+	retiredKind, terminal := strings.CutPrefix(ev.nativeKind, "paddle_adjustment:")
+	if ev.nativeKind == "paddle_adjustment" || terminal {
+		if err := r.enqueuePaddleAdjustment(ctx, ev); !errors.Is(err, ErrPaymentOrderNotFound) {
+			return nil, err
+		}
+		if !terminal {
+			return nil, nil
+		}
+		return nil, r.retainRetiredPaddleEvent(ctx, ev, retiredKind)
 	}
 	if ev.checkoutClaim != "" {
 		var tid string
@@ -478,7 +510,16 @@ func (r *PaymentRouter) handlePaddleEvent(ctx context.Context, p *PaddleCheckout
 	}
 	result, err := r.settleOrder(ctx, p.Name(), ev.ExternalOrderID, ev.ExternalEventID, ev.AmountMicros, ev.Currency, "")
 	if errors.Is(err, ErrPaymentOrderNotFound) {
-		return nil, nil // Transaction for another product on the same Paddle account.
+		return nil, r.retainRetiredPaddleEvent(ctx, ev, "paid")
 	}
 	return result, err
+}
+
+func (r *PaymentRouter) retainRetiredPaddleEvent(ctx context.Context, ev *PaymentWebhookEvent, kind string) error {
+	_, err := r.recordRetiredEvent(ctx, retiredPaymentEvent{
+		Provider: PaymentProviderPaddle, Kind: kind, EventID: ev.ExternalEventID,
+		Currency: ev.Currency, AmountMicros: ev.AmountMicros,
+		References: []retiredPaymentReference{{Kind: "transaction", ID: ev.ExternalOrderID}},
+	})
+	return err
 }

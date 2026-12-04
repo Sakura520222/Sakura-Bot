@@ -74,25 +74,29 @@ type adjustmentObject struct {
 	} `json:"balance_transactions"`
 }
 
-func (r *PaymentRouter) adjustmentOrder(ctx context.Context, p *StripeCheckout, pi string) (string, string, error) {
+type stripeAdjustmentOrder struct {
+	tenant, order, session string
+}
+
+func (r *PaymentRouter) adjustmentOrder(ctx context.Context, p *StripeCheckout, pi string) (stripeAdjustmentOrder, error) {
 	s := r.billing
 	var tid, order string
 	err := s.platform.Raw().QueryRowContext(ctx, `SELECT tenant_id,order_id FROM billing_stripe_links WHERE intent_id=?`, pi).Scan(&tid, &order)
 	if err == nil {
-		return tid, order, nil
+		return stripeAdjustmentOrder{tenant: tid, order: order}, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return "", "", err
+		return stripeAdjustmentOrder{}, err
 	}
 	// Handle a reversal delivered before payment success, or an old Checkout order
 	// that predates stored PaymentIntent links, without using a caller-supplied tenant.
 	err = s.platform.Raw().QueryRowContext(ctx, `SELECT tenant_id,order_id FROM billing_auto_charges WHERE intent_id=?`, pi).Scan(&tid, &order)
 	if err == nil {
 		_, err = r.nativeEvent(ctx, p, &PaymentWebhookEvent{nativeKind: "auto_intent", ExternalOrderID: pi})
-		return tid, order, err
+		return stripeAdjustmentOrder{tenant: tid, order: order}, err
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return "", "", err
+		return stripeAdjustmentOrder{}, err
 	}
 	var list struct {
 		Data []struct {
@@ -104,30 +108,45 @@ func (r *PaymentRouter) adjustmentOrder(ctx context.Context, p *StripeCheckout, 
 		}
 	}
 	if err = p.api(ctx, "GET", "checkout/sessions", "", url.Values{"payment_intent": {pi}, "limit": {"2"}}, &list); err != nil {
-		return "", "", err
+		return stripeAdjustmentOrder{}, err
 	}
+	var retiredSession string
+	var missingOrder bool
 	for _, cs := range list.Data {
 		product := cs.Metadata["sakura_product"]
 		if cs.Mode != "payment" || string(cs.PI) != pi || (product != "wallet" && product != "subscription_term") {
 			continue
 		}
 		err = s.platform.Raw().QueryRowContext(ctx, `SELECT tenant_id,id FROM payment_orders WHERE provider='stripe' AND external_order_id=?`, cs.ID).Scan(&tid, &order)
+		if errors.Is(err, sql.ErrNoRows) {
+			missingOrder = true
+			if validStripeID(cs.ID, "cs_") && cs.Paid == "paid" && cs.Currency == "usd" && cs.Total >= 100 && cs.Total <= 1_000_000 {
+				if retiredSession != "" && retiredSession != cs.ID {
+					return stripeAdjustmentOrder{}, ErrPaymentOrderMismatch
+				}
+				retiredSession = cs.ID
+			}
+			continue
+		}
 		if err != nil {
-			return "", "", err
+			return stripeAdjustmentOrder{}, err
 		}
 		if cs.Paid != "paid" || cs.Currency != "usd" || cs.Total < 100 || cs.Total > 1_000_000 {
-			return "", "", ErrPaymentOrderMismatch
+			return stripeAdjustmentOrder{}, ErrPaymentOrderMismatch
 		}
 		result, err := r.settleOrderWithIntent(ctx, PaymentProviderStripe, cs.ID, "cs_reconcile_"+order, cs.Total*10_000, "USD", "", pi)
 		if err != nil {
-			return "", "", err
+			return stripeAdjustmentOrder{tenant: tid, order: order}, err
 		}
 		if result.ReviewRequired {
-			return "", "", ErrPaymentOrderMismatch
+			return stripeAdjustmentOrder{tenant: tid, order: order}, ErrPaymentOrderMismatch
 		}
-		return tid, order, nil
+		return stripeAdjustmentOrder{tenant: tid, order: order}, nil
 	}
-	return "", "", nil // Not a Sakura payment on this Stripe account.
+	if missingOrder {
+		return stripeAdjustmentOrder{session: retiredSession}, sql.ErrNoRows
+	}
+	return stripeAdjustmentOrder{}, nil // No local payment is associated with this Stripe account event.
 }
 
 func (r *PaymentRouter) reconcileAdjustment(ctx context.Context, p *StripeCheckout, id string) error {
@@ -188,22 +207,41 @@ func (r *PaymentRouter) readAndApplyAdjustment(ctx context.Context, p *StripeChe
 	if !validStripeID(string(obj.PI), "pi_") {
 		return ErrPaymentOrderMismatch
 	}
-	tid, order, err := r.adjustmentOrder(ctx, p, string(obj.PI))
-	if err != nil {
+	route, err := r.adjustmentOrder(ctx, p, string(obj.PI))
+	if err != nil && (!errors.Is(err, sql.ErrNoRows) || route.tenant != "") {
 		return err
 	}
-	if tid == "" {
+	if route.tenant == "" {
+		matched, retainErr := r.recordRetiredStripeAdjustment(ctx, route.session, obj, kind)
+		if retainErr != nil {
+			return retainErr
+		}
+		if matched {
+			return r.finishRetiredStripeAdjustment(ctx, id, lease, serial)
+		}
+		if err != nil {
+			return err
+		}
 		//nolint:tenantsql // The payment belongs to another integration; no tenant order was found.
 		_, err = s.platform.Raw().ExecContext(ctx, `UPDATE billing_stripe_adjustments SET state=CASE WHEN serial=? THEN 'unrelated' ELSE 'pending' END,lease_id='',next_at=0,completed=? WHERE object_id=? AND lease_id=?`, serial, serial, id, lease)
 		return err
 	}
 	// Persist the route even if currency/amount needs human review.
+	tid, order := route.tenant, route.order
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid})
 	if _, err = s.scoped.ExecContext(ctx, `UPDATE billing_stripe_adjustments SET tenant_id=?,order_id=? WHERE object_id=? AND lease_id=? AND (tenant_id IS NULL OR (tenant_id=? AND order_id=?))`, tid, order, id, lease, tid, order); err != nil {
 		return err
 	}
+	loss, err := stripeAdjustmentLoss(obj, kind)
+	if err != nil {
+		return err
+	}
+	return r.applyAdjustment(ctx, tid, order, id, kind, lease, serial, obj, loss, "", "")
+}
+
+func stripeAdjustmentLoss(obj adjustmentObject, kind string) (int64, error) {
 	if obj.Currency != "usd" || obj.Amount < 1 || obj.Amount > 1_000_000 {
-		return ErrPaymentOrderMismatch
+		return 0, ErrPaymentOrderMismatch
 	}
 	var loss int64
 	if kind == "refund" {
@@ -212,23 +250,72 @@ func (r *PaymentRouter) readAndApplyAdjustment(ctx context.Context, p *StripeChe
 			loss = obj.Amount
 		case "failed", "canceled", "pending", "requires_action":
 		default:
-			return ErrPaymentOrderMismatch
+			return 0, ErrPaymentOrderMismatch
 		}
 	} else {
 		if len(obj.Transactions) == 0 && !strings.HasPrefix(obj.Status, "warning_") {
-			return ErrPaymentOrderMismatch
+			return 0, ErrPaymentOrderMismatch
 		}
 		for _, bt := range obj.Transactions {
 			if bt.Currency != "usd" || bt.Amount < -1_000_000 || bt.Amount > 1_000_000 {
-				return ErrPaymentOrderMismatch
+				return 0, ErrPaymentOrderMismatch
 			}
 			loss -= bt.Amount // Principal only. Processor dispute fees are not tenant Credits.
 		}
 		if loss < 0 || loss > obj.Amount {
-			return ErrPaymentOrderMismatch
+			return 0, ErrPaymentOrderMismatch
 		}
 	}
-	return r.applyAdjustment(ctx, tid, order, id, kind, lease, serial, obj, loss, "", "")
+	return loss, nil
+}
+
+func (r *PaymentRouter) recordRetiredStripeAdjustment(ctx context.Context, session string, obj adjustmentObject, kind string) (bool, error) {
+	amount, err := stripeAdjustmentLoss(obj, kind)
+	if err != nil {
+		return false, nil
+	}
+	if kind == "dispute" && amount == 0 {
+		// A zero net dispute only represents funds reinstatement when the
+		// Stripe balance transactions confirm an actual credit.
+		kind = "dispute_reversal"
+		for _, transaction := range obj.Transactions {
+			if transaction.Amount > 0 {
+				amount += transaction.Amount
+			}
+		}
+	}
+	if amount == 0 || amount > obj.Amount {
+		// Leave unsettled or unverified adjustments on the existing review path.
+		return false, nil
+	}
+	refs := []retiredPaymentReference{{Kind: "intent", ID: string(obj.PI)}}
+	if validStripeID(string(obj.Charge), "ch_") {
+		refs = append(refs, retiredPaymentReference{Kind: "charge", ID: string(obj.Charge)})
+	}
+	if session != "" {
+		refs = append(refs, retiredPaymentReference{Kind: "session", ID: session})
+	}
+	return r.recordRetiredEvent(ctx, retiredPaymentEvent{
+		Provider: PaymentProviderStripe, Kind: kind, EventID: obj.ID,
+		Currency: "USD", AmountMicros: amount * 10_000, References: refs,
+	})
+}
+
+func (r *PaymentRouter) finishRetiredStripeAdjustment(ctx context.Context, id, lease string, serial int) error {
+	//nolint:tenantsql // The depersonalized receipt replaces this globally scoped, unassigned provider work item.
+	result, err := r.billing.platform.Raw().ExecContext(ctx, `DELETE FROM billing_stripe_adjustments
+		WHERE object_id=? AND lease_id=? AND serial=? AND tenant_id IS NULL`, id, lease, serial)
+	if err != nil {
+		return err
+	}
+	removed, err := result.RowsAffected()
+	if err != nil || removed != 0 {
+		return err
+	}
+	//nolint:tenantsql // Preserve an update that arrived during this reconciliation and give it another lease immediately.
+	_, err = r.billing.platform.Raw().ExecContext(ctx, `UPDATE billing_stripe_adjustments SET lease_id='',next_at=0
+		WHERE object_id=? AND lease_id=? AND tenant_id IS NULL`, id, lease)
+	return err
 }
 
 func (r *PaymentRouter) applyAdjustment(ctx context.Context, tid, order, id, kind, lease string, serial int, obj adjustmentObject, loss int64, actor, evidence string) error {

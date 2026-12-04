@@ -74,7 +74,67 @@ func (r *PaymentRouter) HandleStripeWebhook(ctx context.Context, payload []byte,
 	if !stripeRelayOrderID.MatchString(event.ExternalOrderID) {
 		return nil, ErrInvalidPaymentSignature
 	}
-	return r.settleOrder(ctx, PaymentProviderStripe, event.ExternalOrderID, event.ExternalEventID, event.AmountMicros, event.Currency, "")
+	result, err := r.settleOrder(ctx, PaymentProviderStripe, event.ExternalOrderID, event.ExternalEventID, event.AmountMicros, event.Currency, "")
+	if errors.Is(err, ErrPaymentOrderNotFound) {
+		return nil, r.recordRetiredStripePaid(ctx, event, []retiredPaymentReference{{Kind: "relay_order", ID: event.ExternalOrderID}})
+	}
+	return result, err
+}
+
+func (r *PaymentRouter) handleNativeStripeWebhook(ctx context.Context, p *StripeCheckout, ev *PaymentWebhookEvent) (*PaymentProcessResult, error) {
+	if ev.checkoutClaim != "" {
+		if err := r.bindStripeWebhookClaim(ctx, ev); err != nil {
+			if errors.Is(err, ErrPaymentOrderNotFound) && ev.nativeKind == "" {
+				var live bool
+				// An invalid or missing claim cannot override a live Checkout
+				// binding, even if archival evidence exists for the same ID.
+				//nolint:tenantsql // Each Stripe Checkout ID is globally unique.
+				lookupErr := r.billing.platform.Raw().QueryRowContext(ctx, `SELECT EXISTS(
+					SELECT 1 FROM payment_orders WHERE provider='stripe' AND external_order_id=?)`, ev.ExternalOrderID).Scan(&live)
+				if lookupErr != nil {
+					return nil, lookupErr
+				}
+				if live {
+					return nil, err
+				}
+				return nil, r.recordRetiredStripeCheckout(ctx, ev)
+			}
+			return nil, err
+		}
+	}
+	if ev.nativeKind != "" {
+		return r.nativeEvent(ctx, p, ev)
+	}
+	result, err := r.settleOrderWithIntent(ctx, p.Name(), ev.ExternalOrderID, ev.ExternalEventID, ev.AmountMicros, ev.Currency, "", ev.intentID)
+	if errors.Is(err, ErrPaymentOrderNotFound) {
+		return nil, r.recordRetiredStripeCheckout(ctx, ev)
+	}
+	return result, err
+}
+
+func (r *PaymentRouter) recordRetiredStripeCheckout(ctx context.Context, ev *PaymentWebhookEvent) error {
+	if !validStripeID(ev.ExternalOrderID, "cs_") || !validStripeID(ev.ExternalEventID, "evt_") {
+		return ErrPaymentOrderNotFound
+	}
+	refs := []retiredPaymentReference{{Kind: "session", ID: ev.ExternalOrderID}}
+	if ev.intentID != "" {
+		refs = append(refs, retiredPaymentReference{Kind: "intent", ID: ev.intentID})
+	}
+	return r.recordRetiredStripePaid(ctx, ev, refs)
+}
+
+func (r *PaymentRouter) recordRetiredStripePaid(ctx context.Context, ev *PaymentWebhookEvent, refs []retiredPaymentReference) error {
+	matched, err := r.recordRetiredEvent(ctx, retiredPaymentEvent{
+		Provider: PaymentProviderStripe, Kind: "paid", EventID: ev.ExternalEventID,
+		Currency: ev.Currency, AmountMicros: ev.AmountMicros, References: refs,
+	})
+	if err != nil {
+		return err
+	}
+	if !matched {
+		return ErrPaymentOrderNotFound
+	}
+	return nil
 }
 
 func (p *StripeCheckout) create(ctx context.Context, cents int64, key, label, product string) (string, string, error) {
@@ -166,6 +226,7 @@ func (p *StripeCheckout) VerifyWebhook(payload []byte, header string) (*PaymentW
 				PaymentIntent      stripeRef `json:"payment_intent"`
 				PaymentStatus      string    `json:"payment_status"`
 				AmountTotal        int64     `json:"amount_total"`
+				AmountReceived     int64     `json:"amount_received"`
 				Metadata           struct {
 					Product string `json:"sakura_product"`
 				}
@@ -201,6 +262,10 @@ func (p *StripeCheckout) VerifyWebhook(payload []byte, header string) (*PaymentW
 			return nil, ErrPaymentOrderMismatch
 		}
 		event := &PaymentWebhookEvent{Provider: p.Name(), ExternalOrderID: session.ID, ExternalEventID: ev.ID, nativeKind: kind}
+		if kind == "auto_intent" && ev.Type == "payment_intent.succeeded" && session.Currency == "usd" &&
+			session.AmountReceived > 0 && session.AmountReceived <= 1_000_000 {
+			event.Currency, event.AmountMicros = "USD", session.AmountReceived*10_000
+		}
 		if kind == "closed_checkout" && strings.HasPrefix(session.ClientReferenceID, stripeCheckoutClaimPrefix) {
 			if session.Currency != "usd" || session.AmountTotal < 100 || session.AmountTotal > 1_000_000 {
 				return nil, ErrPaymentOrderMismatch

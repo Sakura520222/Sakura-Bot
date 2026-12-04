@@ -263,6 +263,17 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 			}
 		}
 		if next == "" {
+			purgeAfter := int64(0)
+			if s.FinancialRetentionDays > 0 {
+				purgeAfter = s.now().AddDate(0, 0, s.FinancialRetentionDays).Unix()
+				if cat["retired_payment_refs"]["receipt"] {
+					// The callback locks references before writing evidence.
+					// Keep the same lock order at finalization.
+					if _, err = tx.ExecContext(ctx, `UPDATE retired_payment_refs SET purge_after=? WHERE receipt=?`, purgeAfter, j.receipt); err != nil {
+						return err
+					}
+				}
+			}
 			if _, err = tx.ExecContext(ctx, `INSERT INTO erased_financial_records(receipt,category,record_ref,event_time,event_type,amount_micros,balance_micros,currency,provider) VALUES(?,'lifecycle',?,?,'erasure_completed',0,0,'','')`, j.receipt, tokenDigest(j.receipt+"/finished"), s.now().UTC().Format(time.RFC3339)); err != nil {
 				return err
 			}
@@ -272,8 +283,8 @@ func (s *Service) erasePhase(ctx context.Context, j eraseJob) error {
 			if _, err = tx.ExecContext(ctx, `DELETE FROM tenant_storage_locations WHERE tenant_id=?`, j.tid); err != nil {
 				return err
 			}
-			if s.FinancialRetentionDays > 0 {
-				if _, err = tx.ExecContext(ctx, `UPDATE erased_financial_records SET purge_after=? WHERE receipt=?`, s.now().AddDate(0, 0, s.FinancialRetentionDays).Unix(), j.receipt); err != nil {
+			if purgeAfter > 0 {
+				if _, err = tx.ExecContext(ctx, `UPDATE erased_financial_records SET purge_after=? WHERE receipt=?`, purgeAfter, j.receipt); err != nil {
 					return err
 				}
 			}
@@ -677,6 +688,11 @@ func (s *Service) recordFinances(ctx context.Context, tx *sql.Tx, c catalogue, j
 		}
 		if n != 0 {
 			return errFinance
+		}
+	}
+	if s.retired != nil && c["retired_payment_refs"]["receipt"] {
+		if err := s.archivePaymentRefs(ctx, tx, j); err != nil {
+			return err
 		}
 	}
 	type line struct {

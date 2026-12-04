@@ -115,6 +115,7 @@ func (p *HMACPaymentProvider) VerifyWebhook(payload []byte, signature string) (*
 // PaymentRouter 管理所有注册的 PaymentProvider 并执行幂等入账闭环。
 type PaymentRouter struct {
 	billing   *Service
+	retired   *retiredPaymentStore
 	mu        sync.RWMutex
 	providers map[string]PaymentProvider
 }
@@ -236,17 +237,7 @@ func (r *PaymentRouter) handleProviderWebhook(ctx context.Context, prov PaymentP
 		return nil, nil
 	}
 	if stripe, ok := prov.(*StripeCheckout); ok {
-		if ev.checkoutClaim != "" {
-			if err := r.bindStripeWebhookClaim(ctx, ev); err != nil {
-				return nil, err
-			}
-		}
-		if ev.nativeKind != "" {
-			return r.nativeEvent(ctx, stripe, ev)
-		}
-		if ev.intentID != "" {
-			return r.settleOrderWithIntent(ctx, prov.Name(), ev.ExternalOrderID, ev.ExternalEventID, ev.AmountMicros, ev.Currency, "", ev.intentID)
-		}
+		return r.handleNativeStripeWebhook(ctx, stripe, ev)
 	}
 	if paddle, ok := prov.(*PaddleCheckout); ok && ev.nativeKind != "" {
 		return r.handlePaddleEvent(ctx, paddle, ev)

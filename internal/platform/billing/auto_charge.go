@@ -272,6 +272,10 @@ func (r *PaymentRouter) nativeEvent(ctx context.Context, p *StripeCheckout, ev *
 		var tid, order string
 		err := r.billing.platform.Raw().QueryRowContext(ctx, `SELECT tenant_id,order_id FROM billing_auto_charges WHERE intent_id=?`, ev.ExternalOrderID).Scan(&tid, &order)
 		if errors.Is(err, sql.ErrNoRows) {
+			if ev.AmountMicros > 0 {
+				refs := []retiredPaymentReference{{Kind: "intent", ID: ev.ExternalOrderID}}
+				return nil, r.recordRetiredStripePaid(ctx, ev, refs)
+			}
 			return nil, ErrPaymentOrderNotFound
 		}
 		if err != nil {

@@ -122,12 +122,13 @@ func (r *PaymentRouter) claimStarsPreCheckout(ctx context.Context, bot int64, q 
 func (r *PaymentRouter) RecordStarsReceipt(ctx context.Context, bot, buyer int64, receipt StarsReceipt, refund bool) error {
 	p := r.starsCheckout()
 	if p == nil || p.botID != bot || !OwnStarsInvoice(receipt.InvoicePayload) || receipt.Currency != "XTR" ||
-		receipt.Total < 1 || receipt.Total > 1_000_000 || receipt.ChargeID == "" || len(receipt.ChargeID) > 512 || receipt.Recurring {
+		receipt.Total < 1 || receipt.Total > 1_000_000 || receipt.ChargeID == "" || len(receipt.ChargeID) > 512 || receipt.Recurring ||
+		!refund && buyer <= 0 {
 		return ErrPaymentOrderMismatch
 	}
 	tid, err := r.starsTenant(ctx, bot, receipt.InvoicePayload)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ErrPaymentOrderNotFound
+		return r.recordMissingStarsReceipt(ctx, bot, receipt, refund)
 	}
 	if err != nil {
 		return err
@@ -135,7 +136,7 @@ func (r *PaymentRouter) RecordStarsReceipt(ctx context.Context, bot, buyer int64
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: tid})
 	s := r.billing
 	amount := receipt.Total * starsMicros
-	return s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+	err = s.scoped.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
 		closedAtColumn := "0"
 		if s.dialect == database.DialectMySQL {
 			if err := r.lockPaymentTenant(ctx, tx, tid, false); err != nil {
@@ -232,6 +233,41 @@ func (r *PaymentRouter) RecordStarsReceipt(ctx context.Context, bot, buyer int64
 			}
 		}
 		return clearStarsHistoryReview(ctx, tx, tid, order, false)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		// The checkout can disappear after the live lookup, before the tenant
+		// lock is acquired. Try the retained evidence without retrying settlement.
+		return r.recordMissingStarsReceipt(ctx, bot, receipt, refund)
+	}
+	return err
+}
+
+func (r *PaymentRouter) recordMissingStarsReceipt(ctx context.Context, bot int64, receipt StarsReceipt, refund bool) error {
+	matched, err := r.recordRetiredStarsReceipt(ctx, bot, receipt.InvoicePayload, receipt.ChargeID, receipt.Total, refund)
+	if err != nil || matched {
+		return err
+	}
+	return ErrPaymentOrderNotFound
+}
+
+func (r *PaymentRouter) recordRetiredStarsReceipt(ctx context.Context, bot int64, invoice, charge string, total int64, refund bool) (bool, error) {
+	if r.billing.dialect != database.DialectMySQL || !r.HasStarsReceiver(bot) || charge == "" || len(charge) > 512 ||
+		total < 1 || total > 1_000_000 || invoice != "" && !OwnStarsInvoice(invoice) {
+		return false, nil
+	}
+	refs := []retiredPaymentReference{{Kind: "charge", ID: charge, BotID: bot}}
+	if invoice != "" {
+		refs = append(refs, retiredPaymentReference{Kind: "invoice", ID: invoice, BotID: bot})
+	}
+	// Bot API webhook replays and authenticated history report the same charge.
+	// The direction is a separate event so a refund cannot suppress its payment.
+	kind := "paid"
+	if refund {
+		kind = "refund"
+	}
+	return r.recordRetiredEvent(ctx, retiredPaymentEvent{
+		Provider: PaymentProviderTelegramStars, Kind: kind, EventID: charge,
+		Currency: "XTR", AmountMicros: total * starsMicros, References: refs,
 	})
 }
 

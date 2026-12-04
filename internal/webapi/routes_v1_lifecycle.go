@@ -18,6 +18,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/lifecycle"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/rbac"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/runtimeconfig"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 )
 
@@ -42,6 +43,11 @@ func OpenTenantLifecycle(cfg *config.Config, db *database.PlatformDB, index *pri
 		vid = index.backend + "-" + hex.EncodeToString(hash[:12])
 	}
 	service := lifecycle.New(db, database.DialectMySQL, objects, id, eraser, vid)
+	if cfg.IsSaaSMode() {
+		if keys, err := runtimeconfig.KeyRing(cfg, true); err == nil {
+			service.UseRetiredPaymentKeys(keys)
+		}
+	}
 	if cache != nil {
 		sharedBots := tenantLifecycleSharedBotIDs(cfg)
 		service.UseTelegramCacheEraser(func(ctx context.Context, tid string, customBots []int64) error {

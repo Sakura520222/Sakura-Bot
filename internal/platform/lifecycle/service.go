@@ -14,9 +14,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/crypto"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/storage"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/vectorstore"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/retiredpayments"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
@@ -42,11 +44,18 @@ type Service struct {
 	vectorID               string
 	eraseTelegramCache     func(context.Context, string, []int64) error
 	retirePayments         func(context.Context, string) error
+	retired                *retiredpayments.Store
 	now                    func() time.Time
 }
 
 func New(db *database.PlatformDB, dialect database.Dialect, obj storage.ObjectStorage, objectID string, vectors vectorstore.TenantEraser, vectorID string) *Service {
 	return &Service{db: db.Raw(), dialect: dialect, objects: obj, objectID: objectID, vectors: vectors, vectorID: vectorID, now: time.Now}
+}
+
+func (s *Service) UseRetiredPaymentKeys(keys *crypto.KeyRing) {
+	if s.dialect == database.DialectMySQL {
+		s.retired = retiredpayments.New(s.db, keys)
+	}
 }
 
 func (s *Service) UseTelegramCacheEraser(erase func(context.Context, string, []int64) error) {
@@ -346,6 +355,11 @@ func (s *Service) pruneFinances(ctx context.Context, logger *slog.Logger) {
 		}
 		if _, err := s.db.ExecContext(ctx, q, s.now().Unix()); err != nil && ctx.Err() == nil {
 			logger.WarnContext(ctx, "脱敏财务记录到期清理稍后重试")
+		}
+		if s.dialect == database.DialectMySQL {
+			if _, err := s.db.ExecContext(ctx, `DELETE FROM retired_payment_refs WHERE purge_after>0 AND purge_after<=? LIMIT 5000`, s.now().Unix()); err != nil && ctx.Err() == nil {
+				logger.WarnContext(ctx, "退役付款引用到期清理稍后重试")
+			}
 		}
 		timer.Reset(time.Hour)
 	}

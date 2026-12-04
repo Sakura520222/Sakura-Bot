@@ -284,6 +284,11 @@ func New(deps Deps) *Server {
 func OpenPaymentRouter(cfg *config.Config, billingSvc *billing.Service) *billing.PaymentRouter {
 	paymentRouter := billing.NewPaymentRouter(billingSvc)
 	if cfg != nil && cfg.Env != nil {
+		if cfg.IsSaaSMode() {
+			if keys, err := runtimeconfig.KeyRing(cfg, true); err == nil {
+				paymentRouter.UseRetiredPaymentKeys(keys)
+			}
+		}
 		for envKey, provName := range map[string]string{
 			"PAYMENT_WEBHOOK_SECRET_STRIPE": billing.PaymentProviderStripe,
 			"PAYMENT_WEBHOOK_SECRET_PADDLE": billing.PaymentProviderPaddle,

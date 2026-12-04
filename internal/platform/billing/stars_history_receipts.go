@@ -41,6 +41,12 @@ func (r *PaymentRouter) reconcileStarsEntry(ctx context.Context, bot int64, e st
 		return nil
 	}
 	tgt, err := r.starsHistoryOrder(ctx, bot, invoice, e.ID)
+	if errors.Is(err, sql.ErrNoRows) && e.Nanostars == 0 {
+		matched, retainedErr := r.recordRetiredStarsReceipt(ctx, bot, invoice, e.ID, e.Amount, refund)
+		if retainedErr != nil || matched {
+			return retainedErr
+		}
+	}
 	if errors.Is(err, sql.ErrNoRows) && invoice == "" {
 		if e.Nanostars != 0 || e.Amount < 1 || e.Amount > 1_000_000 {
 			return nil
