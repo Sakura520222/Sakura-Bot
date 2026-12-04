@@ -99,11 +99,13 @@ func (s *Store) processOne(ctx context.Context, log *slog.Logger) (worked bool, 
 		return false, err
 	}
 	defer tx.Rollback()
-	q := `SELECT tenant_id,community_id,asset_id,head_seq FROM event_partition_locks p WHERE head_seq<=tail_seq AND due_at>0 AND due_at<=? AND EXISTS (SELECT 1 FROM tenants t WHERE t.id=p.tenant_id AND t.status='active') ORDER BY due_at,asset_id LIMIT 1`
 	if s.dialect == database.DialectMySQL {
-		q += " FOR UPDATE SKIP LOCKED"
+		err = s.claimMySQLHead(ctx, tx, &h)
+	} else {
+		err = tx.QueryRowContext(ctx, `SELECT tenant_id,community_id,asset_id,head_seq FROM event_partition_locks p
+			WHERE head_seq<=tail_seq AND due_at>0 AND due_at<=? AND EXISTS (SELECT 1 FROM tenants t WHERE t.id=p.tenant_id AND t.status='active')
+			ORDER BY due_at,asset_id LIMIT 1`, s.now().UnixMilli()).Scan(&h.tenant, &h.community, &h.asset, &h.seq)
 	}
-	err = tx.QueryRowContext(ctx, q, s.now().UnixMilli()).Scan(&h.tenant, &h.community, &h.asset, &h.seq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -119,6 +121,62 @@ func (s *Store) processOne(ctx context.Context, log *slog.Logger) (worked bool, 
 		return true, err
 	}
 	return true, tx.Commit()
+}
+
+func (s *Store) claimMySQLHead(ctx context.Context, tx *sql.Tx, h *head) error {
+	// A locking range scan can lock rows before a sort applies LIMIT.
+	// Discover candidates without locks, then lock only exact partitions.
+	const batchSize = 16
+	type candidate struct {
+		head
+		due int64
+	}
+	var cursor candidate
+	now := s.now().UnixMilli()
+	for {
+		rows, err := tx.QueryContext(ctx, `SELECT p.tenant_id,p.community_id,p.asset_id,p.head_seq,p.due_at
+			FROM event_partition_locks p
+			WHERE p.head_seq<=p.tail_seq AND p.due_at>0 AND p.due_at<=?
+				AND (p.due_at,p.asset_id,p.tenant_id,p.community_id)>(?,?,?,?)
+				AND EXISTS (SELECT 1 FROM tenants t WHERE t.id=p.tenant_id AND t.status='active')
+			ORDER BY p.due_at,p.asset_id,p.tenant_id,p.community_id LIMIT ?`,
+			now, cursor.due, cursor.asset, cursor.tenant, cursor.community, batchSize)
+		if err != nil {
+			return err
+		}
+		ready := make([]candidate, 0, batchSize)
+		for rows.Next() {
+			var row candidate
+			if err := rows.Scan(&row.tenant, &row.community, &row.asset, &row.seq, &row.due); err != nil {
+				rows.Close()
+				return err
+			}
+			ready = append(ready, row)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		for _, row := range ready {
+			var seq int64
+			err := tx.QueryRowContext(ctx, `SELECT p.head_seq FROM event_partition_locks p FORCE INDEX (PRIMARY)
+				WHERE p.tenant_id=? AND p.community_id=? AND p.asset_id=?
+					AND p.head_seq=? AND p.head_seq<=p.tail_seq AND p.due_at=?
+					AND EXISTS (SELECT 1 FROM tenants t WHERE t.id=p.tenant_id AND t.status='active')
+				FOR UPDATE OF p SKIP LOCKED`, row.tenant, row.community, row.asset, row.seq, row.due).Scan(&seq)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			*h = row.head
+			return nil
+		}
+		if len(ready) < batchSize {
+			return sql.ErrNoRows
+		}
+		cursor = ready[len(ready)-1]
+	}
 }
 
 func rawRows(tx *sql.Tx) rowFn {

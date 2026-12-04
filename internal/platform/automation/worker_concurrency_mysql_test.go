@@ -3,8 +3,10 @@
 package automation
 
 import (
+	"bytes"
 	"context"
-	"io"
+	"database/sql"
+	"errors"
 	"log/slog"
 	"testing"
 	"time"
@@ -64,14 +66,18 @@ func TestMySQLWorkflowRuntimeProcessesIndependentPartitionsConcurrently(t *testi
 
 	workerCtx, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
+	var workerLog bytes.Buffer
 	go func() {
 		defer close(done)
-		st.Run(workerCtx, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		st.Run(workerCtx, slog.New(slog.NewTextHandler(&workerLog, nil)))
 	}()
 	defer func() {
 		stop()
 		select {
 		case <-done:
+			if t.Failed() && workerLog.Len() != 0 {
+				t.Log(workerLog.String())
+			}
 		case <-time.After(2 * time.Second):
 			t.Error("workflow runtime did not stop")
 		}
@@ -100,6 +106,22 @@ func TestMySQLWorkflowRuntimeProcessesIndependentPartitionsConcurrently(t *testi
 			case <-ticker.C:
 			}
 		}
+	}
+	probeDeadline, cancelProbe := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelProbe()
+	for {
+		probe, err := raw.BeginTx(probeDeadline, nil)
+		must(err)
+		var seq int64
+		err = probe.QueryRowContext(probeDeadline, `SELECT head_seq FROM event_partition_locks
+			WHERE tenant_id=? AND community_id=? AND asset_id=? FOR UPDATE SKIP LOCKED`,
+			firstAsset.TenantID, cid, firstAsset.ID).Scan(&seq)
+		must(probe.Rollback())
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		must(err)
+		time.Sleep(20 * time.Millisecond)
 	}
 	waitDone(independent)
 	for _, id := range []string{first, samePartition} {
