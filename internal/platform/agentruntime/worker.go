@@ -79,6 +79,9 @@ func (s *Store) workGate(ctx context.Context, tx *database.TenantTx, r Run) (Pol
 	if errors.Is(err, ErrDenied) || errors.Is(err, ErrMissing) {
 		return p, false, s.stop(ctx, tx, r, "blocked", reason(err))
 	}
+	if err == nil && s.now().UnixMilli() >= r.Deadline {
+		return p, false, s.stop(ctx, tx, r, "timed_out", "deadline")
+	}
 	return p, err == nil, err
 }
 func (s *Store) messages(ctx context.Context, tx *database.TenantTx, r Run, p Policy) ([]llm.Message, error) {
@@ -168,6 +171,14 @@ func (s *Store) execute(ctx context.Context, tx *database.TenantTx, r Run, p Pol
 			return s.stop(ctx, tx, r, "blocked", "approver_revoked")
 		}
 	}
+	if s.now().UnixMilli() >= r.Deadline {
+		return s.stop(ctx, tx, r, "timed_out", "deadline")
+	}
+	if tool.risk > 0 {
+		if err := tx.Savepoint(ctx); err != nil {
+			return err
+		}
+	}
 	output, err := tool.apply(ctx, s, tx, r, []byte(args))
 	if err != nil {
 		return err
@@ -177,6 +188,16 @@ func (s *Store) execute(ctx context.Context, tx *database.TenantTx, r Run, p Pol
 		return err
 	}
 	now := s.now().UnixMilli()
+	if now >= r.Deadline {
+		// A tool's own database write may have waited across the deadline.
+		// Roll back its side effects before recording the terminal run state.
+		if tool.risk > 0 {
+			if err := tx.RollbackToSavepoint(ctx); err != nil {
+				return err
+			}
+		}
+		return s.stop(ctx, tx, r, "timed_out", "deadline")
+	}
 	if _, err = tx.ExecContext(ctx, `UPDATE agent_steps SET state='executed',output=?,updated_at=? WHERE tenant_id=? AND run_id=? AND step_no=?`, string(untrusted), now, r.TenantID, r.ID, r.Step); err != nil {
 		return err
 	}
@@ -270,6 +291,10 @@ func (s *Store) ProcessOne(ctx context.Context) (bool, error) {
 		if err != nil {
 			return err
 		}
+		now := s.now()
+		if now.UnixMilli() >= r.Deadline {
+			return s.stop(ctx, tx, r, "timed_out", "deadline")
+		}
 		r.Step++
 		r.lease = database.NewUUIDv7Hex()
 		r.State = "planning"
@@ -285,11 +310,15 @@ func (s *Store) ProcessOne(ctx context.Context) (bool, error) {
 	if err != nil || call == nil {
 		return !slotBusy, err
 	}
+	workCtx := tenant.WithContext(ctx, tenant.Context{TenantID: tid, CommunityID: call.Run.CommunityID, ActorID: call.Run.Actor})
+	remaining := call.Run.Deadline - s.now().UnixMilli()
+	if remaining <= 0 {
+		return true, s.completePlan(workCtx, *call, PlanResult{}, nil)
+	}
 	if s.plan == nil {
 		return true, s.completePlan(ctx, *call, PlanResult{}, ErrUnavailable)
 	}
-	workCtx := tenant.WithContext(ctx, tenant.Context{TenantID: tid, CommunityID: call.Run.CommunityID, ActorID: call.Run.Actor})
-	planCtx, cancel := context.WithTimeout(workCtx, time.Duration(max(int64(1), call.Run.Deadline-s.now().UnixMilli()))*time.Millisecond)
+	planCtx, cancel := context.WithTimeout(workCtx, time.Duration(remaining)*time.Millisecond)
 	call.Authorize = func(checkCtx context.Context) error { return s.checkPlan(checkCtx, call.Run) }
 	go func() {
 		ticker := time.NewTicker(time.Second)
@@ -341,7 +370,11 @@ func (s *Store) checkPlan(ctx context.Context, expected Run) error {
 		if _, err = s.gate(ctx, tx, r); err != nil {
 			return err
 		}
-		until := min(r.Deadline, s.now().Add(planLease).UnixMilli())
+		now := s.now()
+		if now.UnixMilli() >= r.Deadline {
+			return ErrConflict
+		}
+		until := min(r.Deadline, now.Add(planLease).UnixMilli())
 		if until-r.available < planLease.Milliseconds()/3 {
 			return nil
 		}
@@ -366,6 +399,9 @@ func (s *Store) completePlan(ctx context.Context, in PlanInput, out PlanResult, 
 			return s.stop(ctx, tx, r, "failed", reason(modelErr))
 		}
 		now := s.now().UnixMilli()
+		if now >= r.Deadline {
+			return s.stop(ctx, tx, r, "timed_out", "deadline")
+		}
 		if len(out.Calls) == 0 && strings.TrimSpace(out.Text) != "" {
 			if _, err = tx.ExecContext(ctx, `UPDATE agent_steps SET state='answered',updated_at=? WHERE tenant_id=? AND run_id=? AND step_no=?`, now, r.TenantID, r.ID, r.Step); err != nil {
 				return err
@@ -397,15 +433,17 @@ func (s *Store) completePlan(ctx context.Context, in PlanInput, out PlanResult, 
 		if repeats != 0 {
 			return s.stop(ctx, tx, r, "blocked", "repeated_step")
 		}
-		state := "ready"
-		due := now
-		if t.risk == 3 {
-			state = "approval"
-			due = r.Deadline
-		}
 		target, validErr := s.validTool(ctx, tx, r, p, t, args)
 		if validErr != nil && !errors.Is(validErr, ErrDenied) && !errors.Is(validErr, ErrMissing) {
 			return validErr
+		}
+		now = s.now().UnixMilli()
+		if now >= r.Deadline {
+			return s.stop(ctx, tx, r, "timed_out", "deadline")
+		}
+		state, due := "ready", now
+		if t.risk == 3 {
+			state, due = "approval", r.Deadline
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE agent_steps SET state=?,tool_name=?,risk=?,arguments=?,output=?,signature=?,updated_at=?
 			WHERE tenant_id=? AND run_id=? AND step_no=?`, state, t.name, t.risk, string(args), target, sig, now, r.TenantID, r.ID, r.Step)
@@ -456,6 +494,9 @@ func (s *Store) recordDecision(ctx context.Context, tx *database.TenantTx, r Run
 		state, decision = "rejected", "rejected"
 	}
 	now := s.now().UnixMilli()
+	if now >= r.Deadline {
+		return ErrConflict
+	}
 	result, err := tx.ExecContext(ctx, `UPDATE agent_steps SET decision=?,decided_by=?,decided_at=?,state=?,updated_at=? WHERE tenant_id=? AND run_id=? AND step_no=? AND risk=3 AND state='approval' AND decision=''`, decision, actor, now, state, now, r.TenantID, r.ID, step)
 	if err != nil {
 		return err
@@ -463,6 +504,9 @@ func (s *Store) recordDecision(ctx context.Context, tx *database.TenantTx, r Run
 	if n, err := result.RowsAffected(); err != nil {
 		return err
 	} else if n != 1 {
+		return ErrConflict
+	}
+	if s.now().UnixMilli() >= r.Deadline {
 		return ErrConflict
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE agent_runs SET state=?,available_at=?,updated_at=? WHERE tenant_id=? AND id=?`, state, now, now, r.TenantID, r.ID)

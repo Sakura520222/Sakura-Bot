@@ -9,6 +9,8 @@ import (
 	"errors"
 	"log/slog"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
@@ -25,21 +27,32 @@ type head struct {
 }
 
 func (s *Store) Run(ctx context.Context, log *slog.Logger) {
-	archiveDone := make(chan struct{})
-	go func() {
-		defer close(archiveDone)
-		s.archiveWorker(ctx, log)
-	}()
-	defer func() { <-archiveDone }()
-	var scheduleCheck time.Time
+	var workers sync.WaitGroup
+	workers.Go(func() { s.archiveWorker(ctx, log) })
+	consumers := 1
+	if s.dialect == database.DialectMySQL {
+		consumers = 2
+	}
+	for range consumers {
+		workers.Go(func() { s.consume(ctx, log) })
+	}
+	defer workers.Wait()
+	schedule := time.NewTicker(time.Second)
+	defer schedule.Stop()
 	for ctx.Err() == nil {
-		if !s.now().Before(scheduleCheck) {
-			_, err := s.TickSchedule(ctx)
-			if err != nil && ctx.Err() == nil {
-				log.WarnContext(ctx, "定时工作流调度失败", "error", err)
-			}
-			scheduleCheck = s.now().Add(time.Second)
+		if _, err := s.TickSchedule(ctx); err != nil && ctx.Err() == nil {
+			log.WarnContext(ctx, "定时工作流调度失败", "error", err)
 		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-schedule.C:
+		}
+	}
+}
+
+func (s *Store) consume(ctx context.Context, log *slog.Logger) {
+	for ctx.Err() == nil {
 		worked, err := s.processOne(ctx, log)
 		if worked && err == nil {
 			continue
@@ -72,7 +85,12 @@ func (s *Store) processOne(ctx context.Context, log *slog.Logger) (worked bool, 
 		ctx = logging.WithSubject(ctx, h.tenant, h.community, h.actor)
 		log.WarnContext(ctx, "自动化工作流稍后重试", "error", err)
 	}()
-	tx, err := s.db.Raw().BeginTx(ctx, nil)
+	var options *sql.TxOptions
+	if s.dialect == database.DialectMySQL {
+		// Lock the chosen partition, and read current authorization on each query.
+		options = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := s.db.Raw().BeginTx(ctx, options)
 	if err != nil {
 		return false, err
 	}
@@ -108,25 +126,35 @@ func rawRows(tx *sql.Tx) rowFn {
 func (s *Store) advance(ctx context.Context, tx *sql.Tx, h *head) error {
 	var enabled bool
 	var policy, raw []byte
-	var actor, branch, approval, kind, title, state string
+	var actor, branch, approval, kind, sourceKey, title, state string
 	var msg, revision int64
-	err := tx.QueryRowContext(ctx, `SELECT r.id,r.state,r.step,r.branch,r.approved_by,v.author_id,v.definition,latest.definition,w.enabled,e.kind,e.message_id,e.revision,m.title
+	err := tx.QueryRowContext(ctx, `SELECT r.id,r.state,r.step,r.branch,r.approved_by,v.author_id,v.definition,latest.definition,w.enabled,e.kind,e.source_key,e.message_id,e.revision,m.title
 		FROM event_outbox e JOIN workflow_runs r ON r.id=e.public_id AND r.tenant_id=e.tenant_id
 		JOIN workflows w ON w.id=e.workflow_id AND w.tenant_id=e.tenant_id
 		JOIN workflow_versions v ON v.workflow_id=w.id AND v.tenant_id=w.tenant_id AND v.version=e.version
 		JOIN workflow_versions latest ON latest.workflow_id=w.id AND latest.tenant_id=w.tenant_id AND latest.version=w.version
 		JOIN managed_chats m ON m.id=e.asset_id AND m.tenant_id=e.tenant_id AND m.community_id=e.community_id
 		WHERE e.tenant_id=? AND e.community_id=? AND e.asset_id=? AND e.seq=?`, h.tenant, h.community, h.asset, h.seq).
-		Scan(&h.run, &state, &h.step, &branch, &approval, &actor, &raw, &policy, &enabled, &kind, &msg, &revision, &title)
+		Scan(&h.run, &state, &h.step, &branch, &approval, &actor, &raw, &policy, &enabled, &kind, &sourceKey, &msg, &revision, &title)
 	if err != nil {
 		return err
 	}
 	h.actor = actor
 	ctx = logging.WithOperation(ctx, h.run, "")
-	ctx = logging.WithSubject(ctx, h.tenant, h.community, h.actor)
 	if !enabled || state == "cancelled" {
 		return s.finish(ctx, tx, *h, "cancelled")
 	}
+	if kind == Manual || kind == External {
+		// Both entry points persist the authenticated actor as the first
+		// component of their existing per-actor idempotency key.
+		initiator, key, ok := strings.Cut(sourceKey, ".")
+		if !ok || len(initiator) != 32 || strings.Trim(initiator, "0123456789abcdef") != "" || !manualKey.MatchString(key) {
+			return s.finish(ctx, tx, *h, "cancelled")
+		}
+		h.actor = initiator
+	}
+	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: h.tenant, CommunityID: h.community, ActorID: h.actor})
+	ctx = logging.WithSubject(ctx, h.tenant, h.community, h.actor)
 	var def, latest Definition
 	if err = json.Unmarshal(raw, &def); err != nil {
 		return err
@@ -143,6 +171,17 @@ func (s *Store) advance(ctx context.Context, tx *sql.Tx, h *head) error {
 	}
 	if !ok {
 		return s.finish(ctx, tx, *h, "cancelled")
+	}
+	if h.actor != actor || kind == External {
+		// Keep the author and approval policies separate. An external
+		// credential may only be exercised by a live community manager.
+		allowed, err := memberAllowed(ctx, rawRows(tx), h.tenant, h.community, h.actor, kind == External)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return s.finish(ctx, tx, *h, "cancelled")
+		}
 	}
 	sample := title
 	if businessKind(kind) {

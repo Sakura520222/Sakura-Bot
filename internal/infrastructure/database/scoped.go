@@ -172,6 +172,24 @@ func (t *TenantTx) ExecContext(ctx context.Context, query string, args ...any) (
 	return t.tx.ExecContext(ctx, query, args...)
 }
 
+// Savepoint records a rollback point inside the current tenant transaction.
+func (t *TenantTx) Savepoint(ctx context.Context) error {
+	if err := t.verifyCtx(ctx); err != nil {
+		return err
+	}
+	_, err := t.tx.ExecContext(ctx, "SAVEPOINT sakura_tenant_checkpoint")
+	return err
+}
+
+// RollbackToSavepoint undoes work after Savepoint without releasing the transaction.
+func (t *TenantTx) RollbackToSavepoint(ctx context.Context) error {
+	if err := t.verifyCtx(ctx); err != nil {
+		return err
+	}
+	_, err := t.tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT sakura_tenant_checkpoint")
+	return err
+}
+
 // Commit 提交事务。
 func (t *TenantTx) Commit() error { return t.tx.Commit() }
 

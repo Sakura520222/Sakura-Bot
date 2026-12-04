@@ -371,7 +371,7 @@ func (s *Store) start(ctx context.Context, cid, id, asset, key, kind string) (st
 	}
 	var run string
 	err = s.db.Scoped().WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
-		ok, err := memberAllowed(ctx, tx.QueryRowContext, tc.TenantID, cid, tc.ActorID, false)
+		ok, err := memberAllowed(ctx, tx.QueryRowContext, tc.TenantID, cid, tc.ActorID, kind == External)
 		if err != nil {
 			return err
 		}

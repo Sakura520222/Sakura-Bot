@@ -97,6 +97,9 @@ func (s *Store) TelegramDecision(ctx context.Context, tgID int64, ref, expectedA
 			return err
 		}
 		if decision == nil {
+			if s.now().UnixMilli() >= r.Deadline {
+				return ErrConflict
+			}
 			return nil
 		}
 		return s.recordDecision(ctx, tx, r, o.Actor, step, *decision)

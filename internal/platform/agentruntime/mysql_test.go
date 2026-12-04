@@ -55,6 +55,9 @@ func TestMySQLAgentExecution(t *testing.T) {
 	t.Run("workflow", func(t *testing.T) {
 		exerciseAgent(t, seedMySQLAgentTenant(t, db, s, repo, "agent-owner", -1007778880777))
 	})
+	t.Run("deadline_savepoint", func(t *testing.T) {
+		exerciseAgentApprovalDeadline(t, seedMySQLAgentTenant(t, db, s, repo, "agent-deadline", -1007778880780), false, 4)
+	})
 	t.Run("tenant_isolation", func(t *testing.T) {
 		local := seedMySQLAgentTenant(t, db, s, repo, "agent-local", -1007778880778)
 		foreign := seedMySQLAgentTenant(t, db, s, repo, "agent-foreign", -1007778880779)
