@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `cd6faf8cb6e7`（V81，见 §5.134）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `d4f4a8a13fbb`（V81，见 §5.135）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
 >
-> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点及 V81 迁移演练见 §5.134，完整应用回切演练见 §5.122。
+> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点见 §5.135，V81 迁移演练见 §5.134，完整应用回切演练见 §5.122。
 
 ---
 
@@ -1438,6 +1438,13 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - `272aea7` 在已有平台财务对账页加入「注销后凭证」，按所选 UTC 日期显示最近 50 条有效证据。凭证显示渠道、类型、金额币种、接收时间和匿名编号。余额、实际收退款汇总和 CSV 使用原有账务来源。九项后端定向回归、全仓租户 SQL 检查、四语种与 WebUI 构建通过。Stripe、Paddle、Stars 使用合成签名和模拟渠道。实际隔离 MySQL 跑完整租户擦除，验证密钥轮换、重复事件、期限检查和另一租户的订单保留。V81 起建档的订单可精确回查，先前已物理擦除的订单缺对应摘要。真实商户交易仍待授权验收。日志位于 `/root/sakura-v81-retired-payments.dD2tmk/`。
 - 隔离演练从实际上一个镜像迁移至 V80，再由候选升级至 V81。旧财务留存保持一致，上一镜像的迁移命令可读取 V81，并保留新匿名引用。回调匹配由 V81 应用提供。
 - 2026-12-04 08:22（北京时间）在 `server` 原生产服务部署 `sakura-bot:saas-inplace-next-272aea729b38`，数据库版本 V81。镜像 ID `sha256:43c01437c3148aac493372e39424e7f309d9a7c551facc303730ed554755afc1`，运行版本 `cd6faf8cb6e70fe26d3e1ca836f5a133ea575cb72dbcf2848d6021a5b8a5a8e4`，回滚点位于 `/root/Sakura-Bot/backups/retired-payments-v81-t88hs1sl`。公网登录与入口脚本返回 200，匿名财务对账返回 401。MySQL、Redis、Qdrant 就绪，容器重启 0 次。生产退役付款引用为零，主 Bot 上游待投递为零。临时容器和作业单元均已回收。
+
+## 5.135 工作流跨会话并行与 Agent 过期阻断
+
+- `94dfc20` 将每个 MySQL 工作进程的工作流执行循环从一个增加到两个。独立调度循环负责 Cron。出箱仍以数据库分区行锁保护队首，动作、步骤和队首推进在同一事务提交。真实 MySQL 回归先锁住频道 A 的标签写入，确认同一工作进程在锁释放前完成频道 B。A 的两个任务保留原顺序，三个动作各提交一次。
+- 手动和外部触发的工作流使用现有事件记录恢复发起人，再校验发起人、作者及适用的批准权限。运行中撤权会阻止下一步。MySQL 执行事务按每条查询读取最新已提交数据。既有外部事件保留发起人和去重摘要。单独撤销 API Key 会阻止新请求，已经入队的任务仍按发起人当前权限判断。
+- Agent 在审批落库、调用模型、记录模型回复及应用工具时复验截止时间。SQL 工具写入跨过截止时间时回滚到同一租户事务中的保存点，然后记录超时。在隔离 MySQL 和 SQLite 验证超时后原草稿仍在。工作流、Agent 共九项定向测试和全仓租户 SQL 门禁通过。日志位于 `/root/sakura-v81-workflow-runtime.lkTBMk/`。
+- 2026-12-04 08:47（北京时间）在 `server` 核实原生产服务运行 `sakura-bot:saas-inplace-next-94dfc2013aa3`，镜像 ID `sha256:1b1b79423f8a7f2a6711e611115e71aece3913ff2f9ca7c1f5b75427dcc03ddb`，运行版本 `d4f4a8a13fbb2d9eac9272cfa8ae15fb391273b062e020b92d8a01937fd2a31d`，数据库 V81。原 WebUI 登录和入口脚本返回 200，三项存储依赖就绪，容器重启 0 次。主 Bot Webhook 上游待投递为零，QA Worker 活跃。回滚点位于 `/root/Sakura-Bot/backups/workflow-runtime-v81-4scept_9`，验证用容器和作业已退出。
 
 ## 6. 验证命令速查（供接手者复核）
 
