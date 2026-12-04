@@ -180,6 +180,8 @@ func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
 			}
 			answers.Add(1)
 			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case "/bot139:synthetic/sendMessage":
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":123}}`)
 		default:
 			t.Error("unexpected fake Telegram call", r.URL.Path)
 			w.WriteHeader(404)
@@ -626,6 +628,13 @@ func testOriginalBridge(t *testing.T, db *sql.DB, d database.Dialect) {
 	if e = q.ActivateNative(ctx, func(context.Context) error { return errors.New("remote webhook active") }); e == nil {
 		t.Fatal("enabled duplicate receiver")
 	}
+	if e = q.ActivateNative(ctx, func(context.Context) error { return nil }); !errors.Is(e, originalwebhook.ErrHostedInboxNotDrained) {
+		t.Fatal("rollback did not wait for the hosted picker", e)
+	}
+	if worked, err := rt.processOne(ctx, " AND i.update_id=?", 98); err != nil || !worked {
+		t.Fatal("the outgoing worker did not drain its hosted picker", worked, err)
+	}
+	count(1, "SELECT COUNT(*) FROM telegram_webhook_inbox WHERE bot_id=? AND update_id=98 AND status='done'", botID)
 	if e = q.ActivateNative(ctx, func(context.Context) error { return nil }); e != nil {
 		t.Fatal(e)
 	}

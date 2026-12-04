@@ -94,7 +94,14 @@ func (s *Server) handleWebhookRetry(w http.ResponseWriter, r *http.Request) {
 		writeV1Error(w, 400, "INVALID_UPDATE_ID", "无效的 Telegram 更新编号", nil)
 		return
 	}
-	ok, err := s.webhookQueue(r.PathValue("account_id")).RetryFailed(r.Context(), id)
+	q := s.webhookQueue(r.PathValue("account_id"))
+	isSaaS := s.deployMode() == deployModeSaaS
+	var ok bool
+	if isSaaS {
+		ok, err = q.RetryFailedAudited(r.Context(), id, s.rbacSubject(r).UserID)
+	} else {
+		ok, err = q.RetryFailed(r.Context(), id)
+	}
 	if err != nil {
 		writeV1Error(w, 503, "WEBHOOK_QUEUE_WRITE_FAILED", "重新入队失败", nil)
 		return
@@ -103,6 +110,8 @@ func (s *Server) handleWebhookRetry(w http.ResponseWriter, r *http.Request) {
 		writeV1Error(w, 409, "WEBHOOK_REPLAY_UNAVAILABLE", "此任务已处理、已过期或不支持安全重试", nil)
 		return
 	}
-	s.recordAudit(r, "telegram.webhook.retry", r.PathValue("account_id"), "update_id="+strconv.FormatInt(id, 10), true, "重新投递失败任务", 0)
+	if !isSaaS {
+		s.recordAudit(r, "telegram.webhook.retry", r.PathValue("account_id"), "update_id="+strconv.FormatInt(id, 10), true, "重新投递失败任务", 0)
+	}
 	writeV1OK(w, 200, map[string]bool{"queued": true}, "")
 }

@@ -6,6 +6,8 @@ package webapi
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -94,6 +96,101 @@ func requireMetrics(t *testing.T, body string, samples []string) {
 		if !strings.Contains(body, sample+"\n") {
 			t.Errorf("missing metrics sample %q", sample)
 		}
+	}
+}
+
+func TestMetricsRemainAvailableWithoutDatabase(t *testing.T) {
+	raw, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	raw.SetMaxOpenConns(1)
+	// The first query succeeds. A later failure must not export the partially
+	// populated schema, queue or billing sample.
+	if _, err = raw.Exec("CREATE TABLE schema_migrations(version INTEGER); INSERT INTO schema_migrations VALUES(82)"); err != nil {
+		t.Fatal(err)
+	}
+	s := New(Deps{Config: newTestConfigWithEnv(t, "SAKURA_METRICS_TOKEN=metrics-fixture\n"), DB: &db.Manager{DB: raw}})
+	webTestResponse(t, s, "GET", "/api/health/live", "", "", 200)
+	request := httptest.NewRequest("GET", "/metrics", nil)
+	request.Header.Set("Authorization", "Bearer metrics-fixture")
+	response := httptest.NewRecorder()
+	s.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), "text/plain;") {
+		t.Fatalf("metrics not available during SQL failure: %d %s", response.Code, response.Body)
+	}
+	body := response.Body.String()
+	requireMetrics(t, body, []string{
+		"sakura_http_requests_total",
+		"sakura_http_inflight",
+		"sakura_http_duration_seconds_total",
+		`sakura_http_request_duration_seconds_count{surface="system"} 1`,
+		"sakura_operations_snapshot_up 0",
+	})
+	for _, name := range []string{"sakura_schema_version", "sakura_runtime_config_version", "sakura_telegram_backlog",
+		"sakura_workflow_backlog_partitions", "sakura_billing_reserved_exposure_micros"} {
+		if strings.Contains(body, name) {
+			t.Errorf("unavailable SQL metric %s was emitted", name)
+		}
+	}
+}
+
+func TestOperationsMetricCacheBacksOffFailedRefresh(t *testing.T) {
+	var cache operationsMetricCache[int]
+	var calls atomic.Int32
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	started, release := make(chan struct{}), make(chan struct{})
+	refreshDone := make(chan error, 1)
+	dbFailure := errors.New("fixture SQL outage")
+	load := func(ctx context.Context) (int, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}
+		return 42, dbFailure
+	}
+	go func() {
+		_, err := cache.read(ctx, load)
+		refreshDone <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("refresh did not start")
+	}
+	waitCtx, stopWait := context.WithCancel(ctx)
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, err := cache.read(waitCtx, load)
+		waiterDone <- err
+	}()
+	stopWait()
+	select {
+	case err := <-waiterDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("canceled caller was blocked behind the refresh")
+	}
+	close(release)
+	if err := <-refreshDone; !errors.Is(err, dbFailure) {
+		t.Fatalf("refresh: %v", err)
+	}
+	if value, err := cache.read(ctx, load); value != 0 || !errors.Is(err, dbFailure) || calls.Load() != 1 {
+		t.Fatalf("failed refresh was retried or yielded a partial sample: %d, %v (%d calls)", value, err, calls.Load())
+	}
+	cache.mu.Lock()
+	cache.validUntil = time.Time{}
+	cache.mu.Unlock()
+	if value, err := cache.read(ctx, func(context.Context) (int, error) { return 7, nil }); err != nil || value != 7 {
+		t.Fatalf("sample did not recover when the failure backoff expired: %d, %v", value, err)
 	}
 }
 
@@ -213,9 +310,9 @@ func TestMySQLOperationsScrapeV60(t *testing.T) {
 	})
 	exec("UPDATE billing_accounts SET reserved_exposure_micros=250 WHERE tenant_id=?", tid)
 	requireMetrics(t, scrape(ctx), []string{"sakura_billing_reserved_exposure_micros 113"})
-	s.ops.scrapeMu.Lock()
-	s.ops.scrape.at = time.Now().Add(-16 * time.Second)
-	s.ops.scrapeMu.Unlock()
+	s.ops.scrape.mu.Lock()
+	s.ops.scrape.validUntil = time.Time{}
+	s.ops.scrape.mu.Unlock()
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	partial := scrape(canceled)

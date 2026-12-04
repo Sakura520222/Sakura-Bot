@@ -13,7 +13,10 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
 )
 
-type fakeWebhookQueue struct{ replayed int64 }
+type fakeWebhookQueue struct {
+	replayed int64
+	actor    string
+}
 
 func (*fakeWebhookQueue) AccountID() string { return "main" }
 func (*fakeWebhookQueue) Counts(context.Context) (map[string]int64, error) {
@@ -28,6 +31,14 @@ func (q *fakeWebhookQueue) RetryFailed(_ context.Context, id int64) (bool, error
 		return true, nil
 	}
 	return false, nil
+}
+
+func (q *fakeWebhookQueue) RetryFailedAudited(ctx context.Context, id int64, actor string) (bool, error) {
+	ok, err := q.RetryFailed(ctx, id)
+	if ok {
+		q.actor = actor
+	}
+	return ok, err
 }
 
 func TestWebhookQueueOperatorPermissions(t *testing.T) {
@@ -55,6 +66,10 @@ func TestWebhookQueueOperatorPermissions(t *testing.T) {
 	}
 	if req("POST", "main", "-1", true) != 400 || req("POST", "main", "17", true) != 409 || req("POST", "main", "16", true) != 200 || q.replayed != 16 {
 		t.Fatal("retry status")
+	}
+	s.deps.Config = newTestConfigWithEnv(t, "SAKURA_DEPLOY_MODE=saas\n")
+	if req("POST", "main", "16", true) != 200 || q.actor != "owner" {
+		t.Fatal("SaaS retry did not require auditing the authorized actor")
 	}
 }
 

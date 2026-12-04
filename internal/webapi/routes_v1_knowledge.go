@@ -27,18 +27,19 @@ type privateKnowledge struct {
 	backend          string
 }
 
-func (s *Server) vectorReadiness(ctx context.Context) (configured, ready bool) {
+func (s *Server) vectorReadiness(ctx context.Context) string {
 	var qdrant *vectorstore.Qdrant
 	if s.privateIndex != nil {
 		qdrant, _ = s.privateIndex.store.(*vectorstore.Qdrant)
 	}
 	if qdrant == nil {
 		cfg := s.deps.Config
-		return cfg != nil && cfg.Env != nil && strings.TrimSpace(cfg.Env.Get(config.KeyQdrantURL)) != "", false
+		if cfg != nil && cfg.Env != nil && strings.TrimSpace(cfg.Env.Get(config.KeyQdrantURL)) != "" {
+			return "missing"
+		}
+		return ""
 	}
-	ping, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	return true, qdrant.CheckReady(ping) == nil
+	return dependencyReadiness(qdrant.CheckReady(ctx))
 }
 
 func newPrivateKnowledge(cfg *config.Config) (*privateKnowledge, error) {

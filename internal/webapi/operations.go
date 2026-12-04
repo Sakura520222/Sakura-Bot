@@ -24,12 +24,66 @@ type operationsStats struct {
 	total    atomic.Uint64
 	active   atomic.Int64
 	duration atomic.Uint64
-	mu       sync.Mutex
-	cache    operationsSample
+	base     operationsMetricCache[operationsSample]
 	latency  [len(httpSurfaces)]httpLatencyHistogram
-	scrapeMu sync.Mutex
-	scrape   operationsScrape
+	scrape   operationsMetricCache[operationsScrape]
 }
+
+type operationsMetricCache[T any] struct {
+	mu         sync.Mutex
+	value      T
+	err        error
+	validUntil time.Time
+	refreshing chan struct{}
+}
+
+// Allow one refresh to query SQL without holding the state mutex. Other
+// callers can still cancel, and failures briefly suppress repeated queries.
+func (c *operationsMetricCache[T]) read(ctx context.Context, load func(context.Context) (T, error)) (T, error) {
+	var zero T
+	for {
+		c.mu.Lock()
+		started := time.Now()
+		if started.Before(c.validUntil) {
+			v, err := c.value, c.err
+			c.mu.Unlock()
+			return v, err
+		}
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return zero, err
+		}
+		if refreshing := c.refreshing; refreshing != nil {
+			c.mu.Unlock()
+			select {
+			case <-refreshing:
+				continue
+			case <-ctx.Done():
+				return zero, ctx.Err()
+			}
+		}
+		refreshing := make(chan struct{})
+		c.refreshing = refreshing
+		c.mu.Unlock()
+
+		v, err := load(ctx)
+		expires := started.Add(15 * time.Second)
+		if err != nil {
+			v = zero
+			expires = time.Now().Add(2 * time.Second)
+		}
+		c.mu.Lock()
+		// An individual scrape ending early says nothing about SQL health.
+		if ctx.Err() == nil {
+			c.value, c.err, c.validUntil = v, err, expires
+		}
+		c.refreshing = nil
+		close(refreshing)
+		c.mu.Unlock()
+		return v, err
+	}
+}
+
 type operationsSample struct {
 	At          int64 `json:"sampled_at"`
 	Schema      int64 `json:"schema_version"`
@@ -41,12 +95,11 @@ type operationsSample struct {
 }
 
 func (s *Server) sampleOperations(ctx context.Context) (operationsSample, error) {
-	s.ops.mu.Lock()
-	defer s.ops.mu.Unlock()
+	return s.ops.base.read(ctx, s.queryOperations)
+}
+
+func (s *Server) queryOperations(ctx context.Context) (operationsSample, error) {
 	now := time.Now()
-	if s.ops.cache.At > 0 && now.Unix()-s.ops.cache.At < 15 {
-		return s.ops.cache, nil
-	}
 	var v operationsSample
 	if s.deps.DB == nil || s.deps.DB.DB == nil {
 		return v, errors.New("missing database")
@@ -76,7 +129,6 @@ func (s *Server) sampleOperations(ctx context.Context) (operationsSample, error)
 		}
 	}
 	v.At = now.Unix()
-	s.ops.cache = v
 	return v, nil
 }
 func (s *Server) handleOperations(w http.ResponseWriter, r *http.Request) {
@@ -112,32 +164,39 @@ func (s *Server) prometheus(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(401)
 		return
 	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	writeMetrics := func(samples []operationsMetric) {
+		for _, samp := range samples {
+			fmt.Fprintf(w, "# TYPE %s %s\n%s %v\n", samp.name, samp.kind, samp.name, samp.value)
+		}
+	}
+	writeMetrics([]operationsMetric{
+		{"sakura_http_requests_total", "counter", s.ops.total.Load()}, {"sakura_http_inflight", "gauge", s.ops.active.Load()},
+		{"sakura_http_duration_seconds_total", "counter", float64(s.ops.duration.Load()) / 1e9},
+	})
+	s.ops.writeHTTPLatency(w)
 	v, err := s.sampleOperations(r.Context())
 	if err != nil {
-		w.WriteHeader(503)
+		writeMetrics([]operationsMetric{{"sakura_operations_snapshot_up", "gauge", 0}})
 		return
 	}
-	scrape, scrapeErr := s.sampleOperationsScrape(r.Context())
 	stats := s.deps.DB.DB.Stats()
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	for _, samp := range []struct {
-		name, kind string
-		value      any
-	}{
-		{"sakura_http_requests_total", "counter", s.ops.total.Load()}, {"sakura_http_inflight", "gauge", s.ops.active.Load()},
-		{"sakura_http_duration_seconds_total", "counter", float64(s.ops.duration.Load()) / 1e9}, {"sakura_db_open_connections", "gauge", stats.OpenConnections},
+	writeMetrics([]operationsMetric{
+		{"sakura_db_open_connections", "gauge", stats.OpenConnections},
 		{"sakura_db_in_use_connections", "gauge", stats.InUse}, {"sakura_schema_version", "gauge", v.Schema},
 		{"sakura_runtime_config_version", "gauge", v.Runtime}, {"sakura_inference_reviews", "gauge", v.Review},
 		{"sakura_webhook_backlog", "gauge", v.Deliveries}, {"sakura_workflow_backlog_partitions", "gauge", v.Partitions}, {"sakura_tenant_erasure_jobs", "gauge", v.Offboarding},
-	} {
-		fmt.Fprintf(w, "# TYPE %s %s\n%s %v\n", samp.name, samp.kind, samp.name, samp.value)
-	}
-	s.ops.writeHTTPLatency(w)
-	fmt.Fprintln(w, "# TYPE sakura_operations_snapshot_up gauge")
+	})
+	scrape, scrapeErr := s.sampleOperationsScrape(r.Context())
 	if scrapeErr != nil {
-		fmt.Fprintln(w, "sakura_operations_snapshot_up 0")
+		writeMetrics([]operationsMetric{{"sakura_operations_snapshot_up", "gauge", 0}})
 		return
 	}
-	fmt.Fprintln(w, "sakura_operations_snapshot_up 1")
+	writeMetrics([]operationsMetric{{"sakura_operations_snapshot_up", "gauge", 1}})
 	scrape.write(w)
+}
+
+type operationsMetric struct {
+	name, kind string
+	value      any
 }

@@ -93,6 +93,9 @@ func (q *Queue) PrepareWebhook(ctx context.Context, endpoint string, remote func
 	case backlogRequiresObservation:
 		return fmt.Errorf("main Bot has %d pending updates and lacks 24 hours of continuous native receipts", state.Pending)
 	}
+	if err := q.requireHostedInboxDrained(ctx, tx, "main-native"); err != nil {
+		return err
+	}
 	hash := sha256.Sum256([]byte(endpoint))
 	if _, err := tx.ExecContext(ctx, `INSERT INTO main_bot_webhook_handover
 		(bot_id,endpoint_sha256,native_generation_ms,observed_since_ms,heartbeat_ms,expires_ms) VALUES(?,?,?,?,?,?)

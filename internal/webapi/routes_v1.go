@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
@@ -161,44 +162,66 @@ func (s *Server) handleHealthLive(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleHealthReady(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	checks := map[string]string{"service": "ok"}
-	ready := true
+	type result struct{ name, status string }
+	results := make(chan result, 3)
+	pending := 0
+	probe := func(name string, timeout time.Duration, check func(context.Context) string) {
+		pending++
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		var once sync.Once
+		report := func(status string) { once.Do(func() { results <- result{name, status} }) }
+		// Bound the response even if a driver still has a socket timeout pending.
+		stop := context.AfterFunc(ctx, func() { report("unreachable") })
+		go func() {
+			defer cancel()
+			status := check(ctx)
+			stop()
+			if ctx.Err() != nil {
+				status = "unreachable"
+			}
+			report(status)
+		}()
+	}
 	if s.deps.DB != nil && s.deps.DB.DB != nil {
-		pingCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-		defer cancel()
-		if err := s.deps.DB.DB.PingContext(pingCtx); err != nil {
-			checks["mysql"] = "unreachable"
-			ready = false
-		} else {
-			checks["mysql"] = "ok"
+		probe("mysql", 3*time.Second, func(ctx context.Context) string {
+			return dependencyReadiness(s.deps.DB.DB.PingContext(ctx))
+		})
+	} else if s.deps.ControlPlane || s.deployMode() == deployModeSaaS {
+		checks["mysql"] = "missing"
+	}
+	if s.deps.Cache.Client() != nil {
+		probe("redis", 2*time.Second, func(ctx context.Context) string {
+			return dependencyReadiness(s.deps.Cache.Ping(ctx))
+		})
+	} else if cfg := s.deps.Config; cfg != nil && cfg.Env != nil && strings.TrimSpace(cfg.Env.Get("REDIS_URL")) != "" {
+		checks["redis"] = "missing"
+	}
+	probe("qdrant", 2*time.Second, s.vectorReadiness)
+	for range pending {
+		r := <-results
+		if r.status != "" {
+			checks[r.name] = r.status
 		}
 	}
-	if s.deps.Cache != nil {
-		ping, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		err := s.deps.Cache.Ping(ping)
-		cancel()
-		if err != nil {
-			checks["redis"] = "unreachable"
-			ready = false
-		} else {
-			checks["redis"] = "ok"
+	for _, status := range checks {
+		if status != "ok" {
+			writeV1Error(w, http.StatusServiceUnavailable, "SERVICE_NOT_READY", "核心依赖尚未就绪", checks)
+			return
 		}
-	}
-	if configured, reachable := s.vectorReadiness(r.Context()); configured {
-		checks["qdrant"] = "ok"
-		if !reachable {
-			checks["qdrant"] = "unreachable"
-			ready = false
-		}
-	}
-	if !ready {
-		writeV1Error(w, http.StatusServiceUnavailable, "SERVICE_NOT_READY", "核心依赖尚未就绪", checks)
-		return
 	}
 	writeV1OK(w, http.StatusOK, map[string]any{
 		"status": "ready",
 		"checks": checks,
 	}, "")
+}
+
+func dependencyReadiness(err error) string {
+	if err != nil {
+		return "unreachable"
+	}
+	return "ok"
 }
 
 // resolveRequestAuth 按优先级解析当前请求身份：

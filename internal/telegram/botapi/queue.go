@@ -12,6 +12,7 @@ type DeliveryIssue struct {
 	Kind      string `json:"kind"`
 	Attempts  int    `json:"attempts"`
 	Retryable bool   `json:"retryable"`
+	TraceID   string `json:"trace_id,omitempty"`
 }
 
 type QueueOperations interface {
@@ -19,4 +20,5 @@ type QueueOperations interface {
 	Counts(context.Context) (map[string]int64, error)
 	RecentIssues(context.Context) ([]DeliveryIssue, error)
 	RetryFailed(context.Context, int64) (bool, error)
+	RetryFailedAudited(context.Context, int64, string) (bool, error)
 }

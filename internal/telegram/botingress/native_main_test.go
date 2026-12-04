@@ -24,6 +24,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/managedguard"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/originalwebhook"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 	"github.com/go-sql-driver/mysql"
 )
@@ -97,6 +98,9 @@ func TestMySQLInPlaceMainMTProtoRouting(t *testing.T) {
 	}
 	if r.Handler != nil || r.publicURL != "" {
 		t.Fatal("MTProto runtime must have no main webhook")
+	}
+	if e = originalwebhook.New(database.NewPlatformDB(db), 123, nil, originalwebhook.Policy{}).ActivateNative(ctx, nil); e != nil {
+		t.Fatal(e)
 	}
 	started, cancel := context.WithTimeout(ctx, 60*time.Millisecond)
 	if e = r.Run(started); e != nil {

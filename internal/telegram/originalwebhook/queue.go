@@ -457,7 +457,7 @@ func (q *Queue) Run(ctx context.Context, deliver Deliver, log *slog.Logger) erro
 // ActivateNative returns the transport fence to the holder of the original
 // MTProto session after the upstream Webhook is removed and its queue drained.
 func (q *Queue) ActivateNative(ctx context.Context, check func(context.Context) error) error {
-	tx, e := q.db.BeginTx(ctx, nil)
+	tx, e := q.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if e != nil {
 		return e
 	}
@@ -484,6 +484,11 @@ func (q *Queue) ActivateNative(ctx context.Context, check func(context.Context) 
 		}
 		if pending > 0 {
 			return errors.New("drain pending original Webhook deliveries before enabling MTProto updates")
+		}
+	}
+	if old == "webhook" {
+		if e = q.requireHostedInboxDrained(ctx, tx, "main"); e != nil {
+			return e
 		}
 	}
 	_, e = tx.ExecContext(ctx, "UPDATE main_bot_transport SET mode='mtproto',changed_ms=? WHERE bot_id=?", time.Now().UnixMilli(), q.bot)

@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/automation"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/integrations"
@@ -99,4 +102,76 @@ func TestMySQLExternalWorkflowHTTPStopsRevokedGeneration(t *testing.T) {
 	if actions != 1 {
 		t.Fatalf("expected one action, got %d", actions)
 	}
+
+	t.Run("verified_access_scope", func(t *testing.T) {
+		must := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, token, err := keys.CreateKey(ctx, cid, "Asset audit fixture", []string{"assets.read"}, 0)
+		must(err)
+		// Keep the public key ID valid, and invalidate only the secret.
+		badToken := token[:len(token)-1] + "0"
+		if badToken == token {
+			badToken = token[:len(token)-1] + "1"
+		}
+		opts := logging.DefaultMainOptions()
+		opts.BaseLogFilePath = filepath.Join(t.TempDir(), "external.log")
+		opts.LogToConsole = false
+		logger, handler, logPath, err := logging.SetupMain(opts)
+		must(err)
+		defer handler.Close()
+		server := New(Deps{
+			Config: webTestConfig(t), Logger: logger, TenantRepo: repo, Integrations: keys,
+		})
+		const forgedTrace = "forged-external-request-trace"
+		const forgedTenant = "forged-external-tenant"
+		const canary = "private-external-query"
+		path := "/api/v1/external/communities/" + cid + "/managed-chats?ticket=" + canary
+		request := func(secret string, status int) string {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Header.Set("Authorization", "Bearer "+secret)
+			req.Header.Set("X-Tenant-ID", forgedTenant)
+			req.Header.Set(requestIDHeader, forgedTrace)
+			res := httptest.NewRecorder()
+			server.ServeHTTP(res, req)
+			var envelope struct {
+				RequestID string `json:"request_id"`
+				Data      struct{ Items []tenant.ManagedChat }
+			}
+			must(json.Unmarshal(res.Body.Bytes(), &envelope))
+			if res.Code != status || len(envelope.RequestID) != 32 || res.Header().Get(requestIDHeader) != envelope.RequestID {
+				t.Fatalf("external request: HTTP %d, trace %q", res.Code, envelope.RequestID)
+			}
+			if status == http.StatusOK && (len(envelope.Data.Items) != 1 || envelope.Data.Items[0].ID != asset.ID) {
+				t.Fatal("authorized external key did not reach the scoped route")
+			}
+			return envelope.RequestID
+		}
+		authorizedTrace := request(token, http.StatusOK)
+		rejectedTrace := request(badToken, http.StatusUnauthorized)
+		if authorizedTrace == rejectedTrace {
+			t.Fatal("independent external requests shared a trace ID")
+		}
+		logged, err := os.ReadFile(logPath)
+		must(err)
+		output := string(logged)
+		for _, value := range []string{token, badToken, forgedTrace, forgedTenant, canary} {
+			if strings.Contains(output, value) {
+				t.Fatal("external access log disclosed caller data")
+			}
+		}
+		for _, expected := range []string{
+			"tenant_id=" + scope.TenantID + " community_id=" + cid + " actor_id=" + owner.UserID + " trace_id=" + authorizedTrace,
+			`tenant_id="" community_id="" actor_id="" trace_id=` + rejectedTrace,
+			`route="GET /api/v1/external/communities/{community_id}/managed-chats"`,
+		} {
+			if !strings.Contains(output, expected) {
+				t.Fatalf("missing %q in external request log: %s", expected, output)
+			}
+		}
+	})
 }

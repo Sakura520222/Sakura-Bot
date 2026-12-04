@@ -39,6 +39,7 @@ import (
 
 type Runtime struct {
 	standaloneMain                    bool
+	inPlaceMain                       bool
 	original                          *originalwebhook.Queue
 	flows                             *automation.Store
 	redisClient                       *redis.Client
@@ -149,7 +150,7 @@ func mainRuntime(cfg *config.Config, db *database.PlatformDB, dialect database.D
 	if cfg.InPlaceSaaS() {
 		admitRule = admission.AdmitInPlaceForwardingRule
 	}
-	r := &Runtime{standaloneMain: account == "main" && cfg.IsSaaSMode() && dialect == database.DialectMySQL, account: account, token: token, botID: botID, secret: secret, publicURL: endpoint, db: db, dialect: dialect,
+	r := &Runtime{standaloneMain: account == "main" && cfg.IsSaaSMode() && dialect == database.DialectMySQL, inPlaceMain: cfg.InPlaceSaaS(), account: account, token: token, botID: botID, secret: secret, publicURL: endpoint, db: db, dialect: dialect,
 		distribution: distribution.New(db, dialect, admitRule),
 		guard:        managedguard.New(db.Scoped(), dialect), appealLegacyDefault: cfg.InPlaceSaaS(),
 		archive: knowledgearchive.NewStore(db.Scoped(), dialect), repo: repo, onboarding: tenantstore.NewOnboardingService(repo),
@@ -506,8 +507,9 @@ func (r *Runtime) enqueueTask(ctx context.Context, account string, updateID int6
 		return r.enqueueAsk(ctx, updateID, tenantID, query, job, payload)
 	}
 	args := []any{account, r.botID, updateID, tenantID, partition, kind, payload, state, now, now}
-	if tenantID != "" || r.qaWebhookKeys != nil {
-		stored, err := r.withReceiptWrite(ctx, tenantID, func(tx *sql.Tx) error {
+	hostedMain := kind != "" && r.mainInboxTransport() != ""
+	if tenantID != "" || r.qaWebhookKeys != nil || hostedMain {
+		stored, err := r.withReceiptWrite(ctx, tenantID, hostedMain, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, query, args...)
 			return err
 		})
@@ -543,14 +545,40 @@ func (r *Runtime) lockActiveInboxTenant(ctx context.Context, tx *sql.Tx, tenantI
 	return err == nil, err
 }
 
+func (r *Runtime) mainInboxTransport() string {
+	if r.dialect != database.DialectMySQL {
+		return ""
+	}
+	switch {
+	case r.account == "main" && (r.inPlaceMain || r.original != nil):
+		return "webhook"
+	case r.account == "main-native" && r.inPlaceMain:
+		return "mtproto"
+	default:
+		return ""
+	}
+}
+
+func (r *Runtime) lockMainInboxTransport(ctx context.Context, tx *sql.Tx) error {
+	if mode := r.mainInboxTransport(); mode != "" {
+		return originalwebhook.RequireMainInboxTransport(ctx, tx, r.botID, mode)
+	}
+	return nil
+}
+
 // withReceiptWrite holds the tenant lifecycle fence until the receipt has
 // committed. QA transport checks retain their existing lock order.
-func (r *Runtime) withReceiptWrite(ctx context.Context, tenantID string, write func(*sql.Tx) error) (bool, error) {
+func (r *Runtime) withReceiptWrite(ctx context.Context, tenantID string, hostedMain bool, write func(*sql.Tx) error) (bool, error) {
 	tx, err := r.db.Raw().BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
+	if hostedMain {
+		if err := r.lockMainInboxTransport(ctx, tx); err != nil {
+			return false, err
+		}
+	}
 	if r.qaWebhookKeys != nil {
 		if err := r.lockQAReceiver(ctx, tx); err != nil {
 			return false, err

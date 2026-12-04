@@ -6,6 +6,7 @@ package webapi
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -38,10 +39,12 @@ type operationsScrape struct {
 }
 
 func (s *Server) sampleOperationsScrape(ctx context.Context) (operationsScrape, error) {
-	s.ops.scrapeMu.Lock()
-	defer s.ops.scrapeMu.Unlock()
-	if !s.ops.scrape.at.IsZero() && time.Since(s.ops.scrape.at) < 15*time.Second {
-		return s.ops.scrape, nil
+	return s.ops.scrape.read(ctx, s.queryOperationsScrape)
+}
+
+func (s *Server) queryOperationsScrape(ctx context.Context) (operationsScrape, error) {
+	if s.deps.DB == nil || s.deps.DB.DB == nil {
+		return operationsScrape{}, errors.New("missing database")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -99,7 +102,6 @@ func (s *Server) sampleOperationsScrape(ctx context.Context) (operationsScrape, 
 		v.userBotsReady, v.userBotsOnline, err = userbotpool.PlatformOnlineCounts(ctx, platform)
 	}
 	v.runtimeOK = err == nil
-	s.ops.scrape = v
 	return v, nil
 }
 

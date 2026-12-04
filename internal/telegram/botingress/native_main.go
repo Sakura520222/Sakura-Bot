@@ -176,7 +176,7 @@ func (r *Runtime) nativeEvent(ctx context.Context, tid, asset string, key [32]by
 	}
 	var number int64
 	var done bool
-	stored, e := r.withReceiptWrite(ctx, tid, func(tx *sql.Tx) error {
+	stored, e := r.withReceiptWrite(ctx, tid, false, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, q, r.botID, key[:], tid, asset, r.now().UnixMilli()); err != nil {
 			return err
 		}

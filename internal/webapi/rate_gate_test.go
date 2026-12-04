@@ -32,7 +32,7 @@ func TestMetricsRequiresDedicatedBearer(t *testing.T) {
 	for _, tc := range []struct {
 		header, path string
 		want         int
-	}{{"", "/metrics", 401}, {"", "/metrics?token=metrics-fixture", 401}, {"Bearer incorrect", "/metrics", 401}, {"Bearer metrics-fixture", "/metrics", 503}} {
+	}{{"", "/metrics", 401}, {"", "/metrics?token=metrics-fixture", 401}, {"Bearer incorrect", "/metrics", 401}, {"Bearer metrics-fixture", "/metrics", 200}} {
 		r := httptest.NewRequest(http.MethodGet, tc.path, nil)
 		r.Header.Set("Authorization", tc.header)
 		rec := httptest.NewRecorder()

@@ -14,6 +14,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/audit"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
@@ -138,8 +139,7 @@ func (r *Runtime) processOne(ctx context.Context, kindFilter string, filterArgs 
 		}
 		defer r.mainInbox.release(e.tenant)
 	}
-	ctx = logging.WithOperation(ctx, logging.QueueTraceID("telegram-inbox", r.account,
-		strconv.FormatInt(r.botID, 10), strconv.FormatInt(e.id, 10)), r.account)
+	ctx = logging.WithOperation(ctx, r.inboxTraceID(e.id), r.account)
 	e.lease = database.NewUUIDv7Hex()
 	locked, err := r.acquirePartition(ctx, e, now)
 	if err != nil || !locked {
@@ -437,13 +437,61 @@ func (r *Runtime) prune(ctx context.Context) error {
 // RetryFailed requeues only known-retryable dead letters. Administrators
 // cannot automatically repeat a send with an uncertain delivery outcome.
 func (r *Runtime) RetryFailed(ctx context.Context, updateID int64) (bool, error) {
-	res, err := r.db.Raw().ExecContext(ctx, `UPDATE telegram_webhook_inbox SET status='pending',attempts=0,available_at=?
-        WHERE account_id=? AND bot_id=? AND update_id=? AND status='failed' AND created_at>=?`, r.now().UnixMilli(), r.account, r.botID, updateID, r.now().Add(-24*time.Hour).UnixMilli())
+	return r.retryFailed(ctx, updateID, "")
+}
+
+// RetryFailedAudited commits the authorized operator's replay and its audit
+// entry together. The target is the same opaque trace used during delivery.
+func (r *Runtime) RetryFailedAudited(ctx context.Context, updateID int64, actor string) (bool, error) {
+	if actor == "" {
+		return false, errors.New("retry audit actor required")
+	}
+	return r.retryFailed(ctx, updateID, actor)
+}
+
+func (r *Runtime) retryFailed(ctx context.Context, updateID int64, actor string) (bool, error) {
+	tx, err := r.db.Raw().BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := r.lockMainInboxTransport(ctx, tx); err != nil {
+		if errors.Is(err, originalwebhook.ErrWebhookInactive) || errors.Is(err, originalwebhook.ErrNativeInactive) {
+			return false, nil
+		}
+		return false, err
+	}
+	now := r.now()
+	res, err := tx.ExecContext(ctx, `UPDATE telegram_webhook_inbox SET status='pending',attempts=0,available_at=?
+		WHERE account_id=? AND bot_id=? AND update_id=? AND status='failed' AND payload<>'' AND created_at>=?
+		AND (tenant_id='' OR EXISTS (SELECT 1 FROM tenants t WHERE t.id=telegram_webhook_inbox.tenant_id AND t.status='active'))`,
+		now.UnixMilli(), r.account, r.botID, updateID, now.Add(-24*time.Hour).UnixMilli())
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n == 1, err
+	if err != nil || n != 1 {
+		return false, err
+	}
+	if actor != "" {
+		if err := audit.AppendPlatformTx(ctx, tx, audit.Entry{
+			Action: "telegram.webhook.retry", Actor: actor, Target: r.inboxTraceID(updateID), Success: true,
+		}); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+	return true, nil
+}
+
+func (r *Runtime) inboxTraceID(updateID int64) string {
+	return logging.QueueTraceID("telegram-inbox", r.account, strconv.FormatInt(r.botID, 10), strconv.FormatInt(updateID, 10))
 }
 
 func (r *Runtime) Counts(ctx context.Context) (map[string]int64, error) {
@@ -488,9 +536,11 @@ func (r *Runtime) Counts(ctx context.Context) (map[string]int64, error) {
 func (r *Runtime) AccountID() string { return r.account }
 
 func (r *Runtime) RecentIssues(ctx context.Context) ([]botapi.DeliveryIssue, error) {
-	rows, err := r.db.Raw().QueryContext(ctx, `SELECT update_id,status,kind,attempts,created_at FROM telegram_webhook_inbox
-        WHERE account_id=? AND bot_id=? AND status IN ('unknown','rejected','failed','invalid','expired')
-        ORDER BY created_at DESC,update_id DESC LIMIT 25`, r.account, r.botID)
+	rows, err := r.db.Raw().QueryContext(ctx, `SELECT i.update_id,i.status,i.kind,i.attempts,i.created_at,
+		i.payload<>'' AND (i.tenant_id='' OR COALESCE(t.status='active',FALSE))
+		FROM telegram_webhook_inbox i LEFT JOIN tenants t ON t.id=i.tenant_id
+		WHERE i.account_id=? AND i.bot_id=? AND i.status IN ('unknown','rejected','failed','invalid','expired')
+		ORDER BY i.created_at DESC,i.update_id DESC LIMIT 25`, r.account, r.botID)
 	if err != nil {
 		return nil, err
 	}
@@ -500,10 +550,12 @@ func (r *Runtime) RecentIssues(ctx context.Context) ([]botapi.DeliveryIssue, err
 	for rows.Next() {
 		var v botapi.DeliveryIssue
 		var created int64
-		if err := rows.Scan(&v.UpdateID, &v.Status, &v.Kind, &v.Attempts, &created); err != nil {
+		var available bool
+		if err := rows.Scan(&v.UpdateID, &v.Status, &v.Kind, &v.Attempts, &created, &available); err != nil {
 			return nil, err
 		}
-		v.Retryable = v.Status == "failed" && created >= cutoff
+		v.Retryable = v.Status == "failed" && available && created >= cutoff
+		v.TraceID = r.inboxTraceID(v.UpdateID)
 		out = append(out, v)
 	}
 	if err = rows.Err(); err != nil {
@@ -520,6 +572,7 @@ func (r *Runtime) RecentIssues(ctx context.Context) ([]botapi.DeliveryIssue, err
 			if e = rows.Scan(&v.UpdateID); e != nil {
 				return nil, e
 			}
+			v.TraceID = logging.QueueTraceID("original-main-inbox", strconv.FormatInt(r.botID, 10), strconv.FormatInt(v.UpdateID, 10))
 			out = append(out, v)
 		}
 		if e = rows.Err(); e != nil {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/logging"
 	"github.com/Sakura520222/Sakura-Bot/internal/netpolicy"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/integrations"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
@@ -121,7 +122,14 @@ func (s *Server) registerIntegrationRoutes(mux *http.ServeMux) {
 				externalResponse(w, nil, err)
 				return
 			}
-			fn(w, r.WithContext(tenant.WithContext(r.Context(), key.Context)), key)
+			ctx := r.Context()
+			key.Context.TraceID = logging.TraceID(ctx)
+			if scope, ok := ctx.Value(accessScopeKey{}).(*accessScope); ok {
+				scope.tenant = key.Context
+			}
+			ctx = tenant.WithContext(ctx, key.Context)
+			ctx = logging.WithSubject(ctx, key.Context.TenantID, key.Context.CommunityID, key.Context.ActorID)
+			fn(w, r.WithContext(ctx), key)
 		})
 	}
 	authorized("GET "+external+"/managed-chats", "assets.read", func(w http.ResponseWriter, r *http.Request, k integrations.KeyPrincipal) {

@@ -2,6 +2,7 @@ package originalwebhook
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -24,6 +25,39 @@ var ErrNativeInactive = errors.New("original MTProto receiver is no longer activ
 
 // ErrWebhookInactive means the original receiver has not activated Webhook mode.
 var ErrWebhookInactive = errors.New("original Webhook cutover is not active")
+
+var ErrHostedInboxNotDrained = errors.New("outgoing main Bot hosted inbox is not drained")
+
+// RequireMainInboxTransport shares the cutover fence until the hosted inbox
+// write commits. A competing cutover must finish before this producer can retry.
+func RequireMainInboxTransport(ctx context.Context, tx *sql.Tx, bot int64, expected string) error {
+	var mode string
+	err := tx.QueryRowContext(ctx, "SELECT mode FROM main_bot_transport WHERE bot_id=?"+tryShareLock, bot).Scan(&mode)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if mode == expected {
+		return nil
+	}
+	if expected == "mtproto" {
+		return ErrNativeInactive
+	}
+	return ErrWebhookInactive
+}
+
+// The caller holds the transport row exclusively, so an outgoing producer
+// cannot create new hosted work between this check and the mode change.
+func (q *Queue) requireHostedInboxDrained(ctx context.Context, tx *sql.Tx, outgoingAccount string) error {
+	var pending bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telegram_webhook_inbox
+		WHERE account_id=? AND bot_id=? AND status IN ('pending','working','sending'))`, outgoingAccount, q.bot).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		return fmt.Errorf("%w: keep %s active until pending, working and sending deliveries finish", ErrHostedInboxNotDrained, outgoingAccount)
+	}
+	return nil
+}
 
 // RecordNative persists the protocol-independent facts before the original
 // dispatcher may act. No message, callback payload or access hash is stored.
@@ -99,7 +133,7 @@ func (q *Queue) ActivateWebhook(ctx context.Context, endpoint string, remote fun
 	if endpoint == "" {
 		return errors.New("original main Webhook requires a configured HTTPS endpoint")
 	}
-	tx, err := q.db.BeginTx(ctx, nil)
+	tx, err := q.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
@@ -120,6 +154,11 @@ func (q *Queue) ActivateWebhook(ctx context.Context, endpoint string, remote fun
 	}
 	if state.URL != "" && (state.URL != endpoint || o.mode != "webhook") {
 		return errors.New("main Bot already has a different receiver")
+	}
+	if o.mode == "mtproto" {
+		if err := q.requireHostedInboxDrained(ctx, tx, "main-native"); err != nil {
+			return err
+		}
 	}
 	if o.mode == "mtproto" && state.Pending > 0 {
 		now := time.Now().UnixMilli()
