@@ -137,6 +137,71 @@ func TestMySQLCommunityExternalAPI(t *testing.T) {
 	if _, err = svc.Authenticate(t.Context(), replacement, tc.CommunityID, "assets.read"); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("workflow_key_generation", func(t *testing.T) {
+		s := New(pdb, database.DialectMySQL, ring)
+		s.now = svc.now
+		expires := now.Add(time.Minute)
+		credential, token, err := s.CreateKey(ctx, tc.CommunityID, "Queued workflow", []string{"workflows.run"}, expires.Unix())
+		if err != nil {
+			t.Fatal(err)
+		}
+		original, err := s.Authenticate(t.Context(), token, tc.CommunityID, "workflows.run")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var storedHash []byte
+		if err := db.QueryRowContext(t.Context(), "SELECT token_hash FROM tenant_api_keys WHERE tenant_id=? AND id=?", tc.TenantID, credential.ID).Scan(&storedHash); err != nil {
+			t.Fatal(err)
+		}
+		serialized, err := json.Marshal(original)
+		if err != nil || len(original.Generation) != sha256.Size*2 || original.Generation == hex.EncodeToString(storedHash) ||
+			bytes.Contains(serialized, []byte(original.Generation)) {
+			t.Fatalf("workflow key generation is missing or exposed: %v", err)
+		}
+		assertCurrent := func(scope tenant.Context, who KeyPrincipal, at time.Time, want bool) {
+			t.Helper()
+			request := tenant.WithContext(t.Context(), scope)
+			if err := pdb.Scoped().WithTenantTx(request, nil, func(tx *database.TenantTx) error {
+				got, err := WorkflowKeyCurrent(request, tx.QueryRowContext, database.DialectMySQL,
+					func() time.Time { return at }, scope, who.ID, who.Generation)
+				if err == nil && got != want {
+					t.Fatalf("key current = %t, want %t", got, want)
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		assertCurrent(tc, original, now, true)
+		assertCurrent(tc, original, expires, false)
+		assertCurrent(tenant.Context{TenantID: other.ID, CommunityID: otherComm.ID, ActorID: tc.ActorID}, original, now, false)
+		wrongCommunity := tc
+		wrongCommunity.CommunityID = otherComm.ID
+		assertCurrent(wrongCommunity, original, now, false)
+		wrongActor := tc
+		wrongActor.ActorID = database.NewUUIDv7Hex()
+		assertCurrent(wrongActor, original, now, false)
+		readOnly, err := s.Authenticate(t.Context(), replacement, tc.CommunityID, "assets.read")
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertCurrent(tc, readOnly, now, false)
+
+		rotated, err := s.Rotate(ctx, tc.CommunityID, credential.ID, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current, err := s.Authenticate(t.Context(), rotated, tc.CommunityID, "workflows.run")
+		if err != nil || current.ID != original.ID || current.Generation == original.Generation {
+			t.Fatalf("rotation did not change generation while preserving key ID: %v", err)
+		}
+		assertCurrent(tc, original, now, false)
+		assertCurrent(tc, current, now, true)
+		if err := s.Remove(ctx, tc.CommunityID, credential.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		assertCurrent(tc, current, now, false)
+	})
 	if _, _, err = svc.CreateHook(ctx, tc.CommunityID, "local", "chat.bound", "https://127.0.0.1/hook"); !errors.Is(err, ErrInvalid) {
 		t.Fatal("private target", err)
 	}

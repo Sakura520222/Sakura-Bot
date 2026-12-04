@@ -653,6 +653,7 @@ func P0Migrations() []database.Migration {
 		assistantReplyBillingMigration(),
 		operationAuditMigration(),
 		retiredPaymentRefsMigration(),
+		workflowKeyAuthorizationMigration(),
 	}
 }
 

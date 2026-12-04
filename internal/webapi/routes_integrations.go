@@ -154,7 +154,7 @@ func (s *Server) registerIntegrationRoutes(mux *http.ServeMux) {
 			return
 		}
 		digest := sha256.Sum256([]byte(k.ID + "/" + idem))
-		id, err := s.deps.Workflows.StartExternal(r.Context(), k.Context.CommunityID, r.PathValue("workflow_id"), body.Asset, hex.EncodeToString(digest[:20]))
+		id, err := s.deps.Workflows.StartExternal(r.Context(), k.Context.CommunityID, r.PathValue("workflow_id"), body.Asset, hex.EncodeToString(digest[:20]), k.ID, k.Generation)
 		workflowResult(w, map[string]string{"id": id}, err)
 	})
 }

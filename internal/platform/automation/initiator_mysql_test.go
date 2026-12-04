@@ -4,11 +4,13 @@ package automation
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/integrations"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 )
@@ -88,7 +90,23 @@ func TestMySQLWorkflowInitiatorReauthorization(t *testing.T) {
 
 	external := save(External, Step{Kind: "wait", Seconds: 4}, Step{Kind: "notice", Text: "external notice"})
 	grant("community_admin")
-	running, err := st.StartExternal(initiatorCtx, owner.CommunityID, external.ID, asset.ID, "running-external")
+	keys := integrations.New(db, database.DialectMySQL, nil)
+	key := func(scope tenant.Context, expires int64) integrations.KeyPrincipal {
+		t.Helper()
+		_, secret, err := keys.CreateKey(tenant.WithContext(ctx, scope), owner.CommunityID, "Workflow fixture", []string{"workflows.run"}, expires)
+		must(err)
+		auth, err := keys.Authenticate(ctx, secret, owner.CommunityID, "workflows.run")
+		must(err)
+		return auth
+	}
+	startExternal := func(rule Rule, request string, auth integrations.KeyPrincipal) (string, error) {
+		return st.StartExternal(initiatorCtx, owner.CommunityID, rule.ID, asset.ID, strings.Repeat(request, 40), auth.ID, auth.Generation)
+	}
+	credential := key(initiator, 0)
+	if _, err := startExternal(external, "f", key(owner, 0)); !errors.Is(err, ErrDenied) {
+		t.Fatalf("an API key tied to another actor was accepted: %v", err)
+	}
+	running, err := startExternal(external, "a", credential)
 	must(err)
 	process(true)
 	assertRun(running, "running", 1, 1)
@@ -96,7 +114,7 @@ func TestMySQLWorkflowInitiatorReauthorization(t *testing.T) {
 	now = now.Add(5 * time.Second)
 	process(true)
 	assertRun(running, "cancelled", 1, 1)
-	if _, err := st.StartExternal(initiatorCtx, owner.CommunityID, external.ID, asset.ID, "after-demotion"); !errors.Is(err, ErrDenied) {
+	if _, err := startExternal(external, "b", credential); !errors.Is(err, ErrDenied) {
 		t.Fatalf("former community manager could start another external run: %v", err)
 	}
 
@@ -114,5 +132,66 @@ func TestMySQLWorkflowInitiatorReauthorization(t *testing.T) {
 	var boundRun string
 	must(raw.QueryRowContext(ctx, `SELECT id FROM workflow_runs WHERE tenant_id=? AND workflow_id=?`, owner.TenantID, bound.ID).Scan(&boundRun))
 	assertRun(boundRun, "done", 1, 1)
+	process(false)
+
+	grant("community_admin")
+	approval := save(External, Step{Kind: "approval", Text: "review external run"}, Step{Kind: "notice", Text: "approval notice"})
+	parked, err := startExternal(approval, "c", credential)
+	must(err)
+	process(true)
+	assertRun(parked, "approval", 0, 0)
+	var approvedAt int64
+	must(raw.QueryRowContext(ctx, `SELECT updated_at FROM workflow_runs WHERE tenant_id=? AND id=?`, owner.TenantID, parked).Scan(&approvedAt))
+	now = now.Add(externalApprovalRecheck)
+	process(true)
+	assertRun(parked, "approval", 0, 0)
+	var recheckedAt int64
+	must(raw.QueryRowContext(ctx, `SELECT updated_at FROM workflow_runs WHERE tenant_id=? AND id=?`, owner.TenantID, parked).Scan(&recheckedAt))
+	if recheckedAt != approvedAt {
+		t.Fatal("a credential recheck changed the parked approval record")
+	}
+	changedToken, err := keys.Rotate(initiatorCtx, owner.CommunityID, credential.ID, false)
+	must(err)
+	if _, err := startExternal(external, "d", credential); !errors.Is(err, ErrDenied) {
+		t.Fatalf("pre-rotation authorization enqueued a run: %v", err)
+	}
+	fresh, err := keys.Authenticate(ctx, changedToken, owner.CommunityID, "workflows.run")
+	must(err)
+	ready, err := startExternal(external, "e", fresh)
+	must(err)
+	process(false)
+	now = now.Add(externalApprovalRecheck)
+	process(true)
+	assertRun(parked, "cancelled", 0, 0)
+	process(true)
+	assertRun(ready, "running", 1, 1)
+	now = now.Add(5 * time.Second)
+	process(true)
+	assertRun(ready, "done", 2, 2)
+
+	expiring := key(initiator, now.Add(5*time.Second).Unix())
+	expiresOnHold, err := startExternal(approval, "1", expiring)
+	must(err)
+	process(true)
+	assertRun(expiresOnHold, "approval", 0, 0)
+	now = now.Add(externalApprovalRecheck)
+	process(true)
+	assertRun(expiresOnHold, "cancelled", 0, 0)
+
+	legacy, err := startExternal(external, "2", fresh)
+	must(err)
+	exec(`UPDATE event_outbox SET api_key_id=NULL,api_key_fingerprint=NULL WHERE tenant_id=? AND public_id=?`, owner.TenantID, legacy)
+	replay, err := startExternal(external, "2", fresh)
+	if err != nil || replay != legacy {
+		t.Fatalf("a legacy keyless run lost its idempotency record: %q, %v", replay, err)
+	}
+	process(true)
+	assertRun(legacy, "cancelled", 0, 0)
+
+	removed, err := startExternal(external, "3", fresh)
+	must(err)
+	must(keys.Remove(initiatorCtx, owner.CommunityID, fresh.ID, false))
+	process(true)
+	assertRun(removed, "cancelled", 0, 0)
 	process(false)
 }

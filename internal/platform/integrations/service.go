@@ -277,8 +277,9 @@ func (s *Service) Remove(ctx context.Context, cid, id string, isHook bool) error
 }
 
 type KeyPrincipal struct {
-	ID      string
-	Context tenant.Context
+	ID         string
+	Context    tenant.Context
+	Generation string `json:"-"`
 }
 
 func (s *Service) Authenticate(ctx context.Context, token, cid, required string) (KeyPrincipal, error) {
@@ -319,7 +320,10 @@ func (s *Service) Authenticate(ctx context.Context, token, cid, required string)
 	if err := s.admit(scopeCtx, tid, parts[1]); err != nil {
 		return p, err
 	}
-	return KeyPrincipal{ID: parts[1], Context: tenant.Context{TenantID: tid, CommunityID: cid, ActorID: actor}}, nil
+	return KeyPrincipal{
+		ID: parts[1], Context: tenant.Context{TenantID: tid, CommunityID: cid, ActorID: actor},
+		Generation: keyGeneration(expected),
+	}, nil
 }
 func (s *Service) admit(ctx context.Context, tid, id string) error {
 	return s.db.Scoped().WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {

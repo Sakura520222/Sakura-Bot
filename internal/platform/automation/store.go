@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/integrations"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
@@ -326,9 +327,10 @@ func (s *Store) wakeDisabled(ctx context.Context, tx *database.TenantTx, tid, ci
 }
 
 type source struct {
-	cutoff        int64
-	kind, key     string
-	msg, revision int64
+	cutoff                   int64
+	kind, key                string
+	apiKeyID, keyFingerprint string
+	msg, revision            int64
 }
 
 type eventTx interface {
@@ -354,24 +356,32 @@ func (s *Store) ArchiveChanged(ctx context.Context, tx *database.TenantTx, chat 
 var manualKey = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,48}$`)
 
 func (s *Store) Start(ctx context.Context, cid, id, asset, key string) (string, error) {
-	return s.start(ctx, cid, id, asset, key, Manual)
+	return s.start(ctx, cid, id, asset, source{kind: Manual, key: key})
 }
 
-func (s *Store) StartExternal(ctx context.Context, cid, id, asset, key string) (string, error) {
-	return s.start(ctx, cid, id, asset, key, External)
+func (s *Store) StartExternal(ctx context.Context, cid, id, asset, key, apiKeyID, keyFingerprint string) (string, error) {
+	if len(key) != 40 || strings.Trim(key, "0123456789abcdef") != "" {
+		return "", ErrInvalid
+	}
+	return s.start(ctx, cid, id, asset, source{kind: External, key: key, apiKeyID: apiKeyID, keyFingerprint: keyFingerprint})
 }
 
-func (s *Store) start(ctx context.Context, cid, id, asset, key, kind string) (string, error) {
+func (s *Store) start(ctx context.Context, cid, id, asset string, e source) (string, error) {
 	tc, err := tenant.RequireContext(ctx)
 	if err != nil {
 		return "", err
 	}
-	if !manualKey.MatchString(key) {
+	if !manualKey.MatchString(e.key) {
 		return "", ErrInvalid
 	}
+	e.key = tc.ActorID + "." + e.key
+	var options *sql.TxOptions
+	if e.kind == External && s.dialect == database.DialectMySQL {
+		options = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
 	var run string
-	err = s.db.Scoped().WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
-		ok, err := memberAllowed(ctx, tx.QueryRowContext, tc.TenantID, cid, tc.ActorID, kind == External)
+	err = s.db.Scoped().WithTenantTx(ctx, options, func(tx *database.TenantTx) error {
+		ok, err := memberAllowed(ctx, tx.QueryRowContext, tc.TenantID, cid, tc.ActorID, e.kind == External)
 		if err != nil {
 			return err
 		}
@@ -388,7 +398,7 @@ func (s *Store) start(ctx context.Context, cid, id, asset, key, kind string) (st
 		} else if err != nil {
 			return err
 		}
-		run, err = s.publish(ctx, tx, tenant.ManagedChat{ID: confirmed, TenantID: tc.TenantID, CommunityID: cid}, source{kind: kind, key: tc.ActorID + "." + key}, id)
+		run, err = s.publish(ctx, tx, tenant.ManagedChat{ID: confirmed, TenantID: tc.TenantID, CommunityID: cid}, e, id)
 		if err == nil && run == "" {
 			return ErrMissing
 		}
@@ -446,6 +456,29 @@ func (s *Store) publish(ctx context.Context, tx eventTx, chat tenant.ManagedChat
 	if err = row.Scan(&head, &tail); err != nil {
 		return "", err
 	}
+	if e.kind == External {
+		tc, err := tenant.RequireContext(ctx)
+		if err != nil || tc.TenantID != chat.TenantID {
+			return "", ErrDenied
+		}
+		tc.CommunityID = chat.CommunityID
+		// Producer and worker take the partition before the key so that
+		// rotating one key cannot deadlock an enqueue against execution.
+		live, err := integrations.WorkflowKeyCurrent(ctx, tx.QueryRowContext, s.dialect, s.now, tc, e.apiKeyID, e.keyFingerprint)
+		if err != nil {
+			return "", err
+		}
+		if !live {
+			return "", ErrDenied
+		}
+		manager, err := memberAllowed(ctx, tx.QueryRowContext, tc.TenantID, tc.CommunityID, tc.ActorID, true)
+		if err != nil {
+			return "", err
+		}
+		if !manager {
+			return "", ErrDenied
+		}
+	}
 	last := ""
 	now := s.now().UnixMilli()
 	for _, rule := range rules {
@@ -470,8 +503,9 @@ func (s *Store) publish(ctx context.Context, tx eventTx, chat tenant.ManagedChat
 		}
 		tail++
 		last = database.NewUUIDv7Hex()
-		_, err = tx.ExecContext(ctx, `INSERT INTO event_outbox(public_id,tenant_id,community_id,asset_id,workflow_id,version,seq,kind,source_key,message_id,revision) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			last, chat.TenantID, chat.CommunityID, chat.ID, rule.id, rule.version, tail, e.kind, e.key, e.msg, e.revision)
+		_, err = tx.ExecContext(ctx, `INSERT INTO event_outbox(public_id,tenant_id,community_id,asset_id,workflow_id,version,seq,kind,source_key,message_id,revision,api_key_id,api_key_fingerprint)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''))`,
+			last, chat.TenantID, chat.CommunityID, chat.ID, rule.id, rule.version, tail, e.kind, e.key, e.msg, e.revision, e.apiKeyID, e.keyFingerprint)
 		if err != nil {
 			return "", err
 		}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/logging"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/integrations"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/wikispaces"
 )
@@ -24,7 +25,10 @@ type head struct {
 	seq                      int64
 	run, actor               string
 	step                     int
+	external                 bool
 }
+
+const externalApprovalRecheck = 30 * time.Second
 
 func (s *Store) Run(ctx context.Context, log *slog.Logger) {
 	var workers sync.WaitGroup
@@ -127,18 +131,21 @@ func (s *Store) advance(ctx context.Context, tx *sql.Tx, h *head) error {
 	var enabled bool
 	var policy, raw []byte
 	var actor, branch, approval, kind, sourceKey, title, state string
+	var apiKeyID, keyFingerprint sql.NullString
 	var msg, revision int64
-	err := tx.QueryRowContext(ctx, `SELECT r.id,r.state,r.step,r.branch,r.approved_by,v.author_id,v.definition,latest.definition,w.enabled,e.kind,e.source_key,e.message_id,e.revision,m.title
+	err := tx.QueryRowContext(ctx, `SELECT r.id,r.state,r.step,r.branch,r.approved_by,v.author_id,v.definition,latest.definition,w.enabled,e.kind,e.source_key,e.message_id,e.revision,m.title,
+		e.api_key_id,e.api_key_fingerprint
 		FROM event_outbox e JOIN workflow_runs r ON r.id=e.public_id AND r.tenant_id=e.tenant_id
 		JOIN workflows w ON w.id=e.workflow_id AND w.tenant_id=e.tenant_id
 		JOIN workflow_versions v ON v.workflow_id=w.id AND v.tenant_id=w.tenant_id AND v.version=e.version
 		JOIN workflow_versions latest ON latest.workflow_id=w.id AND latest.tenant_id=w.tenant_id AND latest.version=w.version
 		JOIN managed_chats m ON m.id=e.asset_id AND m.tenant_id=e.tenant_id AND m.community_id=e.community_id
 		WHERE e.tenant_id=? AND e.community_id=? AND e.asset_id=? AND e.seq=?`, h.tenant, h.community, h.asset, h.seq).
-		Scan(&h.run, &state, &h.step, &branch, &approval, &actor, &raw, &policy, &enabled, &kind, &sourceKey, &msg, &revision, &title)
+		Scan(&h.run, &state, &h.step, &branch, &approval, &actor, &raw, &policy, &enabled, &kind, &sourceKey, &msg, &revision, &title, &apiKeyID, &keyFingerprint)
 	if err != nil {
 		return err
 	}
+	h.external = kind == External
 	h.actor = actor
 	ctx = logging.WithOperation(ctx, h.run, "")
 	if !enabled || state == "cancelled" {
@@ -153,7 +160,8 @@ func (s *Store) advance(ctx context.Context, tx *sql.Tx, h *head) error {
 		}
 		h.actor = initiator
 	}
-	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: h.tenant, CommunityID: h.community, ActorID: h.actor})
+	scope := tenant.Context{TenantID: h.tenant, CommunityID: h.community, ActorID: h.actor}
+	ctx = tenant.WithContext(ctx, scope)
 	ctx = logging.WithSubject(ctx, h.tenant, h.community, h.actor)
 	var def, latest Definition
 	if err = json.Unmarshal(raw, &def); err != nil {
@@ -164,6 +172,18 @@ func (s *Store) advance(ctx context.Context, tx *sql.Tx, h *head) error {
 	}
 	if err = def.Validate(); err != nil {
 		return err
+	}
+	if kind == External {
+		if !apiKeyID.Valid || !keyFingerprint.Valid {
+			return s.finish(ctx, tx, *h, "cancelled")
+		}
+		live, err := integrations.WorkflowKeyCurrent(ctx, rawRows(tx), s.dialect, s.now, scope, apiKeyID.String, keyFingerprint.String)
+		if err != nil {
+			return err
+		}
+		if !live {
+			return s.finish(ctx, tx, *h, "cancelled")
+		}
 	}
 	ok, err := memberAllowed(ctx, rawRows(tx), h.tenant, h.community, actor, false)
 	if err != nil {
@@ -276,8 +296,15 @@ func (s *Store) advance(ctx context.Context, tx *sql.Tx, h *head) error {
 			}
 		}
 		if !ok {
-			if _, err := tx.ExecContext(ctx, `UPDATE workflow_runs SET state='approval',approved_by='',branch=?,updated_at=? WHERE tenant_id=? AND id=?`, branch, now, h.tenant, h.run); err != nil {
-				return err
+			if state != "approval" || approval != "" {
+				if _, err := tx.ExecContext(ctx, `UPDATE workflow_runs SET state='approval',approved_by='',branch=?,updated_at=? WHERE tenant_id=? AND id=?`, branch, now, h.tenant, h.run); err != nil {
+					return err
+				}
+			}
+			// Key expiry, revocation and rotation can release a parked
+			// external head without somebody having to approve it first.
+			if kind == External {
+				return setDue(ctx, tx, *h, now+externalApprovalRecheck.Milliseconds())
 			}
 			return setDue(ctx, tx, *h, 0)
 		}
@@ -338,7 +365,18 @@ func (s *Store) recordFailure(ctx context.Context, h head) error {
 	if err != nil {
 		return err
 	}
-	if step != h.step || state != "running" && state != "queued" {
+	if step != h.step {
+		return nil
+	}
+	if h.external && state == "approval" {
+		// A temporary error checking a parked credential must not keep
+		// the same partition at the front of the ready list indefinitely.
+		if err := setDue(ctx, tx, h, s.now().Add(externalApprovalRecheck).UnixMilli()); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if state != "running" && state != "queued" {
 		return nil
 	}
 	attempts++
