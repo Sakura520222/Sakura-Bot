@@ -3,6 +3,7 @@ package billing
 import (
 	"bytes"
 	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -82,16 +83,27 @@ func exercisePlatformReconciliation(t *testing.T, s *Service) {
 		VALUES(?,?,?,1,'private-payment','refund',13,5,?)`, id(), a, order, midnight.Unix())
 	exec(`UPDATE tenants SET status='deleting' WHERE id=?`, deleting)
 	receipt := id()
-	archive := func(category, provider, currency, kind string, at any, amount, wallet, expires int64) {
+	archive := func(category, provider, currency, kind string, at any, amount, wallet, expires int64) string {
 		t.Helper()
+		ref := id() + id()
 		exec(`INSERT INTO erased_financial_records(receipt,record_ref,category,provider,currency,event_type,event_time,amount_micros,balance_micros,purge_after)
-		    VALUES(?,?,?,?,?,?,?,?,?,?)`, receipt, id()+id(), category, provider, currency, kind, at, amount, wallet, expires)
+		    VALUES(?,?,?,?,?,?,?,?,?,?)`, receipt, ref, category, provider, currency, kind, at, amount, wallet, expires)
+		return ref
 	}
 	archive("payment", "stripe", "USD", "paid", low, 71, 71, 0)
 	archive("ledger", "", "USD", "ai_usage", low, -8, 63, now.Add(time.Hour).Unix())
 	archive("ledger", "", "USD", "ai_usage", low, -999, 0, now.Unix())
 	archive("payment_adjustment", "stripe", "USD", "refund", midnight.Unix(), 9, -3, 0)
 	archive("payment_adjustment", "stripe", "USD", "refund", midnight.AddDate(0, 0, 1).Unix(), 111, 0, 0)
+	lateAt := midnight.Add(7 * time.Hour)
+	paymentRef := archive("late_provider_event", "stripe", "USD", "paid", midnight.Format(time.RFC3339), 9_007_199_254_740_993, 0, 0)
+	reversalRef := archive("late_provider_event", "paddle", "USD", "dispute_reversal", lateAt.Format(time.RFC3339), 400, 0, now.Add(time.Hour).Unix())
+	archive("late_provider_event", "paddle", "USD", "refund", lateAt.Format(time.RFC3339), 500, 0, now.Unix())
+	archive("late_provider_event", "paddle", "USD", "dispute", midnight.AddDate(0, 0, 1).Format(time.RFC3339), 600, 0, 0)
+	archive("late_provider_event", "stripe", "USD", "pending", lateAt.Format(time.RFC3339), 800, 0, 0)
+	const rawTransaction = "txn_fixture_private_reference"
+	exec(`INSERT INTO erased_financial_records(receipt,record_ref,category,provider,currency,event_type,event_time,amount_micros,balance_micros,purge_after)
+		VALUES(?,?,'late_provider_event','paddle','USD','paid',?,900,0,0)`, receipt, rawTransaction, lateAt.Format(time.RFC3339))
 
 	report, err := s.ReconcilePlatform(ctx, day, day)
 	if err != nil {
@@ -119,6 +131,18 @@ func exercisePlatformReconciliation(t *testing.T, s *Service) {
 	check(report.Ledger, 1, "retained", "", "USD", "ai_usage", "-8", "", 1)
 	check(report.Adjustments, 0, "live", "stripe", "USD", "refund", "13", "5", 1)
 	check(report.Adjustments, 1, "retained", "stripe", "USD", "refund", "9", "-3", 1)
+	if len(report.LateProviderEvents) != 2 ||
+		report.LateProviderEvents[0] != (LateProviderEvent{reversalRef, "paddle", "dispute_reversal", "USD", "400", lateAt}) ||
+		report.LateProviderEvents[1] != (LateProviderEvent{paymentRef, "stripe", "paid", "USD", "9007199254740993", midnight}) {
+		t.Fatalf("unexpected late provider receipts: %+v", report.LateProviderEvents)
+	}
+	encoded, err := json.Marshal(report.LateProviderEvents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encoded, []byte(receipt)) || bytes.Contains(encoded, []byte(rawTransaction)) {
+		t.Fatalf("late provider evidence contains a private reference: %s", encoded)
+	}
 	if _, err := s.ReconcilePlatform(ctx, "2020-01-01", day); !errors.Is(err, ErrReconciliationDateRange) {
 		t.Fatalf("oversized date range: %v", err)
 	}
@@ -127,7 +151,8 @@ func exercisePlatformReconciliation(t *testing.T, s *Service) {
 	if err := report.WriteCSV(&data); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(data.String(), "private-") || strings.Contains(data.String(), deleting) {
+	if strings.Contains(data.String(), "private-") || strings.Contains(data.String(), deleting) ||
+		strings.Contains(data.String(), paymentRef) || strings.Contains(data.String(), reversalRef) {
 		t.Fatal("CSV contains private financial references")
 	}
 	lines, err := csv.NewReader(&data).ReadAll()

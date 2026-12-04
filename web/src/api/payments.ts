@@ -165,6 +165,15 @@ export interface ReconciliationGroup {
   wallet_micros?: string;
 }
 
+export interface LateProviderEvent {
+  reference: string;
+  provider: string;
+  kind: "paid" | "refund" | "dispute" | "dispute_reversal";
+  currency: string;
+  amount_micros: string;
+  received_at: string;
+}
+
 export interface PlatformReconciliation {
   from: string;
   to: string;
@@ -173,6 +182,7 @@ export interface PlatformReconciliation {
   orders: ReconciliationGroup[];
   ledger: ReconciliationGroup[];
   adjustments: ReconciliationGroup[];
+  late_provider_events?: LateProviderEvent[];
 }
 
 const reconciliationPath = "/v1/admin/billing/reconciliation";

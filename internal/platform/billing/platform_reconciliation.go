@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
@@ -30,17 +31,27 @@ type ReconciliationWallets struct {
 	ReservedMicros string `json:"reserved_micros"`
 }
 
-type PlatformReconciliation struct {
-	From        string                `json:"from"`
-	To          string                `json:"to"`
-	SnapshotAt  time.Time             `json:"snapshot_at"`
-	Wallets     ReconciliationWallets `json:"wallets"`
-	Orders      []ReconciliationGroup `json:"orders"`
-	Ledger      []ReconciliationGroup `json:"ledger"`
-	Adjustments []ReconciliationGroup `json:"adjustments"`
+type LateProviderEvent struct {
+	Reference    string    `json:"reference"`
+	Provider     string    `json:"provider"`
+	Kind         string    `json:"kind"`
+	Currency     string    `json:"currency"`
+	AmountMicros string    `json:"amount_micros"`
+	ReceivedAt   time.Time `json:"received_at"`
 }
 
-// ReconcilePlatform streams only grouped financial data from one consistent read.
+type PlatformReconciliation struct {
+	From               string                `json:"from"`
+	To                 string                `json:"to"`
+	SnapshotAt         time.Time             `json:"snapshot_at"`
+	Wallets            ReconciliationWallets `json:"wallets"`
+	Orders             []ReconciliationGroup `json:"orders"`
+	Ledger             []ReconciliationGroup `json:"ledger"`
+	Adjustments        []ReconciliationGroup `json:"adjustments"`
+	LateProviderEvents []LateProviderEvent   `json:"late_provider_events"`
+}
+
+// ReconcilePlatform reads grouped financial data and anonymous late receipts from one consistent snapshot.
 // Offboarding copies the financial rows and changes the tenant to deleting in
 // the same transaction. From that point the retained copy is authoritative.
 func (s *Service) ReconcilePlatform(ctx context.Context, fromDate, toDate string) (*PlatformReconciliation, error) {
@@ -64,6 +75,7 @@ func (s *Service) ReconcilePlatform(ctx context.Context, fromDate, toDate string
 	report := &PlatformReconciliation{
 		From: fromDate, To: toDate, SnapshotAt: s.nowFn().UTC(),
 		Orders: []ReconciliationGroup{}, Ledger: []ReconciliationGroup{}, Adjustments: []ReconciliationGroup{},
+		LateProviderEvents: []LateProviderEvent{},
 	}
 	//nolint:tenantsql // The platform-owner report reads aggregate wallet totals without selecting tenant IDs.
 	err = tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(a.available_balance_micros),0),COALESCE(SUM(a.reserved_exposure_micros),0)
@@ -111,10 +123,43 @@ func (s *Service) ReconcilePlatform(ctx context.Context, fromDate, toDate string
 			return nil, err
 		}
 	}
+	if err := report.readLateProviderEvents(ctx, tx, from, end); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return report, nil
+}
+
+func (r *PlatformReconciliation) readLateProviderEvents(ctx context.Context, tx *sql.Tx, from, end time.Time) error {
+	rows, err := tx.QueryContext(ctx, `SELECT record_ref,provider,event_type,currency,amount_micros,event_time
+		FROM erased_financial_records
+		WHERE category='late_provider_event' AND (purge_after=0 OR purge_after>?)
+			AND event_time>=? AND event_time<? AND event_type IN ('paid','refund','dispute','dispute_reversal')
+		ORDER BY event_time DESC,record_ref DESC LIMIT 50`,
+		r.SnapshotAt.Unix(), from.Format(time.RFC3339), end.Format(time.RFC3339))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var event LateProviderEvent
+		var received string
+		if err := rows.Scan(&event.Reference, &event.Provider, &event.Kind, &event.Currency, &event.AmountMicros, &received); err != nil {
+			return err
+		}
+		// Only the derived receipt digest may leave the archive.
+		if len(event.Reference) != 64 || strings.Trim(event.Reference, "0123456789abcdef") != "" {
+			continue
+		}
+		event.ReceivedAt, err = time.Parse(time.RFC3339, received)
+		if err != nil {
+			continue
+		}
+		r.LateProviderEvents = append(r.LateProviderEvents, event)
+	}
+	return rows.Err()
 }
 
 func (r *PlatformReconciliation) readGroups(rows *sql.Rows, source string) error {

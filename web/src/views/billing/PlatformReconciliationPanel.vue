@@ -22,7 +22,7 @@
           <n-button attr-type="submit" type="primary" :disabled="!validRange" :loading="loading">
             {{ t("platform.reconciliation.query") }}
           </n-button>
-          <n-button v-if="report" :loading="exporting" :disabled="loading" @click="download">
+          <n-button v-if="report && section !== 'late_provider_events'" :loading="exporting" :disabled="loading" @click="download">
             {{ t("pay.download") }}
           </n-button>
         </n-space>
@@ -43,14 +43,26 @@
           </n-tab>
         </n-tabs>
         <n-text depth="3">{{ t("platform.reconciliation.basis." + section) }}</n-text>
+        <template v-if="section === 'late_provider_events'">
+          <n-data-table
+            v-if="lateEvents.length"
+            size="small"
+            :columns="lateColumns"
+            :data="lateEvents"
+            :row-key="receiptRowKey"
+            :scroll-x="790"
+            :pagination="lateEvents.length > 12 ? { pageSize: 12 } : false"
+          />
+          <n-empty v-else :description="t('platform.reconciliation.empty')" />
+        </template>
         <n-data-table
-          v-if="report[section].length"
+          v-else-if="groupRows.length"
           size="small"
           :columns="columns"
-          :data="report[section]"
+          :data="groupRows"
           :row-key="rowKey"
           :scroll-x="section === 'ledger' ? 510 : 790"
-          :pagination="report[section].length > 12 ? { pageSize: 12 } : false"
+          :pagination="groupRows.length > 12 ? { pageSize: 12 } : false"
         />
         <n-empty v-else :description="t('platform.reconciliation.empty')" />
       </template>
@@ -64,6 +76,7 @@ import type { DataTableColumns } from "naive-ui";
 import {
   downloadPlatformReconciliation,
   getPlatformReconciliation,
+  type LateProviderEvent,
   type PlatformReconciliation,
   type ReconciliationGroup,
 } from "@/api/payments";
@@ -71,7 +84,7 @@ import { saveError } from "@/composables/autosave";
 import { useI18n } from "@/i18n";
 
 const { t, locale } = useI18n();
-const sections = ["orders", "ledger", "adjustments"] as const;
+const sections = ["orders", "ledger", "adjustments", "late_provider_events"] as const;
 const section = ref<(typeof sections)[number]>("orders");
 const today = new Date();
 const first = new Date(today);
@@ -84,12 +97,17 @@ const loading = ref(false);
 const exporting = ref(false);
 const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 const validRange = computed(() => datePattern.test(from.value) && datePattern.test(to.value) && from.value <= to.value);
+const groupRows = computed(() => {
+  const selected = section.value;
+  return selected === "late_provider_events" ? [] : report.value?.[selected] ?? [];
+});
+const lateEvents = computed(() => report.value?.late_provider_events ?? []);
+const utcDateFormat = computed(() => new Intl.DateTimeFormat(locale.value, {
+  timeZone: "UTC", timeZoneName: "short", year: "numeric", month: "2-digit",
+  day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+}));
 const formattedSnapshot = computed(() => report.value
-  ? new Intl.DateTimeFormat(locale.value, {
-      timeZone: "UTC", timeZoneName: "short", year: "numeric", month: "2-digit",
-      day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
-    }).format(new Date(report.value.snapshot_at))
-  : "");
+  ? utcDateFormat.value.format(new Date(report.value.snapshot_at)) : "");
 const numberFormat = computed(() => new Intl.NumberFormat(locale.value));
 
 function money(micros: string, currency: string): string {
@@ -101,6 +119,10 @@ function money(micros: string, currency: string): string {
 
 function rowKey(row: ReconciliationGroup): string {
   return JSON.stringify([row.source, row.provider, row.currency, row.code]);
+}
+
+function receiptRowKey(row: LateProviderEvent): string {
+  return row.reference;
 }
 
 function entryLabel(row: ReconciliationGroup): string {
@@ -135,6 +157,17 @@ const columns = computed<DataTableColumns<ReconciliationGroup>>(() => {
   });
   return result;
 });
+
+const lateColumns = computed<DataTableColumns<LateProviderEvent>>(() => [
+  { title: t("platform.reconciliation.received_at"), key: "received_at", width: 190,
+    render: (row) => utcDateFormat.value.format(new Date(row.received_at)) },
+  { title: t("platform.reconciliation.provider"), key: "provider", width: 115 },
+  { title: t("platform.reconciliation.entry"), key: "kind", width: 130,
+    render: (row) => t(row.kind === "paid" ? "pay.state.paid" : "platform.reconciliation.type." + row.kind) },
+  { title: t("platform.reconciliation.amount.late_provider_events"), key: "amount_micros", align: "right", width: 155,
+    render: (row) => money(row.amount_micros, row.currency) },
+  { title: t("platform.reconciliation.receipt_ref"), key: "reference", ellipsis: { tooltip: true } },
+]);
 
 async function load() {
   if (!validRange.value || loading.value) return;
