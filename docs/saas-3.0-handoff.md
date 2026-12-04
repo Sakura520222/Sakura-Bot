@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `50ee91f93308`（V82，见 §5.136）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `8d6d3f66cfdd`（V82，见 §5.137）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
 >
-> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点及 V82 迁移演练见 §5.136，完整应用回切演练见 §5.122。
+> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点见 §5.137，V82 迁移演练见 §5.136，完整应用回切演练见 §5.122。
 
 ---
 
@@ -1453,6 +1453,13 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - V82 新增两个可空列，仅唤醒原本停在审批状态、缺少密钥版本的外部队首，交给执行器取消。隔离库从实际 V81 镜像迁移，核对外部审批队首已唤醒、手动审批仍停留、历史与去重键保持一致。重复迁移和旧镜像读取 V82 成功。回切旧执行器前须停止接收和处理外部触发，先处置已入队的外部任务，因为旧执行器缺少密钥复验。
 - 六项定向回归及租户 SQL 门禁通过，覆盖实际 HTTP 路由、轮换后旧请求与新请求、工作流归档和分区并行。服务器日志位于 `/root/sakura-v82-workflow-key.nHgsgC/`。
 - 2026-12-04 09:09（北京时间）核实原生产服务在 `server` 运行 `sakura-bot:saas-inplace-next-e80781495cd5`，镜像 ID `sha256:480d3a7b6c68f63be02d63cfc7e3082507a69f6135b6d65e9c7010040c1f9457`，运行版本 `50ee91f933083c2c63694012b8c73c2fea62782939071854e0fe8e495c5b741c`，数据库 V82。升级前外部待执行任务为零。公网登录与入口脚本返回 200，MySQL、Redis、Qdrant 就绪，容器重启 0 次，主 Bot 上游待投递为零，QA Worker 活跃。回滚点位于 `/root/Sakura-Bot/backups/workflow-key-v82-n35h6j89`，验证容器和作业均已退出。
+
+## 5.137 Telegram Agent 审批与收件提交
+
+- `3e21ace` 让 Agent 的 Telegram 决定与对应收件状态在同一 MySQL 事务提交。租约、账号、Bot、租户与更新 ID 必须匹配。收件写入失败会回滚决定，工作进程可重领。成功提交后再尝试 Telegram 应答，应答失败不重做审批。已入队但处理前失效的按钮得到通用提示。
+- WebUI 使用独立的 Agent 审批 Bot 身份。Webhook 和原地 MTProto 主 Bot 均可提供待审批链接。用户须有审批权限并绑定 Telegram。获取 Bot 身份前后均检查截止时间，过期链接不显示。
+- 七项定向回归和租户 SQL 门禁在 `server` 通过。主 Bot 测试通过 Webhook 密钥校验后进入 V82 MySQL，使用真实接收队列、Agent 审批与工作进程，模拟 Telegram API。注入收件写入错误后决定回滚，重试后审批成功，Telegram 应答失败仍保留成功状态。重复投递只删除一次，Telegram 绑定到另一位管理员后，旧点击被拒绝。原接收器只保留无内容的收件记录。日志位于 `/root/sakura-v82-agent-approval.4oPxXq/`。
+- 2026-12-04 09:26（北京时间）核实原生产服务在 `server` 运行 `sakura-bot:saas-inplace-next-3e21acefe439`，镜像 ID `sha256:5068542071c7cbf56d76513871ffe5e375c114de18d319de025dd660d9427b60`，运行版本 `8d6d3f66cfdd9b8aecdc97cbe189d2f5a07359b67205b004761892151cf6e16e`，数据库 V82。登录与入口脚本返回 200，MySQL、Redis、Qdrant 就绪，容器重启 0 次。主 Bot Webhook 上游待投递为零，QA Worker 活跃。回滚点位于 `/root/Sakura-Bot/backups/agent-approval-v82-_bh1f6yk`，验证容器和作业均已退出。
 
 ## 6. 验证命令速查（供接手者复核）
 
