@@ -122,12 +122,14 @@ func TestMetricsRemainAvailableWithoutDatabase(t *testing.T) {
 	}
 	body := response.Body.String()
 	requireMetrics(t, body, []string{
-		"sakura_http_requests_total",
-		"sakura_http_inflight",
-		"sakura_http_duration_seconds_total",
+		"sakura_http_requests_total 1",
+		"sakura_http_inflight 1",
 		`sakura_http_request_duration_seconds_count{surface="system"} 1`,
 		"sakura_operations_snapshot_up 0",
 	})
+	if !strings.Contains(body, "\nsakura_http_duration_seconds_total ") {
+		t.Error("missing HTTP duration counter")
+	}
 	for _, name := range []string{"sakura_schema_version", "sakura_runtime_config_version", "sakura_telegram_backlog",
 		"sakura_workflow_backlog_partitions", "sakura_billing_reserved_exposure_micros"} {
 		if strings.Contains(body, name) {
