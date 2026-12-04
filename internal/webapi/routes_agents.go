@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
@@ -213,17 +214,27 @@ func (s *Server) agentDetail(w http.ResponseWriter, r *http.Request) {
 		s.agentError(w, err)
 		return
 	}
-	if d.CanApprove && d.LinkedTelegram && d.Run.State == "approval" && len(d.Steps) > 0 && s.deps.BindingBotIdentity != nil && s.deps.WebhookHandler != nil {
-		ref := agentruntime.TelegramRef(d.Run, d.Steps[len(d.Steps)-1])
-		_, name := s.deps.BindingBotIdentity(r.Context())
-		if ref != "" && agentBotUsername.MatchString(name) {
-			d.TelegramURL = "https://t.me/" + name + "?start=ag_" + ref
-		}
-	}
+	d.TelegramURL = s.agentTelegramApprovalURL(r.Context(), d)
 	writeV1OK(w, 200, d, "")
 }
 
 var agentBotUsername = regexp.MustCompile(`^[A-Za-z0-9_]{5,32}$`)
+
+func (s *Server) agentTelegramApprovalURL(ctx context.Context, d agentruntime.Detail) string {
+	identity := s.deps.AgentApprovalBotIdentity
+	if identity == nil || !d.CanApprove || !d.LinkedTelegram || len(d.Steps) == 0 || d.Run.Deadline <= time.Now().UnixMilli() {
+		return ""
+	}
+	ref := agentruntime.TelegramRef(d.Run, d.Steps[len(d.Steps)-1])
+	if ref == "" {
+		return ""
+	}
+	bot, name := identity(ctx)
+	if bot <= 0 || !agentBotUsername.MatchString(name) || d.Run.Deadline <= time.Now().UnixMilli() {
+		return ""
+	}
+	return "https://t.me/" + name + "?start=ag_" + ref
+}
 
 func (s *Server) agentCancel(w http.ResponseWriter, r *http.Request) {
 	a := s.agentStore(w)

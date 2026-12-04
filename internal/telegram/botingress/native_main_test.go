@@ -36,6 +36,10 @@ func (n nativeApprovals) TelegramDecision(_ context.Context, sender int64, ref, 
 	}
 	return agentruntime.TelegramApproval{TenantID: n.tenant, Actor: n.actor}, nil
 }
+
+func (n nativeApprovals) TelegramDecisionWithReceipt(context.Context, int64, string, string, bool, func(context.Context, *database.TenantTx) error) (agentruntime.TelegramApproval, error) {
+	return agentruntime.TelegramApproval{}, agentruntime.ErrDenied
+}
 func TestMySQLInPlaceMainMTProtoRouting(t *testing.T) {
 	dsn := os.Getenv("MYSQL_TEST_DSN")
 	if dsn == "" {

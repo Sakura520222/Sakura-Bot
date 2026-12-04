@@ -44,7 +44,17 @@ func TestInPlaceServesLegacyAndTenantRoutesTogether(t *testing.T) {
 	}
 	db := database.NewPlatformDB(raw)
 	ledger := billing.NewService(db, database.DialectSQLite)
-	deps := webapi.Deps{Config: cfg, Context: context.Background(), DirectBotAPI: tg.NewDirectBotAPI(), Billing: ledger, KnowledgeArchive: knowledgearchive.NewStore(db.Scoped(), database.DialectSQLite), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	botAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/bot123:fixture/getMe" {
+			t.Errorf("unexpected Bot API call %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ok":true,"result":{"id":123,"is_bot":true,"username":"fixture_agent_bot"}}`)
+	}))
+	t.Cleanup(botAPI.Close)
+	deps := webapi.Deps{Config: cfg, Context: context.Background(), DirectBotAPI: tg.NewDirectBotAPI(tg.WithDirectBaseURL(botAPI.URL)), Billing: ledger,
+		Agents: webapi.OpenAgentRuntime(cfg, db, ledger), KnowledgeArchive: knowledgearchive.NewStore(db.Scoped(), database.DialectSQLite), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	if e := attachHostedArchive(cfg, db, ledger, &deps); e != nil {
 		t.Fatal(e)
 	}
@@ -57,6 +67,12 @@ func TestInPlaceServesLegacyAndTenantRoutesTogether(t *testing.T) {
 	}
 	if accounts.main.Handler != nil || deps.HostedAssistant.Handler != nil {
 		t.Fatal("main or polling QA registered a second receiver")
+	}
+	if deps.AgentApprovalBotIdentity == nil || deps.BindingBotIdentity != nil || deps.WebhookHandler != nil {
+		t.Fatal("native Agent approval must expose only its own Bot identity")
+	}
+	if id, username := deps.AgentApprovalBotIdentity(t.Context()); id != 123 || username != "fixture_agent_bot" {
+		t.Fatal("native Agent approval did not verify the configured Main Bot")
 	}
 	if accounts.userbotTransport.AppID != 987654 || deps.ResolveDistributionSource == nil || deps.CheckDistributionTarget == nil {
 		t.Fatal("original task role cannot collect external channels")

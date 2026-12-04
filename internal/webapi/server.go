@@ -75,6 +75,7 @@ type Deps struct {
 	MediaAssets               *mediaassets.Store
 	CustomBots                *botingress.CustomAccounts
 	BindingBotIdentity        func(context.Context) (int64, string)
+	AgentApprovalBotIdentity  func(context.Context) (int64, string)
 	ControlPlane              bool
 	Context                   context.Context
 	Config                    *config.Config

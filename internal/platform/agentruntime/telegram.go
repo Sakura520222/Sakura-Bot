@@ -26,6 +26,19 @@ func TelegramRef(r Run, step Step) string {
 }
 
 func (s *Store) TelegramDecision(ctx context.Context, tgID int64, ref, expectedActor string, decision *bool) (TelegramApproval, error) {
+	return s.telegramDecision(ctx, tgID, ref, expectedActor, decision, nil)
+}
+
+// TelegramDecisionWithReceipt commits the decision and the caller's leased
+// receipt together, before any best-effort reply is sent to Telegram.
+func (s *Store) TelegramDecisionWithReceipt(ctx context.Context, tgID int64, ref, expectedActor string, approve bool, finish func(context.Context, *database.TenantTx) error) (TelegramApproval, error) {
+	if expectedActor == "" || finish == nil {
+		return TelegramApproval{}, ErrInput
+	}
+	return s.telegramDecision(ctx, tgID, ref, expectedActor, &approve, finish)
+}
+
+func (s *Store) telegramDecision(ctx context.Context, tgID int64, ref, expectedActor string, decision *bool, finish func(context.Context, *database.TenantTx) error) (TelegramApproval, error) {
 	var o TelegramApproval
 	parts := strings.Split(ref, "_")
 	if len(parts) != 3 || !validID.MatchString(parts[0]) || len(parts[2]) != 16 || tgID <= 0 {
@@ -102,7 +115,16 @@ func (s *Store) TelegramDecision(ctx context.Context, tgID int64, ref, expectedA
 			}
 			return nil
 		}
-		return s.recordDecision(ctx, tx, r, o.Actor, step, *decision)
+		if err := s.recordDecision(ctx, tx, r, o.Actor, step, *decision); err != nil || finish == nil {
+			return err
+		}
+		if err := finish(ctx, tx); err != nil {
+			return err
+		}
+		if s.now().UnixMilli() >= r.Deadline {
+			return ErrConflict
+		}
+		return nil
 	})
 	return o, err
 }

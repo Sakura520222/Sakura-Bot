@@ -23,6 +23,7 @@ import (
 type mockAgentApproval struct {
 	decisions int
 	reference string
+	db        *database.PlatformDB
 }
 
 func (m *mockAgentApproval) TelegramDecision(ctx context.Context, user int64, ref, old string, decision *bool) (agentruntime.TelegramApproval, error) {
@@ -33,12 +34,26 @@ func (m *mockAgentApproval) TelegramDecision(ctx context.Context, user int64, re
 		return agentruntime.TelegramApproval{}, agentruntime.ErrConflict
 	}
 	if decision != nil {
-		if tid, err := tenant.RequireTenantID(ctx); err != nil || tid != "billing-tenant" || old != "platform-user" || !*decision {
-			return agentruntime.TelegramApproval{}, agentruntime.ErrDenied
-		}
-		m.decisions++
+		return agentruntime.TelegramApproval{}, agentruntime.ErrDenied
 	}
 	return agentruntime.TelegramApproval{TenantID: "billing-tenant", Actor: "platform-user", Tool: "delete_draft", Args: `{"draft_id":"draft"}`, Target: "Draft title"}, nil
+}
+
+func (m *mockAgentApproval) TelegramDecisionWithReceipt(ctx context.Context, user int64, ref, old string, approve bool, receipt func(context.Context, *database.TenantTx) error) (agentruntime.TelegramApproval, error) {
+	a, err := m.TelegramDecision(ctx, user, ref, old, nil)
+	if err != nil {
+		return a, err
+	}
+	if tid, err := tenant.RequireTenantID(ctx); err != nil || tid != a.TenantID || old != a.Actor || !approve {
+		return agentruntime.TelegramApproval{}, agentruntime.ErrDenied
+	}
+	err = m.db.Scoped().WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		return receipt(ctx, tx)
+	})
+	if err == nil {
+		m.decisions++
+	}
+	return a, err
 }
 func TestAgentTelegramApprovalIngress(t *testing.T) {
 	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "inbox.sqlite"))
@@ -65,8 +80,15 @@ func TestAgentTelegramApprovalIngress(t *testing.T) {
 			sends++
 			fmt.Fprint(w, `{"ok":true,"result":{"message_id":20}}`)
 		case "/bot123:test/answerCallbackQuery":
+			var state, payload, lease string
+			if err := db.QueryRowContext(r.Context(), `SELECT status,payload,lease_id FROM telegram_webhook_inbox WHERE
+				tenant_id='billing-tenant' AND account_id='main' AND bot_id=123 AND update_id=4`).Scan(&state, &payload, &lease); err != nil ||
+				state != "done" || payload != "" || lease != "" {
+				t.Errorf("answer attempted before the receipt committed: %q %q %q, %v", state, payload, lease, err)
+			}
 			acks++
-			fmt.Fprint(w, `{"ok":true,"result":true}`)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"ok":false,"description":"fixture callback unavailable"}`)
 		default:
 			t.Errorf("unexpected mock call %s", r.URL.Path)
 		}
@@ -81,7 +103,7 @@ func TestAgentTelegramApprovalIngress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	approval := &mockAgentApproval{reference: reference}
+	approval := &mockAgentApproval{reference: reference, db: database.NewPlatformDB(db)}
 	r.UseAgentApprovals(approval)
 	mux := http.NewServeMux()
 	mux.Handle("POST /webhooks/telegram/bot/{account_id}", r.Handler)
@@ -118,6 +140,12 @@ func TestAgentTelegramApprovalIngress(t *testing.T) {
 	valid := callback(4, 55, "private")
 	if post(valid, "test-secret") != 200 {
 		t.Fatal("callback rejected")
+	}
+	if err := r.handleAgentApproval(t.Context(), t.Context(), entry{
+		id: 4, tenant: "billing-tenant", partition: "user:55", kind: "agent_decision", lease: "stale",
+		body: task{User: 55, AgentRef: reference, AgentActor: "platform-user", AgentChoice: "y", CallbackID: "cb"},
+	}); err != nil || acks != 0 || approval.decisions != 0 {
+		t.Fatalf("a stale lease applied a decision or attempted an answer: %v, %d, %d", err, acks, approval.decisions)
 	}
 	if ok, err := r.ProcessOne(t.Context()); err != nil || !ok || acks != 1 || approval.decisions != 1 {
 		t.Fatal(ok, err, acks, approval.decisions)

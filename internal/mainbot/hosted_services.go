@@ -114,7 +114,10 @@ func attachHostedAccounts(cfg *config.Config, db *database.PlatformDB, deps *web
 		main.UseRedis(deps.Cache.Client())
 		main.UseArchive(deps.KnowledgeArchive)
 		main.UseForwardingMedia(deps.MediaAssets)
-		main.UseAgentApprovals(deps.Agents)
+		if deps.Agents != nil {
+			main.UseAgentApprovals(deps.Agents)
+			deps.AgentApprovalBotIdentity = main.Identity
+		}
 		main.UseWorkflowSignals(deps.Workflows)
 		deps.ManagedGuard = main.ManagedGuard()
 		deps.Distribution = main.Distribution()

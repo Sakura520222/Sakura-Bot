@@ -228,7 +228,7 @@ func (r *Runtime) processOne(ctx context.Context, kindFilter string, filterArgs 
 		return true, r.reviewInChat(work, ctx, e)
 	}
 	if e.kind == "agent_preview" || e.kind == "agent_decision" {
-		return true, r.handleAgentApproval(work, e)
+		return true, r.handleAgentApproval(work, ctx, e)
 	}
 	if e.kind == "guard" {
 		return true, r.moderate(work, ctx, e)
