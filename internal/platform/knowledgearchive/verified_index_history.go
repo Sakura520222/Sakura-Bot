@@ -42,7 +42,8 @@ func historyScope(chat tenant.ManagedChat, gen, msg int64) []any {
 	return []any{chat.TenantID, chat.CommunityID, chat.ID, gen, msg}
 }
 
-const historyWhere = " WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND generation=? AND telegram_message_id=?"
+const lockedHistoryProof = `SELECT source_revision FROM channel_index_verified_history
+	WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND generation=? AND telegram_message_id=? FOR UPDATE`
 
 // Live changes to older posts can be captured while the archive is off only
 // when the enrolled owner explicitly imported that individual message.
@@ -127,7 +128,7 @@ func (s *Store) ImportVerifiedIndexHistory(ctx context.Context, tx *database.Ten
 func (s *Store) verifyHistorySource(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat, in VerifiedIndexHistory, m Mutation, next int64) (bool, error) {
 	args := historyScope(chat, in.Generation, m.MessageID)
 	var existing int64
-	row, e := tx.QueryRowContext(ctx, "SELECT source_revision FROM channel_index_verified_history"+historyWhere+" FOR UPDATE", args...)
+	row, e := tx.QueryRowContext(ctx, lockedHistoryProof, args...)
 	if e == nil {
 		e = row.Scan(&existing)
 	}
@@ -189,7 +190,7 @@ func (s *Store) blockVerifiedIndexHistory(ctx context.Context, tx *database.Tena
 		return e
 	}
 	args := historyScope(chat, h.generation, id)
-	row, e := tx.QueryRowContext(ctx, "SELECT source_revision FROM channel_index_verified_history"+historyWhere+" FOR UPDATE", args...)
+	row, e := tx.QueryRowContext(ctx, lockedHistoryProof, args...)
 	if e != nil {
 		return e
 	}
@@ -211,7 +212,8 @@ func (s *Store) blockVerifiedIndexHistory(ctx context.Context, tx *database.Tena
 		return ErrArchiveChatUnavailable
 	}
 	next := state.Revision + 1
-	_, e = tx.ExecContext(ctx, "UPDATE channel_index_verified_history SET source_revision=0,projection_revision=?"+historyWhere, append([]any{next}, args...)...)
+	_, e = tx.ExecContext(ctx, `UPDATE channel_index_verified_history SET source_revision=0,projection_revision=?
+		WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND generation=? AND telegram_message_id=?`, append([]any{next}, args...)...)
 	if e != nil {
 		return e
 	}
