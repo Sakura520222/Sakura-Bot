@@ -218,6 +218,7 @@ func (s *Store) change(ctx context.Context, cid, id string, revision, bot int64,
 	if v.Revision != revision || v.TelegramChatID != m.peer {
 		return Enrollment{}, ErrConflict
 	}
+	previousBot := v.MainBotID
 	now := s.now().UnixMilli()
 	if v.Revision > 0 && now <= v.UpdatedAt {
 		now = v.UpdatedAt + 1
@@ -271,6 +272,14 @@ func (s *Store) change(ctx context.Context, cid, id string, revision, bot int64,
 	}
 	if e != nil {
 		return Enrollment{}, e
+	}
+	if action == "enable" && revision > 0 && previousBot != bot {
+		// update_id is scoped to the Bot account. A newly approved replacement
+		// Bot starts its own ordering sequence.
+		_, e = tx.ExecContext(ctx, `UPDATE channel_index_enrollments SET membership_event_at=0,membership_update_id=0 WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND main_bot_id=? AND revision=?`, m.tid, cid, id, bot, v.Revision)
+		if e != nil {
+			return Enrollment{}, e
+		}
 	}
 	if e = audit.AppendTenantTx(ctx, tx, audit.Entry{Action: "channel_index." + action, Actor: m.uid, Target: id, Success: true}); e != nil {
 		return Enrollment{}, e

@@ -476,7 +476,9 @@ func runAssistant(ctx context.Context, stop context.CancelFunc, cfg *config.Conf
 	disp.Commands = commands
 
 	// set_my_commands 16 条（qa_bot.py:950-967；失败仅记日志不退出，R18）。
-	registerBotCommands(ctx, qaBot, logger, account != nil && account.runtime.AssistantIndexSearchEnabled())
+	registerBotCommands(ctx, qaBot, logger,
+		account != nil && account.runtime.AssistantIndexSearchEnabled(),
+		account != nil && account.runtime.AssistantPublicSearchEnabled())
 
 	if cfg.QAUsesWebhook() {
 		detachQA, err = account.runtime.AttachQAConsumer(ctx, dbMgr.QABillingRuntimeID(), disp.HandleWebhookUpdate)
@@ -581,8 +583,8 @@ func applyMemoryLimit(cfg *config.Config, logger *slog.Logger) {
 // registerBotCommands 注册命令菜单（qa_bot.py:950-967 清单与文案逐字对齐；
 // appeal 三条走 i18n）。失败仅记日志不退出（qa_bot.py:969-973，R18）。
 // 调用带 5s 超时（对齐 PTB 默认请求超时，避免启动期挂死）。
-func registerBotCommands(ctx context.Context, b *bot.Bot, logger *slog.Logger, indexSearch bool) {
-	cmds := botCommandsList(indexSearch)
+func registerBotCommands(ctx context.Context, b *bot.Bot, logger *slog.Logger, indexSearch, publicSearch bool) {
+	cmds := botCommandsList(indexSearch, publicSearch)
 	callCtx, cancel := context.WithTimeout(ctx, tg.DefaultAPITimeout)
 	defer cancel()
 	if _, err := b.SetMyCommands(callCtx, &bot.SetMyCommandsParams{Commands: cmds}); err != nil {
@@ -594,13 +596,16 @@ func registerBotCommands(ctx context.Context, b *bot.Bot, logger *slog.Logger, i
 }
 
 // botCommandsList 只在词法索引检索已接入当前 Bot 时显示相应入口。
-func botCommandsList(indexSearch bool) []models.BotCommand {
+func botCommandsList(indexSearch, publicSearch bool) []models.BotCommand {
 	cmds := []models.BotCommand{
 		{Command: "start", Description: "查看欢迎信息"},
 		{Command: "ask", Description: "指定频道的 AI 搜索"},
 	}
 	if indexSearch {
 		cmds = append(cmds, models.BotCommand{Command: "search", Description: "按关键词搜索已授权频道的索引"})
+	}
+	if publicSearch {
+		cmds = append(cmds, models.BotCommand{Command: "search_public", Description: "按关键词搜索公开频道索引"})
 	}
 	return append(cmds, []models.BotCommand{
 		{Command: "status", Description: "查看使用配额和会话状态"},

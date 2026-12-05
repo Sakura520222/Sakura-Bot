@@ -99,6 +99,21 @@ func ConfigureHostedAssistantIndex(cfg *config.Config, db *database.PlatformDB, 
 			return assistantIndexConsentError(consents.Gate(ctx, tx, chat, mainBotID, revision, false))
 		},
 	)
+	if server, ok := engine.(*Server); ok {
+		runtime.UseAssistantPublicSearch(func(ctx context.Context, query string, limit int) (botingress.AssistantPublicSearchResult, error) {
+			posts, err := server.SearchPublicChannelPosts(ctx, query, limit)
+			if err != nil {
+				return botingress.AssistantPublicSearchResult{}, err
+			}
+			result := botingress.AssistantPublicSearchResult{Items: make([]botingress.AssistantPublicSearchHit, 0, len(posts.Items)), Partial: posts.Partial}
+			for _, post := range posts.Items {
+				result.Items = append(result.Items, botingress.AssistantPublicSearchHit{
+					Title: post.Title, Excerpt: post.Excerpt, URL: post.URL, PublishedAt: post.PublishedAt,
+				})
+			}
+			return result, nil
+		})
+	}
 }
 
 func assistantIndexChat(ctx context.Context, grant botingress.AssistantGrant) (tenant.ManagedChat, error) {

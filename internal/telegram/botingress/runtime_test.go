@@ -251,7 +251,7 @@ func exercise(t *testing.T, db *sql.DB, dialect database.Dialect) {
 				Drop    bool     `json:"drop_pending_updates"`
 				Allowed []string `json:"allowed_updates"`
 			}
-			want := []string{"message", "edited_message", "channel_post", "edited_channel_post", "chat_member"}
+			want := []string{"message", "edited_message", "channel_post", "edited_channel_post", "chat_member", "my_chat_member"}
 			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Secret != "test-secret" || body.Drop || !slices.Equal(body.Allowed, want) || !strings.HasSuffix(body.URL, "/webhooks/telegram/bot/main") {
 				t.Error("invalid setWebhook request")
 			}

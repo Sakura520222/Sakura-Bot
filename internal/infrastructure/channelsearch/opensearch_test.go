@@ -38,12 +38,16 @@ func TestOpenSearchScopedReferencesAndTombstones(t *testing.T) {
 		case "/_bulk":
 			if r.URL.Query().Get("require_alias") != "true" || !strings.Contains(string(payload), `"version_type":"external"`) ||
 				!strings.Contains(string(payload), `"_index":"sakura-index-write-2026-11"`) || !strings.Contains(string(payload), `"deleted":true`) ||
-				strings.Contains(string(payload), "previously deleted text") {
+				!strings.Contains(string(payload), `"scope_key":"`+scope.key()+`"`) || strings.Contains(string(payload), "previously deleted text") {
 				t.Errorf("unexpected bulk action %s %s", r.URL, payload)
 			}
 			_, _ = io.WriteString(w, `{"items":[{"index":{"status":409,"error":{"type":"version_conflict_engine_exception"}}}]}`)
 		case "/sakura-index-read/_search":
-			for _, required := range []string{`"tenant_id":"tenant"`, `"community_id":"community"`, `"asset_id":"asset"`, `"generation":515`, `"deleted":false`, `"handles":"@testchannel"`} {
+			filters := []string{`"tenant_id":"tenant"`, `"community_id":"community"`, `"asset_id":"asset"`, `"generation":515`}
+			if strings.Contains(string(payload), `"scope_key"`) {
+				filters = []string{`"scope_key":["` + scope.key() + `"]`}
+			}
+			for _, required := range append(filters, `"deleted":false`, `"handles":"@testchannel"`) {
 				if !strings.Contains(string(payload), required) {
 					t.Errorf("missing scoped filter %s in %s", required, payload)
 				}
@@ -77,8 +81,15 @@ func TestOpenSearchScopedReferencesAndTombstones(t *testing.T) {
 	if err != nil || len(hits) != 1 || hits[0] != ref {
 		t.Fatalf("scoped hit=%v err=%v", hits, err)
 	}
+	hits, err = index.SearchPublished(t.Context(), []Scope{scope, scope}, "@TestChannel", 10)
+	if err != nil || len(hits) != 1 || hits[0] != ref {
+		t.Fatalf("published candidate=%v err=%v", hits, err)
+	}
 	crossScope.Store(true)
 	if hits, err = index.Search(ctx, scope, "@TestChannel", 10); err == nil || len(hits) != 0 {
 		t.Fatal("search accepted an earlier enrollment generation")
+	}
+	if hits, err = index.SearchPublished(t.Context(), []Scope{scope}, "@TestChannel", 10); err == nil || len(hits) != 0 {
+		t.Fatal("published search accepted an earlier enrollment generation")
 	}
 }

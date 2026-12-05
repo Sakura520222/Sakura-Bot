@@ -12,10 +12,12 @@ const publicNewsFeedPath = "/api/public/wiki/news"
 
 func (s *Server) registerPublicNewsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+publicNewsFeedPath, s.publicNewsFeed)
+	mux.HandleFunc("GET "+publicNewsContributionsPath, s.publicNewsContributions)
+	mux.HandleFunc("GET "+publicChannelSearchPath, s.publicChannelSearch)
 }
 
 func (s *Server) publicNewsFeed(w http.ResponseWriter, r *http.Request) {
-	// The existing publications are the only source currently enrolled in platform discovery.
+	// Keep the original feed order independent of the channel contribution directory.
 	if s.deps.WikiReader != nil {
 		s.requirePublicWiki(s.publicWikiFeed)(w, r)
 		return

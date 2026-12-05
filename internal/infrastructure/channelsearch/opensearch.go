@@ -84,10 +84,19 @@ func (s Scope) validate(ctx context.Context) error {
 	if tid != s.TenantID {
 		return tenant.ErrCrossTenantAccess
 	}
-	if !scopeKey.MatchString(s.TenantID) || !scopeKey.MatchString(s.CommunityID) || !scopeKey.MatchString(s.AssetID) || s.Generation <= 0 {
+	if !s.valid() {
 		return ErrInvalid
 	}
 	return nil
+}
+
+func (s Scope) valid() bool {
+	return scopeKey.MatchString(s.TenantID) && scopeKey.MatchString(s.CommunityID) && scopeKey.MatchString(s.AssetID) && s.Generation > 0
+}
+
+func (s Scope) key() string {
+	hash := sha256.Sum256([]byte(s.TenantID + "/" + s.CommunityID + "/" + s.AssetID + "/" + strconv.FormatInt(s.Generation, 10)))
+	return hex.EncodeToString(hash[:])
 }
 
 func (r Reference) documentID() string {
@@ -109,7 +118,7 @@ func (s *OpenSearch) EnsurePartition(ctx context.Context, publishedAt int64) err
 	}
 	index, writer := s.names(publishedAt)
 	properties := map[string]any{}
-	for _, field := range []string{"tenant_id", "community_id", "asset_id", "handles", "urls"} {
+	for _, field := range []string{"tenant_id", "community_id", "asset_id", "scope_key", "handles", "urls"} {
 		properties[field] = map[string]any{"type": "keyword"}
 	}
 	properties["text"] = map[string]any{"type": "text", "analyzer": "cjk"}
@@ -168,7 +177,10 @@ func (s *OpenSearch) Write(ctx context.Context, scope Scope, documents []Documen
 		}}); err != nil {
 			return err
 		}
-		if err := enc.Encode(doc); err != nil {
+		if err := enc.Encode(struct {
+			Document
+			ScopeKey string `json:"scope_key"`
+		}{Document: doc, ScopeKey: scope.key()}); err != nil {
 			return err
 		}
 	}
@@ -197,20 +209,55 @@ func (s *OpenSearch) Search(ctx context.Context, scope Scope, query string, limi
 	if err := scope.validate(ctx); err != nil {
 		return nil, err
 	}
+	return s.search(ctx, query, limit, []any{
+		searchTerm("tenant_id", scope.TenantID), searchTerm("community_id", scope.CommunityID),
+		searchTerm("asset_id", scope.AssetID), searchTerm("generation", scope.Generation),
+	}, func(actual Scope) bool { return actual == scope })
+}
+
+// SearchPublished searches a server-resolved allowlist. These are candidates
+// only. A public reader must recheck publication consent and the current
+// source revision before returning anything to a visitor.
+func (s *OpenSearch) SearchPublished(ctx context.Context, scopes []Scope, query string, limit int) ([]Reference, error) {
+	const maxTerms = 65536 // Default OpenSearch index.max_terms_count.
+	if len(scopes) > maxTerms {
+		return nil, ErrInvalid
+	}
+	accepted := make(map[Scope]bool, len(scopes))
+	keys := make([]string, 0, len(scopes))
+	for _, scope := range scopes {
+		if !scope.valid() {
+			return nil, ErrInvalid
+		}
+		if !accepted[scope] {
+			accepted[scope] = true
+			keys = append(keys, scope.key())
+		}
+	}
+	if len(keys) == 0 {
+		return []Reference{}, nil
+	}
+	return s.search(ctx, query, limit, []any{
+		map[string]any{"terms": map[string]any{"scope_key": keys}},
+	}, func(actual Scope) bool { return accepted[actual] })
+}
+
+func searchTerm(field string, value any) map[string]any {
+	return map[string]any{"term": map[string]any{field: value}}
+}
+
+func (s *OpenSearch) search(ctx context.Context, query string, limit int, filters []any, accepts func(Scope) bool) ([]Reference, error) {
 	query = strings.TrimSpace(query)
 	if query == "" || len(query) > 1024 || !utf8.ValidString(query) || limit < 1 || limit > 50 {
 		return nil, ErrInvalid
-	}
-	term := func(field string, value any) map[string]any {
-		return map[string]any{"term": map[string]any{field: value}}
 	}
 	match := map[string]any{"match": map[string]any{"text": map[string]string{"query": query, "operator": "and"}}}
 	identifier := !strings.ContainsAny(query, " \t\r\n")
 	switch {
 	case identifier && (strings.HasPrefix(query, "@") || strings.HasPrefix(query, "#")):
-		match = term("handles", strings.ToLower(query))
+		match = searchTerm("handles", strings.ToLower(query))
 	case identifier && (strings.HasPrefix(query, "https://") || strings.HasPrefix(query, "http://")):
-		match = term("urls", query)
+		match = searchTerm("urls", query)
 	case len(query) > 2 && query[0] == '"' && query[len(query)-1] == '"':
 		match = map[string]any{"match_phrase": map[string]string{"text": query[1 : len(query)-1]}}
 	}
@@ -218,10 +265,7 @@ func (s *OpenSearch) Search(ctx context.Context, scope Scope, query string, limi
 		"size": limit, "track_total_hits": false, "timeout": "5s",
 		"_source": []string{"tenant_id", "community_id", "asset_id", "generation", "message_id", "revision"},
 		"query": map[string]any{"bool": map[string]any{
-			"must": []any{match}, "filter": []any{
-				term("tenant_id", scope.TenantID), term("community_id", scope.CommunityID), term("asset_id", scope.AssetID),
-				term("generation", scope.Generation), term("deleted", false),
-			},
+			"must": []any{match}, "filter": append(filters, searchTerm("deleted", false)),
 		}},
 	})
 	if err != nil {
@@ -252,7 +296,7 @@ func (s *OpenSearch) Search(ctx context.Context, scope Scope, query string, limi
 	seen := make(map[string]bool, len(reply.Hits.Hits))
 	for _, hit := range reply.Hits.Hits {
 		r := hit.Source
-		if r.Scope != scope || r.MessageID <= 0 || r.Revision <= 0 || hit.ID != r.documentID() || seen[hit.ID] {
+		if !accepts(r.Scope) || r.MessageID <= 0 || r.Revision <= 0 || hit.ID != r.documentID() || seen[hit.ID] {
 			return nil, errors.New("invalid channel search reference")
 		}
 		seen[hit.ID] = true

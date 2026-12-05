@@ -656,6 +656,7 @@ func P0Migrations() []database.Migration {
 		workflowKeyAuthorizationMigration(),
 		channelIndexEnrollmentMigration(),
 		channelIndexProjectionMigration(),
+		channelIndexMembershipMigration(),
 	}
 }
 

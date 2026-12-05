@@ -46,6 +46,7 @@ type Runtime struct {
 	assistantEngine                   AssistantEngine
 	assistantIndexSearch              AssistantIndexSearch
 	assistantIndexGate                AssistantIndexGate
+	assistantPublicSearch             AssistantPublicSearch
 	smartRewrite                      distribution.Rewrite
 	targetReader                      channelMessageReader
 	richPublisher                     nativeRichPublisher
@@ -213,6 +214,7 @@ type message struct {
 }
 
 type update struct {
+	MyChatMember  *memberTransition         `json:"my_chat_member"`
 	PreCheckout   *billing.StarsPreCheckout `json:"pre_checkout_query"`
 	pin           *originalwebhook.Pin
 	ChatMember    *memberTransition `json:"chat_member"`
@@ -257,6 +259,9 @@ type task struct {
 }
 
 func (r *Runtime) route(ctx context.Context, u update) (string, string, task, error) {
+	if u.MyChatMember != nil {
+		return r.mainIndexMembership(ctx, u)
+	}
 	if r.account == "assistant" {
 		return r.routeAssistant(ctx, u.Message)
 	}
@@ -478,7 +483,9 @@ func (r *Runtime) acceptUpdate(ctx context.Context, account string, updateID int
 func (r *Runtime) enqueueTask(ctx context.Context, account string, updateID int64, kind, tenantID string, job task) error {
 	state := "pending"
 	payload := ""
-	if kind == "" {
+	if kind == "index_membership" {
+		state = "done" // The enrollment and membership watermark already committed.
+	} else if kind == "" {
 		// Persist only a receipt for ignored deliveries. A retry after a chat
 		// changes owners cannot be routed into its new tenant.
 		state = "ignored"
@@ -606,6 +613,9 @@ func (r *Runtime) register(ctx context.Context) error {
 	allowed := []string{"message", "edited_message", "channel_post", "edited_channel_post"}
 	if r.flows != nil || r.guard != nil {
 		allowed = append(allowed, "chat_member")
+	}
+	if r.account == "main" && r.customOwner == "" {
+		allowed = append(allowed, "my_chat_member")
 	}
 	if r.agents != nil {
 		allowed = append(allowed, "callback_query")
