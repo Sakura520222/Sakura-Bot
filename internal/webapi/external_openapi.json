@@ -1,0 +1,280 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Sakura-Bot Community API",
+    "version": "1.0.0",
+    "description": "Use a Bearer key from the community's External Integrations settings. A key belongs to one community and its issuer must retain access. Each operation requires the scope listed in x-sakura-required-scope."
+  },
+  "servers": [{ "url": "/" }],
+  "security": [{ "communityKey": [] }],
+  "paths": {
+    "/api/v1/external/communities/{community_id}/managed-chats": {
+      "parameters": [{ "$ref": "#/components/parameters/CommunityID" }],
+      "get": {
+        "operationId": "listManagedChats",
+        "summary": "List managed chats",
+        "x-sakura-required-scope": "assets.read",
+        "responses": {
+          "200": {
+            "description": "Managed chats in the authenticated community",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ManagedChatsResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/InvalidKey" },
+          "403": { "$ref": "#/components/responses/ScopeRequired" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/api/v1/external/communities/{community_id}/workflows": {
+      "parameters": [{ "$ref": "#/components/parameters/CommunityID" }],
+      "get": {
+        "operationId": "getWorkflows",
+        "summary": "Read community workflows and recent activity",
+        "x-sakura-required-scope": "workflows.read",
+        "responses": {
+          "200": {
+            "description": "Workflow definitions, recent runs and activity, and asset tags",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WorkflowsResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/InvalidKey" },
+          "403": { "$ref": "#/components/responses/WorkflowDenied" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/api/v1/external/communities/{community_id}/workflows/{workflow_id}/runs": {
+      "parameters": [
+        { "$ref": "#/components/parameters/CommunityID" },
+        { "name": "workflow_id", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/ResourceID" } }
+      ],
+      "post": {
+        "operationId": "startWorkflowRun",
+        "summary": "Queue an external workflow run",
+        "description": "The workflow must be enabled with trigger external. The managed chat must be enabled in the authenticated community. The returned ID identifies the run. Execution continues asynchronously and rechecks the credential before queued steps run.",
+        "x-sakura-required-scope": "workflows.run",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Reuse this value after an interrupted request. An authorized retry for the same issuer, key ID, workflow and managed chat returns the original run ID. Use a new value to start another run.",
+            "schema": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,96}$", "minLength": 1, "maxLength": 96 }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["managed_chat_id"],
+                "additionalProperties": false,
+                "properties": { "managed_chat_id": { "$ref": "#/components/schemas/ResourceID" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "New or previously queued run ID",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RunResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/InvalidKey" },
+          "403": { "$ref": "#/components/responses/WorkflowDenied" },
+          "404": {
+            "description": "WORKFLOW_NOT_FOUND. The eligible workflow or managed chat is unavailable in this community.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "409": {
+            "description": "WORKFLOW_CHANGED or WORKFLOW_LIMIT. The workflow state, plan, or subscription prevents admission.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "422": {
+            "description": "INVALID_INTEGRATION or INVALID_WORKFLOW. Check the request body and Idempotency-Key header.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "communityKey": { "type": "http", "scheme": "bearer", "description": "Community API key issued in External Integrations" }
+    },
+    "parameters": {
+      "CommunityID": { "name": "community_id", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/ResourceID" } }
+    },
+    "responses": {
+      "InvalidKey": {
+        "description": "INVALID_API_KEY. The credential, community, or issuer authorization is invalid.",
+        "headers": { "WWW-Authenticate": { "schema": { "type": "string", "const": "Bearer" } } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "ScopeRequired": {
+        "description": "SCOPE_REQUIRED. The key lacks the scope for this operation.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "WorkflowDenied": {
+        "description": "SCOPE_REQUIRED or WORKFLOW_DENIED. The key lacks the scope or the issuer lacks workflow permission.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "RateLimited": {
+        "description": "API_RATE_LIMITED. The per-key or per-tenant request limit was reached.",
+        "headers": { "Retry-After": { "description": "Delay in seconds before retrying", "schema": { "type": "integer", "const": 60 } } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "Unavailable": {
+        "description": "INTEGRATIONS_UNAVAILABLE or WORKFLOW_UNAVAILABLE. The service is temporarily unavailable.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      }
+    },
+    "schemas": {
+      "ResourceID": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["code", "request_id"],
+        "properties": {
+          "code": { "type": "string" },
+          "request_id": { "type": "string" },
+          "message": { "type": "string" },
+          "params": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      },
+      "SuccessEnvelope": {
+        "type": "object",
+        "required": ["code", "request_id", "data"],
+        "properties": { "code": { "type": "string", "const": "OK" }, "request_id": { "type": "string" } }
+      },
+      "ManagedChatsResponse": {
+        "allOf": [
+          { "$ref": "#/components/schemas/SuccessEnvelope" },
+          {
+            "properties": {
+              "data": {
+                "type": "object",
+                "required": ["items"],
+                "properties": { "items": { "type": ["array", "null"], "items": { "$ref": "#/components/schemas/ManagedChat" } } }
+              }
+            }
+          }
+        ]
+      },
+      "ManagedChat": {
+        "type": "object",
+        "required": ["id", "tenant_id", "community_id", "telegram_chat_id", "chat_type", "title", "enabled", "verified_at", "created_at", "updated_at"],
+        "properties": {
+          "id": { "$ref": "#/components/schemas/ResourceID" },
+          "tenant_id": { "$ref": "#/components/schemas/ResourceID" },
+          "community_id": { "$ref": "#/components/schemas/ResourceID" },
+          "telegram_chat_id": { "type": "integer", "format": "int64" },
+          "chat_type": { "type": "string", "enum": ["channel", "supergroup", "group"] },
+          "title": { "type": "string" },
+          "username": { "type": "string" },
+          "linked_chat_id": { "type": "integer", "format": "int64" },
+          "enabled": { "type": "boolean" },
+          "verified_at": { "type": "string", "format": "date-time" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "WorkflowsResponse": {
+        "allOf": [
+          { "$ref": "#/components/schemas/SuccessEnvelope" },
+          { "properties": { "data": { "$ref": "#/components/schemas/WorkflowOverview" } } }
+        ]
+      },
+      "WorkflowOverview": {
+        "type": "object",
+        "required": ["items", "runs", "activity", "tags"],
+        "properties": {
+          "items": { "type": ["array", "null"], "items": { "$ref": "#/components/schemas/Workflow" } },
+          "runs": { "type": ["array", "null"], "items": { "$ref": "#/components/schemas/WorkflowRun" } },
+          "activity": { "type": ["array", "null"], "items": { "$ref": "#/components/schemas/WorkflowActivity" } },
+          "tags": { "type": ["array", "null"], "items": { "$ref": "#/components/schemas/AssetTag" } }
+        }
+      },
+      "Workflow": {
+        "type": "object",
+        "required": ["id", "version", "enabled", "definition"],
+        "properties": {
+          "id": { "$ref": "#/components/schemas/ResourceID" },
+          "version": { "type": "integer" },
+          "enabled": { "type": "boolean" },
+          "definition": { "$ref": "#/components/schemas/WorkflowDefinition" }
+        }
+      },
+      "WorkflowDefinition": {
+        "type": "object",
+        "required": ["name", "trigger", "contains", "then", "otherwise", "allow_tags"],
+        "properties": {
+          "name": { "type": "string" },
+          "trigger": { "type": "string" },
+          "contains": { "type": "string" },
+          "cron": { "type": "string" },
+          "managed_chat_id": { "$ref": "#/components/schemas/ResourceID" },
+          "then": { "type": ["array", "null"], "items": { "$ref": "#/components/schemas/WorkflowStep" } },
+          "otherwise": { "type": ["array", "null"], "items": { "$ref": "#/components/schemas/WorkflowStep" } },
+          "allow_tags": { "type": "boolean" }
+        }
+      },
+      "WorkflowStep": {
+        "type": "object",
+        "required": ["kind"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["notice", "tag", "wait", "approval"] },
+          "text": { "type": "string" },
+          "seconds": { "type": "integer" }
+        }
+      },
+      "WorkflowRun": {
+        "type": "object",
+        "required": ["id", "workflow_id", "version", "name", "state", "step", "updated_at"],
+        "properties": {
+          "id": { "$ref": "#/components/schemas/ResourceID" },
+          "workflow_id": { "$ref": "#/components/schemas/ResourceID" },
+          "version": { "type": "integer" },
+          "name": { "type": "string" },
+          "state": { "type": "string" },
+          "step": { "type": "integer" },
+          "updated_at": { "type": "integer", "format": "int64", "description": "Unix time in milliseconds" }
+        }
+      },
+      "WorkflowActivity": {
+        "type": "object",
+        "required": ["run_id", "kind", "detail", "created_at"],
+        "properties": {
+          "run_id": { "$ref": "#/components/schemas/ResourceID" },
+          "kind": { "type": "string" },
+          "detail": { "type": "string" },
+          "created_at": { "type": "integer", "format": "int64", "description": "Unix time in milliseconds" }
+        }
+      },
+      "AssetTag": {
+        "type": "object",
+        "required": ["asset_id", "label"],
+        "properties": {
+          "asset_id": { "$ref": "#/components/schemas/ResourceID" },
+          "label": { "type": "string" }
+        }
+      },
+      "RunResponse": {
+        "allOf": [
+          { "$ref": "#/components/schemas/SuccessEnvelope" },
+          {
+            "properties": {
+              "data": {
+                "type": "object",
+                "required": ["id"],
+                "properties": { "id": { "$ref": "#/components/schemas/ResourceID" } }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

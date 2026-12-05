@@ -46,6 +46,7 @@ func externalResponse(w http.ResponseWriter, data any, err error) {
 }
 
 func (s *Server) registerIntegrationRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET "+externalOpenAPIPath, serveExternalOpenAPI)
 	const base = "/api/v1/communities/{community_id}/integrations"
 	add := func(pattern string, fn func(http.ResponseWriter, *http.Request, string, *integrations.Service)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {

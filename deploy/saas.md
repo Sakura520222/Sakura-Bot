@@ -108,6 +108,8 @@ Paddle API 密钥需要 `transaction.write` 和 `transaction.read` 权限。退�
 | `workflows.read` | `GET /api/v1/external/communities/{community_id}/workflows` |
 | `workflows.run` | `POST /api/v1/external/communities/{community_id}/workflows/{workflow_id}/runs`，提交 `{"managed_chat_id":"…"}`，使用 `Idempotency-Key`，工作流触发类型选择「外部 API 触发」 |
 
+可从控制面 `/api/v1/external/openapi.json` 下载 OpenAPI 描述并导入客户端工具。下载描述无需密钥。
+
 请求使用 `Authorization: Bearer <社区密钥>`。工作流审批和账务管理通过平台会话进行。
 
 外部触发的工作流绑定提交请求时的密钥版本。密钥撤销、轮换或到期后，尚未执行的后续步骤会在复验时取消。等待审批的外部任务会定期复验。相同发起人使用相同密钥 ID 和 `Idempotency-Key` 重试，仍会返回原任务编号。如需用新密钥重新运行，请使用新的幂等键。
