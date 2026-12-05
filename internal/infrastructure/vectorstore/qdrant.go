@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/opmetrics"
@@ -25,16 +26,54 @@ type Qdrant struct {
 	base   string
 	apiKey string
 	client *http.Client
+	search SearchOptions
+
+	schemaMu sync.Mutex
+	schemas  map[string]*collectionCheck
 }
 
+const (
+	DefaultHNSWEF        = 128
+	maxHNSWEF            = 4096
+	maxCachedCollections = 128
+	schemaTTL            = 5 * time.Minute
+)
+
+// SearchOptions controls Qdrant's search planner, independently of the mandatory
+// tenant and visibility filters. Exact is intended for recall comparisons.
+type SearchOptions struct {
+	HNSWEF int
+	Exact  bool
+}
+
+type collectionCheck struct {
+	done      chan struct{}
+	expires   time.Time // zero while the metadata check is in flight
+	err       error
+	provision bool
+}
+
+var errUnindexedScope = errors.New("Qdrant collection lacks a required scope index")
+
 func NewQdrant(endpoint, apiKey string) (*Qdrant, error) {
+	return NewQdrantWithSearchOptions(endpoint, apiKey, SearchOptions{})
+}
+
+func NewQdrantWithSearchOptions(endpoint, apiKey string, opts SearchOptions) (*Qdrant, error) {
 	u, err := url.Parse(strings.TrimSpace(endpoint))
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" ||
 		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return nil, errors.New("invalid Qdrant endpoint URL")
 	}
+	if opts.HNSWEF < 0 || opts.HNSWEF > maxHNSWEF {
+		return nil, fmt.Errorf("Qdrant hnsw_ef must be between 1 and %d or zero for the default", maxHNSWEF)
+	}
+	if opts.HNSWEF == 0 {
+		opts.HNSWEF = DefaultHNSWEF
+	}
 	return &Qdrant{
 		base: strings.TrimRight(u.String(), "/"), apiKey: strings.TrimSpace(apiKey),
+		search: opts, schemas: make(map[string]*collectionCheck),
 		client: &http.Client{
 			Timeout: 15 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -149,7 +188,8 @@ type qdrantVectorSpec struct {
 }
 
 type qdrantCollection struct {
-	Config struct {
+	PointsCount *uint64 `json:"points_count"`
+	Config      struct {
 		Params struct {
 			Vectors qdrantVectorSpec `json:"vectors"`
 		} `json:"params"`
@@ -182,12 +222,19 @@ func (q *Qdrant) readCollectionInfo(ctx context.Context, path string, info *qdra
 	}
 }
 
-func (q *Qdrant) ensureCollection(ctx context.Context, path string, model Model) error {
+// verifyCollection preserves the storage configuration of an existing collection.
+// Missing keyword indexes may be initialized on a new or still-empty collection.
+func (q *Qdrant) verifyCollection(ctx context.Context, path string, model Model, provision bool) error {
 	var info qdrantCollection
 	err := q.readCollectionInfo(ctx, path, &info, false)
 	want := qdrantVectorSpec{Size: model.Dimension, Distance: "Cosine"}
-	if statusIs(err, http.StatusNotFound) {
-		createErr := q.call(ctx, http.MethodPut, path, map[string]any{"vectors": want}, nil)
+	created := false
+	if provision && statusIs(err, http.StatusNotFound) {
+		createErr := q.call(ctx, http.MethodPut, path, map[string]any{
+			"vectors":         map[string]any{"size": want.Size, "distance": want.Distance, "on_disk": true},
+			"hnsw_config":     map[string]bool{"on_disk": true},
+			"on_disk_payload": true,
+		}, &created)
 		if createErr != nil && !statusIs(createErr, http.StatusConflict, http.StatusBadRequest) {
 			return createErr
 		}
@@ -201,12 +248,34 @@ func (q *Qdrant) ensureCollection(ctx context.Context, path string, model Model)
 	if info.Config.Params.Vectors != want {
 		return errors.New("incompatible Qdrant collection schema")
 	}
+	missing := false
 	for _, key := range scopeFields {
 		field, ok := info.PayloadSchema[key]
 		if ok && field.DataType != "keyword" {
 			return errors.New("incompatible Qdrant payload index")
 		}
-		if ok {
+		if !ok {
+			missing = true
+			if !provision || !created && (info.PointsCount == nil || *info.PointsCount != 0) {
+				return fmt.Errorf("%w: %s", errUnindexedScope, key)
+			}
+		}
+	}
+	if missing && !created {
+		// points_count in collection metadata is approximate. Verify emptiness
+		// before completing indexes left by an interrupted first-time provision.
+		var result struct {
+			Count *int64 `json:"count"`
+		}
+		if err := q.call(ctx, http.MethodPost, path+"/points/count", map[string]bool{"exact": true}, &result); err != nil {
+			return err
+		}
+		if result.Count == nil || *result.Count != 0 {
+			return errUnindexedScope
+		}
+	}
+	for _, key := range scopeFields {
+		if _, ok := info.PayloadSchema[key]; ok {
 			continue
 		}
 		schema := map[string]any{"type": "keyword"}
@@ -231,6 +300,85 @@ func (q *Qdrant) ensureCollection(ctx context.Context, path string, model Model)
 		}
 	}
 	return nil
+}
+
+// Repeated batches share one successful schema check. Unrelated cold
+// collections can initialize concurrently. Both completed and pending entries
+// count toward the bound; a cancelled waiter never cancels the active request.
+func (q *Qdrant) ensureCollection(ctx context.Context, path string, model Model, provision bool) (*collectionCheck, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		q.schemaMu.Lock()
+		if entry := q.schemas[path]; entry != nil {
+			if entry.expires.IsZero() {
+				q.schemaMu.Unlock()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-entry.done:
+					if errors.Is(entry.err, context.Canceled) || errors.Is(entry.err, context.DeadlineExceeded) {
+						continue
+					}
+					if provision && !entry.provision && (statusIs(entry.err, http.StatusNotFound) || errors.Is(entry.err, errUnindexedScope)) {
+						continue
+					}
+					return entry, entry.err
+				}
+			}
+			if time.Now().Before(entry.expires) {
+				q.schemaMu.Unlock()
+				return entry, nil
+			}
+			delete(q.schemas, path)
+		}
+		if len(q.schemas) >= maxCachedCollections {
+			var oldest string
+			var pending <-chan struct{}
+			for key, entry := range q.schemas {
+				if entry.expires.IsZero() {
+					pending = entry.done
+					continue
+				}
+				if oldest == "" || entry.expires.Before(q.schemas[oldest].expires) {
+					oldest = key
+				}
+			}
+			if oldest == "" {
+				q.schemaMu.Unlock()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-pending:
+					continue
+				}
+			}
+			delete(q.schemas, oldest)
+		}
+		entry := &collectionCheck{done: make(chan struct{}), provision: provision}
+		q.schemas[path] = entry
+		q.schemaMu.Unlock()
+		err := q.verifyCollection(ctx, path, model, provision)
+		q.schemaMu.Lock()
+		entry.err = err
+		if err == nil {
+			entry.expires = time.Now().Add(schemaTTL)
+		} else {
+			delete(q.schemas, path)
+		}
+		close(entry.done)
+		q.schemaMu.Unlock()
+		return entry, err
+	}
+}
+
+func (q *Qdrant) forgetSchema(path string, observed *collectionCheck) {
+	q.schemaMu.Lock()
+	defer q.schemaMu.Unlock()
+	if current := q.schemas[path]; current != nil && !current.expires.IsZero() && (observed == nil || observed == current) {
+		delete(q.schemas, path)
+	}
 }
 
 type qdrantPayload struct {
@@ -281,9 +429,6 @@ func (q *Qdrant) Upsert(ctx context.Context, scope Scope, points []Point) error 
 		return err
 	}
 	path := collectionPath(scope.model)
-	if err := q.ensureCollection(ctx, path, scope.model); err != nil {
-		return err
-	}
 	type record struct {
 		ID      string        `json:"id"`
 		Vector  []float32     `json:"vector"`
@@ -295,7 +440,20 @@ func (q *Qdrant) Upsert(ctx context.Context, scope Scope, points []Point) error 
 		payload.ID, payload.Text = point.ID, point.Text
 		records[i] = record{ID: scope.pointID(point.ID), Vector: normalizedVector(point.Vector), Payload: payload}
 	}
-	return q.mutate(ctx, http.MethodPut, path+"/points?wait=true&ordering=strong", map[string]any{"points": records})
+	for attempt := 0; ; attempt++ {
+		check, err := q.ensureCollection(ctx, path, scope.model, true)
+		if err != nil {
+			return err
+		}
+		err = q.mutate(ctx, http.MethodPut, path+"/points?wait=true&ordering=strong", map[string]any{"points": records})
+		if statusIs(err, http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusUnprocessableEntity) {
+			q.forgetSchema(path, check)
+		}
+		if attempt == 0 && statusIs(err, http.StatusNotFound) {
+			continue
+		}
+		return err
+	}
 }
 
 func (q *Qdrant) Search(ctx context.Context, scope Scope, vector []float32, size int) ([]Result, error) {
@@ -313,14 +471,30 @@ func (q *Qdrant) Search(ctx context.Context, scope Scope, vector []float32, size
 	}
 	// Quorum intersects results from a majority of replicas. Qdrant's
 	// majority mode requires a response from every replica.
-	err := q.call(ctx, http.MethodPost, collectionPath(scope.model)+"/points/query?consistency=quorum", map[string]any{
-		"query": normalizedVector(vector), "limit": size, "filter": scopeFilter(scope),
-		"with_payload": true, "params": map[string]bool{"exact": true},
-	}, &response)
+	params := map[string]any{"exact": q.search.Exact}
+	if !q.search.Exact {
+		params["hnsw_ef"] = q.search.HNSWEF
+	}
+	path := collectionPath(scope.model)
+	check, err := q.ensureCollection(ctx, path, scope.model, false)
 	if statusIs(err, http.StatusNotFound) {
 		return []Result{}, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	err = q.call(ctx, http.MethodPost, path+"/points/query?consistency=quorum", map[string]any{
+		"query": normalizedVector(vector), "limit": size, "filter": scopeFilter(scope),
+		"with_payload": true, "params": params,
+	}, &response)
+	if statusIs(err, http.StatusNotFound) {
+		q.forgetSchema(path, check)
+		return []Result{}, nil
+	}
+	if err != nil {
+		if statusIs(err, http.StatusBadRequest, http.StatusConflict, http.StatusUnprocessableEntity) {
+			q.forgetSchema(path, check)
+		}
 		return nil, err
 	}
 	if response.Points == nil || len(response.Points) > size {
@@ -364,8 +538,10 @@ func (q *Qdrant) ClearArchive(ctx context.Context, scope Scope) error {
 }
 
 func (q *Qdrant) deleteFiltered(ctx context.Context, scope Scope, filter qdrantFilter) error {
-	err := q.mutate(ctx, http.MethodPost, collectionPath(scope.model)+"/points/delete?wait=true&ordering=strong", map[string]any{"filter": filter})
+	path := collectionPath(scope.model)
+	err := q.mutate(ctx, http.MethodPost, path+"/points/delete?wait=true&ordering=strong", map[string]any{"filter": filter})
 	if statusIs(err, http.StatusNotFound) {
+		q.forgetSchema(path, nil)
 		return nil
 	}
 	return err

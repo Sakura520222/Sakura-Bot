@@ -75,6 +75,8 @@ func TestMySQLRuntimeObservationsV61(t *testing.T) {
 			fmt.Fprint(w, `{"ok":false,"error_code":429,"parameters":{"retry_after":120}}`)
 		case strings.HasSuffix(r.URL.Path, "/points/query"):
 			fmt.Fprint(w, `{"status":"ok","result":{"points":[]}}`)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/collections/sakura_private_"):
+			fmt.Fprint(w, `{"status":"ok","result":{"config":{"params":{"vectors":{"size":2,"distance":"Cosine"}}},"payload_schema":{"tenant_id":{"data_type":"keyword"},"community_id":{"data_type":"keyword"},"managed_chat_id":{"data_type":"keyword"},"visibility":{"data_type":"keyword"}}}}`)
 		default:
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, `{"ok":false,"error_code":400}`)

@@ -1488,6 +1488,14 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 在 `server` 通过四组定向 MySQL 测试、租户 SQL 门禁、四语种和路由检查、WebUI 生产构建及隔离 Chromium 验收。浏览器覆盖显式租户切换、同源读者会话、跳转校验及票据仅消费一次。日志位于 `/root/sakura-v82-wiki-tenant.4VbGG2/`。
 - 2026-12-05 16:54（北京时间）核实原生产服务运行 `sakura-bot:saas-inplace-next-0935ee9853ea`，镜像 ID `sha256:6df529dbd302a2fb0d735ecdd56357abf996a4b8d4f9b3b22dd05467de2076d6`，运行版本 `602538121d2a2b69a434dfd24fe7f13568ff882066d639359b6eb4a53a726da9`，数据库 V82。公网登录和入口脚本返回 200，MySQL、Redis、Qdrant 就绪，容器重启 0 次。主 Bot Webhook 上游待投递为零，QA Worker 活跃。回滚点位于 `/root/Sakura-Bot/backups/wiki-tenant-v82-6cemz24r`，隔离验证容器和作业均已清理。
 
+## Qdrant 大索引查询与容量验收
+
+托管手工文档、归档索引和共享索引共用向量适配层。物理集合按嵌入模型 ID 和维度划分，查询继续限定租户、社区、资产和可见性代际并校验返回的点。默认请求允许近似搜索，`hnsw_ef=128`；Qdrant 仍可对小分区采用扫描。精确查询可通过 `NewQdrantWithSearchOptions` 的 `Exact` 选项用于召回率对照。
+
+新集合启用磁盘向量、磁盘 HNSW 和磁盘 payload，过滤所用的 keyword 索引沿用原配置。现有集合保持原存储布局。写入发现已有数据但缺少必要索引时会返回错误；中断初始化留下的空集合经精确计数确认后才能补索引。成功校验在一个客户端中最多缓存 128 个集合，五分钟后复验；替换同名集合须协调正在使用它的客户端。
+
+本次生产只读核对时，Qdrant 1.18.1 的集合清单为空。千万点是容量目标。验收须在隔离环境按实际维度、正文大小、过滤选择率和副本数导入，等待 HNSW 建索引，再和同数据的精确查询对照召回率、P95/P99、磁盘和内存，同时检验撤权、删除和恢复。原主 Bot 的 SQLite 向量与公开 Wiki 的 MySQL 检索仍有独立读写路径，切换它们需要迁移和权限对账。[Qdrant 1.18 集合参数](https://api.qdrant.tech/v-1-18-x/api-reference/collections/create-collection)
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash

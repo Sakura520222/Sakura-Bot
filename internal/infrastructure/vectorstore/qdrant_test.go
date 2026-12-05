@@ -47,6 +47,20 @@ func TestQdrantCollectionInfoRecoversAfterCreation(t *testing.T) {
 					}
 				case r.Method == http.MethodPut && r.URL.Path == path:
 					creates.Add(1)
+					var request struct {
+						Vectors struct {
+							OnDisk   bool   `json:"on_disk"`
+							Size     int    `json:"size"`
+							Distance string `json:"distance"`
+						} `json:"vectors"`
+						HNSW struct {
+							OnDisk bool `json:"on_disk"`
+						} `json:"hnsw_config"`
+						OnDiskPayload bool `json:"on_disk_payload"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil || !request.Vectors.OnDisk || request.Vectors.Size != model.Dimension || request.Vectors.Distance != "Cosine" || !request.HNSW.OnDisk || !request.OnDiskPayload {
+						t.Error("new collection did not request the expected disk-backed storage", err)
+					}
 					w.WriteHeader(tc.createStatus)
 					_, _ = io.WriteString(w, `{"status":"ok","result":true}`)
 				case r.Method == http.MethodPut && r.URL.Path == path+"/points":
@@ -132,6 +146,10 @@ func TestQdrantRejectsPointOutsideScope(t *testing.T) {
 	payload.ID = "other-document"
 	payload.Text = "other tenant text"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, readyScaleSchema)
+			return
+		}
 		var request struct {
 			Filter qdrantFilter `json:"filter"`
 		}
