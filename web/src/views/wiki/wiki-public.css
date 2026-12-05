@@ -176,11 +176,22 @@ html.dark .wiki-shell {
   font-weight: 730;
   letter-spacing: -.025em;
 }
-.wiki-shell .wiki-home-feed-heading > button {
+.wiki-shell .wiki-home-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.wiki-shell .wiki-home-actions :is(button, a) {
   color: var(--sb-accent);
   border-radius: var(--sb-radius-s);
 }
-.wiki-shell .wiki-home-feed-heading > button:hover {
+.wiki-shell .wiki-home-actions a {
+  padding: 6px 8px;
+  line-height: 1.5;
+}
+.wiki-shell .wiki-home-actions :is(button, a):hover {
   background: var(--sb-accent-soft);
   border-color: color-mix(in srgb, var(--sb-accent) 28%, var(--sb-border));
 }
@@ -207,12 +218,15 @@ html.dark .wiki-shell {
   .wiki-shell .wiki-home-feed-heading + .wiki-feed-tabs:has(> a:nth-child(2)[aria-current="page"]) {
     --wiki-feed-indicator-offset: calc(100% + 6px);
   }
+  .wiki-shell .wiki-home-feed-heading + .wiki-feed-tabs:has(> a:nth-child(3)[aria-current="page"]) {
+    --wiki-feed-indicator-offset: calc(200% + 12px);
+  }
   .wiki-shell .wiki-home-feed-heading + .wiki-feed-tabs [aria-current] { border-color: transparent; }
   .wiki-shell .wiki-home-feed-heading + .wiki-feed-tabs::after {
     content: "";
     position: absolute;
     inset: auto auto 0 0;
-    width: calc(50% - 3px);
+    width: calc((100% - 12px) / 3);
     height: 3px;
     border-radius: 3px 3px 0 0;
     background: var(--sb-accent);

@@ -5,6 +5,7 @@ package webapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -29,6 +30,8 @@ const (
 	publicAISearchKeyPrefix = "public-search:"
 	publicAISearchMaxQuery  = 120
 )
+
+var errPublicAISearchActorChanged = errors.New("public AI search payer authorization changed")
 
 type publicAISearchRequest struct {
 	Query        string `json:"query"`
@@ -103,9 +106,19 @@ func (s *Server) handleV1PublicAISearch(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	scope, _ := tenant.FromContext(r.Context())
-	completion, err := s.billingSvc.Complete(r.Context(), s.byokStore, s.platformModel("assistant"), billing.CompletionRequest{
+	verify := func(ctx context.Context) error {
+		if !s.publicAISearchActorCurrent(r.WithContext(ctx), scope) {
+			return errPublicAISearchActorChanged
+		}
+		return nil
+	}
+	completion, err := s.billingSvc.CompleteWebPublicSearchPlan(r.Context(), s.byokStore, s.platformModel("assistant"), billing.CompletionRequest{
 		Prompt: publicAISearchPrompt(req.Query), PriceVersion: req.PriceVersion, CredentialID: req.CredentialID, Model: req.Model,
-	}, publicAISearchKeyPrefix+key)
+	}, publicAISearchKeyPrefix+key, verify)
+	if errors.Is(err, errPublicAISearchActorChanged) {
+		writeV1Error(w, http.StatusForbidden, "FORBIDDEN", "会话权限已变更", nil)
+		return
+	}
 	if err != nil {
 		s.tenantAIError(w, err)
 		return
@@ -147,21 +160,39 @@ func (s *Server) readPublicAISources(ctx context.Context, available publicAISear
 		Contributions: publicAISearchSource[wikispaces.PublicContribution]{Status: "unavailable", Items: []wikispaces.PublicContribution{}},
 	}
 	var sources sync.WaitGroup
+	var readChannels func(context.Context) PublicChannelSearchResult
+	var readContributions func(context.Context) (wikispaces.PublicContributionList, error)
 	if available.channels {
 		sources.Go(func() {
-			posts, err := s.SearchPublicChannelPosts(ctx, query, limit)
-			if err != nil {
-				return
-			}
+			readChannels, _ = s.preparePublicChannelPosts(ctx, query, limit)
+		})
+	}
+	if available.contributions {
+		sources.Go(func() { readContributions = s.prepareAIContributions(ctx, available.mainBotID, query, limit) })
+	}
+	sources.Wait()
+	// All index searches and Telegram checks have finished. Read only the
+	// cards and excerpts whose consent and source versions still match now.
+	finalCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	if available.news {
+		sources.Go(func() { result.News = s.searchAIPublishedNews(finalCtx, query, limit) })
+	}
+	if readChannels != nil {
+		sources.Go(func() {
+			posts := readChannels(finalCtx)
 			result.ChannelPosts.Status = publicAISourceStatus(posts.Partial)
 			result.ChannelPosts.Items = posts.Items
 		})
 	}
-	if available.news {
-		sources.Go(func() { result.News = s.searchAIPublishedNews(ctx, query, limit) })
-	}
-	if available.contributions {
-		sources.Go(func() { result.Contributions = s.searchAIContributions(ctx, available.mainBotID, query, limit) })
+	if readContributions != nil {
+		sources.Go(func() {
+			list, err := readContributions(finalCtx)
+			if err == nil {
+				result.Contributions.Status = publicAISourceStatus(list.Partial)
+				result.Contributions.Items = list.Items
+			}
+		})
 	}
 	sources.Wait()
 	return result
@@ -235,22 +266,17 @@ func (s *Server) searchAIPublishedNews(ctx context.Context, query string, limit 
 	return result
 }
 
-func (s *Server) searchAIContributions(ctx context.Context, mainBotID int64, query string, limit int) publicAISearchSource[wikispaces.PublicContribution] {
-	result := publicAISearchSource[wikispaces.PublicContribution]{Status: "unavailable", Items: []wikispaces.PublicContribution{}}
+func (s *Server) prepareAIContributions(ctx context.Context, mainBotID int64, query string, limit int) func(context.Context) (wikispaces.PublicContributionList, error) {
 	select {
 	case publicContributionSlots <- struct{}{}:
 		defer func() { <-publicContributionSlots }()
 	default:
-		return result
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	list, err := s.deps.WikiSpaces.SearchPublicContributions(ctx, s.deps.ChannelIndex, mainBotID, s.verifyIndexMain, query, limit)
-	if err == nil {
-		result.Status = publicAISourceStatus(list.Partial)
-		result.Items = list.Items
-	}
-	return result
+	read, _ := s.deps.WikiSpaces.PreparePublicContributionSearch(ctx, s.deps.ChannelIndex, mainBotID, s.verifyIndexMain, query, limit)
+	return read
 }
 
 func publicAISourceStatus(partial bool) string {

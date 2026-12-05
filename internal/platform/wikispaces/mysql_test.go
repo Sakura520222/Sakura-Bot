@@ -13,6 +13,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/channelindex"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
@@ -115,7 +116,7 @@ func TestMySQLWikiSpaces(t *testing.T) {
 		execute(`INSERT INTO tenant_members(tenant_id,user_id,role,status) VALUES(?,?,?,'active')`, tid, uid, role)
 		return tenant.WithContext(ctx, tenant.Context{TenantID: tid, CommunityID: cid, ActorID: uid}), uid
 	}
-	owner, _ := user(a.ID, comm.ID, tenant.RoleTenantOwner)
+	owner, ownerID := user(a.ID, comm.ID, tenant.RoleTenantOwner)
 	otherOwner, _ := user(b.ID, other.ID, tenant.RoleTenantOwner)
 	moderator, reviewer := user(a.ID, comm.ID, tenant.RoleCommunityMember)
 	reader, readerID := user(a.ID, comm.ID, tenant.RoleAnalyst)
@@ -171,7 +172,6 @@ func TestMySQLWikiSpaces(t *testing.T) {
 		t.Helper()
 		must(archive.Apply(owner, *asset, at, []knowledgearchive.Mutation{{MessageID: id, PublishedAt: at, ChangedAt: at, Text: body, ProtectionKnown: true}}))
 	}
-	now := time.Now().Unix() + 1
 	src, e := repo.BindManagedChat(owner, comm.ID, -10044433311, tenant.ChatTypeChannel, "first", "")
 	must(e)
 	src2, e := repo.BindManagedChat(owner, comm.ID, -10044433312, tenant.ChatTypeChannel, "second", "")
@@ -185,6 +185,22 @@ func TestMySQLWikiSpaces(t *testing.T) {
 	must(e)
 	_, e = archive.SetEnabled(owner, *src2, true)
 	must(e)
+	const mainBot, creator = int64(807), int64(5231)
+	execute(`INSERT INTO user_identities(id,user_id,provider,subject) VALUES(?,?,'telegram_oidc','5231')`, database.NewUUIDv7Hex(), ownerID)
+	consents := channelindex.New(pdb, database.DialectMySQL)
+	probes := 0
+	verify := func(_ context.Context, peer, user int64) (channelindex.MainProof, error) {
+		probes++
+		if peer != src.TelegramChatID || user != creator {
+			return channelindex.MainProof{}, channelindex.ErrTelegram
+		}
+		return channelindex.MainProof{ChatID: peer, MainBotID: mainBot, CreatorTelegramID: user, PublicUsername: "publication_fixture"}, nil
+	}
+	enrollment, e := consents.Enable(owner, comm.ID, src.ID, 0, mainBot, verify)
+	must(e)
+	enrollment, e = consents.SetPublic(owner, comm.ID, src.ID, enrollment.Revision, mainBot, true, verify)
+	must(e)
+	now := time.Now().Unix() + 1
 	page(101, src, "private source A verified extract", now)
 	page(102, src, "private source B verified extract", now+1)
 	page(201, src2, "private C fixture", now)
@@ -264,6 +280,25 @@ func TestMySQLWikiSpaces(t *testing.T) {
 	if len(view.Edges) != 1 || len(view.Pages) != 2 || !strings.Contains(string(wire), "verified extract") || strings.Contains(string(wire), "private source") || strings.Contains(string(wire), src.ID) || strings.Contains(string(wire), "asset_id") || strings.Contains(string(wire), "message_id") {
 		t.Fatal("public proof projection", string(wire))
 	}
+	t.Run("contribution_revoked_after_search", func(t *testing.T) {
+		read, err := s.PreparePublicContributionSearch(ctx, consents, mainBot, verify, "alpha", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checked := probes
+		list, err := read(ctx)
+		if err != nil || len(list.Items) != 1 || list.Items[0].Title != "alpha" {
+			t.Fatalf("current contribution: %+v %v", list, err)
+		}
+		_, err = consents.SetPublic(owner, comm.ID, src.ID, enrollment.Revision, mainBot, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err = read(ctx)
+		if err != nil || len(list.Items) != 0 || probes != checked {
+			t.Fatalf("returned a revoked publication or repeated Telegram verification: %+v %v", list, err)
+		}
+	})
 	if _, e = s.Publish(owner, comm.ID, sp.ID, sp.Version-1, []string{alpha.ID}); !errors.Is(e, wiki.ErrConflict) {
 		t.Fatal("stale pointer", e)
 	}

@@ -20,12 +20,29 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
 )
 
+// MainIndexHistoryReader exposes only the operations used by Edge index history.
+type MainIndexHistoryReader interface {
+	IsConnected() bool
+	SelfID() int64
+	GetMessages(context.Context, any, []int) ([]*mtproto.IncomingMessage, error)
+}
+
+func (s *Server) mainIndexHistoryReader() MainIndexHistoryReader {
+	if s.deps.MainIndexHistory != nil {
+		return s.deps.MainIndexHistory
+	}
+	if s.deps.BotClient != nil {
+		return s.deps.BotClient
+	}
+	return nil
+}
+
 // verifyChannelIndexHistory accepts only candidate IDs from an authenticated
 // owner device. The caller must already have verified an explicit history job
 // and must recheck the returned enrollment in the transaction that imports it.
 func (s *Server) verifyChannelIndexHistory(ctx context.Context, chat tenant.ManagedChat, deviceTelegramID int64, candidateIDs []int64) (channelindex.Enrollment, []knowledgearchive.Mutation, error) {
 	mainBotID, valid := tg.BotIDFromToken(s.botToken())
-	bot := s.deps.BotClient
+	bot := s.mainIndexHistoryReader()
 	if !valid || s.deps.DB == nil || s.deps.DB.DB == nil || bot == nil {
 		return channelindex.Enrollment{}, nil, channelindex.ErrUnavailable
 	}

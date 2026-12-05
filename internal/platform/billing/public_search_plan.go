@@ -15,6 +15,15 @@ func TelegramPublicSearchPlanLedgerKey(key string) string {
 	return "completion:public-search:telegram:" + key
 }
 
+// CompleteWebPublicSearchPlan preserves the Web planner's existing billing
+// namespace and rechecks the payer before each provider attempt.
+func (s *Service) CompleteWebPublicSearchPlan(ctx context.Context, vault *BYOKStore, platform llm.AIConfig, req CompletionRequest, key string, verify func(context.Context) error) (*Completion, error) {
+	if verify == nil {
+		return nil, ErrInferenceInput
+	}
+	return s.complete(ctx, vault, platform, req, key, SettleRequest{FeatureCode: "ai_completion"}, nil, nil, verify, completionOptions{})
+}
+
 // CompleteTelegramPublicSearchPlan checkpoints a query plan and measured usage
 // together. The caller revalidates the payer before the provider receives input.
 func (s *Service) CompleteTelegramPublicSearchPlan(ctx context.Context, platform llm.AIConfig, req CompletionRequest, key string, verify func(context.Context) error, checkpoint ChannelResultCheckpoint) (*Completion, error) {

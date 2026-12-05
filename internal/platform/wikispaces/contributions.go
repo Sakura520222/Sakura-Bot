@@ -67,26 +67,41 @@ const contributionEnrolled = ` AND NOT EXISTS (
 // PublicContributions looks up approved publications, confirms each evidence
 // channel's consent, and only then reads the card inside its tenant.
 func (s *Store) PublicContributions(ctx context.Context, index *channelindex.Store, mainBotID int64, verify channelindex.Verifier, limit int) (PublicContributionList, error) {
-	return s.publicContributions(ctx, index, mainBotID, verify, "", limit)
+	read, err := s.preparePublicContributions(ctx, index, mainBotID, verify, "", limit)
+	if err != nil {
+		return PublicContributionList{Items: []PublicContribution{}}, err
+	}
+	return read(ctx)
 }
 
 func (s *Store) SearchPublicContributions(ctx context.Context, index *channelindex.Store, mainBotID int64, verify channelindex.Verifier, query string, limit int) (PublicContributionList, error) {
-	query = strings.TrimSpace(query)
-	if !validText(query, 512) {
-		return PublicContributionList{}, ErrInput
+	read, err := s.PreparePublicContributionSearch(ctx, index, mainBotID, verify, query, limit)
+	if err != nil {
+		return PublicContributionList{}, err
 	}
-	return s.publicContributions(ctx, index, mainBotID, verify, query, limit)
+	return read(ctx)
 }
 
-func (s *Store) publicContributions(ctx context.Context, index *channelindex.Store, mainBotID int64, verify channelindex.Verifier, query string, limit int) (PublicContributionList, error) {
-	out := PublicContributionList{Items: []PublicContribution{}}
+// PreparePublicContributionSearch verifies the candidate channels with
+// Telegram. Its request-local reader fetches titles only after checking the
+// current manifest, source revisions and the exact public grants again.
+func (s *Store) PreparePublicContributionSearch(ctx context.Context, index *channelindex.Store, mainBotID int64, verify channelindex.Verifier, query string, limit int) (func(context.Context) (PublicContributionList, error), error) {
+	query = strings.TrimSpace(query)
+	if !validText(query, 512) {
+		return nil, ErrInput
+	}
+	return s.preparePublicContributions(ctx, index, mainBotID, verify, query, limit)
+}
+
+func (s *Store) preparePublicContributions(ctx context.Context, index *channelindex.Store, mainBotID int64, verify channelindex.Verifier, query string, limit int) (func(context.Context) (PublicContributionList, error), error) {
+	partial := false
 	if index == nil || mainBotID <= 0 || verify == nil || limit < 1 || limit > MaxPublicContributionItems {
-		return out, ErrInput
+		return nil, ErrInput
 	}
 	candidateLimit := limit * 4
 	candidates, err := s.publicContributionCandidates(ctx, mainBotID, query, candidateLimit+1)
 	if err != nil {
-		return out, err
+		return nil, err
 	}
 	proofCtx, cancel := context.WithTimeout(ctx, contributionProofTime)
 	defer cancel()
@@ -98,21 +113,21 @@ func (s *Store) publicContributions(ctx context.Context, index *channelindex.Sto
 	proven := make([]provenContribution, 0, limit)
 	for _, candidate := range candidates[:min(candidateLimit, len(candidates))] {
 		if proofCtx.Err() != nil {
-			out.Partial = true
+			partial = true
 			break
 		}
 		scope := tenant.Context{TenantID: candidate.tenantID, CommunityID: candidate.communityID}
 		scoped := tenant.WithContext(ctx, scope)
 		assets, err := s.contributionAssets(scoped, candidate)
 		if err != nil {
-			return out, err
+			return nil, err
 		}
 		revisions := make([]int64, 0, len(assets))
 		for _, asset := range assets {
 			p, known := proofs[asset]
 			if !known {
 				if len(proofs) >= maxContributionProbes || proofCtx.Err() != nil {
-					out.Partial = true
+					partial = true
 					break
 				}
 				consent, err := index.Admit(tenant.WithContext(proofCtx, scope), asset, mainBotID, true, verify)
@@ -122,11 +137,11 @@ func (s *Store) publicContributions(ctx context.Context, index *channelindex.Sto
 				case errors.Is(err, channelindex.ErrUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 					p.partial = true
 				case !contributionUnavailable(err):
-					return out, err
+					return nil, err
 				}
 				proofs[asset] = p
 			}
-			out.Partial = out.Partial || p.partial
+			partial = partial || p.partial
 			if p.revision <= 0 {
 				break
 			}
@@ -141,20 +156,23 @@ func (s *Store) publicContributions(ctx context.Context, index *channelindex.Sto
 		}
 	}
 	// Keep Telegram calls outside the transactions that confirm the final public cards.
-	for _, item := range proven {
-		candidate := item.candidate
-		scoped := tenant.WithContext(ctx, tenant.Context{TenantID: candidate.tenantID, CommunityID: candidate.communityID})
-		card, err := s.confirmedContribution(scoped, index, mainBotID, candidate, item.assets, item.revisions)
-		if errors.Is(err, sql.ErrNoRows) || contributionUnavailable(err) {
-			continue
+	return func(ctx context.Context) (PublicContributionList, error) {
+		out := PublicContributionList{Items: []PublicContribution{}, Partial: partial}
+		for _, item := range proven {
+			candidate := item.candidate
+			scoped := tenant.WithContext(ctx, tenant.Context{TenantID: candidate.tenantID, CommunityID: candidate.communityID})
+			card, err := s.confirmedContribution(scoped, index, mainBotID, candidate, item.assets, item.revisions)
+			if errors.Is(err, sql.ErrNoRows) || contributionUnavailable(err) {
+				continue
+			}
+			if err != nil {
+				return out, err
+			}
+			out.Items = append(out.Items, card)
 		}
-		if err != nil {
-			return out, err
-		}
-		out.Items = append(out.Items, card)
-	}
-	out.Partial = out.Partial || len(out.Items) < limit && len(candidates) > candidateLimit
-	return out, nil
+		out.Partial = out.Partial || len(out.Items) < limit && len(candidates) > candidateLimit
+		return out, nil
+	}, nil
 }
 
 func (s *Store) publicContributionCandidates(ctx context.Context, mainBotID int64, query string, limit int) ([]contributionCandidate, error) {

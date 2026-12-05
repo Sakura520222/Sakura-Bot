@@ -83,6 +83,7 @@ type Deps struct {
 	Config                    *config.Config
 	DB                        *db.Manager
 	BotClient                 *mtproto.Client
+	MainIndexHistory          MainIndexHistoryReader
 	UserBot                   *mtproto.UserBotManager
 	CommandRouter             *botcmd.Router
 	Scheduler                 *scheduler.Scheduler

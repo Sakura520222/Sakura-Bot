@@ -78,7 +78,7 @@ func edgeIndexHistoryPin(scope tenant.Context, deviceOwner int64, enrollment cha
 }
 
 func (s *Server) edgeIndexHistoryHooks() edgerelay.IndexHistoryHooks {
-	store, archive, bot := s.deps.ChannelIndex, s.deps.KnowledgeArchive, s.deps.BotClient
+	store, archive, bot := s.deps.ChannelIndex, s.deps.KnowledgeArchive, s.mainIndexHistoryReader()
 	if store == nil || archive == nil || bot == nil {
 		return edgerelay.IndexHistoryHooks{}
 	}

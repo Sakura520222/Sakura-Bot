@@ -15,9 +15,16 @@ import (
 )
 
 func ConfigureHostedAssistantPublicAI(runtime *botingress.Runtime, engine botingress.AssistantEngine) {
-	if server, ok := engine.(*Server); runtime != nil && ok && server != nil && server.billingSvc != nil {
+	if server, ok := engine.(*Server); runtime != nil && ok && server != nil && server.billingSvc != nil && server.telegramPublicAISearchConfigured() {
 		runtime.UseAssistantPublicAIPlanner(server.planTelegramPublicAISearch, server.searchTelegramPublicAI)
 	}
+}
+
+func (s *Server) telegramPublicAISearchConfigured() bool {
+	available := s.publicAISources()
+	// The hosted Wiki reader can finish starting after Bot registration.
+	// Actual readiness still governs every paid request below.
+	return available.channels || s.domainOrigin() != nil && (s.deps.WikiReader != nil || available.contributions)
 }
 
 func (s *Server) planTelegramPublicAISearch(ctx context.Context, rawQuery, key string, authorize func(context.Context) error, checkpoint botingress.AssistantPublicAIPlanCheckpoint) error {

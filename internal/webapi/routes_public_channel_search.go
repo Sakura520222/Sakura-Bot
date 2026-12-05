@@ -70,74 +70,86 @@ func (s *Server) publicChannelSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) SearchPublicChannelPosts(ctx context.Context, text string, limit int) (PublicChannelSearchResult, error) {
-	result := PublicChannelSearchResult{Items: make([]PublicChannelPost, 0)}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	read, err := s.preparePublicChannelPosts(ctx, text, limit)
+	if err != nil {
+		return PublicChannelSearchResult{Items: []PublicChannelPost{}}, err
+	}
+	return read(ctx), nil
+}
+
+// Preparation keeps only source references and the Telegram consent versions.
+// The combined search reads the actual excerpts after its other remote calls.
+func (s *Server) preparePublicChannelPosts(ctx context.Context, text string, limit int) (func(context.Context) PublicChannelSearchResult, error) {
 	text = strings.TrimSpace(text)
 	if text == "" || len(text) > 1024 || limit < 1 || limit > 20 {
-		return result, channelsearch.ErrInvalid
+		return nil, channelsearch.ErrInvalid
 	}
 	idx, err := OpenChannelSearch(s.deps.Config)
 	botID, hasBot := tg.BotIDFromToken(s.botToken())
 	if err != nil || idx == nil || !hasBot || s.deps.DB == nil || s.deps.ChannelIndex == nil {
-		return result, errPublicChannelDown
+		return nil, errPublicChannelDown
 	}
 	select {
 	case publicChannelSearchSlots <- struct{}{}:
 		defer func() { <-publicChannelSearchSlots }()
 	default:
-		return result, errPublicChannelBusy
+		return nil, errPublicChannelBusy
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	scopes, chats, err := s.publicSearchScopes.get(ctx, s.deps.DB.PlatformDB(), botID)
 	if err != nil {
-		return result, errPublicChannelDown
+		return nil, errPublicChannelDown
 	}
 	refs, err := idx.SearchPublished(ctx, scopes, text, limit*2)
 	if err != nil {
-		return result, errPublicChannelDown
+		return nil, errPublicChannelDown
 	}
+	partial := false
 	verified := make(map[channelsearch.Scope]channelindex.Enrollment)
 	for _, ref := range refs {
 		if _, seen := verified[ref.Scope]; seen {
 			continue
 		}
 		if len(verified) >= 8 || ctx.Err() != nil {
-			result.Partial = true
+			partial = true
 			break
 		}
 		chat := chats[ref.Scope]
 		scoped := tenant.WithContext(ctx, tenant.Context{TenantID: chat.TenantID, CommunityID: chat.CommunityID})
 		grant, err := s.deps.ChannelIndex.Admit(scoped, chat, botID, true, s.verifyIndexMain)
 		if err != nil && !errors.Is(err, channelindex.ErrInactive) && !errors.Is(err, channelindex.ErrTelegram) && !errors.Is(err, channelindex.ErrConflict) {
-			result.Partial = true
+			partial = true
 		}
 		verified[ref.Scope] = grant
 	}
-	// Finish all remote checks before resolving any excerpts. A slow Telegram
-	// response for a different channel must not extend the window between a
-	// card's final consent/revision check and delivery.
-	for _, ref := range refs {
-		if len(result.Items) >= limit || ctx.Err() != nil {
-			result.Partial = result.Partial || ctx.Err() != nil
-			break
+	return func(ctx context.Context) PublicChannelSearchResult {
+		result := PublicChannelSearchResult{Items: make([]PublicChannelPost, 0), Partial: partial}
+		for _, ref := range refs {
+			if len(result.Items) >= limit || ctx.Err() != nil {
+				result.Partial = result.Partial || ctx.Err() != nil
+				break
+			}
+			grant := verified[ref.Scope]
+			if grant.StartedAt != ref.Generation || grant.PublicUsername == "" {
+				continue
+			}
+			chat := chats[ref.Scope]
+			scoped := tenant.WithContext(ctx, tenant.Context{TenantID: chat.TenantID, CommunityID: chat.CommunityID})
+			post, err := s.readPublicChannelPost(scoped, botID, ref, chat, grant)
+			if errors.Is(err, sql.ErrNoRows) || errors.Is(err, channelindex.ErrInactive) || errors.Is(err, channelindex.ErrConflict) {
+				continue
+			}
+			if err != nil {
+				result.Partial = true
+				continue
+			}
+			result.Items = append(result.Items, post)
 		}
-		grant := verified[ref.Scope]
-		if grant.StartedAt != ref.Generation || grant.PublicUsername == "" {
-			continue
-		}
-		chat := chats[ref.Scope]
-		scoped := tenant.WithContext(ctx, tenant.Context{TenantID: chat.TenantID, CommunityID: chat.CommunityID})
-		post, err := s.readPublicChannelPost(scoped, botID, ref, chat, grant)
-		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, channelindex.ErrInactive) || errors.Is(err, channelindex.ErrConflict) {
-			continue
-		}
-		if err != nil {
-			result.Partial = true
-			continue
-		}
-		result.Items = append(result.Items, post)
-	}
-	return result, nil
+		return result
+	}, nil
 }
 
 // This cache only supplies candidate scopes. Every returned item still passes

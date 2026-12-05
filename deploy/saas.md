@@ -120,6 +120,8 @@ Paddle API 密钥需要 `transaction.write` 和 `transaction.read` 权限。退�
 
 在控制面设置 `SAKURA_EDGE_RELAY=true`。设备只向操作员指定的 HTTPS Origin 发起请求。平台主 Bot 或已绑定的 Custom Bot 需要具备目标频道的管理员权限，以便在发放任务和接收回填时核验频道内容保护状态与授权人的 Telegram 管理员身份。设备与服务器请保持时间同步，签名的时间偏差上限为 90 秒。
 
+独立控制面如需用主 Bot 核验频道索引的 Edge 历史补采，可显式设置 `SAKURA_MAIN_HISTORY_RPC=true`，并为该进程提供 `TELEGRAM_API_ID`、`TELEGRAM_API_HASH` 和现有 `TELEGRAM_BOT_TOKEN`。该开关默认关闭。RPC 客户端只按候选 ID 读取消息，使用进程内存会话，Webhooks 继续由现有接收器处理。控制面重启后会重新登录。如果主 Bot 尚未连接或无权读取指定消息，历史补采暂不可用。
+
 1. 在「Telegram 账号 → Edge Relay」创建配对码。租户管理员须先关联自己的 Telegram 身份。配对码有效五分钟。
 2. 在自己的终端运行 `sakura-worker edge pair --origin https://console.example.com --device <控制台设备ID>`。按提示设置本地状态文件口令并输入配对码。将终端打印的完整公钥指纹粘贴回控制台确认。
 3. 在设备本机配置自己的 `TELEGRAM_API_ID`、`TELEGRAM_API_HASH`，执行 `sakura-worker edge login`。使用本人 Telegram 扫描终端二维码。如有两步验证，密码与 SRP 计算均留在本机。

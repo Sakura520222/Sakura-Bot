@@ -2,8 +2,13 @@
   <div class="wiki-view">
     <header class="wiki-page-heading" :class="{ 'wiki-home-feed-heading': tab !== 'channels' }">
       <h1>{{ tab === "channels" ? "频道目录" : tab === "contributions" ? "频道供稿" : "资讯" }}</h1>
-      <button v-if="tab === 'recommended'" @click="refresh = Date.now()">换一批</button>
-      <button v-else-if="tab === 'contributions'" :disabled="contributionLoading" @click="contributionRefresh++">刷新</button>
+      <div v-if="tab !== 'channels'" class="wiki-home-actions">
+        <button v-if="tab === 'recommended'" @click="refresh = Date.now()">换一批</button>
+        <button v-else-if="tab === 'contributions'" :disabled="contributionLoading" @click="contributionRefresh++">刷新</button>
+        <RouterLink :to="{ name: 'WikiGlobalSearch', query: { source: 'messages' } }">
+          {{ t('wikiMessageSearch.label') }}
+        </RouterLink>
+      </div>
     </header>
     <nav v-if="tab !== 'channels'" class="wiki-feed-tabs" aria-label="首页栏目">
       <RouterLink v-for="entry in tabs" :key="entry.id" :to="{ name: 'WikiHome', query: { tab: entry.id === 'recommended' ? undefined : entry.id } }"
@@ -46,6 +51,7 @@ import { computed, onActivated, onDeactivated, ref, watch } from "vue";
 import type { RouteLocationNormalized } from "vue-router";
 import { publicWikiUrl, type WikiCard, type WikiChannel } from "../../api/wiki";
 import { useWikiResource, wikiUrl } from "../../composables/wiki-store";
+import { useI18n } from "../../i18n";
 import WikiAvatar from "./WikiAvatar.vue";
 import WikiFeed from "./WikiFeed.vue";
 import WikiFeedCard from "./WikiFeedCard.vue";
@@ -54,6 +60,7 @@ import WikiState from "./WikiState.vue";
 
 defineOptions({ name: "WikiHomeView" });
 const { viewRoute: route } = defineProps<{ viewRoute: RouteLocationNormalized }>();
+const { t } = useI18n();
 const filter = ref("");
 const refresh = ref(0);
 const tabs = [

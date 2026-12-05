@@ -250,6 +250,25 @@ export function publicWikiUrl<T>(url: string, signal?: AbortSignal): Promise<T> 
   );
 }
 
+export interface PublicChannelMessage {
+  title: string;
+  excerpt: string;
+  url: string;
+  published_at: number;
+}
+
+export interface PublicChannelMessageSearch {
+  items: PublicChannelMessage[];
+  partial: boolean;
+}
+
+export const publicChannelSearchQueryLimit = 120;
+
+export function searchPublicChannelMessages(query: string, signal: AbortSignal) {
+  const params = new URLSearchParams({ q: query });
+  return publicWikiUrl<PublicChannelMessageSearch>(`/api/public/channel-index/search?${params}`, signal);
+}
+
 export async function wikiAdmin<T>(
   path: string,
   method = "GET",

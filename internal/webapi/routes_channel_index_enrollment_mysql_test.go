@@ -4,6 +4,7 @@ package webapi
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,9 +15,12 @@ import (
 	"sync/atomic"
 	"testing"
 
+	dbmanager "github.com/Sakura520222/Sakura-Bot/internal/db"
+	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/channelsearch"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/channelindex"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
@@ -242,6 +246,46 @@ func TestMySQLChannelIndexOwnerEnrollment(t *testing.T) {
 	if e != nil || auditCount != 5 {
 		t.Fatal("audit records", e, auditCount)
 	}
+	t.Run("source_edited_after_public_search", func(t *testing.T) {
+		publicGrant, err := admission.SetPublic(scoped, c.ID, ch.ID, v.Revision, main, true, server.verifyIndexMain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archive := knowledgearchive.NewStore(pdb.Scoped(), database.DialectMySQL)
+		if _, err = archive.SetEnabled(scoped, *ch, true); err != nil {
+			t.Fatal(err)
+		}
+		published := publicGrant.StartedAt/1000 + 2
+		source := knowledgearchive.Mutation{MessageID: 551, PublishedAt: published, ChangedAt: published, Text: "synthetic current post", ProtectionKnown: true}
+		if err = archive.ApplyBotPost(scoped, *ch, 91, source); err != nil {
+			t.Fatal(err)
+		}
+		scope := channelsearch.Scope{TenantID: a.ID, CommunityID: c.ID, AssetID: ch.ID, Generation: publicGrant.StartedAt}
+		ref := channelsearch.Reference{Scope: scope, MessageID: source.MessageID, Revision: 1}
+		key := fmt.Sprintf("%s/%s/%s/%d/%d", scope.TenantID, scope.CommunityID, scope.AssetID, scope.Generation, ref.MessageID)
+		index := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"hits": map[string]any{"hits": []any{map[string]any{"_id": fmt.Sprintf("%x", sha256.Sum256([]byte(key))), "_source": ref}}}})
+		}))
+		defer index.Close()
+		search := &Server{deps: Deps{Config: newTestConfigWithEnv(t, "SAKURA_DEPLOY_MODE=saas\nTELEGRAM_BOT_TOKEN=178:fixture\nSAKURA_CHANNEL_INDEX_URL="+index.URL+"\nSAKURA_CHANNEL_INDEX_PREFIX=fixture-public\n"), ChannelIndex: admission, DB: &dbmanager.Manager{DB: db}, DirectBotAPI: server.deps.DirectBotAPI}}
+		read, err := search.preparePublicChannelPosts(ctx, "synthetic", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := visits.Load()
+		first := read(ctx)
+		if len(first.Items) != 1 || first.Items[0].Excerpt != source.Text {
+			t.Fatal("eligible hit missing", first)
+		}
+		source.Text = "synthetic revision"
+		source.ChangedAt++
+		if err = archive.ApplyBotPost(scoped, *ch, 92, source); err != nil {
+			t.Fatal(err)
+		}
+		if next := read(ctx); len(next.Items) != 0 || visits.Load() != calls {
+			t.Fatal("returned stale excerpt or repeated Telegram calls", next)
+		}
+	})
 	if e = repo.RemoveManagedChat(scoped, c.ID, ch.ID); e != nil {
 		t.Fatal(e)
 	}

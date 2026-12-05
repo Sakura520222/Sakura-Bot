@@ -8,7 +8,36 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
+	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
 )
+
+func TestTelegramPublicAIRegistrationRequiresReachableCitations(t *testing.T) {
+	for _, tt := range []struct {
+		name, origin string
+		withNews     bool
+		want         bool
+	}{
+		{name: "unconfigured"},
+		{name: "news without canonical origin", withNews: true},
+		{name: "origin without source", origin: "https://wiki.example.com"},
+		{name: "news with canonical origin", origin: "https://wiki.example.com", withNews: true, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := &Server{deps: Deps{Config: newTestConfigWithEnv(t, "SAKURA_DEPLOY_MODE=saas\nSAKURA_WIKI_PLATFORM_ORIGIN="+tt.origin+"\n")}, billingSvc: &billing.Service{}}
+			if tt.withNews {
+				server.deps.WikiReader = &wiki.PublicReader{}
+			}
+			runtime := &botingress.Runtime{}
+			ConfigureHostedAssistantPublicAI(runtime, server)
+			if runtime.AssistantPublicAIEnabled() != tt.want {
+				t.Fatalf("unexpected Telegram AI search availability: %t", runtime.AssistantPublicAIEnabled())
+			}
+		})
+	}
+}
 
 func TestPublicAISearchPlanningContract(t *testing.T) {
 	const input = "找 @Sakura 提到的 \"流萤更新\"\n发行日期"

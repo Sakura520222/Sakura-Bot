@@ -31,7 +31,7 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// RunControlPlane serves the tenant console without a Telegram polling or MTProto session.
+// RunControlPlane serves the tenant console without starting a Telegram receiver.
 func RunControlPlane(ctx context.Context, cfg *config.Config) error {
 	external, err := cfg.ExternalPlatformWorkers()
 	if err != nil {
@@ -119,6 +119,9 @@ func runHostedRole(ctx context.Context, cfg *config.Config, serve, tasks bool) e
 	}
 	group, runCtx := errgroup.WithContext(ctx)
 	deps.Context = runCtx
+	if serve {
+		deps.MainIndexHistory = startStandaloneMainHistory(runCtx, group, cfg, deps.Logger)
+	}
 	deps.SharedKnowledge = webapi.OpenSharedKnowledge(cfg, manager.PlatformDB(), archive, index)
 	server := webapi.New(deps)
 	defer server.StopSummaryJobs()
