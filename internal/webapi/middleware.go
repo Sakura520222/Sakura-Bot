@@ -489,8 +489,10 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 		ctx := ContextWithUser(r.Context(), user)
 		ctx = tenant.WithContext(ctx, tc)
+		// Wiki domain authorization checks the target itself. An account
+		// leaving a cooling tenant may still discover its other membership.
 		if svc := s.deps.TenantLifecycle; svc != nil && isStateChangingMethod(r.Method) && !strings.HasPrefix(path, "/api/v1/tenant/lifecycle/") &&
-			path != "/api/v1/team/switch" && path != "/api/v1/auth/logout" && path != "/api/v1/auth/refresh" && !strings.HasPrefix(path, "/api/v1/admin/") {
+			path != "/api/v1/team/switch" && path != "/api/v1/wiki-domains/authorize" && path != "/api/v1/auth/logout" && path != "/api/v1/auth/refresh" && !strings.HasPrefix(path, "/api/v1/admin/") {
 			frozen, err := svc.Frozen(ctx, tc.TenantID)
 			if err != nil {
 				writeV1Error(w, 503, "TENANT_STATE_UNAVAILABLE", "暂时无法核验租户状态", nil)

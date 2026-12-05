@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"net"
@@ -62,7 +63,8 @@ func (s *Server) registerWikiDomainRoutes(mux *http.ServeMux) {
 			return
 		}
 		p, e := s.identitySvc.VerifyAccessSession(r.Context(), wikiCookie(r, cookieNameHTTPS))
-		if e != nil || p == nil {
+		if e != nil || p == nil || p.CSRFToken == "" ||
+			subtle.ConstantTimeCompare([]byte(p.CSRFToken), []byte(r.Header.Get("X-CSRF-Token"))) != 1 {
 			spaceErr(w, wikispaces.ErrForbidden)
 			return
 		}
@@ -76,6 +78,20 @@ func (s *Server) registerWikiDomainRoutes(mux *http.ServeMux) {
 		d, e := s.deps.WikiSpaces.DomainByHost(r.Context(), in.Host)
 		if e != nil {
 			spaceErr(w, e)
+			return
+		}
+		if p.TenantID != d.TenantID {
+			allowed, err := s.deps.WikiSpaces.CanSelectDomainTenant(r.Context(), d, p.SessionID, in.Challenge)
+			if err != nil {
+				spaceErr(w, err)
+				return
+			}
+			if !allowed {
+				spaceErr(w, wikispaces.ErrForbidden)
+				return
+			}
+			writeV1Error(w, http.StatusConflict, "WIKI_TENANT_SELECTION_REQUIRED", "请先切换到此 Wiki 所属租户",
+				map[string]string{"tenant_id": d.TenantID})
 			return
 		}
 		code, e := s.deps.WikiSpaces.IssueDomainTicket(r.Context(), d, p.SessionID, in.Challenge)

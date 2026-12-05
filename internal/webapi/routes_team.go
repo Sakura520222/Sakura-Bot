@@ -4,6 +4,7 @@
 package webapi
 
 import (
+	"crypto/subtle"
 	"errors"
 	"net/http"
 
@@ -115,6 +116,13 @@ func (s *Server) handleTeamMe(w http.ResponseWriter, r *http.Request, tc tenant.
 }
 
 func (s *Server) handleTeamSwitch(w http.ResponseWriter, r *http.Request, _ tenant.Context) {
+	if expected := r.Header.Get("X-CSRF-Token"); expected != "" {
+		user, _ := UserFromContext(r.Context())
+		if subtle.ConstantTimeCompare([]byte(user.CSRFToken), []byte(expected)) != 1 {
+			writeV1Error(w, http.StatusForbidden, "CSRF_SESSION_CHANGED", "登录会话已改变，请刷新页面", nil)
+			return
+		}
+	}
 	var input struct {
 		TenantID string `json:"tenant_id"`
 	}

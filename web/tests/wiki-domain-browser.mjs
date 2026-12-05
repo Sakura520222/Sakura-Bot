@@ -7,6 +7,7 @@ import {chromium} from "playwright-core";
 const dist=new URL("../dist/",import.meta.url);
 const main="console.wiki.test",reader="reader.wiki.test";
 const cid="1".repeat(32),sid="2".repeat(32),challenge="3".repeat(64),code="4".repeat(64);
+const sourceTenant="5".repeat(32),targetTenant="6".repeat(32);
 const authPath="/w-auth?host="+reader+"&challenge="+challenge;
 const space={id:sid,community_id:cid,slug:"handbook",name:"Domain fixture",current:"edition",public_current:"",enabled:false,version:1};
 const spaceBase="/api/v1/communities/"+cid+"/wiki-spaces";
@@ -25,6 +26,8 @@ try{
  });
  const probes=[];await ctx.exposeBinding("domainProbe",(_,v)=>probes.push(v));
  let consoleLogin=false,readerLogin=false,exchange=0,approvals=0,unsafe=false,unsafeReturn=false;
+ let activeTenant=sourceTenant,activeUser="fixture",switchMode="",switches=0,changedUser=false,sourceCSRF="test-csrf";
+ const csrf=()=>activeTenant===targetTenant?"target-csrf":sourceCSRF;
  let config={available:true};const actions=[];
  const errors=[];
  ctx.on("page",p=>p.on("pageerror",err=>errors.push(err.message)));
@@ -33,15 +36,31 @@ try{
    assert.ok(host===main||host===reader,"unexpected destination "+host);
    const raw=(data,status=200)=>r.fulfill({status,json:data});
    const ok=data=>raw({code:"OK",data});
-   if(m==="POST" && (p.startsWith("/_wiki/")||p==="/api/v1/wiki-domains/authorize"))
+   if(m==="POST" && (p.startsWith("/_wiki/")||p==="/api/v1/wiki-domains/authorize"||p==="/api/v1/team/switch"))
     assert.equal(req.headers().origin,"https://"+host,"the server requires a same-origin POST");
    if(p==="/_wiki/session")return raw(host===reader?{enabled:true,authenticated:readerLogin,slug:"handbook"}:{enabled:false});
    if(p==="/_wiki/start"){assert.equal(host,reader);assert.equal(m,"POST");return raw({location:"https://"+main+authPath});}
    if(p==="/_wiki/exchange"){exchange++;assert.equal(host,reader);assert.deepEqual(req.postDataJSON(),{code});readerLogin=!unsafeReturn;return raw({location:unsafeReturn?"//outside.invalid":"/w/handbook"});}
    if(p==="/_wiki/logout"){assert.equal(host,reader);assert.equal(m,"POST");readerLogin=false;return raw({ok:true});}
-   if(p==="/api/v1/auth/session")return ok({authenticated:consoleLogin,username:"fixture-owner",roles:["tenant_owner"],user_id:"fixture",tenant_id:"fixture",community_id:cid,csrf_token:"test-csrf",legacy_admin_access:false,wiki_spaces_available:true,deploy_mode:"saas",https:true});
+   if(p==="/api/v1/auth/session")return ok({authenticated:consoleLogin,username:"fixture-owner",roles:["tenant_owner"],user_id:activeUser,tenant_id:activeTenant,community_id:cid,csrf_token:csrf(),legacy_admin_access:false,wiki_spaces_available:true,deploy_mode:"saas",https:true});
+   if(p==="/api/v1/team/switch"){
+    assert.equal(host,main);assert.equal(m,"POST");assert.equal(switchMode,"eligible");
+    assert.equal(req.headers()["x-csrf-token"],sourceCSRF);
+    assert.equal(req.headers()["x-tenant-id"],undefined);
+    assert.equal(req.headers().referer,undefined);
+    assert.deepEqual(req.postDataJSON(),{tenant_id:targetTenant});
+    switches++;activeTenant=targetTenant;
+    if(changedUser)activeUser="another-user";
+    return ok({tenant_id:targetTenant});
+   }
    if(p==="/api/v1/wiki-domains/authorize"){
-    approvals++;assert.equal(host,main);assert.equal(m,"POST");assert.ok(consoleLogin);assert.equal(req.headers()["x-csrf-token"],"test-csrf");assert.deepEqual(req.postDataJSON(),{host:reader,challenge});
+    approvals++;assert.equal(host,main);assert.equal(m,"POST");assert.ok(consoleLogin);
+    assert.equal(req.headers()["x-csrf-token"],csrf());assert.deepEqual(req.postDataJSON(),{host:reader,challenge});
+    assert.equal(req.headers()["x-tenant-id"],undefined);
+    assert.equal(req.headers().referer,undefined);
+    if(switchMode==="foreign") return raw({code:"FORBIDDEN"},403);
+    if(switchMode==="eligible"&&activeTenant!==targetTenant)
+      return raw({code:"WIKI_TENANT_SELECTION_REQUIRED",params:{tenant_id:targetTenant}},409);
     return ok({location:"https://"+(unsafe?reader+".outside.invalid":reader)+"/_wiki/receive#"+code});
    }
    if(p===spaceBase+"/"+sid+"/domain"){
@@ -90,6 +109,48 @@ try{
  await page.getByRole("button",{name:"Sign out of this Wiki"}).click();await page.getByRole("button",{name:"Sign in to this Wiki"}).waitFor();
  unsafeReturn=true;await page.goto("https://"+reader+"/_wiki/receive#"+code);await page.getByRole("alert").waitFor();assert.equal(page.url(),"https://"+reader+"/_wiki/receive");
  await page.goto("https://"+reader+"/_wiki/receive#bad");await page.getByRole("alert").waitFor();assert.equal(exchange,2);
+
+ switchMode="foreign";unsafeReturn=false;
+ await page.goto("https://"+main+authPath);
+ await page.getByRole("button",{name:"Authorize this domain"}).click();
+ await page.getByText("This authorization request is invalid or expired.",{exact:false}).waitFor();
+ assert.equal(await page.getByRole("button",{name:"Switch tenant and authorize"}).count(),0);
+ assert.equal(switches,0);
+
+ switchMode="eligible";
+ const beforeSwitch=approvals;
+ await page.goto("https://"+main+authPath);
+ await page.getByRole("button",{name:"Authorize this domain"}).click();
+ const continueSwitch=page.getByRole("button",{name:"Switch tenant and authorize"});
+ await continueSwitch.waitFor();
+ assert.equal(page.url(),"https://"+main+authPath);
+ assert.equal(switches,0);
+ assert.equal(exchange,2);
+ sourceCSRF="rotated-source-csrf";
+ await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
+ await continueSwitch.waitFor({state:"hidden"});
+ assert.equal(switches,0);
+ await page.getByRole("button",{name:"Authorize this domain"}).click();
+ await continueSwitch.waitFor();
+ await continueSwitch.click();
+ await page.getByRole("heading",{name:space.name}).waitFor();
+ assert.equal(page.url(),"https://"+reader+"/w/handbook");
+ assert.equal(switches,1);
+ assert.equal(approvals,beforeSwitch+3);
+ assert.equal(exchange,3);
+
+ activeTenant=sourceTenant;changedUser=true;
+ const beforeIdentityChange=approvals;
+ await page.goto("https://"+main+authPath);
+ await page.getByRole("button",{name:"Authorize this domain"}).click();
+ await continueSwitch.click();
+ await page.getByText("Could not switch to the Wiki tenant.",{exact:false}).waitFor();
+ assert.equal(page.url(),"https://"+main+authPath);
+ assert.equal(switches,2);
+ assert.equal(approvals,beforeIdentityChange+1);
+ assert.equal(exchange,3);
+
+ activeTenant=sourceTenant;activeUser="fixture";switchMode="";
  await page.goto("https://"+main+"/knowledge/spaces");
  await page.getByText("Space settings",{exact:true}).first().click();
  await page.getByPlaceholder("wiki.example.com").fill(reader);await page.getByRole("button",{name:"Request DNS verification"}).click();
@@ -99,5 +160,5 @@ try{
  await page.getByRole("button",{name:"Remove domain"}).click();await page.locator(".n-popconfirm__action").getByRole("button").last().click();
  await page.getByRole("link",{name:reader}).waitFor({state:"detached"});
  assert.deepEqual(actions,["GET","PUT","POST","DELETE"]);assert.deepEqual(errors,[]);
- console.log("PASS Wiki domain management, explicit consent, same-origin reader sessions, safe redirect and one-time code handling");
+ console.log("PASS Wiki domain management, explicit tenant switch, same-origin reader sessions, safe redirect and one-time code handling");
 }finally{await browser.close();}

@@ -232,6 +232,24 @@ func secretHash(value string) ([]byte, error) {
 	return sum[:], nil
 }
 
+// CanSelectDomainTenant verifies that the same user may choose the domain
+// tenant. It issues no ticket and confers no reader or management access.
+func (s *Store) CanSelectDomainTenant(ctx context.Context, d Domain, parent, challenge string) (bool, error) {
+	if _, err := decodeProof(challenge); err != nil {
+		return false, err
+	}
+	var allowed bool
+	//nolint:tenantsql // Resolve a single target tenant for the same verified user, returning only existence.
+	err := s.db.Raw().QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM wiki_space_domains d `+liveDomainJoin+`
+		JOIN auth_sessions a ON a.id=? `+liveDomainMemberJoin+`
+		JOIN tenants parent_tenant ON parent_tenant.id=a.tenant_id AND parent_tenant.status IN ('active','cooling')
+		JOIN tenant_members target_member ON target_member.tenant_id=d.tenant_id AND target_member.user_id=a.user_id AND target_member.status='active'
+		WHERE d.id=? AND d.tenant_id=? AND a.tenant_id<>d.tenant_id AND a.revoked_at IS NULL AND a.access_until>UTC_TIMESTAMP(6)
+		`+liveDomainWhere+`)`, parent, d.ID, d.TenantID, d.Host).Scan(&allowed)
+	return allowed, err
+}
+
 // IssueDomainTicket ties a 30 second code to a verified hostname, browser proof and live parent session.
 func (s *Store) IssueDomainTicket(ctx context.Context, d Domain, parent, challenge string) (string, error) {
 	if e := s.currentDomain(ctx, d); e != nil {

@@ -17,6 +17,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/lifecycle"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
 )
@@ -137,6 +138,138 @@ func TestMySQLWikiDomainHTTP(t *testing.T) {
 	if v["authenticated"] != false {
 		t.Fatal("logout was not persistent")
 	}
+	t.Run("authorized_member_can_switch_and_complete_domain_sign_in", func(t *testing.T) {
+		ctx := t.Context()
+		other, _, err := tenantstore.NewRepository(pdb).CreateTenant(ctx, "domain-other", "Other workspace", "en-US", "UTC")
+		must(err)
+		outsiderID := database.NewUUIDv7Hex()
+		_, err = raw.ExecContext(ctx, `INSERT INTO platform_users(id,username,display_name) VALUES(?,?,'Outsider')`, outsiderID, "domain_outsider")
+		must(err)
+		for _, id := range []string{user.UserID, outsiderID} {
+			_, err = raw.ExecContext(ctx, `INSERT INTO tenant_members(tenant_id,user_id,role,status)
+				VALUES(?,?,'tenant_owner','active')`, other.ID, id)
+			must(err)
+		}
+		member := *user
+		member.TenantID = other.ID
+		memberSession, err := ident.IssueSessionForPrincipal(ctx, member, "192.0.2.1", "fixture")
+		must(err)
+		outsiderSession, err := ident.IssueSessionForPrincipal(ctx, identity.Principal{
+			UserID: outsiderID, TenantID: other.ID, Username: "domain_outsider", Roles: []string{tenant.RoleTenantOwner},
+		}, "192.0.2.1", "fixture")
+		must(err)
+		_, err = raw.ExecContext(ctx, `UPDATE tenants SET status='cooling' WHERE id=?`, other.ID)
+		must(err)
+		s.deps.TenantLifecycle = lifecycle.New(pdb, database.DialectMySQL, nil, "", nil, "")
+		defer func() { s.deps.TenantLifecycle = nil }()
+		start, payload := call("POST", origin+"/_wiki/start", origin, nil, 200)
+		proofCookie := start.Result().Cookies()[0]
+		handoff, err := url.Parse(payload["location"].(string))
+		must(err)
+		challenge := handoff.Query().Get("challenge")
+		authBody := map[string]string{"host": host, "challenge": challenge}
+		send := func(method, path, csrf string, body any, want int, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+			t.Helper()
+			bodyJSON, err := json.Marshal(body)
+			must(err)
+			req := httptest.NewRequestWithContext(ctx, method, central+path, bytes.NewReader(bodyJSON))
+			req.Header.Set("Origin", central)
+			req.Header.Set("Content-Type", "application/json")
+			if csrf != "" {
+				req.Header.Set("X-CSRF-Token", csrf)
+			}
+			for _, c := range cookies {
+				req.AddCookie(c)
+			}
+			out := httptest.NewRecorder()
+			s.ServeHTTP(out, req)
+			if out.Code != want {
+				t.Fatalf("%s %s returned %d, want %d: %s", method, path, out.Code, want, out.Body.String())
+			}
+			return out
+		}
+		const authorize = "/api/v1/wiki-domains/authorize"
+		const switchPath = "/api/v1/team/switch"
+		target := tenant.DefaultTenantID
+		outsiderCookie := &http.Cookie{Name: cookieNameHTTPS, Value: outsiderSession.AccessToken}
+		noAccess := send("POST", authorize, outsiderSession.CSRFToken, authBody, 403, outsiderCookie)
+		if strings.Contains(noAccess.Body.String(), target) || len(noAccess.Result().Cookies()) != 0 {
+			t.Fatal("authorization disclosed a target or changed the outsider session")
+		}
+		foreignCookie := &http.Cookie{Name: cookieNameHTTPS, Value: memberSession.AccessToken}
+		send("POST", authorize, "wrong-session-token", authBody, 403, foreignCookie)
+		choice := send("POST", authorize, memberSession.CSRFToken, authBody, 409, foreignCookie)
+		var offer struct {
+			Code   string            `json:"code"`
+			Params map[string]string `json:"params"`
+		}
+		must(json.Unmarshal(choice.Body.Bytes(), &offer))
+		if offer.Code != "WIKI_TENANT_SELECTION_REQUIRED" || offer.Params["tenant_id"] != target ||
+			len(choice.Result().Cookies()) != 0 || strings.Contains(choice.Body.String(), "/_wiki/receive") {
+			t.Fatal("mismatch did not return a verified switch offer without issuing a ticket")
+		}
+		switchBody := map[string]string{"tenant_id": target}
+		send("POST", switchPath, "wrong-session-token", switchBody, 403, foreignCookie)
+		send("POST", switchPath, outsiderSession.CSRFToken, switchBody, 403, outsiderCookie)
+		switched := send("POST", switchPath, memberSession.CSRFToken, switchBody, 200, foreignCookie)
+		var active, refresh *http.Cookie
+		for _, c := range switched.Result().Cookies() {
+			if c.Name == cookieNameHTTPS && c.Secure && c.HttpOnly {
+				active = c
+			}
+			if c.Name == cookieRefreshHTTPS && c.Secure && c.HttpOnly {
+				refresh = c
+			}
+		}
+		if active == nil || refresh == nil || active.Value == memberSession.AccessToken || refresh.Value == memberSession.RefreshToken {
+			t.Fatal("explicit tenant switch did not rotate both central cookies")
+		}
+		if stale, err := ident.VerifyAccessSession(ctx, memberSession.AccessToken); err == nil && stale != nil {
+			t.Fatal("the prior tenant session remains usable")
+		}
+		current := send("GET", "/api/v1/auth/session", "", nil, 200, active)
+		var state struct {
+			Data struct {
+				UserID   string `json:"user_id"`
+				TenantID string `json:"tenant_id"`
+				CSRF     string `json:"csrf_token"`
+			} `json:"data"`
+		}
+		must(json.Unmarshal(current.Body.Bytes(), &state))
+		if state.Data.UserID != member.UserID || state.Data.TenantID != target || state.Data.CSRF == "" || state.Data.CSRF == memberSession.CSRFToken {
+			t.Fatal("the rotated session has the wrong identity, tenant or CSRF token")
+		}
+		send("POST", authorize, memberSession.CSRFToken, authBody, 403, active)
+		authorized := send("POST", authorize, state.Data.CSRF, authBody, 200, active)
+		var result struct {
+			Data struct{ Location string }
+		}
+		must(json.Unmarshal(authorized.Body.Bytes(), &result))
+		receive, err := url.Parse(result.Data.Location)
+		must(err)
+		if receive.Host != host || receive.Path != "/_wiki/receive" || receive.RawQuery != "" || len(receive.Fragment) != 64 {
+			t.Fatal("the switched session did not receive a ticket for the original browser handoff")
+		}
+		exchanged, _ := call("POST", origin+"/_wiki/exchange", origin, map[string]string{"code": receive.Fragment}, 200, proofCookie)
+		var domainReader *http.Cookie
+		for _, c := range exchanged.Result().Cookies() {
+			if c.Name == domainReaderCookie && c.Secure && c.HttpOnly && c.Domain == "" {
+				domainReader = c
+			}
+		}
+		if domainReader == nil {
+			t.Fatal("ticket exchange did not create a first-party reader")
+		}
+		_, status := call("GET", origin+"/_wiki/session", origin, nil, 200, domainReader)
+		if status["authenticated"] != true {
+			t.Fatal("the authorized multi-tenant member cannot use the domain session")
+		}
+		send("POST", switchPath, state.Data.CSRF, map[string]string{"tenant_id": other.ID}, 200, active)
+		_, status = call("GET", origin+"/_wiki/session", origin, nil, 200, domainReader)
+		if status["authenticated"] != false {
+			t.Fatal("switching away left an active reader attached to the revoked parent")
+		}
+	})
 	t.Run("disabled_origin_preserves_host_isolation", func(t *testing.T) {
 		// An expired binding should still reserve its hostname even though
 		// the normal Wiki reader would not resolve it.
