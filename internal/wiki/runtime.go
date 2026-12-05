@@ -65,6 +65,9 @@ func (r *Runtime) permitsLegacy(ctx context.Context, ref string) bool {
 }
 
 func NewRuntime(store *Store, cfg *config.Config, clients AvatarClientsProvider, collectorOpts ...CollectorOption) *Runtime {
+	if store != nil && cfg != nil && cfg.Env != nil && cfg.IsSaaSMode() {
+		store.hostedOriginal = true
+	}
 	research := NewResearchService(store, cfg)
 	engine := NewEngine(store, NewConfigLLMProvider(cfg), research)
 	r := &Runtime{

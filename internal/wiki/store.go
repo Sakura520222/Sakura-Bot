@@ -418,6 +418,10 @@ func (s *Store) GetChannel(ctx context.Context, key string) (*ChannelRecord, err
 	if err != nil {
 		return nil, nil
 	}
+	scope := s.originalScope("c")
+	if s.hostedOriginal {
+		scope += " AND a.tenant_id=c.tenant_id"
+	}
 	row := s.exec(ctx).QueryRowContext(ctx, `
 		SELECT c.id, c.title, c.username, c.enabled, c.public, c.access_verified, c.verified_until,
 		       c.config, c.coverage, c.published_revision, c.source_generation, c.active_job,
@@ -425,7 +429,7 @@ func (s *Store) GetChannel(ctx context.Context, key string) (*ChannelRecord, err
 		FROM wiki_channels c
 		JOIN wiki_channel_aliases a ON a.channel_id = c.id
 		LEFT JOIN wiki_channel_covers cover ON cover.channel_id = c.id
-		WHERE a.alias = ?`+s.originalScope("c"), alias)
+		WHERE a.alias = ?`+scope, alias)
 	rec, scanErr := scanChannelRow(row)
 	if errors.Is(scanErr, sql.ErrNoRows) {
 		return nil, nil
@@ -755,7 +759,7 @@ func (s *Store) GetPublicCover(ctx context.Context, channelKey, version string) 
 		fields = append(fields, &ref.Key, &ref.Backend, &ref.Digest, &ref.Size)
 	}
 	q := "SELECT cover.digest,cover.image" + projection + " FROM wiki_channels c JOIN wiki_channel_covers cover ON cover.channel_id=c.id " + join +
-		" WHERE c.id=? AND (? IS NULL OR cover.digest=?) AND " + ChannelVisibleSQL("c")
+		" WHERE c.id=? AND (? IS NULL OR cover.digest=?) AND " + ChannelVisibleSQL("c") + s.originalScope("c")
 	err = s.exec(ctx).QueryRowContext(ctx, q, append(args, ch.ID, verArg, verArg)...).Scan(fields...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil, nil

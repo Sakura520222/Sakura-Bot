@@ -17,6 +17,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/mtproto"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
 )
 
 // The legacy services have one configuration and one data namespace. Explicit
@@ -47,12 +48,7 @@ func newLegacyOwnership(cfg *config.Config, repo *tenantstore.Repository, db *sq
 		if kind != mtproto.PeerKindChannel {
 			return false, nil
 		}
-		var one int
-		err := db.QueryRowContext(ctx, `SELECT 1 FROM wiki_channels WHERE tenant_id=? AND id=? AND enabled=TRUE LIMIT 1`, tenant.DefaultTenantID, strconv.FormatInt(raw, 10)).Scan(&one)
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return err == nil, err
+		return wiki.OriginalHostedChannelEnabled(ctx, db, strconv.FormatInt(raw, 10))
 	}
 	g.refresh(cfg)
 	return g

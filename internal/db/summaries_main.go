@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/channelidentity"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 )
 
@@ -114,20 +115,69 @@ func summaryCommunity(ctx context.Context) string {
 	return tenant.DefaultCommunityID
 }
 
+const unboundSummarySQL = `summaries.telegram_chat_id IS NULL AND summaries.managed_chat_id IS NULL`
+const summaryAssetChatSQL = `(SELECT m.telegram_chat_id FROM managed_chats m
+	WHERE m.tenant_id=summaries.tenant_id AND m.id=summaries.managed_chat_id)`
+
 func summaryFilter(ctx context.Context, channel string) (string, []any) {
-	if channel != "" {
-		if id, ok := tenant.ParseTelegramChatID(channel); ok {
-			return "tenant_id = ? AND (channel_id = ? OR telegram_chat_id = ?)", []any{summaryTenant(ctx), channel, id}
-		}
-		if alias := tenant.ExtractUsernameAlias(channel); alias != "" {
-			return `tenant_id = ? AND (channel_id = ? OR telegram_chat_id = (
-				SELECT MIN(telegram_chat_id) FROM channel_id_migration_map
-				WHERE tenant_id=? AND username_alias=? HAVING COUNT(DISTINCT telegram_chat_id)=1
-				AND SUM(status NOT IN ('linked','identified'))=0))`, []any{summaryTenant(ctx), channel, summaryTenant(ctx), alias}
-		}
-		return "tenant_id = ? AND channel_id = ?", []any{summaryTenant(ctx), channel}
+	tid := summaryTenant(ctx)
+	if channel == "" {
+		return "tenant_id = ?", []any{tid}
 	}
-	return "tenant_id = ?", []any{summaryTenant(ctx)}
+	if id, ok := tenant.ParseTelegramChatID(channel); ok {
+		return `tenant_id=? AND (telegram_chat_id=? OR (telegram_chat_id IS NULL AND ` + summaryAssetChatSQL + `=?)
+			OR (` + unboundSummarySQL + ` AND channel_id=?))`, []any{tid, id, id, channel}
+	}
+	alias := tenant.ExtractUsernameAlias(channel)
+	filter := `tenant_id=? AND `
+	args := []any{tid}
+	mapColumn, mapKey := "username_alias", alias
+	historyKeys := []string{channel}
+	exactHistory := ""
+	if alias == "" {
+		// An invitation reference is not interchangeable with another raw key.
+		// Look up only its hashed mapping and exact history.
+		filter += `channel_id=? AND CAST(channel_id AS BINARY)=? AND `
+		args = append(args, channel, []byte(channel))
+		mapColumn, mapKey = "legacy_key", channelidentity.MapKey(channel)
+		exactHistory = ` AND CAST(h.channel_id AS BINARY)=?`
+	} else {
+		historyKeys = append(historyKeys, alias, "@"+alias, "https://t.me/"+alias, "http://t.me/"+alias, "t.me/"+alias)
+	}
+	args = append(args, tid, mapKey, tid)
+	for _, key := range historyKeys {
+		args = append(args, key)
+	}
+	if exactHistory != "" {
+		args = append(args, []byte(channel))
+	}
+	args = append(args, channel)
+	historyArgs := strings.TrimSuffix(strings.Repeat("?,", len(historyKeys)), ",")
+
+	// Prefer a resolved mapping. A single historical canonical ID also supports
+	// old deployments that have never run the backfill.
+	// Unbound rows cannot be attributed to a reused username by text alone.
+	return filter + `EXISTS (
+		SELECT 1 FROM (
+			SELECT COUNT(*) AS records, COUNT(DISTINCT telegram_chat_id) AS chats, MIN(telegram_chat_id) AS chat,
+				COUNT(CASE WHEN status NOT IN ('linked','identified') THEN 1 END) AS unsettled,
+				COUNT(CASE WHEN status='conflict' THEN 1 END) AS conflicts
+			FROM channel_id_migration_map WHERE tenant_id=? AND ` + mapColumn + `=?
+		) mapping CROSS JOIN (
+			SELECT COUNT(DISTINCT COALESCE(h.telegram_chat_id,m.telegram_chat_id)) AS chats,
+				MIN(COALESCE(h.telegram_chat_id,m.telegram_chat_id)) AS chat
+			FROM summaries h LEFT JOIN managed_chats m ON m.tenant_id=h.tenant_id AND m.id=h.managed_chat_id
+			WHERE h.tenant_id=? AND h.channel_id IN (` + historyArgs + `)` + exactHistory + `
+		) history WHERE
+			COALESCE(summaries.telegram_chat_id,` + summaryAssetChatSQL + `)=CASE
+				WHEN mapping.chats=1 AND mapping.unsettled=0 THEN mapping.chat
+				WHEN mapping.records=0 AND history.chats=1 THEN history.chat END
+			OR (` + unboundSummarySQL + ` AND summaries.channel_id=? AND (
+				(mapping.records=0 AND history.chats<=1)
+				OR (mapping.chats=0 AND mapping.conflicts=0 AND history.chats=0)
+				OR (mapping.chats=1 AND mapping.unsettled=0 AND (history.chats=0 OR (history.chats=1 AND history.chat=mapping.chat)))
+			))
+	)`, args
 }
 
 // SaveSummary 保存总结记录并返回自增 ID（mysql.py:464-518）。

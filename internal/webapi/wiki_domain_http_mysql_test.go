@@ -137,6 +137,62 @@ func TestMySQLWikiDomainHTTP(t *testing.T) {
 	if v["authenticated"] != false {
 		t.Fatal("logout was not persistent")
 	}
+	t.Run("disabled_origin_preserves_host_isolation", func(t *testing.T) {
+		// An expired binding should still reserve its hostname even though
+		// the normal Wiki reader would not resolve it.
+		if _, err := raw.ExecContext(t.Context(), `UPDATE wiki_space_domains SET verified_at=0 WHERE tenant_id=? AND hostname=?`,
+			tenant.DefaultTenantID, host); err != nil {
+			t.Fatal(err)
+		}
+		server := func(mode, platformOrigin string) *Server {
+			return New(Deps{
+				DB: manager, Identity: ident, WikiSpaces: s.deps.WikiSpaces, ControlPlane: true, Logger: webTestLogger(),
+				Config: newTestConfigWithEnv(t, "SAKURA_DEPLOY_MODE="+mode+"\nSAKURA_WIKI_PLATFORM_ORIGIN="+platformOrigin+
+					"\nSAKURA_METRICS_TOKEN=wiki-domain-metrics-fixture\n"),
+			})
+		}
+		check := func(ctx context.Context, reader *Server, target string, status int) *httptest.ResponseRecorder {
+			t.Helper()
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+			req.AddCookie(cookie)
+			got := httptest.NewRecorder()
+			reader.ServeHTTP(got, req)
+			if got.Code != status {
+				t.Fatalf("GET %s returned %d, want %d: %s", target, got.Code, status, got.Body)
+			}
+			return got
+		}
+		for _, platformOrigin := range []string{"", "http://console.example.org"} {
+			disabled := server("saas", platformOrigin)
+			const sessionPath = "/api/v1/auth/session"
+			check(t.Context(), disabled, origin+sessionPath, http.StatusNotFound)
+			check(t.Context(), disabled, "https://"+strings.ToUpper(host)+".:8443"+sessionPath, http.StatusNotFound)
+			centralSession := check(t.Context(), disabled, central+sessionPath, http.StatusOK)
+			if !strings.Contains(centralSession.Body.String(), `"authenticated":true`) {
+				t.Fatal("unregistered console host did not accept the existing platform session")
+			}
+			check(t.Context(), disabled, "https://sub."+host+"/api/health/live", http.StatusOK)
+
+			canceled, cancel := context.WithCancel(t.Context())
+			cancel()
+			uncertain := check(canceled, disabled, origin+sessionPath, http.StatusServiceUnavailable)
+			if uncertain.Header().Get("Cache-Control") != "no-store" ||
+				!strings.Contains(uncertain.Body.String(), "WIKI_DOMAIN_LOOKUP_UNAVAILABLE") {
+				t.Fatalf("unavailable hostname verification lacked safe diagnostics: %s", uncertain.Body)
+			}
+			check(canceled, disabled, "http://127.0.0.1:8081/api/health/live", http.StatusOK)
+			check(canceled, disabled, origin+"/api/health/live", http.StatusOK)
+			check(canceled, disabled, origin+"/metrics", http.StatusUnauthorized)
+			req := httptest.NewRequestWithContext(canceled, http.MethodGet, origin+"/metrics", nil)
+			req.Header.Set("Authorization", "Bearer wiki-domain-metrics-fixture")
+			metrics := httptest.NewRecorder()
+			disabled.ServeHTTP(metrics, req)
+			if metrics.Code != http.StatusOK || !strings.Contains(metrics.Body.String(), "sakura_operations_snapshot_up 0") {
+				t.Fatalf("authenticated metrics were unavailable with the Wiki origin disabled: %d %s", metrics.Code, metrics.Body)
+			}
+		}
+		check(t.Context(), server("self_hosted", ""), origin+"/api/health/live", http.StatusOK)
+	})
 	due := func() {
 		t.Helper()
 		_, e := raw.ExecContext(ctx, `UPDATE wiki_space_domains SET check_after=0 WHERE tenant_id=? AND hostname=?`, tenant.DefaultTenantID, host)

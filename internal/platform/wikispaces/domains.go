@@ -159,7 +159,20 @@ func (s *Store) RemoveDomain(ctx context.Context, cid, space string) error {
 	})
 }
 
-// DomainByHost is the sole anonymous hostname lookup. Only published routing metadata leaves the store.
+// DomainRegistered reports only whether the exact hostname is still bound.
+// The binding reserves the hostname even if it is no longer eligible to serve Wiki.
+func (s *Store) DomainRegistered(ctx context.Context, raw string) (bool, error) {
+	host, err := DomainHost(raw)
+	if err != nil {
+		return false, nil
+	}
+	var registered bool
+	//nolint:tenantsql // The globally unique hostname lookup returns only existence.
+	err = s.db.Raw().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM wiki_space_domains WHERE hostname=?)`, host).Scan(&registered)
+	return registered, err
+}
+
+// DomainByHost returns routing metadata for an eligible, published Wiki hostname.
 func (s *Store) DomainByHost(ctx context.Context, raw string) (Domain, error) {
 	var d Domain
 	host, e := DomainHost(raw)

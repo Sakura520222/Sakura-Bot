@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/wikispaces"
@@ -24,8 +25,10 @@ const domainReaderCookie = "__Host-sakura-wiki-reader"
 type domainReaderKey struct{}
 
 func wikiRequestHost(r *http.Request) string {
-	host:=strings.ToLower(r.Host)
-	if hostname,port,err:=net.SplitHostPort(host);err==nil && port=="443" {return hostname}
+	host := strings.ToLower(r.Host)
+	if hostname, port, err := net.SplitHostPort(host); err == nil && port == "443" {
+		return hostname
+	}
 	return host
 }
 
@@ -54,7 +57,7 @@ func (s *Server) registerWikiDomainRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/wiki-domains/authorize", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		central := s.domainOrigin()
-		if central == nil || wikiRequestHost(r)!=central.Host || !s.isRequestHTTPS(r) || r.Header.Get("Origin") != central.String() || s.deps.WikiSpaces == nil || s.identitySvc == nil {
+		if central == nil || wikiRequestHost(r) != central.Host || !s.isRequestHTTPS(r) || r.Header.Get("Origin") != central.String() || s.deps.WikiSpaces == nil || s.identitySvc == nil {
 			spaceErr(w, wikispaces.ErrForbidden)
 			return
 		}
@@ -100,7 +103,7 @@ func (s *Server) registerWikiDomainRoutes(mux *http.ServeMux) {
 				}
 				return
 			}
-			if wikiRequestHost(r)!=central.Host || !s.isRequestHTTPS(r) {
+			if wikiRequestHost(r) != central.Host || !s.isRequestHTTPS(r) {
 				spaceErr(w, wikispaces.ErrForbidden)
 				return
 			}
@@ -141,7 +144,7 @@ var domainAsset = regexp.MustCompile(`^/assets/[A-Za-z0-9_.-]+$`)
 func (s *Server) wikiDomainMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := s.domainOrigin()
-		if origin == nil || wikiRequestHost(r)==origin.Host {
+		if origin != nil && wikiRequestHost(r) == origin.Host {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -151,6 +154,36 @@ func (s *Server) wikiDomainMiddleware(next http.Handler) http.Handler {
 			host = h
 		}
 		if host == "localhost" || net.ParseIP(host).IsLoopback() {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if origin == nil {
+			if s.deployMode() != deployModeSaaS || s.deps.WikiSpaces == nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+				(r.URL.Path == "/api/health/live" || r.URL.Path == "/metrics") {
+				// Keep process diagnostics available when SQL is down.
+				// The metrics endpoint still authenticates its own bearer.
+				next.ServeHTTP(w, r)
+				return
+			}
+			// Turning off Wiki domain login must not turn a reserved Wiki
+			// hostname into another origin for the console.
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			registered, err := s.deps.WikiSpaces.DomainRegistered(ctx, host)
+			cancel()
+			if err != nil {
+				w.Header().Set("Cache-Control", "no-store")
+				writeV1Error(w, http.StatusServiceUnavailable, "WIKI_DOMAIN_LOOKUP_UNAVAILABLE", "暂时无法核对 Wiki 域名", nil)
+				return
+			}
+			if registered {
+				w.Header().Set("Cache-Control", "no-store")
+				http.NotFound(w, r)
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}

@@ -25,6 +25,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botingress"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/originalwebhook"
 	"github.com/Sakura520222/Sakura-Bot/internal/tg"
+	"github.com/Sakura520222/Sakura-Bot/internal/wiki"
 )
 
 func exerciseOriginalDiscussionQueue(t *testing.T, db *database.PlatformDB, actor context.Context) {
@@ -40,7 +41,7 @@ func exerciseOriginalDiscussionQueue(t *testing.T, db *database.PlatformDB, acto
 	const linked int64 = -1000000000202
 	const unrelated int64 = -1000000000203
 	repository := tenantstore.NewRepository(db)
-	_, err := repository.BindManagedChat(actor, tenant.DefaultCommunityID, source, tenant.ChatTypeChannel, "original source", "")
+	asset, err := repository.BindManagedChat(actor, tenant.DefaultCommunityID, source, tenant.ChatTypeChannel, "original source", "")
 	must(err)
 
 	env := filepath.Join(t.TempDir(), ".env")
@@ -73,7 +74,8 @@ func exerciseOriginalDiscussionQueue(t *testing.T, db *database.PlatformDB, acto
 	defer telegram.Close()
 	defer resume()
 	api := tg.NewDirectBotAPI(tg.WithDirectBaseURL(telegram.URL))
-	queue, err := originalQueue(cfg, db, botID, newLegacyOwnership(cfg, repository, db.Raw(), nil), api)
+	ownership := newLegacyOwnership(cfg, repository, db.Raw(), nil)
+	queue, err := originalQueue(cfg, db, botID, ownership, api)
 	must(err)
 	must(queue.ActivateWebhook(ctx, cfg.Env.Get("TELEGRAM_WEBHOOK_PUBLIC_URL"), func(context.Context) (originalwebhook.RemoteReceiver, error) {
 		return originalwebhook.RemoteReceiver{}, nil
@@ -147,5 +149,24 @@ func exerciseOriginalDiscussionQueue(t *testing.T, db *database.PlatformDB, acto
 		WHERE bot_id=? AND update_id=12 AND tenant_id=? AND body IS NULL`, botID, tenant.DefaultTenantID).Scan(&status))
 	if status != "discarded" {
 		t.Fatal("unrelated discussion was not discarded", status)
+	}
+
+	_, legacyID := mtproto.ParseMarkedPeerID(source)
+	legacy, err := wiki.NewStore(db.Raw()).RegisterChannel(ctx,
+		wiki.ChannelEntity{ID: legacyID, Title: "Pinned Wiki fixture", Username: "pinnedfixture", Broadcast: true}, "@pinnedfixture")
+	must(err)
+	_, err = db.Raw().ExecContext(ctx, `UPDATE wiki_channels SET enabled=TRUE,managed_chat_id=?,telegram_chat_id=?
+		WHERE tenant_id=? AND id=?`, asset.ID, source, tenant.DefaultTenantID, legacy.ID)
+	must(err)
+	allowed, err := ownership.wiki(ctx, source)
+	must(err)
+	if !allowed {
+		t.Fatal("live pinned Wiki channel was rejected")
+	}
+	must(repository.RemoveManagedChat(actor, tenant.DefaultCommunityID, asset.ID))
+	allowed, err = ownership.wiki(ctx, source)
+	must(err)
+	if allowed || ownership.allow(ctx, source) {
+		t.Fatal("a detached Wiki row reopened the original main receiver")
 	}
 }

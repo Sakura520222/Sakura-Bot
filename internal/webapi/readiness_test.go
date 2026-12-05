@@ -61,7 +61,7 @@ func TestReadinessProbesIndependentDependenciesConcurrently(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New(Deps{Config: cfg, DB: &db.Manager{DB: raw}, PrivateKnowledge: index})
-	resp := webTestResponse(t, s, http.MethodGet, "/api/health/ready", "", "", http.StatusOK)
+	resp := webTestResponse(t, s, http.MethodGet, "http://127.0.0.1/api/health/ready", "", "", http.StatusOK)
 	for _, status := range []string{`"mysql":"ok"`, `"qdrant":"ok"`} {
 		if !strings.Contains(resp.Body.String(), status) {
 			t.Fatalf("missing %s in readiness response: %s", status, resp.Body.String())

@@ -6,9 +6,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"time"
+
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
-	"time"
+	"github.com/gotd/td/constant"
 )
 
 // NewHostedHTTPRuntime prepares all schema work on the lock connection. Even a
@@ -74,7 +77,35 @@ func (s *Store) originalScope(alias string) string {
 	return " AND " + originalScopeSQL(alias)
 }
 func originalScopeSQL(a string) string {
-	return a + ".tenant_id='" + tenant.DefaultTenantID + "' AND EXISTS(SELECT 1 FROM tenants wt WHERE wt.id=" + a + ".tenant_id AND wt.status='active') AND NOT EXISTS(SELECT 1 FROM managed_chats wm WHERE wm.telegram_chat_id=(-1000000000000-CAST(" + a + ".id AS SIGNED)) AND (wm.tenant_id<>" + a + ".tenant_id OR wm.enabled=FALSE))"
+	// wiki_channels.id stores a positive MTProto channel ID. Guard the cast
+	// against malformed legacy values before computing the marked Telegram ID.
+	raw := "(CASE WHEN " + a + ".id REGEXP '^[1-9][0-9]{0,12}$' THEN CAST(" + a + ".id AS SIGNED) END)"
+	marked := fmt.Sprintf("(%d - %s)", tenant.TelegramChannelIDBase, raw)
+	validID := fmt.Sprintf("(%[1]s BETWEEN 1 AND %[2]d OR %[1]s BETWEEN %[3]d AND %[4]d)", raw, constant.MaxTDLibChannelID, constant.MinMTProtoMonoforumID, constant.MaxMTProtoMonoforumID)
+	currentAsset := "wm.tenant_id=" + a + ".tenant_id AND wm.enabled=TRUE AND wm.chat_type='channel' AND EXISTS (SELECT 1 FROM communities wc WHERE wc.id=wm.community_id AND wc.tenant_id=wm.tenant_id)"
+	return a + ".tenant_id='" + tenant.DefaultTenantID + "' AND EXISTS (SELECT 1 FROM tenants wt WHERE wt.id=" + a + ".tenant_id AND wt.status='active') AND " + validID + " AND ((" +
+		a + ".managed_chat_id IS NOT NULL AND " + a + ".telegram_chat_id=" + marked +
+		" AND EXISTS (SELECT 1 FROM managed_chats wm WHERE wm.id=" + a + ".managed_chat_id AND wm.telegram_chat_id=" + a + ".telegram_chat_id AND " + currentAsset + ")) OR (" +
+		// Older installations may have a canonical ID but have never bound
+		// a managed asset. A migration receipt survives a cleared asset field.
+		a + ".managed_chat_id IS NULL AND (" + a + ".telegram_chat_id IS NULL OR " + a + ".telegram_chat_id=" + marked + ")" +
+		" AND NOT EXISTS (SELECT 1 FROM channel_backfill_writes wb WHERE wb.tenant_id=" + a + ".tenant_id AND wb.source_table='wiki_channels' AND wb.row_hash=UNHEX(SHA2(" + a + ".id,256)) AND wb.written_asset IS NOT NULL)" +
+		" AND NOT EXISTS (SELECT 1 FROM managed_chats wm WHERE wm.telegram_chat_id=" + marked + " AND NOT (" + currentAsset + "))))"
+}
+
+// OriginalHostedChannelEnabled applies the original Wiki's live ownership
+// gate to callers resolving a numeric Telegram channel for legacy operations.
+func OriginalHostedChannelEnabled(ctx context.Context, db *sql.DB, channelID string) (bool, error) {
+	cid, err := CanonicalChannelID(channelID)
+	if err != nil {
+		return false, nil
+	}
+	var one int
+	err = db.QueryRowContext(ctx, "SELECT 1 FROM wiki_channels c WHERE c.id=? AND c.enabled=TRUE AND "+originalScopeSQL("c"), cid).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 func (r *Runtime) originalChannel(ctx context.Context, cid string) bool {
 	if cid == "" {
