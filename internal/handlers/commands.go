@@ -385,6 +385,8 @@ func (c *Commands) Route(ctx context.Context, upd *models.Update) {
 			c.Ask(ctx, upd)
 		case "search":
 			c.replyPlain(ctx, msg, i18n.Text(ctx, "assistant.index_unavailable", nil))
+		case "search_public":
+			c.replyPlain(ctx, msg, i18n.Text(ctx, "assistant.public_search_unavailable", nil))
 		case "listchannels":
 			c.ListChannels(ctx, upd)
 		case "subscribe":
