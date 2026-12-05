@@ -13,9 +13,9 @@ import (
 	"unicode"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
-	"github.com/Sakura520222/Sakura-Bot/internal/platform/ratelimit"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	tenantstore "github.com/Sakura520222/Sakura-Bot/internal/platform/tenant/store"
+	"github.com/Sakura520222/Sakura-Bot/internal/telegram/ratelimit"
 )
 
 const assistantPublicSearchCommand = "search_public"
