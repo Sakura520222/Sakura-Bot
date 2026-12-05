@@ -1500,6 +1500,13 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - `f9c0d80` 发布了社区外部 API 的 OpenAPI 契约。两种部署形态的路由测试和真实 MySQL 的外部工作流密钥撤回回归通过。公网契约返回 200，包含三条外部操作。归档的租户凭据与模型维度隔离、共享撤回、向量请求参数及租户 SQL 门禁通过。 [外部 API 契约](https://pd.firefly520.top/api/v1/external/openapi.json)
 - 已在 `server` 部署 `sakura-bot:saas-inplace-next-62785f362fe8`，镜像 ID `sha256:288b8be50d966cce39c320494e582eb8983a1bba778b1d1cb03c63a16bb4f534`，运行版本 `47904fd3307281646c8fa7a4eb822cefe53949b87adfcc9b011a3dba7bc5f973`，数据库 V82。公网登录 200，MySQL、Redis、Qdrant 就绪，容器重启 0 次，主 Bot Webhook 上游待投递为零，QA Worker 活跃。回滚点 `/root/Sakura-Bot/backups/index-contract-v82-35at_jmj`。日志 `/root/sakura-v82-index-contract.JZnefGhA/`，隔离作业、容器和网络已清理。
 
+## 5.143 Telegram 频道索引与资讯
+
+- 产品确认公开频道须由当前频道主另行确认发布，发布后可纳入本次登记以来已授权收录的消息。其他频道的内容保留在租户权限范围内。助手 AI 搜索首版使用已收录的频道及资讯，保留原文引用。频道主自托管设备用于发现历史消息，平台所有者的账号与会话不对外分配。
+- `50021a7`、`4b46406` 完成 V83 登记及公开授权、V84 同事务投影进度。采集前验证精确主 Bot、当前频道主和 Telegram 内容保护状态。索引按原发布时间分区，带租户和登记批次、源消息和版本。助手管理会话的 `/search` 使用 OpenSearch 候选、读取当前归档证据并复核投递时登记版本。`/ask` 沿用带引用的 AI 链路。公区 Wiki 首页使用现有主题并切换为资讯入口。
+- 此批在 `server` 完成隔离验证。真实 MySQL 应用 V83/V84，频道主登记、公开授权、旧 Wiki 公区兼容及助手防越权投递回归通过。OpenSearch 请求契约使用 HTTP 夹具验证，归档独立采集门禁、租户 SQL、主 Bot 和 QA 编译、四项 WebUI 词典及路由回归通过。日志 `/root/sakura-v84-channel-index.UPdzxcNH/`。未改变线上 V82 版本，未启用或压测生产 OpenSearch。
+- 下一阶段汇总当前明确公开的频道消息和租户供稿，接入 Edge 独立核验历史回填、成员变更撤权及平台级双搜索。供稿、全局检索及自托管历史的后续改动需要按实际合入提交分别验收。
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash
