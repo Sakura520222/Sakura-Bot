@@ -102,6 +102,12 @@ func (a *AvatarService) channelLock(channelID string) *sync.Mutex {
 
 // Get 获取频道头像（磁盘缓存优先，超 7 天返回旧图并后台单飞刷新；任何异常折叠为 ok=false 并记入 5 分钟负缓存）。
 func (a *AvatarService) Get(ctx context.Context, channelID string) ([]byte, string, int64, bool) {
+	if a.store != nil && a.store.hostedOriginal {
+		allowed, err := OriginalHostedChannelEnabled(ctx, a.store.DB, channelID)
+		if err != nil || !allowed {
+			return nil, "", 0, false
+		}
+	}
 	a.mu.Lock()
 	photoID, hasIndex := a.index[channelID]
 	fetchedAt, hasFetched := a.refreshedAt[channelID]

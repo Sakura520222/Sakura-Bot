@@ -21,7 +21,9 @@ func (r *Runtime) OriginalAvatar(ctx context.Context, cid string) ([]byte, strin
 	}
 	read := func() (cached, error) {
 		var v cached
-		e := r.Store.DB.QueryRowContext(ctx, `SELECT photo_id,mime,object_id,compat_image,checked_at FROM original_wiki_channel_avatars WHERE tenant_id=? AND channel_id=?`, originalTenant, cid).Scan(&v.photo, &v.mime, &v.object, &v.data, &v.at)
+		e := r.Store.DB.QueryRowContext(ctx, `SELECT av.photo_id,av.mime,av.object_id,av.compat_image,av.checked_at FROM original_wiki_channel_avatars av
+			JOIN wiki_channels c ON c.id=av.channel_id AND c.tenant_id=av.tenant_id
+			WHERE av.tenant_id=? AND av.channel_id=? AND `+ChannelVisibleSQL("c")+r.Store.originalScope("c"), originalTenant, cid).Scan(&v.photo, &v.mime, &v.object, &v.data, &v.at)
 		return v, e
 	}
 	v, e := read()
