@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/channelsearch"
@@ -37,6 +38,14 @@ type PublicChannelPost struct {
 type PublicChannelSearchResult struct {
 	Items   []PublicChannelPost `json:"items"`
 	Partial bool                `json:"partial"`
+}
+
+type publicChannelScopeCache struct {
+	mu         sync.Mutex
+	botID      int64
+	validUntil time.Time
+	scopes     []channelsearch.Scope
+	chats      map[channelsearch.Scope]tenant.ManagedChat
 }
 
 func (s *Server) publicChannelSearch(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +88,7 @@ func (s *Server) SearchPublicChannelPosts(ctx context.Context, text string, limi
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	scopes, chats, err := publishedChannelScopes(ctx, s.deps.DB.PlatformDB(), botID)
+	scopes, chats, err := s.publicSearchScopes.get(ctx, s.deps.DB.PlatformDB(), botID)
 	if err != nil {
 		return result, errPublicChannelDown
 	}
@@ -131,12 +140,33 @@ func (s *Server) SearchPublicChannelPosts(ctx context.Context, text string, limi
 	return result, nil
 }
 
+// This cache only supplies candidate scopes. Every returned item still passes
+// live Telegram proof and the final scoped consent/revision transaction.
+func (c *publicChannelScopeCache) get(ctx context.Context, db *database.PlatformDB, botID int64) ([]channelsearch.Scope, map[channelsearch.Scope]tenant.ManagedChat, error) {
+	c.mu.Lock()
+	if c.botID == botID && time.Now().Before(c.validUntil) {
+		scopes, chats := c.scopes, c.chats
+		c.mu.Unlock()
+		return scopes, chats, nil
+	}
+	c.mu.Unlock()
+	scopes, chats, err := publishedChannelScopes(ctx, db, botID)
+	if err != nil {
+		return nil, nil, err
+	}
+	c.mu.Lock()
+	c.botID, c.scopes, c.chats = botID, scopes, chats
+	c.validUntil = time.Now().Add(5 * time.Second)
+	c.mu.Unlock()
+	return scopes, chats, nil
+}
+
 func publishedChannelScopes(ctx context.Context, db *database.PlatformDB, botID int64) ([]channelsearch.Scope, map[channelsearch.Scope]tenant.ManagedChat, error) {
 	rows, err := db.Raw().QueryContext(ctx, `SELECT e.tenant_id,e.community_id,e.managed_chat_id,e.started_at,e.telegram_chat_id
 		FROM channel_index_enrollments e JOIN managed_chats c ON c.tenant_id=e.tenant_id AND c.community_id=e.community_id AND c.id=e.managed_chat_id
 		JOIN tenants t ON t.id=e.tenant_id AND t.status='active'
 		WHERE e.main_bot_id=? AND e.enabled=TRUE AND e.public_consent=TRUE AND e.public_since>0 AND e.public_username<>''
-		AND c.enabled=TRUE AND c.chat_type='channel' AND c.telegram_chat_id=e.telegram_chat_id LIMIT 65537`, botID)
+		AND c.enabled=TRUE AND c.chat_type='channel' AND c.telegram_chat_id=e.telegram_chat_id LIMIT ?`, botID, channelsearch.MaxPublishedScopes+1)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -144,6 +174,9 @@ func publishedChannelScopes(ctx context.Context, db *database.PlatformDB, botID 
 	scopes := make([]channelsearch.Scope, 0)
 	chats := make(map[channelsearch.Scope]tenant.ManagedChat)
 	for rows.Next() {
+		if len(scopes) >= channelsearch.MaxPublishedScopes {
+			return nil, nil, channelsearch.ErrInvalid
+		}
 		var scope channelsearch.Scope
 		var peer int64
 		if err := rows.Scan(&scope.TenantID, &scope.CommunityID, &scope.AssetID, &scope.Generation, &peer); err != nil {

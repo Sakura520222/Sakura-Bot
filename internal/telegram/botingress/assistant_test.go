@@ -19,6 +19,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/config"
 	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/knowledgearchive"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
 	"github.com/Sakura520222/Sakura-Bot/internal/telegram/botapi"
@@ -361,6 +362,104 @@ func exerciseAssistant(t *testing.T, db *sql.DB, d database.Dialect) {
 	process()
 	if state(12) != "rejected" || indexCalls != 2 || sends.Load() != beforeSend {
 		t.Fatal("saved index reply was delivered after the enrollment revision changed")
+	}
+	clock = clock.Add(time.Minute)
+	var planned, searched int
+	r.UseAssistantPublicAIPlanner(func(c context.Context, q, key string, authorize func(context.Context) error, checkpoint AssistantPublicAIPlanCheckpoint) error {
+		planned++
+		payer, _ := tenant.FromContext(c)
+		if payer.TenantID != ten.ID || payer.CommunityID != co.ID || payer.ActorID != actor || q != "raw keywords" || key != "tg-assistant-43-15" {
+			t.Fatalf("wrong public planner payer: %+v, query=%q, key=%q", payer, q, key)
+		}
+		if err := authorize(c); err != nil {
+			return err
+		}
+		id := database.NewUUIDv7Hex()
+		return r.db.Scoped().WithTenantTx(c, nil, func(tx *database.TenantTx) error {
+			if _, err := tx.ExecContext(c, `INSERT INTO billing_exposures(id,tenant_id,idempotency_key,model,reserved_micros,status,expires_at,created_at,updated_at)
+				VALUES(?,?,?,'fixture',5000,'open',?,?,?)`, id, payer.TenantID, billing.TelegramPublicSearchPlanLedgerKey(key), now, now, now); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(c, `INSERT INTO billing_inference_calls(id,tenant_id,billing_mode,provider,model,state,retry_at,created_at,updated_at)
+				VALUES(?,?,'platform','fixture','fixture','ready',?,?,?)`, id, payer.TenantID, now, now, now); err != nil {
+				return err
+			}
+			return checkpoint(c, tx, id, "refined keywords")
+		})
+	}, func(_ context.Context, q string, limit int) (AssistantPublicAISearchResult, error) {
+		searched++
+		if q != "refined keywords" || limit != assistantPublicSearchLimit {
+			t.Fatalf("wrong public retrieval parameters: %q %d", q, limit)
+		}
+		if searched == 1 {
+			return AssistantPublicAISearchResult{Items: []AssistantPublicAIHit{{Kind: "channel_post", Excerpt: "first stale fixture excerpt", URL: "https://t.me/publicfixture/8"}}}, nil
+		}
+		return AssistantPublicAISearchResult{Items: []AssistantPublicAIHit{
+			{Kind: "channel_post", URL: "https://t.me/publicfixture/9"},
+			{Kind: "news", URL: "https://wiki.example.test/wiki/-10011/page/verified-news"},
+			{Kind: "contribution", URL: "https://wiki.example.test/w/public-space/pages/verified-page"},
+			{Kind: "contribution", URL: "https://wiki.example.test/private/hidden", Excerpt: "unsafe fixture excerpt"},
+		}}, nil
+	})
+	if submit(13, 55, 55, "private", "/ai_search_public raw keywords", "", "assistant-secret") != 200 || state(13) != "ignored" {
+		t.Fatal("direct message guessed a payer group")
+	}
+	if submit(14, 66, groupID, "supergroup", "/ai_search_public raw keywords", "", "assistant-secret") != 200 || state(14) != "ignored" {
+		t.Fatal("unlinked actor gained access to paid public search")
+	}
+	foreign, foreignCommunity, err := r.repo.CreateTenant(ctx, "public-ai-foreign", "Foreign", "en-US", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignCtx := tenant.WithContext(ctx, tenant.Context{TenantID: foreign.ID, CommunityID: foreignCommunity.ID})
+	const foreignGroupID = -1004011203
+	if _, err = r.repo.BindManagedChat(foreignCtx, foreignCommunity.ID, foreignGroupID, tenant.ChatTypeSupergroup, "foreign group", ""); err != nil {
+		t.Fatal(err)
+	}
+	if submit(17, 55, 55, "private", "/ai_search_public "+formatID(foreignGroupID)+" raw keywords", "", "assistant-secret") != 200 || state(17) != "ignored" {
+		t.Fatal("a linked owner could charge the tenant of an unrelated group")
+	}
+	privateSearch := "/ai_search_public " + formatID(groupID) + " raw keywords"
+	if submit(15, 55, 55, "private", privateSearch, "", "assistant-secret") != 200 ||
+		submit(15, 55, 55, "private", privateSearch, "", "assistant-secret") != 200 {
+		t.Fatal("linked payer's direct message was not accepted")
+	}
+	beforeSend = sends.Load()
+	process()
+	if state(15) != "pending" || planned != 1 || searched != 0 || sends.Load() != beforeSend {
+		t.Fatal("pending usage was sent, retrieved, or planned again")
+	}
+	if _, err := db.Exec(`UPDATE billing_inference_calls SET state='settled' WHERE tenant_id=? AND id=(SELECT billing_call_id FROM assistant_replies WHERE tenant_id=? AND bot_id=43 AND update_id=15)`, ten.ID, ten.ID); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(20 * time.Second)
+	flood.Store(true)
+	process()
+	if state(15) != "pending" || planned != 1 || searched != 1 || sends.Load() != beforeSend {
+		t.Fatal("delivery rate limit did not preserve the plan-only checkpoint")
+	}
+	var planPayload string
+	if err := db.QueryRow(`SELECT evidence FROM assistant_replies WHERE tenant_id=? AND bot_id=43 AND update_id=15`, ten.ID).Scan(&planPayload); err != nil ||
+		planPayload != `{"public_ai_plan":"refined keywords"}` {
+		t.Fatalf("durable reply contains unexpected content: %q %v", planPayload, err)
+	}
+	process()
+	publicReply, _ := last.Load().(string)
+	if state(15) != "done" || planned != 1 || searched != 2 || sends.Load() != beforeSend+1 ||
+		!strings.Contains(publicReply, "https://t.me/publicfixture/9") || !strings.Contains(publicReply, "/page/verified-news") ||
+		!strings.Contains(publicReply, "/pages/verified-page") || strings.Contains(publicReply, "stale fixture") || strings.Contains(publicReply, "unsafe fixture") {
+		t.Fatalf("delivery did not use freshly verified public citations: %q", publicReply)
+	}
+	in(16, 55, "/ai_search_public raw keywords")
+	if _, err := db.Exec(`UPDATE tenant_members SET role='community_member' WHERE tenant_id=? AND user_id=?`, ten.ID, actor); err != nil {
+		t.Fatal(err)
+	}
+	process()
+	if state(16) != "rejected" || planned != 1 || searched != 2 {
+		t.Fatal("queued command spent tenant balance after permission changed")
+	}
+	if _, err := db.Exec(`UPDATE tenant_members SET role='tenant_owner' WHERE tenant_id=? AND user_id=?`, ten.ID, actor); err != nil {
+		t.Fatal(err)
 	}
 	_, err = r.linkedActor(ctx, ten.ID, co.ID, 88)
 	if err != nil {

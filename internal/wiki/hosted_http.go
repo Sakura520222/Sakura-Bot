@@ -67,6 +67,14 @@ func NewHostedHTTPRuntime(ctx context.Context, s *Store, cfg *config.Config, aft
 }
 func (r *Runtime) IsHostedHTTP() bool { return r != nil && r.hostedHTTP }
 
+// NewHostedPublicReader uses the original hosted ownership rules on a database
+// initialized by the main service. It only opens the read path.
+func NewHostedPublicReader(db *sql.DB) *PublicReader {
+	store := NewStore(db)
+	store.hostedOriginal = true
+	return NewPublicReader(store)
+}
+
 // scope is appended to predicates that already check publication, evidence,
 // visibility expiration and snapshots. It constrains the original Wiki without
 // creating or transferring managed assets on an anonymous read.

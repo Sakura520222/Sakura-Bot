@@ -132,29 +132,30 @@ type Deps struct {
 }
 
 type Server struct {
-	wikiExchange    func(context.Context, wiki.LoginConfig, string, string, string) (*wiki.TelegramIdentity, error)
-	ops             operationsStats
-	edgeRL          *IPRateLimiter
-	mediaIO         chan struct{}
-	deps            Deps
-	logger          *slog.Logger
-	wikiLoginRL     *IPRateLimiter
-	wikiPublicRL    *IPRateLimiter
-	authLoginRL     *IPRateLimiter
-	signupAttemptRL *IPRateLimiter
-	trustedProxies  *TrustedProxySet
-	allowedOrigins  map[string]struct{}
-	identitySvc     *identity.Service
-	tenantRepo      *tenantstore.Repository
-	onboardingSvc   *tenantstore.OnboardingService
-	webhookHandler  *botapi.WebhookHandler
-	billingSvc      *billing.Service
-	paymentRouter   *billing.PaymentRouter
-	byokStore       *billing.BYOKStore
-	handler         http.Handler
-	startedAt       time.Time
-	summaryJobs     *summaryJobs
-	privateIndex    *privateKnowledge
+	publicSearchScopes publicChannelScopeCache
+	wikiExchange       func(context.Context, wiki.LoginConfig, string, string, string) (*wiki.TelegramIdentity, error)
+	ops                operationsStats
+	edgeRL             *IPRateLimiter
+	mediaIO            chan struct{}
+	deps               Deps
+	logger             *slog.Logger
+	wikiLoginRL        *IPRateLimiter
+	wikiPublicRL       *IPRateLimiter
+	authLoginRL        *IPRateLimiter
+	signupAttemptRL    *IPRateLimiter
+	trustedProxies     *TrustedProxySet
+	allowedOrigins     map[string]struct{}
+	identitySvc        *identity.Service
+	tenantRepo         *tenantstore.Repository
+	onboardingSvc      *tenantstore.OnboardingService
+	webhookHandler     *botapi.WebhookHandler
+	billingSvc         *billing.Service
+	paymentRouter      *billing.PaymentRouter
+	byokStore          *billing.BYOKStore
+	handler            http.Handler
+	startedAt          time.Time
+	summaryJobs        *summaryJobs
+	privateIndex       *privateKnowledge
 }
 
 // New builds the handler for both the API and the Vue application.

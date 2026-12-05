@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +25,13 @@ import (
 )
 
 const MaxBatchSize = 128
+
+// Each terms clause stays below OpenSearch's default limit. The combined
+// request remains bounded even for a platform-wide public search.
+const (
+	openSearchTermsLimit = 65536
+	MaxPublishedScopes   = 4 * openSearchTermsLimit
+)
 
 var (
 	ErrInvalid  = errors.New("invalid channel search input")
@@ -60,6 +68,8 @@ type Document struct {
 type OpenSearch struct {
 	endpoint, prefix, username, password string
 	client                               *http.Client
+	partitionsMu                         sync.Mutex
+	partitions                           map[string]time.Time
 }
 
 func NewOpenSearch(endpoint, prefix, username, password string) (*OpenSearch, error) {
@@ -70,6 +80,7 @@ func NewOpenSearch(endpoint, prefix, username, password string) (*OpenSearch, er
 	}
 	return &OpenSearch{
 		endpoint: strings.TrimRight(u.String(), "/"), prefix: prefix, username: username, password: password,
+		partitions: make(map[string]time.Time),
 		client: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
@@ -117,6 +128,9 @@ func (s *OpenSearch) EnsurePartition(ctx context.Context, publishedAt int64) err
 		return ErrInvalid
 	}
 	index, writer := s.names(publishedAt)
+	if s.partitionReady(index) {
+		return nil
+	}
 	properties := map[string]any{}
 	for _, field := range []string{"tenant_id", "community_id", "asset_id", "scope_key", "handles", "urls"} {
 		properties[field] = map[string]any{"type": "keyword"}
@@ -138,12 +152,60 @@ func (s *OpenSearch) EnsurePartition(ctx context.Context, publishedAt int64) err
 	err = s.request(ctx, http.MethodPut, "/"+index, "application/json", payload, &ack)
 	var rejected *requestError
 	if errors.As(err, &rejected) && rejected.kind == "resource_already_exists_exception" {
+		if err = s.verifyPartitionAliases(ctx, index, writer); err != nil {
+			return err
+		}
+		s.rememberPartition(index)
 		return nil
 	}
 	if err == nil && !ack.Acknowledged {
 		return errors.New("channel search partition was not acknowledged")
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	s.rememberPartition(index)
+	return nil
+}
+
+func (s *OpenSearch) verifyPartitionAliases(ctx context.Context, index, writer string) error {
+	var response map[string]struct {
+		Aliases map[string]struct {
+			Write bool `json:"is_write_index"`
+		}
+	}
+	if err := s.request(ctx, http.MethodGet, "/"+index+"/_alias", "application/json", nil, &response); err != nil {
+		return err
+	}
+	aliases := response[index].Aliases
+	if _, read := aliases[s.prefix+"-read"]; !read || !aliases[writer].Write {
+		return errors.New("channel search partition aliases do not match the configured index")
+	}
+	return nil
+}
+
+func (s *OpenSearch) partitionReady(index string) bool {
+	s.partitionsMu.Lock()
+	defer s.partitionsMu.Unlock()
+	return time.Now().Before(s.partitions[index])
+}
+
+func (s *OpenSearch) rememberPartition(index string) {
+	s.partitionsMu.Lock()
+	defer s.partitionsMu.Unlock()
+	if len(s.partitions) >= 128 {
+		clear(s.partitions)
+	}
+	s.partitions[index] = time.Now().Add(5 * time.Minute)
+}
+
+func (s *OpenSearch) forgetFailedPartitions(documents []Document) {
+	s.partitionsMu.Lock()
+	defer s.partitionsMu.Unlock()
+	for _, doc := range documents {
+		index, _ := s.names(doc.PublishedAt)
+		delete(s.partitions, index)
+	}
 }
 
 // Write applies absolute source revisions. A delete is indexed as a tombstone
@@ -191,14 +253,17 @@ func (s *OpenSearch) Write(ctx context.Context, scope Scope, documents []Documen
 		}
 	}
 	if err := s.request(ctx, http.MethodPost, "/_bulk?require_alias=true", "application/x-ndjson", body.Bytes(), &reply); err != nil {
+		s.forgetFailedPartitions(documents)
 		return err
 	}
 	if len(reply.Items) != len(documents) {
+		s.forgetFailedPartitions(documents)
 		return errors.New("invalid channel search bulk response")
 	}
 	for _, result := range reply.Items {
 		item, ok := result["index"]
 		if !ok || (item.Status != 200 && item.Status != 201 && (item.Status != 409 || item.Error.Type != "version_conflict_engine_exception")) {
+			s.forgetFailedPartitions(documents)
 			return fmt.Errorf("channel search document write failed with status %d", item.Status)
 		}
 	}
@@ -219,8 +284,7 @@ func (s *OpenSearch) Search(ctx context.Context, scope Scope, query string, limi
 // only. A public reader must recheck publication consent and the current
 // source revision before returning anything to a visitor.
 func (s *OpenSearch) SearchPublished(ctx context.Context, scopes []Scope, query string, limit int) ([]Reference, error) {
-	const maxTerms = 65536 // Default OpenSearch index.max_terms_count.
-	if len(scopes) > maxTerms {
+	if len(scopes) > MaxPublishedScopes {
 		return nil, ErrInvalid
 	}
 	accepted := make(map[Scope]bool, len(scopes))
@@ -237,9 +301,16 @@ func (s *OpenSearch) SearchPublished(ctx context.Context, scopes []Scope, query 
 	if len(keys) == 0 {
 		return []Reference{}, nil
 	}
-	return s.search(ctx, query, limit, []any{
-		map[string]any{"terms": map[string]any{"scope_key": keys}},
-	}, func(actual Scope) bool { return accepted[actual] })
+	clauses := make([]any, 0, (len(keys)+openSearchTermsLimit-1)/openSearchTermsLimit)
+	for start := 0; start < len(keys); start += openSearchTermsLimit {
+		end := min(start+openSearchTermsLimit, len(keys))
+		clauses = append(clauses, map[string]any{"terms": map[string]any{"scope_key": keys[start:end]}})
+	}
+	filter := clauses[0]
+	if len(clauses) > 1 {
+		filter = map[string]any{"bool": map[string]any{"should": clauses, "minimum_should_match": 1}}
+	}
+	return s.search(ctx, query, limit, []any{filter}, func(actual Scope) bool { return accepted[actual] })
 }
 
 func searchTerm(field string, value any) map[string]any {

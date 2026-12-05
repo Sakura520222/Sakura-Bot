@@ -176,16 +176,27 @@ func assistantPublicSnippet(s string, limit int) string {
 }
 
 func formatAssistantPublicSearch(locale string, result AssistantPublicSearchResult) string {
-	var b strings.Builder
-	count := 0
+	items := make([]AssistantPublicSearchHit, 0, min(len(result.Items), assistantPublicSearchLimit))
 	for _, hit := range result.Items {
-		link := assistantPublicLink(hit.URL)
-		if link == "" {
-			continue
+		if link := assistantPublicLink(hit.URL); link != "" {
+			hit.URL = link
+			items = append(items, hit)
+			if len(items) == assistantPublicSearchLimit {
+				break
+			}
 		}
-		if count == 0 {
-			b.WriteString(i18n.TLang(locale, "assistant.public_search_results", nil))
-		}
+	}
+	return formatAssistantPublicCitations(locale, items, result.Partial, "assistant.public_search_results", "assistant.public_search_empty")
+}
+
+func formatAssistantPublicCitations(locale string, items []AssistantPublicSearchHit, partial bool, headingKey, emptyKey string) string {
+	var b strings.Builder
+	if len(items) > 0 {
+		b.WriteString(i18n.TLang(locale, headingKey, nil))
+	} else {
+		b.WriteString(i18n.TLang(locale, emptyKey, nil))
+	}
+	for _, hit := range items {
 		b.WriteString("\n\n")
 		if title := assistantPublicSnippet(hit.Title, 80); title != "" {
 			b.WriteString(title)
@@ -195,16 +206,9 @@ func formatAssistantPublicSearch(locale string, result AssistantPublicSearchResu
 			b.WriteString(excerpt)
 			b.WriteString("\n")
 		}
-		b.WriteString(link)
-		count++
-		if count == assistantPublicSearchLimit {
-			break
-		}
+		b.WriteString(hit.URL)
 	}
-	if count == 0 {
-		b.WriteString(i18n.TLang(locale, "assistant.public_search_empty", nil))
-	}
-	if result.Partial {
+	if partial {
 		b.WriteString("\n\n")
 		b.WriteString(i18n.TLang(locale, "assistant.public_search_partial", nil))
 	}

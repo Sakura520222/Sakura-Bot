@@ -47,6 +47,8 @@ type Runtime struct {
 	assistantIndexSearch              AssistantIndexSearch
 	assistantIndexGate                AssistantIndexGate
 	assistantPublicSearch             AssistantPublicSearch
+	assistantPublicAIPlanner          AssistantPublicAIPlanner
+	assistantPublicAISearch           AssistantPublicAISearch
 	smartRewrite                      distribution.Rewrite
 	targetReader                      channelMessageReader
 	richPublisher                     nativeRichPublisher
@@ -241,6 +243,7 @@ type task struct {
 	Alias          string                       `json:"alias,omitempty"`
 	GrantVersion   string                       `json:"grant_version,omitempty"`
 	Question       string                       `json:"question,omitempty"`
+	PublicAIActor  string                       `json:"public_ai_actor,omitempty"`
 	Destination    int64                        `json:"destination,omitempty"`
 	Topic          int                          `json:"topic,omitempty"`
 	AgentRef       string                       `json:"agent_ref,omitempty"`

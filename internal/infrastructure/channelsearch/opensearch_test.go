@@ -93,3 +93,51 @@ func TestOpenSearchScopedReferencesAndTombstones(t *testing.T) {
 		t.Fatal("published search accepted an earlier enrollment generation")
 	}
 }
+
+func TestOpenSearchReusesOnlyVerifiedPartitionAliases(t *testing.T) {
+	var aliasReads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sakura-index-2026-12":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"type":"resource_already_exists_exception"}}`)
+		case "/sakura-index-2026-12/_alias":
+			if aliasReads.Add(1) == 1 {
+				_, _ = io.WriteString(w, `{"sakura-index-2026-12":{"aliases":{"sakura-index-write-2026-12":{"is_write_index":true}}}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"sakura-index-2026-12":{"aliases":{"sakura-index-read":{},"sakura-index-write-2026-12":{"is_write_index":true}}}}`)
+		case "/_bulk":
+			_, _ = io.WriteString(w, `{"items":[{"index":{"status":404,"error":{"type":"index_not_found_exception"}}}]}`)
+		default:
+			t.Errorf("unexpected index call %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	idx, err := NewOpenSearch(srv.URL, "sakura-index", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	when := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).Unix()
+	if err := idx.EnsurePartition(t.Context(), when); err == nil {
+		t.Fatal("an existing partition without the read alias was accepted")
+	}
+	for range 2 {
+		if err := idx.EnsurePartition(t.Context(), when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if aliasReads.Load() != 2 {
+		t.Fatalf("expected a cached verified alias, got %d reads", aliasReads.Load())
+	}
+	scope := Scope{TenantID: "tenant", CommunityID: "community", AssetID: "asset", Generation: 515}
+	ctx := tenant.WithContext(t.Context(), tenant.Context{TenantID: scope.TenantID})
+	doc := Document{Reference: Reference{Scope: scope, MessageID: 3, Revision: 4}, PublishedAt: when, Text: "example"}
+	if err := idx.Write(ctx, scope, []Document{doc}); err == nil {
+		t.Fatal("a missing write alias reported successful delivery")
+	}
+	if err := idx.EnsurePartition(ctx, when); err != nil || aliasReads.Load() != 3 {
+		t.Fatalf("a failed batch did not invalidate the cached alias, reads=%d err=%v", aliasReads.Load(), err)
+	}
+}

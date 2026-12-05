@@ -64,6 +64,15 @@ type publicAISearchResponse struct {
 	Contributions publicAISearchSource[wikispaces.PublicContribution] `json:"contributions"`
 }
 
+type publicAISearchSources struct {
+	mainBotID                     int64
+	channels, news, contributions bool
+}
+
+func (available publicAISearchSources) any() bool {
+	return available.channels || available.news || available.contributions
+}
+
 func (s *Server) handleV1PublicAISearch(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !s.mayUseTenantAI(w, r) {
@@ -88,12 +97,8 @@ func (s *Server) handleV1PublicAISearch(w http.ResponseWriter, r *http.Request) 
 		s.tenantAIError(w, billing.ErrInferenceInput)
 		return
 	}
-	index, indexErr := OpenChannelSearch(s.deps.Config)
-	mainBotID, hasBot := tg.BotIDFromToken(s.botToken())
-	searchChannels := indexErr == nil && index != nil && hasBot && s.deps.DB != nil && s.deps.ChannelIndex != nil && s.deps.DirectBotAPI != nil
-	searchNews := s.deps.WikiReader != nil && (s.deps.Wiki == nil || s.deps.Wiki.Ready())
-	searchContributions := hasBot && s.deps.WikiSpaces != nil && s.deps.ChannelIndex != nil && s.deps.DirectBotAPI != nil
-	if !searchChannels && !searchNews && !searchContributions {
+	available := s.publicAISources()
+	if !available.any() {
 		writeV1Error(w, http.StatusServiceUnavailable, "PUBLIC_SEARCH_UNAVAILABLE", "公开搜索暂时不可用", nil)
 		return
 	}
@@ -114,16 +119,37 @@ func (s *Server) handleV1PublicAISearch(w http.ResponseWriter, r *http.Request) 
 		writeV1Error(w, http.StatusBadGateway, "PUBLIC_SEARCH_PLAN_INVALID", "模型未返回有效搜索词，本次用量已记录", nil)
 		return
 	}
+	result := s.readPublicAISources(r.Context(), available, query, limit)
+	result.Plan = publicAISearchPlan{Query: query, Model: completion.Model, Usage: completion.Usage, Settlement: completion.Settlement}
+	if !s.publicAISearchActorCurrent(r, scope) {
+		writeV1Error(w, http.StatusForbidden, "FORBIDDEN", "会话权限已变更", nil)
+		return
+	}
+	writeV1OK(w, http.StatusOK, result, "")
+}
+
+func (s *Server) publicAISources() publicAISearchSources {
+	index, indexErr := OpenChannelSearch(s.deps.Config)
+	mainBotID, hasBot := tg.BotIDFromToken(s.botToken())
+	verifyChannels := hasBot && s.deps.ChannelIndex != nil && s.deps.DirectBotAPI != nil
+	return publicAISearchSources{
+		mainBotID:     mainBotID,
+		channels:      verifyChannels && indexErr == nil && index != nil && s.deps.DB != nil,
+		news:          s.deps.WikiReader != nil && (s.deps.Wiki == nil || s.deps.Wiki.Ready()),
+		contributions: verifyChannels && s.deps.WikiSpaces != nil,
+	}
+}
+
+func (s *Server) readPublicAISources(ctx context.Context, available publicAISearchSources, query string, limit int) publicAISearchResponse {
 	result := publicAISearchResponse{
-		Plan:          publicAISearchPlan{Query: query, Model: completion.Model, Usage: completion.Usage, Settlement: completion.Settlement},
 		ChannelPosts:  publicAISearchSource[PublicChannelPost]{Status: "unavailable", Items: []PublicChannelPost{}},
 		News:          publicAISearchSource[publicAINewsHit]{Status: "unavailable", Items: []publicAINewsHit{}},
 		Contributions: publicAISearchSource[wikispaces.PublicContribution]{Status: "unavailable", Items: []wikispaces.PublicContribution{}},
 	}
 	var sources sync.WaitGroup
-	if searchChannels {
+	if available.channels {
 		sources.Go(func() {
-			posts, err := s.SearchPublicChannelPosts(r.Context(), query, limit)
+			posts, err := s.SearchPublicChannelPosts(ctx, query, limit)
 			if err != nil {
 				return
 			}
@@ -131,18 +157,14 @@ func (s *Server) handleV1PublicAISearch(w http.ResponseWriter, r *http.Request) 
 			result.ChannelPosts.Items = posts.Items
 		})
 	}
-	if searchNews {
-		sources.Go(func() { result.News = s.searchAIPublishedNews(r.Context(), query, limit) })
+	if available.news {
+		sources.Go(func() { result.News = s.searchAIPublishedNews(ctx, query, limit) })
 	}
-	if searchContributions {
-		sources.Go(func() { result.Contributions = s.searchAIContributions(r.Context(), mainBotID, query, limit) })
+	if available.contributions {
+		sources.Go(func() { result.Contributions = s.searchAIContributions(ctx, available.mainBotID, query, limit) })
 	}
 	sources.Wait()
-	if !s.publicAISearchActorCurrent(r, scope) {
-		writeV1Error(w, http.StatusForbidden, "FORBIDDEN", "会话权限已变更", nil)
-		return
-	}
-	writeV1OK(w, http.StatusOK, result, "")
+	return result
 }
 
 func publicAISearchPrompt(query string) string {
@@ -162,10 +184,14 @@ func parsePublicAISearchPlan(text string) (string, bool) {
 		return "", false
 	}
 	query := strings.TrimSpace(plan.Query)
-	if query == "" || utf8.RuneCountInString(query) > publicAISearchMaxQuery || strings.ContainsFunc(query, unicode.IsControl) {
+	if !validPublicAISearchPlan(query) {
 		return "", false
 	}
 	return query, true
+}
+
+func validPublicAISearchPlan(query string) bool {
+	return query != "" && utf8.ValidString(query) && utf8.RuneCountInString(query) <= publicAISearchMaxQuery && !strings.ContainsFunc(query, unicode.IsControl)
 }
 
 func (s *Server) publicAISearchActorCurrent(r *http.Request, expected tenant.Context) bool {

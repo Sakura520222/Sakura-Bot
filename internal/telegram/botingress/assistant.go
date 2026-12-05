@@ -106,7 +106,8 @@ func (r *Runtime) routeAssistant(ctx context.Context, m *message) (string, strin
 	cmd, tail := commandWord(text)
 	name, mention, mentioned := strings.Cut(cmd, "@")
 	question := name == "/ask" || name == "/search"
-	if !question && name != "/summary" && name != "/help" && name != "/"+assistantPublicSearchCommand {
+	publicAI := name == "/"+assistantPublicAICommand
+	if !question && !publicAI && name != "/summary" && name != "/help" && name != "/"+assistantPublicSearchCommand {
 		return "", "", task{}, nil
 	}
 	if mentioned {
@@ -150,6 +151,9 @@ func (r *Runtime) routeAssistant(ctx context.Context, m *message) (string, strin
 	}
 	if !chat.Enabled || (chat.ChatType != tenant.ChatTypeGroup && chat.ChatType != tenant.ChatTypeSupergroup) {
 		return "", "", task{}, nil
+	}
+	if publicAI {
+		return r.routeAssistantPublicAI(ctx, m, *chat, tail)
 	}
 	if m.Chat.Type == "private" {
 		sub, err := r.linkedActor(ctx, chat.TenantID, chat.CommunityID, m.From.ID)
@@ -331,6 +335,9 @@ func (r *Runtime) runAssistant(parent context.Context, e entry) error {
 	if e.body.Command == assistantPublicSearchCommand {
 		return r.runAssistantPublicSearch(ctx, parent, e)
 	}
+	if e.body.Command == assistantPublicAICommand {
+		return r.runAssistantPublicAI(ctx, parent, e)
+	}
 	if e.body.Command == "help" {
 		key := "assistant.help"
 		if r.AssistantIndexSearchEnabled() {
@@ -461,6 +468,9 @@ func (r *Runtime) genericReply(ctx, parent context.Context, e entry, key string)
 	if e.body.Command == "help" && r.AssistantPublicSearchEnabled() {
 		reply += "\n" + i18n.TLang(locale, "assistant.public_search_usage", nil)
 	}
+	if e.body.Command == "help" && r.AssistantPublicAIEnabled() {
+		reply += "\n" + i18n.TLang(locale, "assistant.public_ai_usage", nil)
+	}
 	return r.sendAssistantPart(ctx, parent, e, savedReply{text: reply, count: 1}, ratelimit.PriorityInteractive)
 }
 func (r *Runtime) deliverAssistant(ctx, parent context.Context, e entry, reply savedReply) error {
@@ -515,7 +525,7 @@ func (r *Runtime) sendAssistantPart(ctx, parent context.Context, e entry, reply 
 	}
 	part := reply.text
 	args := map[string]any{"chat_id": e.body.Destination, "text": part, "protect_content": true, "link_preview_options": map[string]bool{"is_disabled": true}, "reply_parameters": map[string]int64{"message_id": e.body.MessageID}}
-	if e.body.Command != assistantPublicSearchCommand && strings.Contains(part, "||") {
+	if e.body.Command != assistantPublicSearchCommand && e.body.Command != assistantPublicAICommand && strings.Contains(part, "||") {
 		text, spans := mtproto.ParseMarkdownSpans(part)
 		if slices.ContainsFunc(spans, func(span mtproto.EntitySpan) bool { return span.Kind == "spoiler" }) {
 			args["text"], args["entities"] = text, distribution.BotAPIEntities(spans)

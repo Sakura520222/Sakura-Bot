@@ -118,10 +118,14 @@ func (r *Runtime) loadReply(ctx context.Context, e entry) (savedReply, bool, err
 // A claimed exposure without a reply can belong to a pre-V79 worker or to
 // an interrupted checkpoint. The receipt can be missing in either case.
 func (r *Runtime) assistantAccounting(ctx context.Context, e entry) (claimed, pending bool, err error) {
+	return r.assistantAccountingForKey(ctx, e, "completion:"+r.assistantRequestKey(e))
+}
+
+func (r *Runtime) assistantAccountingForKey(ctx context.Context, e entry, ledgerKey string) (claimed, pending bool, err error) {
 	var state sql.NullString
 	err = r.db.Raw().QueryRowContext(ctx, `SELECT c.state FROM billing_exposures b
 		LEFT JOIN billing_inference_calls c ON c.tenant_id=b.tenant_id AND c.id=b.id
-		WHERE b.tenant_id=? AND b.idempotency_key=?`, e.tenant, "completion:"+r.assistantRequestKey(e)).Scan(&state)
+		WHERE b.tenant_id=? AND b.idempotency_key=?`, e.tenant, ledgerKey).Scan(&state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, false, nil
 	}
@@ -281,22 +285,27 @@ func (r *Runtime) assistantCheckpoint(e entry) AssistantReplyCheckpoint {
 		if err != nil {
 			return err
 		}
-		const checkLease = `SELECT 1 FROM telegram_webhook_inbox
-			WHERE tenant_id=? AND account_id=? AND bot_id=? AND update_id=? AND status='working' AND lease_id=? AND available_at>?`
-		query := checkLease
-		if r.dialect == database.DialectMySQL {
-			query += " FOR UPDATE"
-		}
-		row, err := tx.QueryRowContext(ctx, query, e.tenant, r.account, r.botID, e.id, e.lease, r.now().UnixMilli())
-		if err != nil {
-			return err
-		}
-		var active int
-		if err := row.Scan(&active); errors.Is(err, sql.ErrNoRows) {
-			return ErrAssistantConflict
-		} else if err != nil {
+		if err := r.lockAssistantReplyLease(ctx, tx, e); err != nil {
 			return err
 		}
 		return r.writeReply(ctx, tx.ExecContext, e, reply, callID)
+	}
+}
+
+func (r *Runtime) lockAssistantReplyLease(ctx context.Context, tx *database.TenantTx, e entry) error {
+	query := `SELECT 1 FROM telegram_webhook_inbox WHERE tenant_id=? AND account_id=? AND bot_id=? AND update_id=?
+		AND status='working' AND lease_id=? AND available_at>?`
+	if r.dialect == database.DialectMySQL {
+		query += " FOR UPDATE"
+	}
+	row, err := tx.QueryRowContext(ctx, query, e.tenant, r.account, r.botID, e.id, e.lease, r.now().UnixMilli())
+	if err != nil {
+		return err
+	}
+	var active int
+	if err := row.Scan(&active); errors.Is(err, sql.ErrNoRows) {
+		return ErrAssistantConflict
+	} else {
+		return err
 	}
 }

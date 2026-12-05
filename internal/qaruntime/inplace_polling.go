@@ -60,6 +60,7 @@ func openSharedQA(cfg *config.Config, db *database.PlatformDB, cache *sharedcach
 		return nil, err
 	}
 	rt.UseAssistantEngine(engine)
+	webapi.ConfigureHostedAssistantPublicAI(rt, engine)
 	webapi.ConfigureHostedAssistantIndex(cfg, db, rt, engine, log)
 	rt.UseRedis(cache.Client())
 	if cfg.QAUsesWebhook() {

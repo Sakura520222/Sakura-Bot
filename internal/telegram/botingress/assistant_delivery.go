@@ -24,6 +24,13 @@ func (r *Runtime) sendUnderGrant(ctx context.Context, e entry, reply savedReply,
 	call, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if len(reply.refs) == 0 {
+		if e.body.Command == assistantPublicAICommand {
+			if _, err := r.publicAIPayer(call, e.tenant, e.body); denied(err) {
+				return ErrAssistantGrant
+			} else if err != nil {
+				return localDeliveryError{err}
+			}
+		}
 		return r.api.CallMethod(call, r.token, "sendMessage", args, out)
 	}
 	tx, err := r.db.Scoped().BeginTenantTx(call, nil)

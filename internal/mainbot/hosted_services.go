@@ -170,6 +170,7 @@ func (a hostedAccounts) start(ctx context.Context, g *errgroup.Group, deps webap
 	}
 	if r := a.assistant; r != nil {
 		r.UseAssistantEngine(server)
+		webapi.ConfigureHostedAssistantPublicAI(r, server)
 		if deps.DB != nil {
 			webapi.ConfigureHostedAssistantIndex(deps.Config, deps.DB.PlatformDB(), r, server, deps.Logger)
 		}

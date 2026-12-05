@@ -119,7 +119,7 @@ func pollingCommand(m *message) (string, int64) {
 	}
 	word, tail := commandWord(m.Text)
 	name, _, _ := strings.Cut(word, "@")
-	if name == "/"+assistantPublicSearchCommand {
+	if name == "/"+assistantPublicSearchCommand || name == "/"+assistantPublicAICommand {
 		return name, 0
 	}
 	if name != "/ask" && name != "/search" && name != "/summary" && name != "/help" && name != "/guard_review" {
@@ -163,7 +163,7 @@ func (r *Runtime) routeSharedQA(ctx context.Context, raw json.RawMessage, u upda
 		return true, botapi.ErrInvalidUpdate
 	}
 	cmd, dmTarget := pollingCommand(u.Message)
-	if cmd == "/"+assistantPublicSearchCommand {
+	if cmd == "/"+assistantPublicSearchCommand || cmd == "/"+assistantPublicAICommand {
 		kind, tid, job, err := r.routeAssistant(ctx, u.Message)
 		if err != nil {
 			return true, err
