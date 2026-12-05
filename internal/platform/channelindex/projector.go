@@ -38,9 +38,12 @@ func (p position) before(other position) bool {
 
 func (p *Projector) generation(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat) (int64, error) {
 	var generation int64
-	err := tx.QueryRowContext(ctx, `SELECT started_at FROM channel_index_enrollments
+	row, err := tx.QueryRowContext(ctx, `SELECT started_at FROM channel_index_enrollments
 		WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_chat_id=? AND main_bot_id=? AND enabled=TRUE`,
-		chat.TenantID, chat.CommunityID, chat.ID, chat.TelegramChatID, p.mainBotID).Scan(&generation)
+		chat.TenantID, chat.CommunityID, chat.ID, chat.TelegramChatID, p.mainBotID)
+	if err == nil {
+		err = row.Scan(&generation)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -62,9 +65,12 @@ func (p *Projector) Observe(ctx context.Context, tx *database.TenantTx, chat ten
 	now := time.Now().UnixMilli()
 	var previous int64
 	var target position
-	err = tx.QueryRowContext(ctx, `SELECT generation,target_revision,target_message_id FROM channel_index_projection
+	row, err := tx.QueryRowContext(ctx, `SELECT generation,target_revision,target_message_id FROM channel_index_projection
 		WHERE tenant_id=? AND community_id=? AND managed_chat_id=? FOR UPDATE`,
-		chat.TenantID, chat.CommunityID, chat.ID).Scan(&previous, &target.revision, &target.message)
+		chat.TenantID, chat.CommunityID, chat.ID)
+	if err == nil {
+		err = row.Scan(&previous, &target.revision, &target.message)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		_, err = tx.ExecContext(ctx, `INSERT INTO channel_index_projection
 			(tenant_id,community_id,managed_chat_id,generation,cursor_revision,cursor_message_id,target_revision,target_message_id,lease_id,available_at,failures)
