@@ -175,6 +175,65 @@
           <n-text v-if="simulation" depth="3">{{ simulation }}</n-text>
         </n-form>
       </n-card>
+      <n-card class="mt-md" size="small" :title="t('flows.blocking')">
+        <template #header-extra>
+          <n-button size="small" :loading="blockingLoading" :disabled="busy" @click="loadBlocking()">
+            {{ t("flows.refresh") }}
+          </n-button>
+        </template>
+        <n-alert v-if="blockingError" type="error" class="mb-md">
+          {{ t("flows.blocking_error") }}
+        </n-alert>
+        <n-list v-if="blocking?.items.length">
+          <n-list-item v-for="run in blocking.items" :key="run.id">
+            <n-space align="center" justify="space-between" wrap>
+              <n-space vertical size="small">
+                <n-space align="center" size="small">
+                  <n-text strong>{{ run.name || run.workflow_id }} · v{{ run.version }}</n-text>
+                  <n-tag size="small" :type="run.state === 'failed' ? 'error' : 'warning'">
+                    {{ t("flows." + run.state) }}
+                  </n-tag>
+                </n-space>
+                <n-space align="center" size="small">
+                  <n-text depth="3">{{ run.asset_name || run.asset_id }}</n-text>
+                  <n-text depth="3">{{ t("flows.blocking_step", { step: run.step + 1 }) }}</n-text>
+                  <n-text depth="3">{{ t("flows.blocking_attempts", { count: run.attempts }) }}</n-text>
+                  <n-text depth="3">{{ t("flows.blocking_queued", { count: run.queued_after }) }}</n-text>
+                  <n-text depth="3"><n-time :time="run.updated_at" /></n-text>
+                </n-space>
+                <n-text v-if="run.reason === 'definition_unavailable'" depth="3">
+                  {{ t("flows.blocking_definition_unavailable") }}
+                </n-text>
+              </n-space>
+              <n-space v-if="canDecide" size="small">
+                <n-button
+                  v-for="decision in runDecisions(run.state)"
+                  :key="decision"
+                  size="small"
+                  :disabled="busy || blockingLoading"
+                  @click="decide(run, decision)"
+                >
+                  {{ t("flows." + decision) }}
+                </n-button>
+              </n-space>
+            </n-space>
+          </n-list-item>
+        </n-list>
+        <n-empty
+          v-else-if="!blockingLoading && !blockingError"
+          :description="t('flows.blocking_empty')"
+        />
+        <n-space v-if="blocking?.next" justify="end" class="mt-md">
+          <n-button
+            size="small"
+            :loading="blockingLoading"
+            :disabled="busy"
+            @click="loadBlocking(blocking?.next)"
+          >
+            {{ t("flows.blocking_more") }}
+          </n-button>
+        </n-space>
+      </n-card>
       <n-card class="mt-md" size="small" :title="t('flows.runs')">
         <template #header-extra
           ><n-button size="small" :loading="loading" @click="refresh">{{
@@ -184,38 +243,21 @@
         <n-empty v-if="!runs.length" :description="t('flows.no_runs')" />
         <n-list v-else
           ><n-list-item v-for="run in runs" :key="run.id">
-            <n-space align="center" justify="space-between">
+            <n-space align="center" justify="space-between" wrap>
               <n-text
                 >{{ run.name }} · v{{ run.version }} ·
                 {{ t("flows." + run.state) }}</n-text
               >
-              <n-space
-                v-if="
-                  ['approval', 'failed', 'running', 'queued'].includes(
-                    run.state,
-                  )
-                "
-              >
+              <n-space v-if="canDecide" size="small">
                 <n-button
-                  v-if="run.state === 'approval'"
+                  v-for="decision in runDecisions(run.state)"
+                  :key="decision"
                   size="small"
-                  :disabled="busy"
-                  @click="decide(run.id, 'approve')"
-                  >{{ t("flows.approve") }}</n-button
+                  :disabled="busy || blockingLoading"
+                  @click="decide(run, decision)"
                 >
-                <n-button
-                  v-if="run.state === 'failed'"
-                  size="small"
-                  :disabled="busy"
-                  @click="decide(run.id, 'retry')"
-                  >{{ t("flows.retry") }}</n-button
-                >
-                <n-button
-                  size="small"
-                  :disabled="busy"
-                  @click="decide(run.id, 'cancel')"
-                  >{{ t("flows.cancel") }}</n-button
-                >
+                  {{ t("flows." + decision) }}
+                </n-button>
               </n-space>
             </n-space>
           </n-list-item></n-list
@@ -240,7 +282,9 @@
 
 <script setup lang="ts">
 import { getChannelName } from "@/utils/formatters";
-import { computed, onMounted, ref, toRaw } from "vue";
+import { computed, onMounted, onUnmounted, ref, toRaw } from "vue";
+import { isAxiosError } from "axios";
+import { useMessage } from "naive-ui";
 import { useI18n } from "@/i18n";
 import {
   listCommunities,
@@ -250,11 +294,13 @@ import {
 } from "@/api/onboarding";
 import {
   decideFlow,
+  listBlockingFlows,
   listFlows,
   removeFlow,
   previewFlow,
   saveFlow,
   startFlow,
+  type BlockingFlowsPage,
   type FlowActivity,
   type FlowRule,
   type FlowRun,
@@ -263,6 +309,7 @@ import { saveError } from "@/composables/autosave";
 import WorkflowSteps from "./WorkflowSteps.vue";
 
 const { t } = useI18n();
+const message = useMessage();
 const communities = ref<Community[]>([]),
   community = ref(""),
   assets = ref<ManagedChat[]>([]),
@@ -276,9 +323,15 @@ const draft = ref<FlowRule | null>(null),
 const busy = ref(false),
   loading = ref(false),
   error = ref("");
+const blocking = ref<BlockingFlowsPage>();
+const blockingLoading = ref(false);
+const blockingError = ref(false);
+const canDecide = computed(() => blocking.value?.can_decide === true);
+let blockingRequest: AbortController | undefined;
 const tags = ref<{ asset_id: string; label: string }[]>([]);
 const keys = new Map<string, string>();
 let generation = 0;
+let disposed = false;
 const triggerLabel = (v: string) => t("flows.trigger_" + v.replace(".", "_"));
 const triggers = computed(() =>
   [
@@ -296,8 +349,9 @@ const triggers = computed(() =>
 async function refresh() {
   const cid = community.value,
     seq = ++generation;
-  if (!cid) return;
+  if (!cid || disposed) return;
   loading.value = true;
+  const blockingRefresh = loadBlocking();
   try {
     const [data, chats] = await Promise.all([
       listFlows(cid),
@@ -317,6 +371,34 @@ async function refresh() {
   } finally {
     if (seq === generation) loading.value = false;
   }
+  await blockingRefresh;
+}
+async function loadBlocking(after = "") {
+  const cid = community.value;
+  blockingRequest?.abort();
+  if (!cid || disposed) {
+    blockingLoading.value = false;
+    return;
+  }
+  const controller = new AbortController();
+  blockingRequest = controller;
+  blockingLoading.value = true;
+  blockingError.value = false;
+  try {
+    const data = await listBlockingFlows(cid, after, controller.signal);
+    if (controller.signal.aborted) return;
+    const previous = after ? blocking.value?.items ?? [] : [];
+    const items = new Map(previous.map((item) => [item.id, item] as const));
+    for (const item of data.items ?? []) items.set(item.id, item);
+    blocking.value = { ...data, items: [...items.values()] };
+  } catch (e) {
+    if (!controller.signal.aborted) {
+      if (isAxiosError(e) && e.response?.status === 403) blocking.value = undefined;
+      blockingError.value = true;
+    }
+  } finally {
+    if (!controller.signal.aborted) blockingLoading.value = false;
+  }
 }
 function chooseCommunity() {
   tags.value = [];
@@ -326,6 +408,10 @@ function chooseCommunity() {
   rules.value = [];
   runs.value = [];
   activity.value = [];
+  blocking.value = undefined;
+  blockingError.value = false;
+  blockingRequest?.abort();
+  blockingLoading.value = false;
   void refresh();
 }
 function edit(rule?: FlowRule) {
@@ -408,19 +494,44 @@ function remove(rule: FlowRule) {
     await refresh();
   });
 }
-function decide(id: string, decision: "approve" | "retry" | "cancel") {
+type FlowDecision = Parameters<typeof decideFlow>[2];
+function runDecisions(state: string): FlowDecision[] {
+  if (state === "approval") return ["approve", "cancel"];
+  if (state === "failed") return ["retry", "cancel"];
+  if (state === "running" || state === "queued") return ["cancel"];
+  return [];
+}
+function decide(run: FlowRun, decision: FlowDecision) {
+  if (!canDecide.value || blockingLoading.value) return;
+  const cid = community.value;
   void action(async () => {
-    await decideFlow(community.value, id, decision);
-    await refresh();
+    try {
+      await decideFlow(cid, run, decision);
+    } catch (e) {
+      if (!isAxiosError(e) || e.response?.status !== 409 || e.response.data?.code !== "WORKFLOW_CHANGED") throw e;
+      if (!disposed && cid === community.value) {
+        await refresh();
+        if (!disposed && cid === community.value) message.warning(t("flows.blocking_changed"));
+      }
+      return;
+    }
+    if (cid === community.value) await refresh();
   });
 }
 onMounted(async () => {
   try {
-    communities.value = (await listCommunities()).items;
+    const directory = await listCommunities();
+    if (disposed) return;
+    communities.value = directory.items;
     community.value = communities.value[0]?.id ?? "";
     await refresh();
   } catch (e) {
-    error.value = saveError(e) || t("flows.error");
+    if (!disposed) error.value = saveError(e) || t("flows.error");
   }
+});
+onUnmounted(() => {
+  disposed = true;
+  generation++;
+  blockingRequest?.abort();
 });
 </script>

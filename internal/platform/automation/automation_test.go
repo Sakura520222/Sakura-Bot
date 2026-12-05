@@ -139,10 +139,11 @@ func TestMySQLWorkflowDispatch(t *testing.T) {
 	step(true)
 	step(true)
 	step(false)
-	if err := st.Decide(other, cid, first, "approve"); !errors.Is(err, ErrMissing) {
+	approvalStep := 1
+	if err := st.Decide(other, cid, first, "approve", &approvalStep); !errors.Is(err, ErrMissing) {
 		t.Fatal("cross tenant approval", err)
 	}
-	if err := st.Decide(ctx, cid, first, "approve"); err != nil {
+	if err := st.Decide(ctx, cid, first, "approve", &approvalStep); err != nil {
 		t.Fatal(err)
 	}
 	step(true)
@@ -267,7 +268,8 @@ func TestMySQLWorkflowDispatch(t *testing.T) {
 	if _, err := rawDB.Exec(`DROP TRIGGER block_notice`); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Decide(ctx, cid, fault, "retry"); err != nil {
+	failedStep := 0
+	if err := st.Decide(ctx, cid, fault, "retry", &failedStep); err != nil {
 		t.Fatal(err)
 	}
 	step(true)

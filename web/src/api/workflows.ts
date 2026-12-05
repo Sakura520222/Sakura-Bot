@@ -31,6 +31,19 @@ export interface FlowRun {
   step: number;
   updated_at: number;
 }
+export interface BlockingFlowRun extends FlowRun {
+  state: "failed" | "approval";
+  asset_id: string;
+  asset_name: string;
+  queued_after: number;
+  attempts: number;
+  reason?: "execution_failed" | "definition_unavailable";
+}
+export interface BlockingFlowsPage {
+  items: BlockingFlowRun[];
+  next?: string;
+  can_decide: boolean;
+}
 export interface FlowActivity {
   run_id: string;
   kind: string;
@@ -49,6 +62,14 @@ export function flowPath(community: string) {
 }
 export async function listFlows(community: string) {
   return (await api.get<{ data: FlowOverview }>(flowPath(community))).data.data;
+}
+export async function listBlockingFlows(community: string, after: string, signal: AbortSignal) {
+  return (
+    await api.get<{ data: BlockingFlowsPage }>(flowPath(community) + "/blocking", {
+      params: after ? { after } : undefined,
+      signal,
+    })
+  ).data.data;
 }
 export async function saveFlow(
   community: string,
@@ -87,12 +108,12 @@ export async function startFlow(
 }
 export async function decideFlow(
   community: string,
-  run: string,
+  run: Pick<FlowRun, "id" | "step">,
   decision: "approve" | "retry" | "cancel",
 ) {
   await api.post(
-    flowPath(community) + "/runs/" + encodeURIComponent(run) + "/decision",
-    { decision },
+    flowPath(community) + "/runs/" + encodeURIComponent(run.id) + "/decision",
+    { decision, expected_step: decision === "cancel" ? undefined : run.step },
   );
 }
 

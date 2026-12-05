@@ -39,6 +39,10 @@ func (s *Server) registerWorkflowRoutes(mux *http.ServeMux) {
 		o, err := s.deps.Workflows.ReadForMember(r.Context(), cid)
 		workflowResult(w, o, err)
 	})
+	add("GET "+prefix+"/blocking", func(w http.ResponseWriter, r *http.Request, cid string) {
+		page, err := s.deps.Workflows.BlockingHeadsForMember(r.Context(), cid, r.URL.Query().Get("after"))
+		workflowResult(w, page, err)
+	})
 	save := func(w http.ResponseWriter, r *http.Request, cid string) {
 		var body struct {
 			Version    int                   `json:"version"`
@@ -88,13 +92,19 @@ func (s *Server) registerWorkflowRoutes(mux *http.ServeMux) {
 		workflowResult(w, map[string]string{"id": id}, err)
 	})
 	add("POST "+prefix+"/runs/{run_id}/decision", func(w http.ResponseWriter, r *http.Request, cid string) {
+		scope, _ := tenant.FromContext(r.Context())
+		if err := rbac.Authorize(s.rbacSubject(r), rbac.PermCommunityManage, rbac.Resource{TenantID: scope.TenantID, CommunityID: cid}); err != nil {
+			workflowResult(w, nil, automation.ErrDenied)
+			return
+		}
 		var body struct {
-			Decision string `json:"decision"`
+			Decision     string `json:"decision"`
+			ExpectedStep *int   `json:"expected_step"`
 		}
 		if !workflowBody(w, r, &body) {
 			return
 		}
-		workflowResult(w, nil, s.deps.Workflows.Decide(r.Context(), cid, r.PathValue("run_id"), body.Decision))
+		workflowResult(w, nil, s.deps.Workflows.Decide(r.Context(), cid, r.PathValue("run_id"), body.Decision, body.ExpectedStep))
 	})
 }
 

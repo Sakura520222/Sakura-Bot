@@ -186,28 +186,37 @@ func rawRows(tx *sql.Tx) rowFn {
 }
 
 func (s *Store) advance(ctx context.Context, tx *sql.Tx, h *head) error {
-	var enabled bool
+	var enabled sql.NullBool
+	var assetEnabled bool
 	var policy, raw []byte
 	var actor, branch, approval, kind, sourceKey, title, state string
 	var apiKeyID, keyFingerprint sql.NullString
 	var msg, revision int64
-	err := tx.QueryRowContext(ctx, `SELECT r.id,r.state,r.step,r.branch,r.approved_by,v.author_id,v.definition,latest.definition,w.enabled,e.kind,e.source_key,e.message_id,e.revision,m.title,
-		e.api_key_id,e.api_key_fingerprint
-		FROM event_outbox e JOIN workflow_runs r ON r.id=e.public_id AND r.tenant_id=e.tenant_id
-		JOIN workflows w ON w.id=e.workflow_id AND w.tenant_id=e.tenant_id
-		JOIN workflow_versions v ON v.workflow_id=w.id AND v.tenant_id=w.tenant_id AND v.version=e.version
-		JOIN workflow_versions latest ON latest.workflow_id=w.id AND latest.tenant_id=w.tenant_id AND latest.version=w.version
+	var attempts int
+	err := tx.QueryRowContext(ctx, `SELECT r.id,r.state,r.step,r.branch,r.approved_by,COALESCE(v.author_id,''),v.definition,latest.definition,w.enabled,e.kind,e.source_key,e.message_id,e.revision,m.title,
+		e.api_key_id,e.api_key_fingerprint,m.enabled,r.attempts
+		FROM event_outbox e JOIN workflow_runs r ON r.id=e.public_id AND r.tenant_id=e.tenant_id AND r.community_id=e.community_id
+		LEFT JOIN workflows w ON w.id=e.workflow_id AND w.tenant_id=e.tenant_id AND w.community_id=e.community_id
+		LEFT JOIN workflow_versions v ON v.workflow_id=w.id AND v.tenant_id=w.tenant_id AND v.version=e.version
+		LEFT JOIN workflow_versions latest ON latest.workflow_id=w.id AND latest.tenant_id=w.tenant_id AND latest.version=w.version
 		JOIN managed_chats m ON m.id=e.asset_id AND m.tenant_id=e.tenant_id AND m.community_id=e.community_id
 		WHERE e.tenant_id=? AND e.community_id=? AND e.asset_id=? AND e.seq=?`, h.tenant, h.community, h.asset, h.seq).
-		Scan(&h.run, &state, &h.step, &branch, &approval, &actor, &raw, &policy, &enabled, &kind, &sourceKey, &msg, &revision, &title, &apiKeyID, &keyFingerprint)
+		Scan(&h.run, &state, &h.step, &branch, &approval, &actor, &raw, &policy, &enabled, &kind, &sourceKey, &msg, &revision, &title,
+			&apiKeyID, &keyFingerprint, &assetEnabled, &attempts)
 	if err != nil {
 		return err
 	}
 	h.external = kind == External
 	h.actor = actor
 	ctx = logging.WithOperation(ctx, h.run, "")
-	if !enabled || state == "cancelled" {
+	if !assetEnabled || (enabled.Valid && !enabled.Bool) || state == "cancelled" {
 		return s.finish(ctx, tx, *h, "cancelled")
+	}
+	if state == "failed" {
+		return setDue(ctx, tx, *h, 0)
+	}
+	if !enabled.Valid || len(raw) == 0 || len(policy) == 0 {
+		return deadLetter(ctx, tx, *h, attempts, "definition_unavailable", s.now().UnixMilli())
 	}
 	if kind == Manual || kind == External {
 		// Both entry points persist the authenticated actor as the first
@@ -441,11 +450,10 @@ func (s *Store) recordFailure(ctx context.Context, h head) error {
 	now := s.now().UnixMilli()
 	due := now + (int64(1)<<min(attempts, 8))*1000
 	if attempts >= 5 {
-		state = "failed"
-		due = 0
-		if _, err := tx.ExecContext(ctx, `INSERT INTO event_dead_letters (run_id,tenant_id,reason,created_at) VALUES(?,?,'execution_failed',?)`, h.run, h.tenant, now); err != nil {
+		if err := deadLetter(ctx, tx, h, attempts, "execution_failed", now); err != nil {
 			return err
 		}
+		return tx.Commit()
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE workflow_runs SET attempts=?,state=?,updated_at=? WHERE tenant_id=? AND id=?`, attempts, state, now, h.tenant, h.run); err != nil {
 		return err
@@ -456,7 +464,26 @@ func (s *Store) recordFailure(ctx context.Context, h head) error {
 	return tx.Commit()
 }
 
-func (s *Store) Decide(ctx context.Context, cid, id, decision string) error {
+func deadLetter(ctx context.Context, tx *sql.Tx, h head, attempts int, reason string, now int64) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO event_dead_letters (run_id,tenant_id,reason,created_at) VALUES(?,?,?,?)`, h.run, h.tenant, reason, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE workflow_runs SET attempts=?,state='failed',updated_at=? WHERE tenant_id=? AND id=?`, attempts, now, h.tenant, h.run); err != nil {
+		return err
+	}
+	return setDue(ctx, tx, h, 0)
+}
+
+func (s *Store) Decide(ctx context.Context, cid, id, decision string, expectedStep *int) error {
+	switch decision {
+	case "approve", "retry":
+		if expectedStep == nil || *expectedStep < 0 {
+			return ErrConflict
+		}
+	case "cancel":
+	default:
+		return ErrInvalid
+	}
 	tc, err := tenant.RequireContext(ctx)
 	if err != nil {
 		return err
@@ -503,10 +530,14 @@ func (s *Store) Decide(ctx context.Context, cid, id, decision string) error {
 		return ErrDenied
 	}
 	var state string
-	if err := tx.QueryRowContext(ctx, `SELECT state FROM workflow_runs WHERE tenant_id=? AND id=?`+s.lock(), h.tenant, id).Scan(&state); errors.Is(err, sql.ErrNoRows) {
+	var step int
+	if err := tx.QueryRowContext(ctx, `SELECT state,step FROM workflow_runs WHERE tenant_id=? AND community_id=? AND id=?`+s.lock(), h.tenant, cid, id).Scan(&state, &step); errors.Is(err, sql.ErrNoRows) {
 		return ErrConflict
 	} else if err != nil {
 		return err
+	}
+	if expectedStep != nil && *expectedStep != step {
+		return ErrConflict
 	}
 	if decision == "cancel" {
 		if state == "done" || state == "cancelled" {

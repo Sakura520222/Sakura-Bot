@@ -157,7 +157,7 @@ func TestMySQLWorkflowArchiveAndRestore(t *testing.T) {
 		t.Fatalf("archived deduplication returned %q: %v", replay, err)
 	}
 	count(1, "SELECT COUNT(*) FROM event_partition_locks WHERE asset_id=? AND head_seq=3 AND tail_seq=2", b.ID)
-	if err := s.Decide(ctx, cid, done, "cancel"); !errors.Is(err, ErrConflict) {
+	if err := s.Decide(ctx, cid, done, "cancel", nil); !errors.Is(err, ErrConflict) {
 		t.Fatalf("archived history accepted an action: %v", err)
 	}
 	if _, err := s.RestoreArchiveBatch(ctx); !errors.Is(err, ErrArchiveEnabled) {
