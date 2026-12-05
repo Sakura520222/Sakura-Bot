@@ -32,7 +32,11 @@ func TestMySQLOriginalWikiBindingVisibility(t *testing.T) {
 	if err := os.WriteFile(env, []byte("SAKURA_DEPLOY_MODE=saas\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg := config.New(env, filepath.Join(dir, "config.json"))
+	configPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(configPath, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.New(env, configPath)
 	if err := cfg.Init(); err != nil {
 		t.Fatal(err)
 	}
