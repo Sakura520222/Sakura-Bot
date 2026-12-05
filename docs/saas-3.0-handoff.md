@@ -1482,6 +1482,12 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 停用或填错自定义域的主站配置时，已登记的 Wiki 域名仍隔离控制台。HTTP 存活探针和经 Bearer 鉴权的指标继续可用。生产当前没有自定义 Wiki 域名，功能在隔离 MySQL 和合成域名上验收。十项定向后端回归和全仓租户 SQL 检查通过，日志位于 `/root/sakura-v82-channel-scope.TjlVEC/`。
 - 2026-12-05 16:34（北京时间）核实原生产服务运行 `sakura-bot:saas-inplace-next-a2b0bd2073ce`，镜像 ID `sha256:d4b5f763a1620f34485acbf85ebd11fbbedba0c03a9544fed9baabe2b72fade3`，运行版本 `2bf5a13eab6082c616a590ae30971f05eb3b78e7c1a5975ad47a70dbd2c7c25e`，数据库 V82。公网登录和入口脚本返回 200，回环和公网均列出 6 个旧公开 Wiki 频道。MySQL、Redis、Qdrant 就绪，容器重启 0 次。主 Bot 上游待投递为零，QA Worker 活跃。回滚点位于 `/root/Sakura-Bot/backups/channel-scope-v82-nrcr2dj8`，验证容器和作业已退出。
 
+## 5.141 Wiki 自定义域的多租户登录
+
+- `0935ee9` 允许同一账号在多个租户间完成 Wiki 自定义域登录。主站核实账号在目标租户有有效成员关系后才返回切换提示。用户明确确认后，主站轮换会话，并按新会话重新签发一次性票据。旧确认随会话轮换失效，旧授权页也不能替换新登录的账号。
+- 在 `server` 通过四组定向 MySQL 测试、租户 SQL 门禁、四语种和路由检查、WebUI 生产构建及隔离 Chromium 验收。浏览器覆盖显式租户切换、同源读者会话、跳转校验及票据仅消费一次。日志位于 `/root/sakura-v82-wiki-tenant.4VbGG2/`。
+- 2026-12-05 16:54（北京时间）核实原生产服务运行 `sakura-bot:saas-inplace-next-0935ee9853ea`，镜像 ID `sha256:6df529dbd302a2fb0d735ecdd56357abf996a4b8d4f9b3b22dd05467de2076d6`，运行版本 `602538121d2a2b69a434dfd24fe7f13568ff882066d639359b6eb4a53a726da9`，数据库 V82。公网登录和入口脚本返回 200，MySQL、Redis、Qdrant 就绪，容器重启 0 次。主 Bot Webhook 上游待投递为零，QA Worker 活跃。回滚点位于 `/root/Sakura-Bot/backups/wiki-tenant-v82-6cemz24r`，隔离验证容器和作业均已清理。
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash
