@@ -156,15 +156,27 @@ func resolve(ctx context.Context, tx *sql.Tx, raw string, aliases tenant.MapPeer
 		return m, err
 	}
 	var previous sql.NullInt64
+	var previousAsset sql.NullString
 	var status, source string
-	err = tx.QueryRowContext(ctx, `SELECT telegram_chat_id,status,source FROM channel_id_migration_map WHERE tenant_id=? AND legacy_key=? FOR UPDATE`, original, key).Scan(&previous, &status, &source)
+	err = tx.QueryRowContext(ctx, `SELECT telegram_chat_id,managed_chat_id,status,source FROM channel_id_migration_map WHERE tenant_id=? AND legacy_key=? FOR UPDATE`, original, key).Scan(&previous, &previousAsset, &status, &source)
 	if err != nil {
 		return m, err
 	}
-	if source == "owner_confirmed" && previous.Valid {
-		id = previous.Int64
-		m.source = source
-		m.status = "identified"
+	if source == "owner_confirmed" {
+		// Confirmation pins an asset UUID. Rebinding the same Telegram peer
+		// creates a new asset, which needs a new explicit confirmation.
+		m.chat, m.asset, m.source, m.status = previous, previousAsset, source, "conflict"
+		if previous.Valid && previousAsset.Valid {
+			err = tx.QueryRowContext(ctx, `SELECT community_id FROM managed_chats
+				WHERE tenant_id=? AND id=? AND telegram_chat_id=? AND enabled=TRUE FOR SHARE`,
+				original, previousAsset.String, previous.Int64).Scan(&m.community)
+			if err == nil {
+				m.status = "linked"
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return m, err
+			}
+		}
+		id = 0
 	} else if status == "conflict" || previous.Valid && (id != 0 && previous.Int64 != id || m.status == "conflict") {
 		m.status = "conflict"
 		id = 0

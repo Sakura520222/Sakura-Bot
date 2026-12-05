@@ -201,4 +201,15 @@ func TestMySQLLegacyChannelBackfillConfirmedRows(t *testing.T) {
 	if err != nil || r.Updated != 0 || r.Conflicts != 4 {
 		t.Fatalf("repeat repair %+v: %v", r, err)
 	}
+	const replacement = "01900000000070008000000000000083"
+	exec(`DELETE FROM managed_chats WHERE tenant_id=? AND id=?`, tid, newAsset)
+	exec(`INSERT INTO managed_chats(id,tenant_id,community_id,telegram_chat_id) VALUES(?,?,?,?)`, replacement, tid, tenant.DefaultCommunityID, newChat)
+	if _, err := apply(); err != nil {
+		t.Fatal(err)
+	}
+	check(`SELECT COUNT(*) FROM channel_id_migration_map WHERE tenant_id=? AND legacy_key=?
+		AND telegram_chat_id=? AND managed_chat_id=? AND source='owner_confirmed' AND status='conflict'`,
+		1, tid, channelidentity.MapKey(alias), newChat, newAsset)
+	check(`SELECT COUNT(*) FROM summaries WHERE tenant_id=? AND telegram_chat_id=? AND managed_chat_id=? AND community_id=?`, 63, tid, newChat, newAsset, newComm)
+	check(`SELECT COUNT(*) FROM summaries WHERE tenant_id=? AND managed_chat_id=?`, 0, tid, replacement)
 }
