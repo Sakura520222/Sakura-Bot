@@ -29,6 +29,11 @@
         />
       </div>
       <archive-index-panel v-if="state && canUseIndex" :community="community" :asset="asset" />
+      <n-collapse v-if="session?.deploy_mode === 'saas' && session?.csrf_token">
+        <n-collapse-item :title="t('channelIndex.title')" name="channel-index" display-directive="if">
+          <ChannelIndexPanel :community="community" :asset="asset" :history-available="session?.https === true" />
+        </n-collapse-item>
+      </n-collapse>
       <n-collapse v-if="state?.enabled">
         <n-collapse-item :title="t('channelAi.title')" name="channel-ai">
           <ChannelAIPanel :community="community" :asset="asset" />
@@ -56,6 +61,7 @@ import { useAuthSession } from "@/api/auth";
 import { getKnowledgeArchive, saveKnowledgeArchive, type KnowledgeArchiveState } from "@/api/onboarding";
 import { useI18n } from "@/i18n";
 import ArchiveIndexPanel from "./ArchiveIndexPanel.vue";
+import ChannelIndexPanel from "./ChannelIndexPanel.vue";
 import ChannelAIPanel from "./ChannelAIPanel.vue";
 import ChannelSharingPanel from "./ChannelSharingPanel.vue";
 

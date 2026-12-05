@@ -134,10 +134,14 @@ type rowQueryer interface {
 }
 
 func readState(ctx context.Context, db rowQueryer, chat tenant.ManagedChat) (State, bool, error) {
+	return readStateQuery(ctx, db, chat, "")
+}
+
+func readStateQuery(ctx context.Context, db rowQueryer, chat tenant.ManagedChat, lock string) (State, bool, error) {
 	row, err := db.QueryRowContext(ctx, `
 		SELECT enabled, enabled_since, revision FROM private_knowledge_archives
 		WHERE tenant_id = ? AND community_id = ? AND managed_chat_id = ?
-	`, chat.TenantID, chat.CommunityID, chat.ID)
+	`+lock, chat.TenantID, chat.CommunityID, chat.ID)
 	var state State
 	if err != nil {
 		return state, false, err
@@ -222,7 +226,7 @@ func (s *Store) SetEnabled(ctx context.Context, chat tenant.ManagedChat, enabled
 // for a different message still becomes visible to polling clients.
 func (s *Store) Apply(ctx context.Context, chat tenant.ManagedChat, pts int64, changes []Mutation) error {
 	for _, c := range changes {
-		if c.ProtectionKnown && c.Protected {
+		if pts > 0 && c.MessageID > 0 && (c.ProtectionKnown && c.Protected || c.Deleted && s.captureSince != nil && s.dialect == database.DialectMySQL) {
 			if err := s.BlockTelegramEvidence(ctx, chat, c.MessageID); err != nil {
 				return err
 			}
@@ -236,6 +240,11 @@ func (s *Store) Apply(ctx context.Context, chat tenant.ManagedChat, pts int64, c
 func (s *Store) ApplyBotPost(ctx context.Context, chat tenant.ManagedChat, updateID int64, change Mutation) error {
 	if updateID <= 0 || change.ChangedAt < change.PublishedAt || change.Deleted {
 		return ErrInvalidMutation
+	}
+	if change.ProtectionKnown && change.Protected {
+		if err := s.BlockTelegramEvidence(ctx, chat, change.MessageID); err != nil {
+			return err
+		}
 	}
 	return s.apply(ctx, chat, 0, updateID, []Mutation{change})
 }
@@ -293,6 +302,18 @@ func (s *Store) apply(ctx context.Context, chat tenant.ManagedChat, pts, updateI
 		next := state.Revision + 1
 		applied := false
 		for _, change := range changes {
+			if captureOnly && s.dialect == database.DialectMySQL && !change.Deleted && change.PublishedAt < state.EnabledSince {
+				accepted, err := verifiedHistoryUpdates(ctx, tx, chat, change.MessageID)
+				if err != nil {
+					return err
+				}
+				if !accepted {
+					continue
+				}
+				// An edit to an old private-index source cannot grant it to
+				// Telegram group AI or the public evidence catalog.
+				change.ProtectionKnown = false
+			}
 			changed, err := applyMutation(ctx, tx, chat, state, next, pts, updateID, change)
 			if err != nil {
 				return err

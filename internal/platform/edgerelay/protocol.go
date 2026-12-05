@@ -76,6 +76,7 @@ type Info struct {
 	Expires    int64  `json:"expires_ms"`
 }
 type Work struct {
+	index     IndexHistoryPin
 	ID        string `json:"id"`
 	Community string `json:"community_id"`
 	Asset     string `json:"managed_chat_id"`

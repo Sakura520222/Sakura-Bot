@@ -1507,6 +1507,12 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 此批在 `server` 完成隔离验证。真实 MySQL 应用 V83/V84，频道主登记、公开授权、旧 Wiki 公区兼容及助手防越权投递回归通过。OpenSearch 请求契约使用 HTTP 夹具验证，归档独立采集门禁、租户 SQL、主 Bot 和 QA 编译、四项 WebUI 词典及路由回归通过。日志 `/root/sakura-v84-channel-index.UPdzxcNH/`。未改变线上 V82 版本，未启用或压测生产 OpenSearch。
 - 下一阶段汇总当前明确公开的频道消息和租户供稿，接入 Edge 独立核验历史回填、成员变更撤权及平台级双搜索。供稿、全局检索及自托管历史的后续改动需要按实际合入提交分别验收。
 
+## 5.144 真实全文引擎与 V85 撤权验收
+
+- `dd9e86c` 在 `server` 的无外部端口实例通过 `TestOpenSearchLiveChannelIndex`。OpenSearch 3.10.1 实际写入两个月分区，CJK 短语和精确用户名检索正常，跨租户与旧登记代际结果被过滤。消息删除后重新提交旧版本，结果仍为空。该用例使用少量合成数据，用于协议与权限验收。 [OpenSearch 版本记录](https://opensearch.org/releases/)
+- 同一候选在隔离 MySQL 应用至 V85，验证 Telegram 主 Bot 失权撤销、乱序及重新登记保护、频道主授权和助手收件。公开频道搜索保留显式 `no-store`，带条件请求的 GET/HEAD 不返回可复用旧摘要的 304。旧公开 Wiki 缓存回归与四项 WebUI 词典和路由检查通过。
+- 验证目录 `/root/sakura-v85-search-live.2RsMwTU6/`。隔离 OpenSearch、MySQL 和测试进程已退出。生产继续运行 §5.142 的 V82 镜像。真实规模及独立生产索引存储待验收。
+
 ## 6. 验证命令速查（供接手者复核）
 
 ```bash

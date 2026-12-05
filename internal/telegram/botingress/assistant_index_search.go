@@ -64,7 +64,7 @@ func (r *Runtime) runAssistantIndexSearch(ctx, parent context.Context, e entry, 
 		}
 		return r.retry(parent, e)
 	}
-	sources, err := r.archive.ChannelSources(scoped, grant.channel(), grant.ChannelVersion, true, assistantIndexLimit, hits[:min(len(hits), assistantIndexLimit)])
+	sources, err := r.archive.ChannelIndexSources(scoped, grant.channel(), grant.ChannelVersion, indexRevision, assistantIndexLimit, hits[:min(len(hits), assistantIndexLimit)])
 	if errors.Is(err, knowledgearchive.ErrNoSources) {
 		return r.genericReply(ctx, parent, e, "assistant.no_sources")
 	}

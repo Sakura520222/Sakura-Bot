@@ -79,15 +79,19 @@ const (
 	KeyLLMModel       = "LLM_MODEL"
 
 	// 向量与嵌入与归档目录。
-	KeyVectorDBPath       = "VECTOR_DB_PATH"
-	KeyEmbeddingAPIKey    = "EMBEDDING_API_KEY"
-	KeyEmbeddingAPIBase   = "EMBEDDING_API_BASE"
-	KeyEmbeddingModel     = "EMBEDDING_MODEL"
-	KeyEmbeddingDimension = "EMBEDDING_DIMENSION"
-	KeyQdrantURL          = "QDRANT_URL"
-	KeyQdrantAPIKey       = "QDRANT_API_KEY"
-	KeyMessageSourceDir   = "MESSAGE_SOURCE_DIR"
-	KeySummaryAuditDir    = "SUMMARY_AUDIT_DIR"
+	KeyVectorDBPath         = "VECTOR_DB_PATH"
+	KeyEmbeddingAPIKey      = "EMBEDDING_API_KEY"
+	KeyEmbeddingAPIBase     = "EMBEDDING_API_BASE"
+	KeyEmbeddingModel       = "EMBEDDING_MODEL"
+	KeyEmbeddingDimension   = "EMBEDDING_DIMENSION"
+	KeyQdrantURL            = "QDRANT_URL"
+	KeyChannelIndexURL      = "SAKURA_CHANNEL_INDEX_URL"
+	KeyChannelIndexPrefix   = "SAKURA_CHANNEL_INDEX_PREFIX"
+	KeyChannelIndexUsername = "SAKURA_CHANNEL_INDEX_USERNAME"
+	KeyChannelIndexPassword = "SAKURA_CHANNEL_INDEX_PASSWORD"
+	KeyQdrantAPIKey         = "QDRANT_API_KEY"
+	KeyMessageSourceDir     = "MESSAGE_SOURCE_DIR"
+	KeySummaryAuditDir      = "SUMMARY_AUDIT_DIR"
 
 	// 总结与调度与投票。
 	KeySummaryContextTokens   = "SUMMARY_CONTEXT_TOKENS"

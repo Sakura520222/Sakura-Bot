@@ -481,7 +481,13 @@ func (r *Runtime) deliverAssistant(ctx, parent context.Context, e entry, reply s
 			}
 			return r.retry(parent, e)
 		}
-		sources, err := r.archive.ChannelSources(knowledgearchive.ForTelegram(tenant.WithContext(ctx, tc)), g.channel(), g.ChannelVersion, assistantQuestion(e.body.Command), len(reply.refs), reply.refs)
+		scoped := knowledgearchive.ForTelegram(tenant.WithContext(ctx, tc))
+		var sources []knowledgearchive.Source
+		if e.body.Command == "search" && reply.indexRevision > 0 {
+			sources, err = r.archive.ChannelIndexSources(scoped, g.channel(), g.ChannelVersion, reply.indexRevision, len(reply.refs), reply.refs)
+		} else {
+			sources, err = r.archive.ChannelSources(scoped, g.channel(), g.ChannelVersion, assistantQuestion(e.body.Command), len(reply.refs), reply.refs)
+		}
 		if err != nil || len(sources) != len(reply.refs) {
 			if err != nil && !errors.Is(err, knowledgearchive.ErrNoSources) && !errors.Is(err, knowledgearchive.ErrChannelAIDisabled) {
 				return r.retry(parent, e)

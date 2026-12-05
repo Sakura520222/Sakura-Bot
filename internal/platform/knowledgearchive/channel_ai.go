@@ -96,8 +96,20 @@ func (s *Store) BlockTelegramEvidence(ctx context.Context, chat tenant.ManagedCh
 	if err := validateChat(ctx, chat); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM assistant_source_permissions WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_message_id=?`, chat.TenantID, chat.CommunityID, chat.ID, id)
-	return err
+	const removePermission = `DELETE FROM assistant_source_permissions WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_message_id=?`
+	if s.dialect != database.DialectMySQL {
+		_, err := s.db.ExecContext(ctx, removePermission, chat.TenantID, chat.CommunityID, chat.ID, id)
+		return err
+	}
+	return s.db.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+		if err := s.lockChat(ctx, tx, chat); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, removePermission, chat.TenantID, chat.CommunityID, chat.ID, id); err != nil {
+			return err
+		}
+		return s.blockVerifiedIndexHistory(ctx, tx, chat, id)
+	})
 }
 
 // ChannelSources rehydrates current revisions under live authorization while

@@ -94,12 +94,12 @@ func (r *Runtime) sendUnderGrant(ctx context.Context, e entry, reply savedReply,
 			return ErrAssistantGrant
 		}
 	}
+	sourceGrant := AssistantGrant{Tenant: e.tenant, Community: e.body.Community, Source: source, SourceChat: sourceChat}
 	if e.body.Command == "search" {
 		if r.assistantIndexGate == nil || reply.indexRevision <= 0 {
 			return ErrAssistantGrant
 		}
-		grant := AssistantGrant{Tenant: e.tenant, Community: e.body.Community, Source: source, SourceChat: sourceChat}
-		if err := r.assistantIndexGate(call, tx, grant, reply.indexRevision); err != nil {
+		if err := r.assistantIndexGate(call, tx, sourceGrant, reply.indexRevision); err != nil {
 			if denied(err) {
 				return ErrAssistantGrant
 			}
@@ -109,6 +109,9 @@ func (r *Runtime) sendUnderGrant(ctx context.Context, e entry, reply savedReply,
 	for _, ref := range reply.refs {
 		var id int64
 		err := scan(`SELECT s.telegram_message_id FROM private_knowledge_sources s JOIN assistant_source_permissions p ON p.tenant_id=s.tenant_id AND p.community_id=s.community_id AND p.managed_chat_id=s.managed_chat_id AND p.telegram_message_id=s.telegram_message_id AND p.revision=s.revision WHERE s.tenant_id=? AND s.community_id=? AND s.managed_chat_id=? AND s.telegram_message_id=? AND s.revision=? AND s.deleted=FALSE AND s.content<>''`+suffix, []any{e.tenant, e.body.Community, source, ref.MessageID, ref.Revision}, &id)
+		if errors.Is(err, sql.ErrNoRows) && e.body.Command == "search" {
+			err = r.archive.LockIndexHistorySource(call, tx, sourceGrant.channel(), actualVersion, reply.indexRevision, ref)
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrAssistantGrant
 		}

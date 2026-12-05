@@ -62,7 +62,18 @@ func (p *Projector) Observe(ctx context.Context, tx *database.TenantTx, chat ten
 	if generation == 0 || err != nil {
 		return err
 	}
+	return QueueProjectionRevision(ctx, tx, chat, generation, message, revision)
+}
+
+// QueueProjectionRevision advances the same per-asset projection cursor for
+// live events and independently verified private history. The caller serializes
+// allocation of revisions on the canonical archive and pins its enrollment.
+func QueueProjectionRevision(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat, generation, message, revision int64) error {
+	if tx == nil || tx.TenantID() != chat.TenantID || generation <= 0 || message <= 0 || revision <= 0 {
+		return ErrInvalid
+	}
 	now := time.Now().UnixMilli()
+	var err error
 	var previous int64
 	var target position
 	row, err := tx.QueryRowContext(ctx, `SELECT generation,target_revision,target_message_id FROM channel_index_projection
@@ -173,19 +184,49 @@ var sourceIdentifiers = regexp.MustCompile(`https?://[^\s<>"']+|@[a-zA-Z0-9_]+|#
 
 func (p *Projector) project(ctx context.Context, scope channelsearch.Scope, from, target position, lease string) (position, error) {
 	const batchSize = 64
-	rows, err := p.db.Scoped().QueryContext(ctx, `SELECT s.telegram_message_id,s.revision,s.published_at,
-		CASE WHEN a.revision IS NOT NULL AND s.deleted=FALSE THEN s.content ELSE '' END
-		FROM private_knowledge_sources s
-		JOIN channel_index_enrollments e ON e.tenant_id=s.tenant_id AND e.community_id=s.community_id AND e.managed_chat_id=s.managed_chat_id
-		JOIN channel_index_projection j ON j.tenant_id=s.tenant_id AND j.community_id=s.community_id AND j.managed_chat_id=s.managed_chat_id
-		LEFT JOIN assistant_source_permissions a ON a.tenant_id=s.tenant_id AND a.community_id=s.community_id AND a.managed_chat_id=s.managed_chat_id
-		AND a.telegram_message_id=s.telegram_message_id AND a.revision=s.revision
-		WHERE s.tenant_id=? AND s.community_id=? AND s.managed_chat_id=? AND e.enabled=TRUE AND e.main_bot_id=? AND e.started_at=? AND j.lease_id=?
-		AND (s.revision>? OR (s.revision=? AND s.telegram_message_id>?))
-		AND (s.revision<? OR (s.revision=? AND s.telegram_message_id<=?))
-		ORDER BY s.revision,s.telegram_message_id LIMIT ?`,
-		scope.TenantID, scope.CommunityID, scope.AssetID, p.mainBotID, scope.Generation, lease,
-		from.revision, from.revision, from.message, target.revision, target.revision, target.message, batchSize)
+	// Each ordered range has its own covering cursor index and page limit. A
+	// proof-only change can project a new version of an older canonical row.
+	// A subsequent live edit invalidates the old proof even when its original
+	// publication predates enrollment.
+	cutoff := (scope.Generation + 999) / 1000
+	rows, err := p.db.Scoped().QueryContext(ctx, `SELECT page.telegram_message_id,page.revision,page.published_at,page.content
+	FROM (
+		(SELECT s.telegram_message_id,s.revision,s.published_at,
+			CASE WHEN s.published_at>=? AND a.revision IS NOT NULL AND s.deleted=FALSE THEN s.content ELSE '' END AS content
+		 FROM private_knowledge_sources s
+		 LEFT JOIN assistant_source_permissions a ON a.tenant_id=s.tenant_id AND a.community_id=s.community_id AND a.managed_chat_id=s.managed_chat_id
+		   AND a.telegram_message_id=s.telegram_message_id AND a.revision=s.revision
+		 LEFT JOIN channel_index_verified_history h ON h.tenant_id=s.tenant_id AND h.community_id=s.community_id AND h.managed_chat_id=s.managed_chat_id
+		   AND h.generation=? AND h.telegram_message_id=s.telegram_message_id
+		 WHERE s.tenant_id=? AND s.community_id=? AND s.managed_chat_id=? AND s.published_at>0
+		   AND (h.projection_revision IS NULL OR s.revision>h.projection_revision)
+		   AND (s.published_at>=? OR h.projection_revision>0)
+		   AND (s.revision>? OR (s.revision=? AND s.telegram_message_id>?))
+		   AND (s.revision<? OR (s.revision=? AND s.telegram_message_id<=?))
+		 ORDER BY s.revision,s.telegram_message_id LIMIT ?)
+		UNION ALL
+		(SELECT h.telegram_message_id,h.projection_revision AS revision,h.published_at,
+			CASE WHEN h.source_revision>0 AND s.revision=h.source_revision AND s.deleted=FALSE THEN s.content ELSE '' END AS content
+		 FROM channel_index_verified_history h
+		 LEFT JOIN private_knowledge_sources s ON s.tenant_id=h.tenant_id AND s.community_id=h.community_id AND s.managed_chat_id=h.managed_chat_id
+		   AND s.telegram_message_id=h.telegram_message_id
+		 WHERE h.tenant_id=? AND h.community_id=? AND h.managed_chat_id=? AND h.generation=? AND h.main_bot_id=? AND h.published_at>0
+		   AND (h.projection_revision>? OR (h.projection_revision=? AND h.telegram_message_id>?))
+		   AND (h.projection_revision<? OR (h.projection_revision=? AND h.telegram_message_id<=?))
+		 ORDER BY h.projection_revision,h.telegram_message_id LIMIT ?)
+	) page
+	WHERE EXISTS(SELECT 1 FROM channel_index_enrollments e
+		 JOIN channel_index_projection j ON j.tenant_id=e.tenant_id AND j.community_id=e.community_id AND j.managed_chat_id=e.managed_chat_id
+		 JOIN managed_chats c ON c.tenant_id=e.tenant_id AND c.community_id=e.community_id AND c.id=e.managed_chat_id
+		 JOIN tenants t ON t.id=e.tenant_id AND t.status='active'
+		 WHERE e.tenant_id=? AND e.community_id=? AND e.managed_chat_id=? AND e.enabled=TRUE AND e.main_bot_id=? AND e.started_at=?
+		   AND j.lease_id=? AND j.generation=e.started_at AND c.enabled=TRUE AND c.chat_type='channel' AND c.telegram_chat_id=e.telegram_chat_id)
+	ORDER BY page.revision,page.telegram_message_id LIMIT ?`,
+		cutoff, scope.Generation, scope.TenantID, scope.CommunityID, scope.AssetID, cutoff,
+		from.revision, from.revision, from.message, target.revision, target.revision, target.message, batchSize,
+		scope.TenantID, scope.CommunityID, scope.AssetID, scope.Generation, p.mainBotID,
+		from.revision, from.revision, from.message, target.revision, target.revision, target.message, batchSize,
+		scope.TenantID, scope.CommunityID, scope.AssetID, p.mainBotID, scope.Generation, lease, batchSize)
 	if err != nil {
 		return from, err
 	}
@@ -200,10 +241,6 @@ func (p *Projector) project(ctx context.Context, scope channelsearch.Scope, from
 		}
 		count++
 		next = position{doc.Revision, doc.MessageID}
-		// Posts from before enrollment require an explicit authorized backfill.
-		if doc.PublishedAt < (scope.Generation+999)/1000 {
-			continue
-		}
 		doc.Deleted = doc.Text == ""
 		for _, token := range sourceIdentifiers.FindAllString(doc.Text, 64) {
 			if len(token) > 2048 {

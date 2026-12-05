@@ -36,7 +36,7 @@ func (s *Store) lockDevice(c context.Context, tx *database.TenantTx, p Principal
 	}
 	return h, e
 }
-func (s *Store) scheduleTarget(ctx context.Context, dev, cid, asset string) (Principal, tenant.ManagedChat, error) {
+func (s *Store) scheduleTarget(ctx context.Context, dev, cid, asset string, requireArchive bool) (Principal, tenant.ManagedChat, error) {
 	tc, e := tenant.RequireContext(ctx)
 	if e != nil {
 		return Principal{}, tenant.ManagedChat{}, e
@@ -56,6 +56,9 @@ func (s *Store) scheduleTarget(ctx context.Context, dev, cid, asset string) (Pri
 		}
 		return p, tenant.ManagedChat{}, ErrDenied
 	}
+	if !requireArchive {
+		return p, *ch, nil
+	}
 	state, e := s.archive.State(ctx, *ch)
 	if e != nil {
 		return p, *ch, e
@@ -66,38 +69,72 @@ func (s *Store) scheduleTarget(ctx context.Context, dev, cid, asset string) (Pri
 	return p, *ch, nil
 }
 func (s *Store) Start(ctx context.Context, device, cid, asset string, days, maxCount int, consent bool, check CheckChannel) (string, error) {
-	if !consent || days < 1 || days > 365 || maxCount < 1 || maxCount > 10000 || check == nil {
+	if check == nil {
 		return "", ErrInput
 	}
-	p, chat, e := s.scheduleTarget(ctx, device, cid, asset)
+	return s.startHistory(ctx, device, cid, asset, days, maxCount, consent, check, 0, IndexHistoryHooks{})
+}
+
+func (s *Store) StartIndexHistory(ctx context.Context, device, cid, asset string, days, maxCount int, consent bool, expectedRevision int64, hooks IndexHistoryHooks) (string, error) {
+	if expectedRevision <= 0 {
+		return "", ErrInput
+	}
+	if !hooks.ready() {
+		return "", ErrUpstream
+	}
+	return s.startHistory(ctx, device, cid, asset, days, maxCount, consent, nil, expectedRevision, hooks)
+}
+
+func (s *Store) startHistory(ctx context.Context, device, cid, asset string, days, maxCount int, consent bool, check CheckChannel, expectedRevision int64, hooks IndexHistoryHooks) (string, error) {
+	if !consent || days < 1 || days > 365 || maxCount < 1 || maxCount > 10000 {
+		return "", ErrInput
+	}
+	indexOnly := expectedRevision > 0
+	p, chat, e := s.scheduleTarget(ctx, device, cid, asset, !indexOnly)
 	if e != nil {
 		return "", e
 	}
 	if e = s.available(ctx, p.Tenant); e != nil {
 		return "", e
 	}
-	if e = check(p.ctx(ctx), chat, p.TelegramID); e != nil {
+	c := p.ctx(ctx)
+	var pin IndexHistoryPin
+	if indexOnly {
+		c = tenant.WithContext(c, tenant.Context{TenantID: p.Tenant, ActorID: p.Owner, CommunityID: chat.CommunityID})
+		pin, e = hooks.Authorize(c, chat, p.TelegramID)
+		if e == nil && (!pin.valid() || pin.Revision != expectedRevision) {
+			e = ErrConflict
+		}
+	} else {
+		e = check(c, chat, p.TelegramID)
+	}
+	if e != nil {
 		return "", e
 	}
 	id := database.NewUUIDv7Hex()
-	c := p.ctx(ctx)
 	e = s.db.Scoped().WithTenantTx(c, nil, func(tx *database.TenantTx) error {
 		h, e := s.lockDevice(c, tx, p)
 		if e != nil {
 			return e
 		}
-		row, e := tx.QueryRowContext(c, `SELECT c.id FROM managed_chats c JOIN private_knowledge_archives a ON a.tenant_id=c.tenant_id AND a.community_id=c.community_id AND a.managed_chat_id=c.id
-			WHERE c.tenant_id=? AND c.community_id=? AND c.id=? AND c.telegram_chat_id=? AND c.enabled=TRUE AND c.chat_type='channel' AND a.enabled=TRUE`+s.lock(), p.Tenant, cid, asset, chat.TelegramChatID)
-		if e != nil {
-			return e
+		if indexOnly {
+			if e = hooks.Gate(c, tx, chat, pin, p.TelegramID); e != nil {
+				return e
+			}
+		} else {
+			row, err := tx.QueryRowContext(c, `SELECT c.id FROM managed_chats c JOIN private_knowledge_archives a ON a.tenant_id=c.tenant_id AND a.community_id=c.community_id AND a.managed_chat_id=c.id
+				WHERE c.tenant_id=? AND c.community_id=? AND c.id=? AND c.telegram_chat_id=? AND c.enabled=TRUE AND c.chat_type='channel' AND a.enabled=TRUE`+s.lock(), p.Tenant, cid, asset, chat.TelegramChatID)
+			if err != nil {
+				return err
+			}
+			var target string
+			if err = row.Scan(&target); errors.Is(err, sql.ErrNoRows) {
+				return ErrDenied
+			} else if err != nil {
+				return err
+			}
 		}
-		var target string
-		if e = row.Scan(&target); errors.Is(e, sql.ErrNoRows) {
-			return ErrDenied
-		} else if e != nil {
-			return e
-		}
-		row, e = tx.QueryRowContext(c, `SELECT COUNT(*) FROM edge_history_jobs WHERE tenant_id=? AND device_id=? AND managed_chat_id=? AND state='queued' AND expires_ms>?`, p.Tenant, device, asset, h.now)
+		row, e := tx.QueryRowContext(c, `SELECT COUNT(*) FROM edge_history_jobs WHERE tenant_id=? AND device_id=? AND managed_chat_id=? AND state IN ('queued','index_queued') AND expires_ms>?`, p.Tenant, device, asset, h.now)
 		if e != nil {
 			return e
 		}
@@ -108,7 +145,12 @@ func (s *Store) Start(ctx context.Context, device, cid, asset string, days, maxC
 		if n != 0 {
 			return ErrConflict
 		}
-		_, e = tx.ExecContext(c, `INSERT INTO edge_history_jobs (id,tenant_id,device_id,community_id,managed_chat_id,since_sec,max_messages,state,created_ms,expires_ms) VALUES(?,?,?,?,?,?,?,'queued',?,?)`, id, p.Tenant, device, cid, asset, time.UnixMilli(h.now).Add(-time.Duration(days)*24*time.Hour).Unix(), maxCount, h.now, h.now+HistoryJobTTL.Milliseconds())
+		since := time.UnixMilli(h.now).Add(-time.Duration(days) * 24 * time.Hour).Unix()
+		if indexOnly {
+			_, e = tx.ExecContext(c, `INSERT INTO edge_history_jobs (id,tenant_id,device_id,community_id,managed_chat_id,since_sec,max_messages,state,created_ms,expires_ms,index_main_bot_id,index_revision,index_generation) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, p.Tenant, device, cid, asset, since, maxCount, indexHistoryQueued, h.now, h.now+HistoryJobTTL.Milliseconds(), pin.MainBotID, pin.Revision, pin.Generation)
+		} else {
+			_, e = tx.ExecContext(c, `INSERT INTO edge_history_jobs (id,tenant_id,device_id,community_id,managed_chat_id,since_sec,max_messages,state,created_ms,expires_ms) VALUES(?,?,?,?,?,?,?,'queued',?,?)`, id, p.Tenant, device, cid, asset, since, maxCount, h.now, h.now+HistoryJobTTL.Milliseconds())
+		}
 		return e
 	})
 	return id, e
@@ -118,7 +160,7 @@ func (s *Store) Jobs(ctx context.Context, device string) ([]JobState, error) {
 	if e != nil {
 		return nil, e
 	}
-	rows, e := s.db.Raw().QueryContext(ctx, `SELECT j.id,j.community_id,j.managed_chat_id,CASE WHEN j.state='queued' AND j.expires_ms<=`+s.clock()+` THEN 'expired' ELSE j.state END,j.seen_count,j.saved_count,j.max_messages,j.last_error
+	rows, e := s.db.Raw().QueryContext(ctx, `SELECT j.id,j.community_id,j.managed_chat_id,CASE WHEN j.state IN ('queued','index_queued') AND j.expires_ms<=`+s.clock()+` THEN 'expired' WHEN j.state='index_queued' THEN 'queued' ELSE j.state END,j.seen_count,j.saved_count,j.max_messages,j.last_error
 		FROM edge_history_jobs j JOIN edge_relay_devices d ON d.tenant_id=j.tenant_id AND d.id=j.device_id WHERE j.tenant_id=? AND j.device_id=? AND d.owner_id=? ORDER BY j.id DESC LIMIT 40`, tc.TenantID, device, tc.ActorID)
 	if e != nil {
 		return nil, e
@@ -139,7 +181,7 @@ func (s *Store) Cancel(ctx context.Context, device, job string) error {
 	if e != nil {
 		return e
 	}
-	_, e = s.db.Raw().ExecContext(ctx, `UPDATE edge_history_jobs SET state='cancelled' WHERE tenant_id=? AND device_id=? AND id=? AND state='queued' AND EXISTS(SELECT 1 FROM edge_relay_devices d WHERE d.tenant_id=edge_history_jobs.tenant_id AND d.id=edge_history_jobs.device_id AND d.owner_id=? AND `+liveOwner+")", tc.TenantID, device, job, tc.ActorID)
+	_, e = s.db.Raw().ExecContext(ctx, `UPDATE edge_history_jobs SET state='cancelled' WHERE tenant_id=? AND device_id=? AND id=? AND state IN ('queued','index_queued') AND EXISTS(SELECT 1 FROM edge_relay_devices d WHERE d.tenant_id=edge_history_jobs.tenant_id AND d.id=edge_history_jobs.device_id AND d.owner_id=? AND `+liveOwner+")", tc.TenantID, device, job, tc.ActorID)
 	return e
 }
 func CancelOnPause(ctx context.Context, tx *database.TenantTx, chat tenant.ManagedChat) error {
@@ -148,10 +190,13 @@ func CancelOnPause(ctx context.Context, tx *database.TenantTx, chat tenant.Manag
 }
 
 func (s *Store) job(c context.Context, tx *database.TenantTx, p Principal, id string) (Work, error) {
-	query := `SELECT j.id,j.community_id,j.managed_chat_id,c.telegram_chat_id,COALESCE(c.username,''),j.since_sec,j.created_ms,j.offset_id,j.max_messages-j.seen_count
+	query := `SELECT j.id,j.community_id,j.managed_chat_id,c.telegram_chat_id,COALESCE(c.username,''),j.since_sec,j.created_ms,j.offset_id,j.max_messages-j.seen_count,
+		COALESCE(j.index_main_bot_id,0),COALESCE(j.index_revision,0),COALESCE(j.index_generation,0)
 		FROM edge_history_jobs j JOIN managed_chats c ON c.tenant_id=j.tenant_id AND c.community_id=j.community_id AND c.id=j.managed_chat_id
-		JOIN private_knowledge_archives a ON a.tenant_id=c.tenant_id AND a.community_id=c.community_id AND a.managed_chat_id=c.id
-		WHERE j.tenant_id=? AND j.device_id=? AND j.state='queued' AND j.expires_ms>` + s.clock() + " AND c.enabled=TRUE AND c.chat_type='channel' AND a.enabled=TRUE"
+		LEFT JOIN private_knowledge_archives a ON a.tenant_id=c.tenant_id AND a.community_id=c.community_id AND a.managed_chat_id=c.id
+		WHERE j.tenant_id=? AND j.device_id=? AND j.expires_ms>` + s.clock() + ` AND c.enabled=TRUE AND c.chat_type='channel' AND
+		((j.state='queued' AND a.enabled=TRUE AND j.index_main_bot_id IS NULL AND j.index_revision IS NULL AND j.index_generation IS NULL)
+		OR (j.state='index_queued' AND j.index_main_bot_id>0 AND j.index_revision>0 AND j.index_generation>0))`
 	args := []any{p.Tenant, p.ID}
 	if id != "" {
 		query += " AND j.id=?"
@@ -162,14 +207,14 @@ func (s *Store) job(c context.Context, tx *database.TenantTx, p Principal, id st
 		return Work{}, e
 	}
 	var j Work
-	e = row.Scan(&j.ID, &j.Community, &j.Asset, &j.Chat, &j.Username, &j.Since, &j.CreatedMS, &j.Offset, &j.Limit)
+	e = row.Scan(&j.ID, &j.Community, &j.Asset, &j.Chat, &j.Username, &j.Since, &j.CreatedMS, &j.Offset, &j.Limit, &j.index.MainBotID, &j.index.Revision, &j.index.Generation)
 	j.Limit = min(PageSize, j.Limit)
 	return j, e
 }
 func (w Work) chat(tid string) tenant.ManagedChat {
 	return tenant.ManagedChat{ID: w.Asset, TenantID: tid, CommunityID: w.Community, TelegramChatID: w.Chat, Username: w.Username, ChatType: tenant.ChatTypeChannel, Enabled: true}
 }
-func (s *Store) Pull(ctx context.Context, p Principal, instance string, check CheckChannel) (*Work, error) {
+func (s *Store) Pull(ctx context.Context, p Principal, instance string, check CheckChannel, index ...IndexHistoryHooks) (*Work, error) {
 	if !ID.MatchString(instance) || check == nil {
 		return nil, ErrInput
 	}
@@ -220,7 +265,19 @@ func (s *Store) Pull(ctx context.Context, p Principal, instance string, check Ch
 	if e != nil || out == nil {
 		return out, e
 	}
-	if e = check(c, out.chat(p.Tenant), p.TelegramID); e != nil {
+	if out.index.valid() {
+		e = ErrUpstream
+		if len(index) == 1 && index[0].ready() {
+			var current IndexHistoryPin
+			current, e = index[0].Authorize(c, out.chat(p.Tenant), p.TelegramID)
+			if e == nil && current != out.index {
+				e = ErrDenied
+			}
+		}
+	} else {
+		e = check(c, out.chat(p.Tenant), p.TelegramID)
+	}
+	if e != nil {
 		_ = s.deferHistoryVerification(ctx, p, Lease{Job: out.ID, Instance: instance, Fence: out.Fence}, e)
 		return nil, e
 	}
@@ -272,7 +329,7 @@ func validateReport(r Report, j Work, now int64) error {
 	}
 	return nil
 }
-func (s *Store) Report(ctx context.Context, p Principal, r Report, receipt string, check CheckChannel) error {
+func (s *Store) Report(ctx context.Context, p Principal, r Report, receipt string, check CheckChannel, index ...IndexHistoryHooks) error {
 	if len(receipt) != 64 || check == nil {
 		return ErrInput
 	}
@@ -295,15 +352,44 @@ func (s *Store) Report(ctx context.Context, p Principal, r Report, receipt strin
 	if e = validateReport(r, j, time.Now().UnixMilli()); e != nil {
 		return e
 	}
-	if e = check(c, j.chat(p.Tenant), p.TelegramID); e != nil {
+	chat := j.chat(p.Tenant)
+	var items []knowledgearchive.Mutation
+	var hooks IndexHistoryHooks
+	if j.index.valid() {
+		c = tenant.WithContext(c, tenant.Context{TenantID: p.Tenant, ActorID: p.Owner, CommunityID: chat.CommunityID})
+		e = ErrUpstream
+		if len(index) == 1 && index[0].ready() {
+			hooks = index[0]
+			ids := make([]int64, 0, len(r.Messages))
+			for _, message := range r.Messages {
+				ids = append(ids, message.ID)
+			}
+			var current IndexHistoryPin
+			current, items, e = hooks.Verify(c, chat, p.TelegramID, ids)
+			if e == nil && current != j.index {
+				e = ErrDenied
+			}
+			eligible := items[:0]
+			for _, item := range items {
+				if item.PublishedAt >= j.Since && item.PublishedAt <= j.CreatedMS/1000 {
+					eligible = append(eligible, item)
+				}
+			}
+			items = eligible
+		}
+	} else {
+		e = check(c, chat, p.TelegramID)
+		items = make([]knowledgearchive.Mutation, 0, len(r.Messages))
+		for _, m := range r.Messages {
+			items = append(items, knowledgearchive.Mutation{MessageID: m.ID, PublishedAt: m.Date, ChangedAt: m.Edited, Text: m.Text})
+		}
+	}
+	if e != nil {
 		_ = s.deferHistoryVerification(ctx, p, r.Lease, e)
 		return e
 	}
-	items := make([]knowledgearchive.Mutation, 0, len(r.Messages))
-	for _, m := range r.Messages {
-		items = append(items, knowledgearchive.Mutation{MessageID: m.ID, PublishedAt: m.Date, ChangedAt: m.Edited, Text: m.Text})
-	}
-	return s.db.Scoped().WithTenantTx(c, nil, func(tx *database.TenantTx) error {
+	e = s.db.Scoped().WithTenantTx(c, nil, func(tx *database.TenantTx) error {
+		pin := j.index
 		h, j, e := s.leased(c, tx, p, r.Lease)
 		if e != nil {
 			return e
@@ -311,15 +397,42 @@ func (s *Store) Report(ctx context.Context, p Principal, r Report, receipt strin
 		if e = validateReport(r, j, h.now); e != nil {
 			return e
 		}
-		saved, e := s.archive.ImportEdgeHistory(c, tx, j.chat(p.Tenant), j.Since, items, p.ID)
+		if j.index != pin || j.chat(p.Tenant).TelegramChatID != chat.TelegramChatID {
+			return ErrDenied
+		}
+		var saved int
+		if pin.valid() {
+			// Acquire the archive's exclusive chat lock before the enrollment
+			// gate takes shared locks. Two devices must not try to upgrade the
+			// same shared chat lock while committing independent reports.
+			row, err := tx.QueryRowContext(c, `SELECT id FROM managed_chats WHERE tenant_id=? AND community_id=? AND id=? AND telegram_chat_id=? AND enabled=TRUE AND chat_type='channel'`+s.lock(), chat.TenantID, chat.CommunityID, chat.ID, chat.TelegramChatID)
+			if err != nil {
+				return err
+			}
+			var asset string
+			if err = row.Scan(&asset); errors.Is(err, sql.ErrNoRows) {
+				return ErrDenied
+			} else if err != nil {
+				return err
+			}
+			if e = hooks.Gate(c, tx, chat, pin, p.TelegramID); e != nil {
+				return e
+			}
+			saved, e = hooks.Import(c, tx, chat, knowledgearchive.VerifiedIndexHistory{
+				Since: j.Since, MainBotID: pin.MainBotID, EnrollmentRevision: pin.Revision, Generation: pin.Generation,
+				DeviceID: p.ID, Items: items,
+			})
+		} else {
+			saved, e = s.archive.ImportEdgeHistory(c, tx, chat, j.Since, items, p.ID)
+		}
 		if e != nil {
 			return e
 		}
-		state := "queued"
+		state := j.pendingState()
 		if r.Done || r.Seen == j.Limit && j.Limit < PageSize {
 			state = "completed"
 		}
-		res, e := tx.ExecContext(c, `UPDATE edge_history_jobs SET state=CASE WHEN seen_count+?>=max_messages THEN 'completed' ELSE ? END,seen_count=seen_count+?,saved_count=saved_count+?,offset_id=?,last_receipt=?,last_error='',attempts=0 WHERE tenant_id=? AND device_id=? AND id=? AND state='queued' AND offset_id=?`, r.Seen, state, r.Seen, saved, r.Offset, receipt, p.Tenant, p.ID, r.Job, r.Previous)
+		res, e := tx.ExecContext(c, `UPDATE edge_history_jobs SET state=CASE WHEN seen_count+?>=max_messages THEN 'completed' ELSE ? END,seen_count=seen_count+?,saved_count=saved_count+?,offset_id=?,last_receipt=?,last_error='',attempts=0 WHERE tenant_id=? AND device_id=? AND id=? AND state=? AND offset_id=?`, r.Seen, state, r.Seen, saved, r.Offset, receipt, p.Tenant, p.ID, r.Job, j.pendingState(), r.Previous)
 		if e != nil {
 			return e
 		}
@@ -331,6 +444,10 @@ func (s *Store) Report(ctx context.Context, p Principal, r Report, receipt strin
 		_, e = tx.ExecContext(c, `UPDATE edge_relay_devices SET holder='',fence='',current_job='',lease_until=0,next_ms=? WHERE tenant_id=? AND id=? AND generation=? AND fence=?`, h.now+3000, p.Tenant, p.ID, p.Generation, r.Fence)
 		return e
 	})
+	if j.index.valid() && errors.Is(e, ErrDenied) {
+		_ = s.deferHistoryVerification(ctx, p, r.Lease, e)
+	}
+	return e
 }
 
 const historyRetryDelay = 10 * time.Second
@@ -375,11 +492,11 @@ func (s *Store) Fail(ctx context.Context, p Principal, l Lease, reason string, w
 	}
 	c := p.ctx(ctx)
 	return s.db.Scoped().WithTenantTx(c, nil, func(tx *database.TenantTx) error {
-		h, _, e := s.leased(c, tx, p, l)
+		h, j, e := s.leased(c, tx, p, l)
 		if e != nil {
 			return e
 		}
-		if _, e = tx.ExecContext(c, `UPDATE edge_history_jobs SET state=CASE WHEN ? OR (attempts>=4 AND ?<>'flood_wait') THEN 'failed' ELSE 'queued' END,last_error=?,attempts=attempts+1 WHERE tenant_id=? AND id=? AND device_id=? AND state='queued'`, terminal, reason, reason, p.Tenant, l.Job, p.ID); e != nil {
+		if _, e = tx.ExecContext(c, `UPDATE edge_history_jobs SET state=CASE WHEN ? OR (attempts>=4 AND ?<>'flood_wait') THEN 'failed' ELSE state END,last_error=?,attempts=attempts+1 WHERE tenant_id=? AND id=? AND device_id=? AND state=?`, terminal, reason, reason, p.Tenant, l.Job, p.ID, j.pendingState()); e != nil {
 			return e
 		}
 		_, e = tx.ExecContext(c, `UPDATE edge_relay_devices SET holder='',fence='',current_job='',lease_until=0,next_ms=? WHERE tenant_id=? AND id=? AND generation=?`, h.now+waitSec*1000, p.Tenant, p.ID, p.Generation)

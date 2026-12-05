@@ -92,6 +92,7 @@ var tenantScopedTables = map[string]struct{}{
 	"private_archive_indexes":         {},
 	"channel_index_enrollments":       {},
 	"channel_index_projection":        {},
+	"channel_index_verified_history":  {},
 	"external_source_chats":           {},
 	"channel_id_migration_map":        {},
 	"tenant_configs":                  {},

@@ -83,7 +83,7 @@ func (s *Store) List(ctx context.Context) ([]Device, error) {
 	if _, e = s.db.Raw().ExecContext(ctx, `DELETE FROM edge_request_nonces WHERE tenant_id=? AND expires_ms<=`+s.clock(), tc.TenantID); e != nil {
 		return nil, e
 	}
-	if _, e = s.db.Raw().ExecContext(ctx, `UPDATE edge_history_jobs SET state='expired' WHERE tenant_id=? AND state='queued' AND
+	if _, e = s.db.Raw().ExecContext(ctx, `UPDATE edge_history_jobs SET state='expired' WHERE tenant_id=? AND state IN ('queued','index_queued') AND
 		(expires_ms<=`+s.clock()+` OR EXISTS(SELECT 1 FROM edge_relay_devices d WHERE d.tenant_id=edge_history_jobs.tenant_id AND d.id=edge_history_jobs.device_id AND d.state='expired'))`, tc.TenantID); e != nil {
 		return nil, e
 	}
@@ -217,7 +217,7 @@ func (s *Store) Revoke(ctx context.Context, id string) error {
 		if _, e = tx.ExecContext(ctx, `DELETE FROM edge_request_nonces WHERE tenant_id=? AND device_id=?`, tc.TenantID, id); e != nil {
 			return e
 		}
-		_, e = tx.ExecContext(ctx, `UPDATE edge_history_jobs SET state='cancelled' WHERE tenant_id=? AND device_id=? AND state='queued'`, tc.TenantID, id)
+		_, e = tx.ExecContext(ctx, `UPDATE edge_history_jobs SET state='cancelled' WHERE tenant_id=? AND device_id=? AND state IN ('queued','index_queued')`, tc.TenantID, id)
 		return e
 	})
 }
@@ -310,7 +310,7 @@ func (s *Store) Unlink(ctx context.Context, p Principal) error {
 		if _, e = tx.ExecContext(ctx, `DELETE FROM edge_request_nonces WHERE tenant_id=? AND device_id=?`, p.Tenant, p.ID); e != nil {
 			return e
 		}
-		_, e = tx.ExecContext(ctx, `UPDATE edge_history_jobs SET state='cancelled' WHERE tenant_id=? AND device_id=? AND state='queued'`, p.Tenant, p.ID)
+		_, e = tx.ExecContext(ctx, `UPDATE edge_history_jobs SET state='cancelled' WHERE tenant_id=? AND device_id=? AND state IN ('queued','index_queued')`, p.Tenant, p.ID)
 		return e
 	})
 }

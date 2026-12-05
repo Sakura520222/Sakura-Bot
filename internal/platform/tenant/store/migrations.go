@@ -657,6 +657,8 @@ func P0Migrations() []database.Migration {
 		channelIndexEnrollmentMigration(),
 		channelIndexProjectionMigration(),
 		channelIndexMembershipMigration(),
+		channelIndexHistoryProvenanceMigration(),
+		edgeIndexHistoryPinsMigration(),
 	}
 }
 

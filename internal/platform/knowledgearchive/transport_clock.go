@@ -55,10 +55,35 @@ func (s *Store) AcceptWebhookSource(ctx context.Context, chat tenant.ManagedChat
 		return false, err
 	}
 	state, exists, err := readState(ctx, s.db, chat)
-	if err != nil || !exists || (!state.Enabled && m.Text != "") {
+	if err != nil {
 		return false, err
 	}
-	row, err := s.db.QueryRowContext(ctx, `SELECT deleted FROM private_knowledge_sources
+	if !state.Enabled && s.captureSince != nil && s.dialect == database.DialectMySQL {
+		var admitted bool
+		err = s.db.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
+			since, e := s.captureSince(ctx, tx, chat)
+			if e != nil || since == 0 {
+				return e
+			}
+			if m.PublishedAt < since {
+				admitted, e = verifiedHistoryUpdates(ctx, tx, chat, m.MessageID)
+				return e
+			}
+			admitted, e = acceptWebhookRow(ctx, tx, chat, m, State{Enabled: true, EnabledSince: since})
+			return e
+		})
+		if err != nil || admitted {
+			return admitted, err
+		}
+	}
+	if !exists || (!state.Enabled && m.Text != "") {
+		return false, err
+	}
+	return acceptWebhookRow(ctx, s.db, chat, m, state)
+}
+
+func acceptWebhookRow(ctx context.Context, q rowQueryer, chat tenant.ManagedChat, m Mutation, state State) (bool, error) {
+	row, err := q.QueryRowContext(ctx, `SELECT deleted FROM private_knowledge_sources
         WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_message_id=?`, chat.TenantID, chat.CommunityID, chat.ID, m.MessageID)
 	if err != nil {
 		return false, err

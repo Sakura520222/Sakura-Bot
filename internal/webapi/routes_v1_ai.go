@@ -17,6 +17,7 @@ var completionKey = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,112}$`)
 
 func (s *Server) registerV1AIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/ai/completions", s.handleV1Complete)
+	mux.HandleFunc("POST "+publicAISearchPath, s.handleV1PublicAISearch)
 	mux.HandleFunc("GET /api/v1/ai/platform-model", s.handleV1PlatformModel)
 	mux.HandleFunc("POST /api/v1/admin/model-prices", s.handleV1PublishPrice)
 	mux.HandleFunc("GET /api/v1/admin/model-prices", s.handleV1PublishedPrices)

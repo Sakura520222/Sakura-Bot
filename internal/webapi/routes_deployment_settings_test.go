@@ -78,13 +78,14 @@ func (f deploymentFixture) reboot(t *testing.T) *config.Config {
 }
 
 func TestDeploymentSettingsOwnerMigratesAndActivatesApprovedVersion(t *testing.T) {
-	const legacy = "LLM_API_KEY=fixture-only-secret\r\nLLM_MODEL=legacy-model\r\nEMBEDDING_DIMENSION=1536\r\n"
+	const legacy = "LLM_API_KEY=fixture-only-secret\r\nLLM_MODEL=legacy-model\r\nEMBEDDING_DIMENSION=1536\r\n" +
+		"SAKURA_CHANNEL_INDEX_URL=https://search.example\r\nSAKURA_CHANNEL_INDEX_PREFIX=sakura-channel-v1\r\nSAKURA_CHANNEL_INDEX_PASSWORD=index-fixture-only-password\r\n"
 	f := newDeploymentSettingsFixture(t, legacy)
 	if f.cfg.EmbeddingDimension() != 1536 {
 		t.Fatal("legacy dimension missing")
 	}
 	plan, err := f.cfg.MigrateDeploymentEnvironmentFile(t.Context(), "check")
-	if err != nil || len(plan.Keys) != 3 {
+	if err != nil || len(plan.Keys) != 6 {
 		t.Fatalf("unexpected migration plan %v %v", plan, err)
 	}
 	if _, err := f.cfg.MigrateDeploymentEnvironmentFile(t.Context(), strings.Repeat("0", 64)); err == nil {
@@ -124,6 +125,10 @@ func TestDeploymentSettingsOwnerMigratesAndActivatesApprovedVersion(t *testing.T
 	initial := call(http.MethodGet, deploymentSettingsPath, "", true, http.StatusOK)
 	if strings.Contains(initial, "fixture-only-secret") || !strings.Contains(initial, "legacy-model") || server.deps.Config.Env.Get(config.KeyLLMAPIKey) != "fixture-only-secret" {
 		t.Fatal("initial settings lost the API key or exposed its value")
+	}
+	if strings.Contains(initial, "index-fixture-only-password") || !strings.Contains(initial, "sakura-channel-v1") ||
+		server.deps.Config.Env.Get(config.KeyChannelIndexPassword) != "index-fixture-only-password" {
+		t.Fatal("channel index credentials were lost or exposed")
 	}
 	call(http.MethodPut, deploymentSettingsPath, `{"version":1,"changes":{"MYSQL_HOST":"elsewhere"}}`, true, http.StatusBadRequest)
 	call(http.MethodPut, deploymentSettingsPath, `{"version":1,"changes":{"LLM_MODEL":"approved-model"}}`, true, http.StatusOK)

@@ -22,13 +22,13 @@ func OpenChannelSearch(cfg *config.Config) (*channelsearch.OpenSearch, error) {
 	if cfg == nil || cfg.Env == nil {
 		return nil, nil
 	}
-	endpoint := strings.TrimSpace(cfg.Env.Get("SAKURA_CHANNEL_INDEX_URL"))
-	prefix := strings.TrimSpace(cfg.Env.Get("SAKURA_CHANNEL_INDEX_PREFIX"))
+	endpoint := strings.TrimSpace(cfg.Env.Get(config.KeyChannelIndexURL))
+	prefix := strings.TrimSpace(cfg.Env.Get(config.KeyChannelIndexPrefix))
 	if endpoint == "" && prefix == "" {
 		return nil, nil
 	}
 	return channelsearch.NewOpenSearch(endpoint, prefix,
-		cfg.Env.Get("SAKURA_CHANNEL_INDEX_USERNAME"), cfg.Env.Get("SAKURA_CHANNEL_INDEX_PASSWORD"))
+		cfg.Env.Get(config.KeyChannelIndexUsername), cfg.Env.Get(config.KeyChannelIndexPassword))
 }
 
 // ConfigureHostedAssistantIndex binds the operator-managed index to a hosted

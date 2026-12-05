@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/Sakura520222/Sakura-Bot/internal/infrastructure/database"
@@ -66,12 +67,24 @@ const contributionEnrolled = ` AND NOT EXISTS (
 // PublicContributions looks up approved publications, confirms each evidence
 // channel's consent, and only then reads the card inside its tenant.
 func (s *Store) PublicContributions(ctx context.Context, index *channelindex.Store, mainBotID int64, verify channelindex.Verifier, limit int) (PublicContributionList, error) {
+	return s.publicContributions(ctx, index, mainBotID, verify, "", limit)
+}
+
+func (s *Store) SearchPublicContributions(ctx context.Context, index *channelindex.Store, mainBotID int64, verify channelindex.Verifier, query string, limit int) (PublicContributionList, error) {
+	query = strings.TrimSpace(query)
+	if !validText(query, 512) {
+		return PublicContributionList{}, ErrInput
+	}
+	return s.publicContributions(ctx, index, mainBotID, verify, query, limit)
+}
+
+func (s *Store) publicContributions(ctx context.Context, index *channelindex.Store, mainBotID int64, verify channelindex.Verifier, query string, limit int) (PublicContributionList, error) {
 	out := PublicContributionList{Items: []PublicContribution{}}
 	if index == nil || mainBotID <= 0 || verify == nil || limit < 1 || limit > MaxPublicContributionItems {
 		return out, ErrInput
 	}
 	candidateLimit := limit * 4
-	candidates, err := s.publicContributionCandidates(ctx, mainBotID, candidateLimit+1)
+	candidates, err := s.publicContributionCandidates(ctx, mainBotID, query, candidateLimit+1)
 	if err != nil {
 		return out, err
 	}
@@ -144,9 +157,16 @@ func (s *Store) PublicContributions(ctx context.Context, index *channelindex.Sto
 	return out, nil
 }
 
-func (s *Store) publicContributionCandidates(ctx context.Context, mainBotID int64, limit int) ([]contributionCandidate, error) {
+func (s *Store) publicContributionCandidates(ctx context.Context, mainBotID int64, query string, limit int) ([]contributionCandidate, error) {
+	sqlQuery := `SELECT w.tenant_id,w.community_id,w.id,pub.id,r.id` + contributionFrom + eligible(true) + contributionEnrolled
+	args := []any{mainBotID}
+	if query != "" {
+		sqlQuery += ` AND (INSTR(LOWER(r.title),LOWER(?))>0 OR INSTR(LOWER(r.markdown),LOWER(?))>0)`
+		args = append(args, query, query)
+	}
+	sqlQuery += ` ORDER BY pub.created_ms DESC,w.slug,m.slug LIMIT ?`
 	//nolint:tenantsql // Platform discovery reads only IDs of eligible, opted-in public publications. Cards are read after scoped authorization.
-	rows, err := s.db.Raw().QueryContext(ctx, `SELECT w.tenant_id,w.community_id,w.id,pub.id,r.id`+contributionFrom+eligible(true)+contributionEnrolled+` ORDER BY pub.created_ms DESC,w.slug,m.slug LIMIT ?`, mainBotID, limit)
+	rows, err := s.db.Raw().QueryContext(ctx, sqlQuery, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}

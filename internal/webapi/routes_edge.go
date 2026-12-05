@@ -22,6 +22,7 @@ func (s *Server) registerEdge(mux *http.ServeMux) {
 	for _, pat := range []string{"GET " + base, "POST " + base, "POST " + base + "/{device}/confirm", "DELETE " + base + "/{device}", "GET " + base + "/{device}/history", "DELETE " + base + "/{device}/history/{job}", "POST /api/v1/communities/{community_id}/managed-chats/{asset_id}/edge-history"} {
 		mux.HandleFunc(pat, s.edgeConsole)
 	}
+	mux.HandleFunc("POST /api/v1/communities/{community_id}/managed-chats/{asset_id}/edge-index-history", s.edgeIndexHistoryStart)
 	mux.HandleFunc("POST "+edgerelay.Prefix+"{device}/{operation}", s.edgeAgent)
 	mux.HandleFunc("POST "+edgerelay.Prefix+"{device}/forward-file/{job}", s.edgeForwardFile)
 }
@@ -323,7 +324,7 @@ func (s *Server) edgeAgent(w http.ResponseWriter, r *http.Request) {
 		if !decode(&b) {
 			return
 		}
-		j, e := st.Pull(r.Context(), p, b.Instance, s.edgeTelegram)
+		j, e := st.Pull(r.Context(), p, b.Instance, s.edgeTelegram, s.edgeIndexHistoryHooks())
 		if j != nil && r.Header.Get(edgerelay.HistoryCreatedHeader) != "1" {
 			j.CreatedMS = 0 // Older clients reject new response fields.
 		}
@@ -340,7 +341,7 @@ func (s *Server) edgeAgent(w http.ResponseWriter, r *http.Request) {
 		if !decode(&b) {
 			return
 		}
-		edgeResult(w, nil, st.Report(r.Context(), p, b, edgerelay.Hash(raw), s.edgeTelegram))
+		edgeResult(w, nil, st.Report(r.Context(), p, b, edgerelay.Hash(raw), s.edgeTelegram, s.edgeIndexHistoryHooks()))
 	case "fail":
 		var b struct {
 			edgerelay.Lease
