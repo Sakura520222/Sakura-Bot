@@ -396,7 +396,17 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			status := bw.status
 			bodyBytes := bw.buf.Bytes()
 
-			if status == http.StatusOK && strings.HasPrefix(ct, "application/json") && bw.header.Get("ETag") == "" {
+			noStore := false
+			for directive := range strings.SplitSeq(strings.Join(bw.header.Values("Cache-Control"), ","), ",") {
+				if strings.EqualFold(strings.TrimSpace(directive), "no-store") {
+					noStore = true
+					break
+				}
+			}
+			// Existing public space reads have a conditional private-cache contract.
+			if noStore && !isPublicWikiSpacePath(path) {
+				w.Header().Del("ETag")
+			} else if status == http.StatusOK && strings.HasPrefix(ct, "application/json") && bw.header.Get("ETag") == "" {
 				sum := sha256.Sum256(bodyBytes)
 				hexTag := hex.EncodeToString(sum[:])
 				etag := fmt.Sprintf(`W/"%s"`, hexTag)

@@ -89,26 +89,35 @@ func (s *Server) SearchPublicChannelPosts(ctx context.Context, text string, limi
 	}
 	verified := make(map[channelsearch.Scope]channelindex.Enrollment)
 	for _, ref := range refs {
-		if len(result.Items) >= limit {
+		if _, seen := verified[ref.Scope]; seen {
+			continue
+		}
+		if len(verified) >= 8 || ctx.Err() != nil {
+			result.Partial = true
 			break
 		}
 		chat := chats[ref.Scope]
 		scoped := tenant.WithContext(ctx, tenant.Context{TenantID: chat.TenantID, CommunityID: chat.CommunityID})
-		grant, seen := verified[ref.Scope]
-		if !seen {
-			if len(verified) >= 8 || ctx.Err() != nil {
-				result.Partial = true
-				break
-			}
-			grant, err = s.deps.ChannelIndex.Admit(scoped, chat, botID, true, s.verifyIndexMain)
-			if err != nil && !errors.Is(err, channelindex.ErrInactive) && !errors.Is(err, channelindex.ErrTelegram) && !errors.Is(err, channelindex.ErrConflict) {
-				result.Partial = true
-			}
-			verified[ref.Scope] = grant
+		grant, err := s.deps.ChannelIndex.Admit(scoped, chat, botID, true, s.verifyIndexMain)
+		if err != nil && !errors.Is(err, channelindex.ErrInactive) && !errors.Is(err, channelindex.ErrTelegram) && !errors.Is(err, channelindex.ErrConflict) {
+			result.Partial = true
 		}
+		verified[ref.Scope] = grant
+	}
+	// Finish all remote checks before resolving any excerpts. A slow Telegram
+	// response for a different channel must not extend the window between a
+	// card's final consent/revision check and delivery.
+	for _, ref := range refs {
+		if len(result.Items) >= limit || ctx.Err() != nil {
+			result.Partial = result.Partial || ctx.Err() != nil
+			break
+		}
+		grant := verified[ref.Scope]
 		if grant.StartedAt != ref.Generation || grant.PublicUsername == "" {
 			continue
 		}
+		chat := chats[ref.Scope]
+		scoped := tenant.WithContext(ctx, tenant.Context{TenantID: chat.TenantID, CommunityID: chat.CommunityID})
 		post, err := s.readPublicChannelPost(scoped, botID, ref, chat, grant)
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, channelindex.ErrInactive) || errors.Is(err, channelindex.ErrConflict) {
 			continue

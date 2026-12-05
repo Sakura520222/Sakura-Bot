@@ -174,6 +174,26 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	return nil
 }
 
+func TestPublicWikiNoStoreSuppressesConditionalCache(t *testing.T) {
+	server := New(Deps{Config: webTestConfig(t), Logger: webTestLogger()})
+	h := server.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]any{"items": []string{"approved"}})
+	}))
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		r := httptest.NewRequest(method, publicChannelSearchPath, nil)
+		r.Header.Set("If-None-Match", "*")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("ETag") != "" {
+			t.Fatalf("%s returned status %d and headers %v", method, w.Code, w.Header())
+		}
+		if (method == http.MethodHead && w.Body.Len() != 0) || (method == http.MethodGet && !strings.Contains(w.Body.String(), "approved")) {
+			t.Fatalf("%s returned unexpected body %q", method, w.Body.String())
+		}
+	}
+}
+
 func TestPublicWikiChannelsCachingConditionalAndFailures(t *testing.T) {
 	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
 	backend := &fakeChannelsBackend{
