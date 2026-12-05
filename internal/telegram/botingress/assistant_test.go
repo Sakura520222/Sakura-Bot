@@ -306,6 +306,62 @@ func exerciseAssistant(t *testing.T, db *sql.DB, d database.Dialect) {
 	if state(9) != "done" || last.Load() != i18n.TLang(i18n.LangJaJP, "assistant.help", nil) {
 		t.Fatal("private help did not use the linked user's language")
 	}
+	grant.Version = ""
+	if err := r.SaveAssistantGrant(tc, *group, grant, false); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(time.Minute)
+	beforeModels := modelCalls.Load()
+	in(10, 66, "/search news synthetic")
+	process()
+	if state(10) != "done" || last.Load() != i18n.TLang(i18n.LangEnUS, "assistant.index_unavailable", nil) {
+		t.Fatal("disabled index search did not produce the unavailable notice")
+	}
+	var indexCalls int
+	indexRevision := int64(1)
+	r.UseAssistantIndexSearch(func(c context.Context, g AssistantGrant, query string, limit int) ([]knowledgearchive.Source, int64, error) {
+		indexCalls++
+		scope, _ := tenant.FromContext(c)
+		if scope.TenantID != ten.ID || scope.CommunityID != co.ID || g.Source != channel.ID ||
+			query != "synthetic" || limit != assistantIndexLimit {
+			t.Fatalf("incorrect index search scope: %+v, grant=%s, query=%q", scope, g.Source, query)
+		}
+		sources, err := r.archive.ChannelSources(c, *channel, policy.Version, true, limit, nil)
+		return sources, indexRevision, err
+	}, func(_ context.Context, tx *database.TenantTx, g AssistantGrant, revision int64) error {
+		if tx.TenantID() != ten.ID || g.Source != channel.ID || g.SourceChat != channelID {
+			t.Fatalf("incorrect index delivery scope: %+v", g)
+		}
+		if revision != indexRevision {
+			return ErrAssistantGrant
+		}
+		return nil
+	})
+	in(11, 66, "/search@SakuraAssistantBot news synthetic")
+	in(11, 66, "/search news synthetic")
+	flood.Store(true)
+	process()
+	if state(11) != "pending" || indexCalls != 1 {
+		t.Fatal("index reply was not durably saved before retry")
+	}
+	process()
+	searchReply, _ := last.Load().(string)
+	if state(11) != "done" || indexCalls != 1 || modelCalls.Load() != beforeModels ||
+		!strings.Contains(searchReply, "synthetic source") || !strings.Contains(searchReply, "https://t.me/c/") {
+		t.Fatal("index search retried or called the model, or did not return a verified source")
+	}
+	in(12, 66, "/search news synthetic")
+	flood.Store(true)
+	beforeSend := sends.Load()
+	process()
+	if state(12) != "pending" || indexCalls != 2 {
+		t.Fatal("index reply did not enter retry before enrollment changed")
+	}
+	indexRevision++
+	process()
+	if state(12) != "rejected" || indexCalls != 2 || sends.Load() != beforeSend {
+		t.Fatal("saved index reply was delivered after the enrollment revision changed")
+	}
 	_, err = r.linkedActor(ctx, ten.ID, co.ID, 88)
 	if err != nil {
 		t.Fatal(err)

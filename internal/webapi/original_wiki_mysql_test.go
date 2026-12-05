@@ -153,6 +153,11 @@ func testOriginalWikiWebReplicas(t *testing.T, withObjects bool) {
 	must(base.ConfigureChannel(ctx, ch.ID, settings, "fixture"))
 	page := seedWebAPIPublishedPage(t, base, ch.ID, "fixture", "text", 101)
 	call(first, "GET", "/wiki", nil, nil, "", 200)
+	news := call(first, "GET", publicNewsFeedPath+"?mode=latest", nil, nil, "", 200)
+	newsETag := news.Header().Get("ETag")
+	if newsETag == "" || !strings.Contains(news.Body.String(), page.pageID) {
+		t.Fatal("existing published article missing from the news feed", news.Body.String())
+	}
 	call(second, "GET", "/wiki/"+ch.ID+"/"+page.pageID, nil, nil, "", 200)
 	pagePath := "/api/public/wiki/channels/" + ch.ID + "/pages/" + page.pageID
 	w := call(first, "GET", pagePath, nil, nil, "", 200)
@@ -308,6 +313,10 @@ func testOriginalWikiWebReplicas(t *testing.T, withObjects bool) {
 	_, e = repo.BindManagedChat(otherCtx, otherCid, -1000000864213, tenant.ChatTypeChannel, "foreign", "")
 	must(e)
 	call(second, "GET", pagePath, nil, nil, etag, 404)
+	news = call(second, "GET", publicNewsFeedPath+"?mode=latest", nil, nil, newsETag, 200)
+	if strings.Contains(news.Body.String(), page.pageID) {
+		t.Fatal("foreign channel article visible in the news feed")
+	}
 	w = call(first, "GET", "/api/public/wiki/channels", nil, nil, "", 200)
 	if strings.Contains(w.Body.String(), ch.ID) {
 		t.Fatal("foreign channel visible in directory")

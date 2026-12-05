@@ -440,6 +440,10 @@ func runBot(
 	external := webapi.OpenIntegrations(cfg, manager.PlatformDB())
 	platformTask(func() error { external.Run(runCtx, logger); return nil })
 	archive := knowledgearchive.NewStore(manager.ScopedDB(), database.DialectMySQL).WithChangeHook(workflows.ArchiveChanged).WithChangeHook(external.ArchiveChanged)
+	if channelProjector := openChannelProjector(cfg, manager.PlatformDB(), logger); channelProjector != nil {
+		archive = archive.WithSourceCapture(channelProjector.CaptureSince, channelProjector.Observe)
+		platformTask(func() error { channelProjector.Run(runCtx, logger); return nil })
+	}
 	platformDeps := webapi.Deps{Config: cfg, DB: manager, Cache: cache, RateGate: sharedcache.RateGate(cache, manager.DB, cfg.IsSaaSMode() || cfg.MultiReplicaEnabled()),
 		Context: runCtx, TenantRepo: tenantRepo, DirectBotAPI: directBot, Integrations: external, Workflows: workflows, Agents: agents, Billing: billingSvc, Payments: payments,
 		KnowledgeArchive: archive, MediaAssets: mediaStore, WikiMediaStatus: store.MediaProgress, SubmissionReviews: reviews,

@@ -25,15 +25,27 @@ var ErrArchiveChatUnavailable = errors.New("archive channel is no longer bound")
 var ErrInvalidMutation = errors.New("invalid channel archive mutation")
 
 type Store struct {
-	onPause  func(context.Context, *database.TenantTx, tenant.ManagedChat) error
-	onChange func(context.Context, *database.TenantTx, tenant.ManagedChat, int64, int64, bool) error
-	db       *database.ScopedDB
-	dialect  database.Dialect
-	now      func() time.Time
+	onPause      func(context.Context, *database.TenantTx, tenant.ManagedChat) error
+	onChange     func(context.Context, *database.TenantTx, tenant.ManagedChat, int64, int64, bool) error
+	captureSince func(context.Context, *database.TenantTx, tenant.ManagedChat) (int64, error)
+	onCapture    func(context.Context, *database.TenantTx, tenant.ManagedChat, int64, int64, bool) error
+	db           *database.ScopedDB
+	dialect      database.Dialect
+	now          func() time.Time
 }
 
 func NewStore(db *database.ScopedDB, dialect database.Dialect) *Store {
 	return &Store{db: db, dialect: dialect, now: time.Now}
+}
+
+// WithSourceCapture permits authorized index enrollment to use the same
+// source history while keeping the private archive's UI settings separate.
+// The callback returns the earliest admitted Telegram publication second.
+func (s *Store) WithSourceCapture(since func(context.Context, *database.TenantTx, tenant.ManagedChat) (int64, error), change func(context.Context, *database.TenantTx, tenant.ManagedChat, int64, int64, bool) error) *Store {
+	clone := *s
+	clone.captureSince = since
+	clone.onCapture = change
+	return &clone
 }
 
 // WithChangeHook publishes accepted changes in the same transaction as their source revision.
@@ -243,7 +255,7 @@ func (s *Store) apply(ctx context.Context, chat tenant.ManagedChat, pts, updateI
 	}
 	// Common path for channels without an archive avoids acquiring locks.
 	_, exists, err := readState(ctx, s.db, chat)
-	if err != nil || !exists {
+	if err != nil || (!exists && s.captureSince == nil) {
 		return err
 	}
 	return s.db.WithTenantTx(ctx, nil, func(tx *database.TenantTx) error {
@@ -251,8 +263,32 @@ func (s *Store) apply(ctx context.Context, chat tenant.ManagedChat, pts, updateI
 			return err
 		}
 		state, exists, err := readState(ctx, tx, chat)
-		if err != nil || !exists {
+		if err != nil {
 			return err
+		}
+		privateObserved := state.Enabled || state.EnabledSince > 0
+		captureOnly := false
+		if !state.Enabled && s.captureSince != nil {
+			since, err := s.captureSince(ctx, tx, chat)
+			if err != nil {
+				return err
+			}
+			if since > 0 {
+				if !exists {
+					_, err := tx.ExecContext(ctx, `INSERT INTO private_knowledge_archives
+						(tenant_id,community_id,managed_chat_id,enabled,enabled_since,revision) VALUES (?,?,?,FALSE,0,0)`,
+						chat.TenantID, chat.CommunityID, chat.ID)
+					if err != nil {
+						return err
+					}
+					exists = true
+				}
+				state.Enabled, state.EnabledSince = true, since
+				captureOnly = true
+			}
+		}
+		if !exists {
+			return nil
 		}
 		next := state.Revision + 1
 		applied := false
@@ -261,8 +297,13 @@ func (s *Store) apply(ctx context.Context, chat tenant.ManagedChat, pts, updateI
 			if err != nil {
 				return err
 			}
-			if changed && s.onChange != nil {
+			if changed && privateObserved && !captureOnly && s.onChange != nil {
 				if err := s.onChange(ctx, tx, chat, change.MessageID, next, change.Deleted || change.Text == ""); err != nil {
+					return err
+				}
+			}
+			if changed && s.onCapture != nil {
+				if err := s.onCapture(ctx, tx, chat, change.MessageID, next, change.Deleted || change.Text == ""); err != nil {
 					return err
 				}
 			}

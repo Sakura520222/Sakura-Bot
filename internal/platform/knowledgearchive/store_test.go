@@ -4,6 +4,7 @@
 package knowledgearchive
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path/filepath"
@@ -58,6 +59,56 @@ func TestArchiveLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	exerciseArchive(t, db, database.DialectSQLite, chat)
+}
+
+func TestSourceCaptureUsesIndependentEnrollment(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "fixture.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(fixtureDDL); err != nil {
+		t.Fatal(err)
+	}
+	chat := tenant.ManagedChat{TenantID: "owner", CommunityID: "community", ID: "asset", TelegramChatID: -1002000333444, ChatType: tenant.ChatTypeChannel, Enabled: true}
+	if _, err := db.Exec(`INSERT INTO managed_chats (id, tenant_id, community_id, telegram_chat_id, chat_type, enabled)
+		VALUES (?, ?, ?, ?, 'channel', TRUE)`, chat.ID, chat.TenantID, chat.CommunityID, chat.TelegramChatID); err != nil {
+		t.Fatal(err)
+	}
+	var since int64
+	var indexed []int64
+	store := NewStore(database.NewScopedDB(db), database.DialectSQLite).
+		WithChangeHook(func(context.Context, *database.TenantTx, tenant.ManagedChat, int64, int64, bool) error {
+			t.Error("index-only capture invoked private archive integrations")
+			return nil
+		}).WithSourceCapture(func(context.Context, *database.TenantTx, tenant.ManagedChat) (int64, error) {
+		return since, nil
+	}, func(_ context.Context, _ *database.TenantTx, _ tenant.ManagedChat, message int64, _ int64, _ bool) error {
+		indexed = append(indexed, message)
+		return nil
+	})
+	ctx := tenant.WithContext(t.Context(), tenant.Context{TenantID: chat.TenantID})
+	apply := func(id, publish int64) {
+		t.Helper()
+		if err := store.Apply(ctx, chat, id, []Mutation{{MessageID: id, PublishedAt: publish, Text: "channel post"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(1, 100)
+	since = 105
+	apply(2, 104)
+	apply(3, 106)
+	since = 0
+	apply(4, 107)
+	state, err := store.State(ctx, chat)
+	if err != nil || state.Enabled || state.EnabledSince != 0 || state.Revision != 1 {
+		t.Fatalf("capture changed the private archive settings: %+v %v", state, err)
+	}
+	page, err := store.List(ctx, chat, Cursor{}, 10)
+	if err != nil || len(page.Items) != 1 || page.Items[0].MessageID != 3 || len(indexed) != 1 || indexed[0] != 3 {
+		t.Fatalf("unexpected capture history %+v, projected %v: %v", page, indexed, err)
+	}
 }
 
 func exerciseArchive(t *testing.T, db *sql.DB, dialect database.Dialect, chat tenant.ManagedChat) {

@@ -8,7 +8,7 @@
     ></div>
     <div class="wiki-columns">
       <header class="wiki-navigation">
-        <RouterLink to="/wiki" class="wiki-brand">Sakura Wiki</RouterLink>
+        <RouterLink to="/wiki" class="wiki-brand">Sakura 资讯</RouterLink>
         <nav class="wiki-navigation-links" aria-label="站点导航">
           <RouterLink v-for="entry in navigation" :key="entry.label" :to="entry.to"
             :aria-current="entry.active ? 'page' : undefined">{{ entry.label }}</RouterLink>
@@ -121,7 +121,7 @@ const backTitle = computed(() => {
 });
 const isDirectory = computed(() => route.name === "WikiHome" && route.query.tab === "channels");
 const navigation = computed(() => [
-  { label: "首页", to: "/wiki", active: route.name === "WikiHome" && !isDirectory.value },
+  { label: "资讯", to: "/wiki", active: route.name === "WikiHome" && !isDirectory.value },
   { label: "探索", to: "/wiki/search", active: route.name === "WikiGlobalSearch" },
   { label: "频道", to: "/wiki?tab=channels", active: isDirectory.value },
   { label: "收藏", to: "/wiki/bookmarks", active: route.name === "WikiBookmarks" },
@@ -190,7 +190,7 @@ watch(
   () => route.fullPath,
   () => {
     if (route.name !== "WikiArticle") {
-      document.title = "Sakura Wiki · 频道知识百科";
+      document.title = "Sakura 资讯";
     }
     let canonical = document.querySelector<HTMLLinkElement>(
       'link[rel="canonical"]',
@@ -209,7 +209,7 @@ watch(
       description.name = "description";
       document.head.append(description);
     }
-    description.content = "频道百科、条目搜索、知识地图和更新记录。";
+    description.content = "浏览公开频道资讯、搜索文章和查看更新记录。";
   },
   { immediate: true },
 );

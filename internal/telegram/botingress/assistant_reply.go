@@ -31,7 +31,13 @@ type savedReply struct {
 	text           string
 	refs           []knowledgearchive.Source
 	part, count    int
+	indexRevision  int64
 	awaitingLedger bool
+}
+
+type assistantIndexEvidence struct {
+	Sources  []knowledgearchive.Source `json:"sources"`
+	Revision int64                     `json:"index_revision"`
 }
 
 func (r *Runtime) assistantRequestKey(e entry) string {
@@ -70,10 +76,16 @@ func (r *Runtime) loadReply(ctx context.Context, e entry) (savedReply, bool, err
 	} else if data == assistantBilledReply {
 		return out, true, errInvalidAssistantReply
 	}
-	if err = json.Unmarshal([]byte(src), &out.refs); err != nil {
+	if e.body.Command == "search" && !callID.Valid && strings.HasPrefix(src, "{") {
+		var evidence assistantIndexEvidence
+		if err := json.Unmarshal([]byte(src), &evidence); err != nil || evidence.Revision <= 0 || len(evidence.Sources) == 0 {
+			return out, true, errInvalidAssistantReply
+		}
+		out.refs, out.indexRevision = evidence.Sources, evidence.Revision
+	} else if err = json.Unmarshal([]byte(src), &out.refs); err != nil {
 		return out, true, errInvalidAssistantReply
 	}
-	if callID.Valid && len(out.refs) == 0 {
+	if callID.Valid && len(out.refs) == 0 || e.body.Command == "search" && len(out.refs) > 0 && out.indexRevision <= 0 {
 		return out, true, errInvalidAssistantReply
 	}
 	if data == assistantShardedReply || data == assistantBilledReply {
@@ -229,9 +241,21 @@ func (r *Runtime) writeReply(ctx context.Context, exec func(context.Context, str
 }
 
 func (r *Runtime) storeReply(ctx context.Context, e entry, text string, refs []knowledgearchive.Source) (savedReply, error) {
+	return r.storeReplyWithIndexRevision(ctx, e, text, refs, 0)
+}
+
+func (r *Runtime) storeReplyWithIndexRevision(ctx context.Context, e entry, text string, refs []knowledgearchive.Source, indexRevision int64) (savedReply, error) {
 	out, err := prepareAssistantReply(text, refs, false)
 	if err != nil {
 		return savedReply{}, err
+	}
+	if indexRevision > 0 {
+		evidence, err := json.Marshal(assistantIndexEvidence{Sources: out.reply.refs, Revision: indexRevision})
+		if err != nil {
+			return savedReply{}, err
+		}
+		out.evidence = string(evidence)
+		out.reply.indexRevision = indexRevision
 	}
 	db := r.db.Raw()
 	if len(out.parts) == 0 {

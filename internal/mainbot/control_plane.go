@@ -79,6 +79,10 @@ func runHostedRole(ctx context.Context, cfg *config.Config, serve, tasks bool) e
 	workflows := automation.New(manager.PlatformDB(), database.DialectMySQL, billingSvc.AdmitWorkflow)
 	external := webapi.OpenIntegrations(cfg, manager.PlatformDB())
 	archive := knowledgearchive.NewStore(manager.ScopedDB(), database.DialectMySQL).WithChangeHook(workflows.ArchiveChanged).WithChangeHook(external.ArchiveChanged)
+	channelProjector := openChannelProjector(cfg, manager.PlatformDB(), slog.Default())
+	if channelProjector != nil {
+		archive = archive.WithSourceCapture(channelProjector.CaptureSince, channelProjector.Observe)
+	}
 	mediaStore, err := mediaassets.Open(cfg, manager.PlatformDB(), database.DialectMySQL)
 	if err != nil {
 		return err
@@ -132,6 +136,9 @@ func runHostedRole(ctx context.Context, cfg *config.Config, serve, tasks bool) e
 		group.Go(func() error { billingSvc.RunPlanGrants(runCtx, slog.Default()); return nil })
 		if index != nil {
 			group.Go(func() error { index.RunArchiveWorker(runCtx, slog.Default()); return nil })
+		}
+		if channelProjector != nil {
+			group.Go(func() error { channelProjector.Run(runCtx, slog.Default()); return nil })
 		}
 		group.Go(func() error { deps.Agents.RunWorker(runCtx, slog.Default()); return nil })
 		group.Go(func() error { deps.SharedKnowledge.Run(runCtx, slog.Default()); return nil })

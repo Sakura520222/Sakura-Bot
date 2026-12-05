@@ -1,14 +1,14 @@
 <template>
   <div class="wiki-view">
     <header class="wiki-page-heading" :class="{ 'wiki-home-feed-heading': tab !== 'channels' }">
-      <h1>{{ tab === "channels" ? "频道目录" : "频道百科" }}</h1>
+      <h1>{{ tab === "channels" ? "频道目录" : "资讯" }}</h1>
       <button v-if="tab === 'recommended'" @click="refresh = Date.now()">换一批</button>
     </header>
     <nav v-if="tab !== 'channels'" class="wiki-feed-tabs" aria-label="首页栏目">
       <RouterLink v-for="entry in tabs" :key="entry.id" :to="{ name: 'WikiHome', query: { tab: entry.id === 'recommended' ? undefined : entry.id } }"
         :aria-current="tab === entry.id ? 'page' : undefined">{{ entry.label }}</RouterLink>
     </nav>
-    <WikiFeed v-if="tab !== 'channels'" :url="feedUrl" :manual-refresh="tab === 'recommended'" :item-key="(item: WikiCard) => item.id" label="公开知识信息流">
+    <WikiFeed v-if="tab !== 'channels'" :url="feedUrl" :item-key="(item: WikiCard) => item.id" label="公开资讯" empty-title="暂无公开资讯">
       <template #default="{ item }"><WikiFeedCard :item="item" /></template>
     </WikiFeed>
     <template v-else>
@@ -49,7 +49,7 @@ const tabs = [
   { id: "latest", label: "最新" },
 ];
 const tab = computed(() => route.query.tab === "latest" || route.query.tab === "channels" ? route.query.tab : "recommended");
-const feedUrl = computed(() => wikiUrl("/feed", { mode: tab.value, refresh: tab.value === "recommended" ? refresh.value || undefined : undefined }));
+const feedUrl = computed(() => wikiUrl("/news", { mode: tab.value, refresh: tab.value === "recommended" ? refresh.value || undefined : undefined }));
 const { data: channels, loading, error, reload } = useWikiResource<WikiChannel[]>(
   () => tab.value === "channels" ? wikiUrl("/channels") : null, publicWikiUrl, { ttlMs: 30_000 },
 );

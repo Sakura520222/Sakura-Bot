@@ -476,7 +476,7 @@ func runAssistant(ctx context.Context, stop context.CancelFunc, cfg *config.Conf
 	disp.Commands = commands
 
 	// set_my_commands 16 条（qa_bot.py:950-967；失败仅记日志不退出，R18）。
-	registerBotCommands(ctx, qaBot, logger)
+	registerBotCommands(ctx, qaBot, logger, account != nil && account.runtime.AssistantIndexSearchEnabled())
 
 	if cfg.QAUsesWebhook() {
 		detachQA, err = account.runtime.AttachQAConsumer(ctx, dbMgr.QABillingRuntimeID(), disp.HandleWebhookUpdate)
@@ -581,8 +581,8 @@ func applyMemoryLimit(cfg *config.Config, logger *slog.Logger) {
 // registerBotCommands 注册命令菜单（qa_bot.py:950-967 清单与文案逐字对齐；
 // appeal 三条走 i18n）。失败仅记日志不退出（qa_bot.py:969-973，R18）。
 // 调用带 5s 超时（对齐 PTB 默认请求超时，避免启动期挂死）。
-func registerBotCommands(ctx context.Context, b *bot.Bot, logger *slog.Logger) {
-	cmds := botCommandsList()
+func registerBotCommands(ctx context.Context, b *bot.Bot, logger *slog.Logger, indexSearch bool) {
+	cmds := botCommandsList(indexSearch)
 	callCtx, cancel := context.WithTimeout(ctx, tg.DefaultAPITimeout)
 	defer cancel()
 	if _, err := b.SetMyCommands(callCtx, &bot.SetMyCommandsParams{Commands: cmds}); err != nil {
@@ -593,12 +593,16 @@ func registerBotCommands(ctx context.Context, b *bot.Bot, logger *slog.Logger) {
 	logger.Info(fmt.Sprintf("问答Bot命令菜单注册完成，共 %d 个命令", len(cmds)))
 }
 
-// botCommandsList 构造 16 条命令清单（qa_bot.py:951-967 顺序与文案逐字一致；
-// appeal 三条描述经 i18n 取 appeal.command*）。
-func botCommandsList() []models.BotCommand {
-	return []models.BotCommand{
+// botCommandsList 只在词法索引检索已接入当前 Bot 时显示相应入口。
+func botCommandsList(indexSearch bool) []models.BotCommand {
+	cmds := []models.BotCommand{
 		{Command: "start", Description: "查看欢迎信息"},
-		{Command: "ask", Description: "限定指定频道查询"},
+		{Command: "ask", Description: "指定频道的 AI 搜索"},
+	}
+	if indexSearch {
+		cmds = append(cmds, models.BotCommand{Command: "search", Description: "按关键词搜索已授权频道的索引"})
+	}
+	return append(cmds, []models.BotCommand{
 		{Command: "status", Description: "查看使用配额和会话状态"},
 		{Command: "clear", Description: "清除对话记忆"},
 		{Command: "help", Description: "显示使用帮助"},
@@ -613,5 +617,5 @@ func botCommandsList() []models.BotCommand {
 		{Command: "appeal", Description: i18n.T("appeal.command", nil)},
 		{Command: "appeals", Description: i18n.T("appeal.command_history", nil)},
 		{Command: "cancel_appeal", Description: i18n.T("appeal.command_cancel", nil)},
-	}
+	}...)
 }

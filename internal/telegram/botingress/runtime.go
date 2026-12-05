@@ -44,6 +44,8 @@ type Runtime struct {
 	flows                             *automation.Store
 	redisClient                       *redis.Client
 	assistantEngine                   AssistantEngine
+	assistantIndexSearch              AssistantIndexSearch
+	assistantIndexGate                AssistantIndexGate
 	smartRewrite                      distribution.Rewrite
 	targetReader                      channelMessageReader
 	richPublisher                     nativeRichPublisher

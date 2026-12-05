@@ -97,6 +97,7 @@ func (s *Server) registerV1Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/communities/{community_id}/managed-chats/{asset_id}/permissions", s.handleV1ManagedChatPermissions)
 	mux.HandleFunc("DELETE /api/v1/communities/{community_id}/managed-chats/{asset_id}", s.handleV1RemoveManagedChat)
 	s.registerV1KnowledgeRoutes(mux)
+	s.registerChannelIndexEnrollment(mux)
 	s.registerManagedGuard(mux)
 	s.registerDistribution(mux)
 	s.registerPublications(mux)

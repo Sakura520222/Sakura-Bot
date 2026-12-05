@@ -90,6 +90,8 @@ var tenantScopedTables = map[string]struct{}{
 	"shared_knowledge_daily":          {},
 	"private_knowledge_source_clocks": {},
 	"private_archive_indexes":         {},
+	"channel_index_enrollments":       {},
+	"channel_index_projection":        {},
 	"external_source_chats":           {},
 	"channel_id_migration_map":        {},
 	"tenant_configs":                  {},

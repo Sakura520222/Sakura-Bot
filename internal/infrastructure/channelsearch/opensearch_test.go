@@ -1,0 +1,84 @@
+// Copyright 2026 Sakura-Bot
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package channelsearch
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/tenant"
+)
+
+func TestOpenSearchScopedReferencesAndTombstones(t *testing.T) {
+	scope := Scope{TenantID: "tenant", CommunityID: "community", AssetID: "asset", Generation: 515}
+	ctx := tenant.WithContext(t.Context(), tenant.Context{TenantID: scope.TenantID})
+	ref := Reference{Scope: scope, MessageID: 744, Revision: 12}
+	postTime := time.Date(2026, 11, 30, 23, 59, 59, 0, time.UTC).Unix()
+	var crossScope atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(500)
+			return
+		}
+		switch r.URL.Path {
+		case "/sakura-index-2026-11":
+			if r.Method != http.MethodPut || !strings.Contains(string(payload), `"analyzer":"cjk"`) || !strings.Contains(string(payload), `"sakura-index-write-2026-11"`) {
+				t.Errorf("unexpected partition request %s %s", r.Method, payload)
+			}
+			_, _ = io.WriteString(w, `{"acknowledged":true}`)
+		case "/_bulk":
+			if r.URL.Query().Get("require_alias") != "true" || !strings.Contains(string(payload), `"version_type":"external"`) ||
+				!strings.Contains(string(payload), `"_index":"sakura-index-write-2026-11"`) || !strings.Contains(string(payload), `"deleted":true`) ||
+				strings.Contains(string(payload), "previously deleted text") {
+				t.Errorf("unexpected bulk action %s %s", r.URL, payload)
+			}
+			_, _ = io.WriteString(w, `{"items":[{"index":{"status":409,"error":{"type":"version_conflict_engine_exception"}}}]}`)
+		case "/sakura-index-read/_search":
+			for _, required := range []string{`"tenant_id":"tenant"`, `"community_id":"community"`, `"asset_id":"asset"`, `"generation":515`, `"deleted":false`, `"handles":"@testchannel"`} {
+				if !strings.Contains(string(payload), required) {
+					t.Errorf("missing scoped filter %s in %s", required, payload)
+				}
+			}
+			if r.URL.Query().Get("allow_partial_search_results") != "false" {
+				t.Error("partial results are enabled")
+			}
+			result := ref
+			if crossScope.Load() {
+				result.Generation = 510
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"hits": map[string]any{"hits": []map[string]any{{"_id": result.documentID(), "_source": result}}}})
+		default:
+			t.Errorf("unexpected index call %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	index, err := NewOpenSearch(srv.URL, "sakura-index", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = index.EnsurePartition(ctx, postTime); err != nil {
+		t.Fatal(err)
+	}
+	doc := Document{Reference: ref, PublishedAt: postTime, Deleted: true, Text: "previously deleted text"}
+	if err = index.Write(ctx, scope, []Document{doc}); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := index.Search(ctx, scope, "@TestChannel", 10)
+	if err != nil || len(hits) != 1 || hits[0] != ref {
+		t.Fatalf("scoped hit=%v err=%v", hits, err)
+	}
+	crossScope.Store(true)
+	if hits, err = index.Search(ctx, scope, "@TestChannel", 10); err == nil || len(hits) != 0 {
+		t.Fatal("search accepted an earlier enrollment generation")
+	}
+}

@@ -119,7 +119,7 @@ func pollingCommand(m *message) (string, int64) {
 	}
 	word, tail := commandWord(m.Text)
 	name, _, _ := strings.Cut(word, "@")
-	if name != "/ask" && name != "/summary" && name != "/help" && name != "/guard_review" {
+	if name != "/ask" && name != "/search" && name != "/summary" && name != "/help" && name != "/guard_review" {
 		return "", 0
 	}
 	if m.Chat.Type == "private" {

@@ -328,7 +328,7 @@ watch([selectedRevision, () => data.value?.revision_id, () => data.value?.public
 });
 watchEffect(() => {
   if (!data.value) return;
-  document.title = `${data.value.title} · Sakura Wiki`;
+  document.title = `${data.value.title} · Sakura 资讯`;
   document.querySelector<HTMLLinkElement>('link[rel="canonical"]')?.setAttribute("href", new URL(data.value.url, location.origin).href);
 });
 watch([data, visibleCount], () => {

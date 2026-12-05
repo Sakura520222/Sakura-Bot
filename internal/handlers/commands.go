@@ -31,6 +31,7 @@ import (
 
 	"github.com/Sakura520222/Sakura-Bot/internal/contracts"
 	"github.com/Sakura520222/Sakura-Bot/internal/engine"
+	"github.com/Sakura520222/Sakura-Bot/internal/i18n"
 	"github.com/Sakura520222/Sakura-Bot/internal/llm"
 	"github.com/Sakura520222/Sakura-Bot/internal/media"
 	"github.com/Sakura520222/Sakura-Bot/internal/qauser"
@@ -382,6 +383,8 @@ func (c *Commands) Route(ctx context.Context, upd *models.Update) {
 			c.ViewPersona(ctx, upd)
 		case "ask":
 			c.Ask(ctx, upd)
+		case "search":
+			c.replyPlain(ctx, msg, i18n.Text(ctx, "assistant.index_unavailable", nil))
 		case "listchannels":
 			c.ListChannels(ctx, upd)
 		case "subscribe":

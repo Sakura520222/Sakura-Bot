@@ -28,6 +28,7 @@ import (
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/automation"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/billing"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/breakglass"
+	"github.com/Sakura520222/Sakura-Bot/internal/platform/channelindex"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/distribution"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/edgerelay"
 	"github.com/Sakura520222/Sakura-Bot/internal/platform/identity"
@@ -55,6 +56,7 @@ import (
 
 // Deps contains the services owned by the main Bot process.
 type Deps struct {
+	ChannelIndex              *channelindex.Store
 	BusinessRoles             *rolegrants.Store
 	WikiDomainLookup          func(context.Context, string) ([]string, error)
 	WikiSpaces                *wikispaces.Store
@@ -188,6 +190,9 @@ func New(deps Deps) *Server {
 		deployMode = netpolicy.DeployModeSaaS
 	}
 	if deps.DB != nil && deps.DB.DB != nil {
+		if deps.ChannelIndex == nil {
+			deps.ChannelIndex = channelindex.New(deps.DB.PlatformDB(), database.DialectMySQL)
+		}
 		if deps.BreakGlass == nil && deps.Config != nil && deps.Config.IsSaaSMode() {
 			deps.BreakGlass = breakglass.New(deps.DB.PlatformDB(), database.DialectMySQL, nil)
 		}
@@ -364,6 +369,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /metrics", s.prometheus)
 	s.registerV1Routes(mux)
+	s.registerPublicNewsRoutes(mux)
 	if s.deps.ControlPlane {
 		mux.HandleFunc("GET /api/health", s.handleHealth)
 		s.registerModelPoolRoutes(mux)

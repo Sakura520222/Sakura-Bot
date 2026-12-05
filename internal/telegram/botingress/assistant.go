@@ -105,7 +105,8 @@ func (r *Runtime) routeAssistant(ctx context.Context, m *message) (string, strin
 	text := strings.TrimSpace(m.Text)
 	cmd, tail := commandWord(text)
 	name, mention, mentioned := strings.Cut(cmd, "@")
-	if name != "/ask" && name != "/summary" && name != "/help" {
+	question := name == "/ask" || name == "/search"
+	if !question && name != "/summary" && name != "/help" {
 		return "", "", task{}, nil
 	}
 	if mentioned {
@@ -161,7 +162,7 @@ func (r *Runtime) routeAssistant(ctx context.Context, m *message) (string, strin
 		return "assistant", chat.TenantID, t, nil
 	}
 	alias, q := commandWord(tail)
-	if !aliasRE.MatchString(alias) || name == "/ask" && (q == "" || len(q) > 4096) || name == "/summary" && q != "" {
+	if !aliasRE.MatchString(alias) || question && (q == "" || len(q) > 4096) || name == "/summary" && q != "" {
 		return "assistant", chat.TenantID, t, nil
 	}
 	ctx = tenant.WithContext(ctx, tenant.Context{TenantID: chat.TenantID, CommunityID: chat.CommunityID})
@@ -170,7 +171,7 @@ func (r *Runtime) routeAssistant(ctx context.Context, m *message) (string, strin
 		return "", "", task{}, err
 	}
 	for _, g := range gs {
-		if g.Current && m.Date >= g.GrantedAt && m.Thread >= 0 && g.Alias == alias && (name == "/ask" && g.Ask || name == "/summary" && g.Summary) {
+		if g.Current && m.Date >= g.GrantedAt && m.Thread >= 0 && g.Alias == alias && (question && g.Ask || name == "/summary" && g.Summary) {
 			t.Command = strings.TrimPrefix(name, "/")
 			t.Alias = g.Alias
 			t.GrantVersion = g.Version
@@ -284,7 +285,7 @@ func (r *Runtime) assistantGrant(ctx context.Context, e entry) (AssistantGrant, 
 			break
 		}
 	}
-	if g.Version == "" || e.body.Command == "summary" && !g.Summary || e.body.Command == "ask" && !g.Ask {
+	if g.Version == "" || !(assistantQuestion(e.body.Command) && g.Ask || e.body.Command == "summary" && g.Summary) {
 		return g, tc, ErrAssistantGrant
 	}
 	right, err := r.liveMember(ctx, g.GroupChat, e.body.User)
@@ -325,7 +326,11 @@ func (r *Runtime) runAssistant(parent context.Context, e entry) error {
 	defer close(stop)
 	go r.keepAssistantLease(ctx, e, cancel, stop)
 	if e.body.Command == "help" {
-		return r.genericReply(ctx, parent, e, "assistant.help")
+		key := "assistant.help"
+		if r.AssistantIndexSearchEnabled() {
+			key = "assistant.help_search"
+		}
+		return r.genericReply(ctx, parent, e, key)
 	}
 	g, tc, err := r.assistantGrant(ctx, e)
 	if err != nil {
@@ -336,6 +341,9 @@ func (r *Runtime) runAssistant(parent context.Context, e entry) error {
 	}
 	ctx = tenant.WithContext(ctx, tc)
 	reply, exists, err := r.loadReply(ctx, e)
+	if !exists && err == nil && e.body.Command == "search" {
+		return r.runAssistantIndexSearch(ctx, parent, e, g, tc)
+	}
 	if !exists && err == nil {
 		claimed, waiting, err := r.assistantAccounting(ctx, e)
 		if err != nil {
@@ -463,7 +471,7 @@ func (r *Runtime) deliverAssistant(ctx, parent context.Context, e entry, reply s
 			}
 			return r.retry(parent, e)
 		}
-		sources, err := r.archive.ChannelSources(knowledgearchive.ForTelegram(tenant.WithContext(ctx, tc)), g.channel(), g.ChannelVersion, e.body.Command == "ask", len(reply.refs), reply.refs)
+		sources, err := r.archive.ChannelSources(knowledgearchive.ForTelegram(tenant.WithContext(ctx, tc)), g.channel(), g.ChannelVersion, assistantQuestion(e.body.Command), len(reply.refs), reply.refs)
 		if err != nil || len(sources) != len(reply.refs) {
 			if err != nil && !errors.Is(err, knowledgearchive.ErrNoSources) && !errors.Is(err, knowledgearchive.ErrChannelAIDisabled) {
 				return r.retry(parent, e)
@@ -501,7 +509,7 @@ func (r *Runtime) sendAssistantPart(ctx, parent context.Context, e entry, reply 
 		args["message_thread_id"] = e.body.Topic
 	}
 	var receipt messageReceipt
-	err = r.sendUnderGrant(ctx, e, reply.refs, args, &receipt)
+	err = r.sendUnderGrant(ctx, e, reply, args, &receipt)
 	if err != nil {
 		if errors.Is(err, ErrAssistantGrant) {
 			return r.finish(parent, e, "rejected")

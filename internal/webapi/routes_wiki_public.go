@@ -196,7 +196,7 @@ func (s *Server) publicWikiProfile(w http.ResponseWriter, r *http.Request) {
 	s.wikiResponse(w, data, err, data != nil)
 }
 
-func (s *Server) publicWikiFeed(w http.ResponseWriter, r *http.Request) {
+func publicWikiFeedOptions(w http.ResponseWriter, r *http.Request) (wiki.FeedOptions, bool) {
 	q := wikiQuery{request: r}
 	opts := wiki.FeedOptions{
 		Mode:  q.enum("mode", "latest", "latest", "recommended", "search"),
@@ -205,7 +205,11 @@ func (s *Server) publicWikiFeed(w http.ResponseWriter, r *http.Request) {
 		After: q.date("after"), Before: q.date("before"),
 		Cursor: q.text("cursor", "", 512), Limit: q.number("limit", 20, 1, 50),
 	}
-	if q.valid(w) {
+	return opts, q.valid(w)
+}
+
+func (s *Server) publicWikiFeed(w http.ResponseWriter, r *http.Request) {
+	if opts, valid := publicWikiFeedOptions(w, r); valid {
 		data, err := s.deps.WikiReader.Feed(r.Context(), opts)
 		s.wikiResponse(w, data, err, data != nil)
 	}

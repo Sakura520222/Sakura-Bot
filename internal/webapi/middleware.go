@@ -62,7 +62,7 @@ func IsPublicWikiReadRequest(method, path string) bool {
 	if method != http.MethodGet && method != http.MethodHead {
 		return false
 	}
-	return publicWikiRouteRE.MatchString(path) || wikiPreviewRE.MatchString(path) || isPublicWikiSpacePath(path)
+	return path == publicNewsFeedPath || publicWikiRouteRE.MatchString(path) || wikiPreviewRE.MatchString(path) || isPublicWikiSpacePath(path)
 }
 
 // IsWikiFirstPartyCookieRequest 判断请求是否属于第一方 Cookie 保护的 Wiki 账户/助手/社区路径。
