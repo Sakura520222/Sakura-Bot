@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `a9830ab03e95`（V82，见 §5.139）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `2bf5a13eab60`（V82，见 §5.140）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
 >
-> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点见 §5.139，V82 迁移演练见 §5.136，完整应用回切演练见 §5.122。
+> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点见 §5.140，V82 迁移演练见 §5.136，完整应用回切演练见 §5.122。
 
 ---
 
@@ -1474,6 +1474,13 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - 审批和重试须携带页面返回的 `expected_step`。服务端在分区及运行行锁内复核步骤，过期请求返回 409，WebUI 刷新状态。取消当前失败队首后会放行同分区下一条；失败记录保留供核查。缺少固定版本或当前版本定义时写入 `definition_unavailable` 死信，等待管理员处置。
 - 在 `server` 通过七项定向 MySQL 回归、全仓租户 SQL 检查、四项 WebUI 路由和语言检查及生产构建。覆盖超过 50 条后续提交、26 个阻塞分区分页、跨租户和社区拒绝、旧审批请求冲突、缺失版本后的限域恢复和同分区保序。生产切换前现有阻塞队首为零，恢复动作在隔离库验证。旧版和候选的入口 HTML 均引用一个脚本、两个预加载模块。日志位于 `/root/sakura-v82-workflow-recovery.S8Njkc/`。
 - 2026-12-05 16:07（北京时间）核实原生产服务运行 `sakura-bot:saas-inplace-next-eee38aa98454`，镜像 ID `sha256:4001e1e4cafdd638f65d134763ef143b8bbd56f5a92eb7e53194a1be61de414c`，运行版本 `a9830ab03e9588da2c98535705a8d49a0ff45b275e6e6174372762f674d82359`，数据库 V82。生产登录和入口脚本返回 200，MySQL、Redis、Qdrant 就绪，容器重启 0 次，主 Bot 上游待投递为零，QA Worker 活跃。回滚点位于 `/root/Sakura-Bot/backups/workflow-recovery-v82-z_7k3ki7`，验证容器和作业已退出。
+
+## 5.140 历史频道身份与公开 Wiki 归属
+
+- 总结查询优先核对规范 Telegram 频道 ID。用户名被复用时，已归属其他频道的总结不会因相同旧文本混入结果。未回填的记录保留无歧义时的兼容查询，私有邀请链接须大小写精确匹配。频道回填复核管理员确认过的资产 UUID。解绑后同一 Telegram 频道重新绑定会产生新资产；旧确认进入冲突状态，等待再次确认。
+- 原 Wiki 的目录、内容与媒体，以及主 Bot 兼容入口复核原租户的有效绑定。已记录绑定的频道解绑后不可通过旧入口恢复，未绑定的历史频道保留兼容路径。该检查应用于独立 SaaS 控制面和原地内嵌 SaaS。
+- 停用或填错自定义域的主站配置时，已登记的 Wiki 域名仍隔离控制台。HTTP 存活探针和经 Bearer 鉴权的指标继续可用。生产当前没有自定义 Wiki 域名，功能在隔离 MySQL 和合成域名上验收。十项定向后端回归和全仓租户 SQL 检查通过，日志位于 `/root/sakura-v82-channel-scope.TjlVEC/`。
+- 2026-12-05 16:34（北京时间）核实原生产服务运行 `sakura-bot:saas-inplace-next-a2b0bd2073ce`，镜像 ID `sha256:d4b5f763a1620f34485acbf85ebd11fbbedba0c03a9544fed9baabe2b72fade3`，运行版本 `2bf5a13eab6082c616a590ae30971f05eb3b78e7c1a5975ad47a70dbd2c7c25e`，数据库 V82。公网登录和入口脚本返回 200，回环和公网均列出 6 个旧公开 Wiki 频道。MySQL、Redis、Qdrant 就绪，容器重启 0 次。主 Bot 上游待投递为零，QA Worker 活跃。回滚点位于 `/root/Sakura-Bot/backups/channel-scope-v82-nrcr2dj8`，验证容器和作业已退出。
 
 ## 6. 验证命令速查（供接手者复核）
 
