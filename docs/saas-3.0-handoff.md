@@ -6,9 +6,9 @@
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `2bf5a13eab60`（V82，见 §5.140）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `47904fd33072`（V82，见 §5.142）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
 >
-> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点见 §5.140，V82 迁移演练见 §5.136，完整应用回切演练见 §5.122。
+> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点见 §5.142，V82 迁移演练见 §5.136，完整应用回切演练见 §5.122。
 
 ---
 
@@ -1495,6 +1495,10 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 新集合启用磁盘向量、磁盘 HNSW 和磁盘 payload，过滤所用的 keyword 索引沿用原配置。现有集合保持原存储布局。写入发现已有数据但缺少必要索引时会返回错误；中断初始化留下的空集合经精确计数确认后才能补索引。成功校验在一个客户端中最多缓存 128 个集合，五分钟后复验；替换同名集合须协调正在使用它的客户端。
 
 本次生产只读核对时，Qdrant 1.18.1 的集合清单为空。千万点是容量目标。验收须在隔离环境按实际维度、正文大小、过滤选择率和副本数导入，等待 HNSW 建索引，再和同数据的精确查询对照召回率、P95/P99、磁盘和内存，同时检验撤权、删除和恢复。原主 Bot 的 SQLite 向量与公开 Wiki 的 MySQL 检索仍有独立读写路径，切换它们需要迁移和权限对账。[Qdrant 1.18 集合参数](https://api.qdrant.tech/v-1-18-x/api-reference/collections/create-collection)
+
+- `62785f3` 使用真实 Qdrant 1.18.1 验证了 8192 条 1024 维合成向量。所有向量已建 HNSW，遥测确认 12 次近似图查询和 12 次精确查询。正式候选的 Recall@10 为 1.00，五组范围外近邻均未返回。该用例验证过滤与查询路径，生产容量仍须单独实测。旧 SQLite 只读盘点为 290 条总结和 24,933 条消息向量，均为 1024 维，未执行迁移。
+- `f9c0d80` 发布了社区外部 API 的 OpenAPI 契约。两种部署形态的路由测试和真实 MySQL 的外部工作流密钥撤回回归通过。公网契约返回 200，包含三条外部操作。归档的租户凭据与模型维度隔离、共享撤回、向量请求参数及租户 SQL 门禁通过。 [外部 API 契约](https://pd.firefly520.top/api/v1/external/openapi.json)
+- 已在 `server` 部署 `sakura-bot:saas-inplace-next-62785f362fe8`，镜像 ID `sha256:288b8be50d966cce39c320494e582eb8983a1bba778b1d1cb03c63a16bb4f534`，运行版本 `47904fd3307281646c8fa7a4eb822cefe53949b87adfcc9b011a3dba7bc5f973`，数据库 V82。公网登录 200，MySQL、Redis、Qdrant 就绪，容器重启 0 次，主 Bot Webhook 上游待投递为零，QA Worker 活跃。回滚点 `/root/Sakura-Bot/backups/index-contract-v82-35at_jmj`。日志 `/root/sakura-v82-index-contract.JZnefGhA/`，隔离作业、容器和网络已清理。
 
 ## 6. 验证命令速查（供接手者复核）
 
