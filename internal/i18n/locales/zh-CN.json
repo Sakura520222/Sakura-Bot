@@ -3,7 +3,7 @@
   "wikiMessageSearch.articles": "知识条目",
   "wikiMessageSearch.messages": "频道消息",
   "wikiMessageSearch.label": "搜索频道消息",
-  "wikiMessageSearch.placeholder": "输入关键词、话题标签或频道用户名",
+  "wikiMessageSearch.placeholder": "输入关键词、话题标签或 @ 提及",
   "wikiMessageSearch.submit": "搜索",
   "wikiMessageSearch.results": "频道消息搜索结果",
   "wikiMessageSearch.start": "输入关键词搜索公开频道消息",

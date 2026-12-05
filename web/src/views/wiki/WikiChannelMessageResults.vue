@@ -1,5 +1,5 @@
 <template>
-  <section :aria-label="t('wikiMessageSearch.results')" :aria-busy="loading" aria-live="polite">
+  <section class="wiki-channel-message-results" :aria-label="t('wikiMessageSearch.results')" :aria-busy="loading" aria-live="polite">
     <WikiSkeleton v-if="loading" variant="rows" />
     <WikiState v-else-if="!query.trim()" :title="t('wikiMessageSearch.start')" />
     <WikiState v-else-if="queryTooLong" variant="error" :title="t('wikiMessageSearch.tooLong')" />
@@ -7,7 +7,7 @@
       <button type="button" @click="revision++">{{ t('wikiMessageSearch.retry') }}</button>
     </WikiState>
     <template v-else-if="result">
-      <p v-if="result.partial" class="wiki-meta" role="status">
+      <p v-if="result.partial" class="wiki-meta wiki-message-feedback" role="status">
         {{ t('wikiMessageSearch.partial') }}
         <button type="button" @click="revision++">{{ t('wikiMessageSearch.retry') }}</button>
       </p>
@@ -96,6 +96,16 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.wiki-channel-message-results {
+  margin-block-start: 14px;
+}
+.wiki-message-feedback {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 0 0 8px;
+}
 .wiki-message-results {
   list-style: none;
   margin: 0;

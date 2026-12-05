@@ -3,7 +3,7 @@
   "wikiMessageSearch.articles": "Articles",
   "wikiMessageSearch.messages": "Channel posts",
   "wikiMessageSearch.label": "Search channel posts",
-  "wikiMessageSearch.placeholder": "Keywords, hashtags, or channel usernames",
+  "wikiMessageSearch.placeholder": "Keywords, hashtags, or @mentions",
   "wikiMessageSearch.submit": "Search",
   "wikiMessageSearch.results": "Channel post search results",
   "wikiMessageSearch.start": "Enter a keyword to search public channel posts",

@@ -3,7 +3,7 @@
   "wikiMessageSearch.articles": "知識條目",
   "wikiMessageSearch.messages": "頻道訊息",
   "wikiMessageSearch.label": "搜尋頻道訊息",
-  "wikiMessageSearch.placeholder": "輸入關鍵詞、主題標籤或頻道使用者名稱",
+  "wikiMessageSearch.placeholder": "輸入關鍵詞、主題標籤或 @ 提及",
   "wikiMessageSearch.submit": "搜尋",
   "wikiMessageSearch.results": "頻道訊息搜尋結果",
   "wikiMessageSearch.start": "輸入關鍵詞搜尋公開頻道訊息",

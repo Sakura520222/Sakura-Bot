@@ -5,6 +5,7 @@ package webapi
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
 	"time"
@@ -27,6 +28,10 @@ type MainIndexHistoryReader interface {
 	GetMessages(context.Context, any, []int) ([]*mtproto.IncomingMessage, error)
 }
 
+type mainIndexHistoryPublicPeerPreparer interface {
+	PreparePublicHistoryPeer(context.Context, int64, string) error
+}
+
 func (s *Server) mainIndexHistoryReader() MainIndexHistoryReader {
 	if s.deps.MainIndexHistory != nil {
 		return s.deps.MainIndexHistory
@@ -47,9 +52,19 @@ func (s *Server) verifyChannelIndexHistory(ctx context.Context, chat tenant.Mana
 		return channelindex.Enrollment{}, nil, channelindex.ErrUnavailable
 	}
 	enrollments := channelindex.New(s.deps.DB.PlatformDB(), database.DialectMySQL)
+	var verifiedUsername string
 	return verifyChannelIndexHistoryPage(ctx, chat, mainBotID, deviceTelegramID, candidateIDs,
 		func(ctx context.Context) (channelindex.Enrollment, error) {
-			return enrollments.Admit(ctx, chat, mainBotID, false, s.verifyIndexMain)
+			var proofUsername string
+			enrollment, err := enrollments.Admit(ctx, chat, mainBotID, false, func(ctx context.Context, channel, creator int64) (channelindex.MainProof, error) {
+				proof, err := s.verifyIndexMain(ctx, channel, creator)
+				proofUsername = proof.PublicUsername
+				return proof, err
+			})
+			if err == nil {
+				verifiedUsername = proofUsername
+			}
+			return enrollment, err
 		},
 		func(ctx context.Context, channel int64, ids []int) ([]*mtproto.IncomingMessage, error) {
 			if !bot.IsConnected() || bot.SelfID() != mainBotID {
@@ -57,6 +72,17 @@ func (s *Server) verifyChannelIndexHistory(ctx context.Context, chat tenant.Mana
 			}
 			call, cancel := context.WithTimeout(ctx, 12*time.Second)
 			defer cancel()
+			if preparer, ok := bot.(mainIndexHistoryPublicPeerPreparer); ok && verifiedUsername != "" {
+				if err := preparer.PreparePublicHistoryPeer(call, channel, verifiedUsername); err != nil {
+					if errors.Is(err, mtproto.ErrPublicHistoryPeer) {
+						return nil, channelindex.ErrTelegram
+					}
+					return nil, err
+				}
+				if !bot.IsConnected() || bot.SelfID() != mainBotID {
+					return nil, channelindex.ErrUnavailable
+				}
+			}
 			messages, err := bot.GetMessages(call, channel, ids)
 			if err == nil && (!bot.IsConnected() || bot.SelfID() != mainBotID) {
 				return nil, channelindex.ErrUnavailable

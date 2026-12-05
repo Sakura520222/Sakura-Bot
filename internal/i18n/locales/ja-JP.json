@@ -3,7 +3,7 @@
   "wikiMessageSearch.articles": "記事",
   "wikiMessageSearch.messages": "チャンネル投稿",
   "wikiMessageSearch.label": "チャンネル投稿を検索",
-  "wikiMessageSearch.placeholder": "キーワード、ハッシュタグ、ユーザー名",
+  "wikiMessageSearch.placeholder": "キーワード、ハッシュタグ、@メンション",
   "wikiMessageSearch.submit": "検索",
   "wikiMessageSearch.results": "チャンネル投稿の検索結果",
   "wikiMessageSearch.start": "キーワードを入力して公開チャンネルの投稿を検索",
