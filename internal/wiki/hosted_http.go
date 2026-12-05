@@ -82,15 +82,15 @@ func originalScopeSQL(a string) string {
 	raw := "(CASE WHEN " + a + ".id REGEXP '^[1-9][0-9]{0,12}$' THEN CAST(" + a + ".id AS SIGNED) END)"
 	marked := fmt.Sprintf("(%d - %s)", tenant.TelegramChannelIDBase, raw)
 	validID := fmt.Sprintf("(%[1]s BETWEEN 1 AND %[2]d OR %[1]s BETWEEN %[3]d AND %[4]d)", raw, constant.MaxTDLibChannelID, constant.MinMTProtoMonoforumID, constant.MaxMTProtoMonoforumID)
-	currentAsset := "wm.tenant_id=" + a + ".tenant_id AND wm.enabled=TRUE AND wm.chat_type='channel' AND EXISTS (SELECT 1 FROM communities wc WHERE wc.id=wm.community_id AND wc.tenant_id=wm.tenant_id)"
+	currentAsset := "wm.enabled=TRUE AND wm.chat_type='channel' AND EXISTS (SELECT 1 FROM communities wc WHERE wc.id=wm.community_id AND wc.tenant_id=wm.tenant_id)"
 	return a + ".tenant_id='" + tenant.DefaultTenantID + "' AND EXISTS (SELECT 1 FROM tenants wt WHERE wt.id=" + a + ".tenant_id AND wt.status='active') AND " + validID + " AND ((" +
 		a + ".managed_chat_id IS NOT NULL AND " + a + ".telegram_chat_id=" + marked +
-		" AND EXISTS (SELECT 1 FROM managed_chats wm WHERE wm.id=" + a + ".managed_chat_id AND wm.telegram_chat_id=" + a + ".telegram_chat_id AND " + currentAsset + ")) OR (" +
+		" AND EXISTS (SELECT 1 FROM managed_chats wm WHERE wm.tenant_id=" + a + ".tenant_id AND wm.id=" + a + ".managed_chat_id AND wm.telegram_chat_id=" + a + ".telegram_chat_id AND " + currentAsset + ")) OR (" +
 		// Older installations may have a canonical ID but have never bound
 		// a managed asset. A migration receipt survives a cleared asset field.
 		a + ".managed_chat_id IS NULL AND (" + a + ".telegram_chat_id IS NULL OR " + a + ".telegram_chat_id=" + marked + ")" +
 		" AND NOT EXISTS (SELECT 1 FROM channel_backfill_writes wb WHERE wb.tenant_id=" + a + ".tenant_id AND wb.source_table='wiki_channels' AND wb.row_hash=UNHEX(SHA2(" + a + ".id,256)) AND wb.written_asset IS NOT NULL)" +
-		" AND NOT EXISTS (SELECT 1 FROM managed_chats wm WHERE wm.telegram_chat_id=" + marked + " AND NOT (" + currentAsset + "))))"
+		" AND NOT EXISTS (SELECT 1 FROM managed_chats wm WHERE NOT (wm.tenant_id=" + a + ".tenant_id AND " + currentAsset + ") AND wm.telegram_chat_id=" + marked + ")))"
 }
 
 // OriginalHostedChannelEnabled applies the original Wiki's live ownership
