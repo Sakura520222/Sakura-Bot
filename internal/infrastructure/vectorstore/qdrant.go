@@ -474,6 +474,9 @@ func (q *Qdrant) Search(ctx context.Context, scope Scope, vector []float32, size
 	params := map[string]any{"exact": q.search.Exact}
 	if !q.search.Exact {
 		params["hnsw_ef"] = q.search.HNSWEF
+		// Combining scope filters can disconnect HNSW neighborhoods even for
+		// a large scope. ACORN can traverse neighbors of excluded points.
+		params["acorn"] = map[string]any{"enable": true, "max_selectivity": 1.0}
 	}
 	path := collectionPath(scope.model)
 	check, err := q.ensureCollection(ctx, path, scope.model, false)

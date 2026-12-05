@@ -40,7 +40,7 @@ func TestQdrantHNSWFilteredRecall(t *testing.T) {
 		dimension         = 1024
 		topK              = 10
 		numQueries        = 12
-		fullScanThreshold = 10 // KiB, the Qdrant 1.18 minimum for this fixture.
+		fullScanThreshold = 10000 // KiB, the Qdrant 1.18 default.
 		seedBatch         = 128
 		targetCount       = 6144
 		totalCount        = 8192

@@ -38,6 +38,10 @@ func TestQdrantSearchPlannerKeepsScope(t *testing.T) {
 					Params struct {
 						Exact *bool
 						EF    *int `json:"hnsw_ef"`
+						ACORN *struct {
+							Enable         bool
+							MaxSelectivity float64 `json:"max_selectivity"`
+						}
 					}
 				}
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -49,6 +53,10 @@ func TestQdrantSearchPlannerKeepsScope(t *testing.T) {
 				}
 				if tc.ef == 0 && body.Params.EF != nil || tc.ef != 0 && (body.Params.EF == nil || *body.Params.EF != tc.ef) {
 					t.Error("wrong HNSW effort")
+				}
+				acorn := body.Params.ACORN
+				if tc.options.Exact && acorn != nil || !tc.options.Exact && (acorn == nil || !acorn.Enable || acorn.MaxSelectivity != 1) {
+					t.Error("wrong ACORN search policy")
 				}
 				got := map[string]string{}
 				for _, c := range body.Filter.Must {
