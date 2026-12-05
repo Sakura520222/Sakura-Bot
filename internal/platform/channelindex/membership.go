@@ -90,13 +90,15 @@ func (s *Store) ObserveMainMembership(ctx context.Context, chat tenant.ManagedCh
 	if head.revision != before.revision || head.started != before.started || head.verified != before.verified {
 		return ErrConflict
 	}
-	update := "UPDATE channel_index_enrollments SET membership_event_at=?,membership_update_id=?"
+	update := `UPDATE channel_index_enrollments SET membership_event_at=?,membership_update_id=?
+		WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_chat_id=? AND main_bot_id=? AND revision=? AND enabled=TRUE`
 	args := []any{v.Date, v.UpdateID}
 	if suspend {
-		update += ",enabled=FALSE,public_consent=FALSE,public_username='',public_since=0,revision=revision+1,updated_by='system',updated_at=?"
+		update = `UPDATE channel_index_enrollments SET membership_event_at=?,membership_update_id=?,
+			enabled=FALSE,public_consent=FALSE,public_username='',public_since=0,revision=revision+1,updated_by='system',updated_at=?
+			WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_chat_id=? AND main_bot_id=? AND revision=? AND enabled=TRUE`
 		args = append(args, max(s.now().UnixMilli(), head.updated+1))
 	}
-	update += " WHERE tenant_id=? AND community_id=? AND managed_chat_id=? AND telegram_chat_id=? AND main_bot_id=? AND revision=? AND enabled=TRUE"
 	args = append(args, chat.TenantID, chat.CommunityID, chat.ID, v.ChatID, v.MainBotID, head.revision)
 	res, e := tx.ExecContext(ctx, update, args...)
 	if e != nil {
