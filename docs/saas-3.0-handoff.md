@@ -2,13 +2,13 @@
 
 > **权威架构总纲：** [Sakura-Bot 3.0 Architecture RFC.md](./Sakura-Bot%203.0%20Architecture%20RFC.md)（Draft 2.2）  
 > **实施分支：** `feat/saas-3.0`（基于 `main` v2.6.4 `8610ce0` 切出）  
-> **最后更新：** 2026-12-04
+> **最后更新：** 2026-12-05
 >
 > 既有服务器使用[原地升级步骤](../deploy/saas-inplace.md)，目标为原 Compose 服务、原端口和原数据库。下文关于独立控制台端口的记录是此前的阶段部署记录。
 >
-> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `8d6d3f66cfdd`（V82，见 §5.137）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
+> **当前生产部署**在 `server:/root/Sakura-Bot` 运行源码快照 `a9abee11067f`（V82，见 §5.138）。服务为 `sakura-bot-go / sakura-summary-bot`，容器为 `sakura-bot`，应用监听 `127.0.0.1:8081`，数据库为 `sakura_bot`。主 Bot 和 QA Bot 均通过 Webhook 接收。 [原登录入口](https://pd.firefly520.top/login)
 >
-> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点见 §5.137，V82 迁移演练见 §5.136，完整应用回切演练见 §5.122。
+> Webhook 交接及完整数据库备份见 §5.113。当前镜像的回滚点见 §5.138，V82 迁移演练见 §5.136，完整应用回切演练见 §5.122。
 
 ---
 
@@ -1460,6 +1460,13 @@ V46 仅增加交接表。隔离 MySQL 回归覆盖带积压时的 24 小时检�
 - WebUI 使用独立的 Agent 审批 Bot 身份。Webhook 和原地 MTProto 主 Bot 均可提供待审批链接。用户须有审批权限并绑定 Telegram。获取 Bot 身份前后均检查截止时间，过期链接不显示。
 - 七项定向回归和租户 SQL 门禁在 `server` 通过。主 Bot 测试通过 Webhook 密钥校验后进入 V82 MySQL，使用真实接收队列、Agent 审批与工作进程，模拟 Telegram API。注入收件写入错误后决定回滚，重试后审批成功，Telegram 应答失败仍保留成功状态。重复投递只删除一次，Telegram 绑定到另一位管理员后，旧点击被拒绝。原接收器只保留无内容的收件记录。日志位于 `/root/sakura-v82-agent-approval.4oPxXq/`。
 - 2026-12-04 09:26（北京时间）核实原生产服务在 `server` 运行 `sakura-bot:saas-inplace-next-3e21acefe439`，镜像 ID `sha256:5068542071c7cbf56d76513871ffe5e375c114de18d319de025dd660d9427b60`，运行版本 `8d6d3f66cfdd9b8aecdc97cbe189d2f5a07359b67205b004761892151cf6e16e`，数据库 V82。登录与入口脚本返回 200，MySQL、Redis、Qdrant 就绪，容器重启 0 次。主 Bot Webhook 上游待投递为零，QA Worker 活跃。回滚点位于 `/root/Sakura-Bot/backups/agent-approval-v82-_bh1f6yk`，验证容器和作业均已退出。
+
+## 5.138 运维指标与 Telegram 安全恢复
+
+- `b8f3e0d` 保留数据库采样失败时已鉴权的 HTTP 计数和延迟直方图。失败的数据库样本用 `sakura_operations_snapshot_up 0` 标记，并省略无效指标。并发抓取共享一次刷新，失败短暂退避。就绪探针并行检查各已装配的依赖，SaaS 缺少 MySQL 时返回 503。
+- 原主 Bot 在 Webhook 与 MTProto 间切换前检查旧接收方的待处理、处理中和发送中记录。切换、实际入队和人工重试共用接收模式行锁。SaaS 的收件重试与审计同事务提交，审计目标保存投递日志所用的追踪编号。外部 API 鉴权成功后，访问日志采用已验证的租户、社区和操作者。
+- 租户 SQL 门禁和 16 项定向回归在 `server` 通过。故障注入覆盖数据库指标降级、收件重试审计回滚、双向切换的队列保护和过期接收方写入拒绝。修正旧 Telegram 订阅测试夹具后，额外在 MySQL 和 SQLite 核对入站重试。日志位于 `/root/sakura-v82-ops-recovery.hoxpDD/`。实际生产接收继续使用 Webhook。
+- 2026-12-04 09:54（北京时间）核实原生产服务在 `server` 运行 `sakura-bot:saas-inplace-next-63ddd0c00b27`，镜像 ID `sha256:1f9599fe7931e3e7dd22b4f5a973aa454f87805e84163a37d3fe6b4096f511c0`，运行版本 `a9abee11067fa116b9b242de348195a7b9e7dc2a64ab066cb79066c548de7c5f`，数据库 V82。公网登录和入口脚本返回 200，未认证的指标请求返回 401，MySQL、Redis、Qdrant 就绪，容器重启 0 次，QA Worker 活跃。回滚点位于 `/root/Sakura-Bot/backups/ops-recovery-v82-1ctqbyw9`。12 月 5 日恢复工作时复核了相同生产镜像和就绪状态。
 
 ## 6. 验证命令速查（供接手者复核）
 
