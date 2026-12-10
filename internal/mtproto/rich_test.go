@@ -178,3 +178,65 @@ func TestStripEmojiPreservesLinksAndPlainDigits(t *testing.T) {
 		t.Fatalf("unexpected sanitized text: %q %+v", cleaned, got)
 	}
 }
+
+func TestRichForwardSanitizesServerEntitiesAndListItems(t *testing.T) {
+	source := &tg.RichMessage{
+		Blocks: []tg.PageBlockClass{
+			&tg.PageBlockHeading1{Text: &tg.TextConcat{Texts: []tg.RichTextClass{
+				&tg.TextURL{Text: &tg.TextPlain{Text: "source"}, URL: "https://t.me/demo/1", WebpageID: 999},
+				&tg.TextPlain{Text: " "},
+				&tg.TextBold{Text: &tg.TextHashtag{Text: &tg.TextPlain{Text: "#Sakiko_Leaks"}}},
+			}}},
+			&tg.PageBlockList{Items: []tg.PageListItemClass{
+				&tg.PageListItemText{Text: &tg.TextConcat{Texts: []tg.RichTextClass{
+					&tg.TextPlain{Text: "item "},
+					&tg.TextMention{Text: &tg.TextPlain{Text: "@nahida_leak"}},
+				}}},
+			}},
+			&tg.PageBlockBlockquote{
+				Text:    &tg.TextAutoURL{Text: &tg.TextPlain{Text: "https://example.test"}},
+				Caption: &tg.TextEmpty{},
+			},
+			&tg.PageBlockParagraph{Text: &tg.TextHashtag{Text: &tg.TextPlain{Text: "#安娜丝塔夏"}}},
+		},
+	}
+	client := NewClient()
+	payload := client.inputRichMessage(t.Context(), "", SendOptions{SourceRich: source}).(*tg.InputRichMessage)
+	if payload.Noautolink {
+		t.Fatal("expected Noautolink=false when server-detected entities were unwrapped")
+	}
+	h1 := payload.Blocks[0].(*tg.PageBlockHeading1).Text.(*tg.TextConcat).Texts
+	if u := h1[0].(*tg.TextURL); u.WebpageID != 0 {
+		t.Fatalf("expected WebpageID=0, got %d", u.WebpageID)
+	}
+	if bold, ok := h1[2].(*tg.TextBold); !ok || bold.Text.(*tg.TextPlain).Text != "#Sakiko_Leaks" {
+		t.Fatalf("expected unwrapped hashtag in bold heading, got %#v", h1[2])
+	}
+	listItems := payload.Blocks[1].(*tg.PageBlockList).Items
+	itemBlocks, ok := listItems[0].(*tg.PageListItemBlocks)
+	if !ok || len(itemBlocks.Blocks) != 1 {
+		t.Fatalf("expected PageListItemBlocks, got %#v", listItems[0])
+	}
+	itemParts := itemBlocks.Blocks[0].(*tg.PageBlockParagraph).Text.(*tg.TextConcat).Texts
+	if p, ok := itemParts[1].(*tg.TextPlain); !ok || p.Text != "@nahida_leak" {
+		t.Fatalf("expected unwrapped mention in list item, got %#v", itemParts[1])
+	}
+	if bq := payload.Blocks[2].(*tg.PageBlockBlockquote); bq.Text.(*tg.TextPlain).Text != "https://example.test" {
+		t.Fatalf("expected unwrapped auto URL in blockquote, got %#v", bq.Text)
+	}
+	if p := payload.Blocks[3].(*tg.PageBlockParagraph); p.Text.(*tg.TextPlain).Text != "#安娜丝塔夏" {
+		t.Fatalf("expected unwrapped hashtag paragraph, got %#v", p.Text)
+	}
+
+	rawA, err := EncodeRichDocument(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawB, err := EncodeRichDocument(&tg.RichMessage{Blocks: payload.Blocks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !EqualRichDocuments(rawA, rawB) {
+		t.Fatal("expected raw Telegram rich message and sanitized copy to be structurally equal")
+	}
+}

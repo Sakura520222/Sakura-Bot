@@ -35,7 +35,14 @@ func (c *Client) inputRichMessage(ctx context.Context, text string, opts SendOpt
 }
 
 func (c *Client) appendRichFooter(ctx context.Context, source tg.RichMessage, footer string) *tg.InputRichMessage {
-	out := &tg.InputRichMessage{Rtl: source.Rtl, Noautolink: true, Blocks: slices.Clone(source.Blocks)}
+	var resolveUser func(int64) (tg.InputUserClass, error)
+	if peers := c.Peers(); peers != nil {
+		resolveUser = func(id int64) (tg.InputUserClass, error) {
+			return peers.ResolveInputUser(ctx, nil, id)
+		}
+	}
+	blocks, users, hadAuto := sanitizeInputPageBlocks(source.Blocks, resolveUser, true)
+	out := &tg.InputRichMessage{Rtl: source.Rtl, Noautolink: !hadAuto, Blocks: blocks, Users: users}
 	for _, class := range source.Photos {
 		if photo, ok := class.(*tg.Photo); ok && photo != nil {
 			out.Photos = append(out.Photos, &tg.InputPhoto{
@@ -54,7 +61,7 @@ func (c *Client) appendRichFooter(ctx context.Context, source tg.RichMessage, fo
 		plain, spans := ParseMarkdownSpans(footer)
 		added := c.explicitRichMessage(ctx, plain, spans)
 		out.Blocks = append(out.Blocks, added.Blocks...)
-		out.Users = added.Users
+		out.Users = append(out.Users, added.Users...)
 	}
 	return out
 }

@@ -40,13 +40,15 @@ func AppendRichDocumentText(source *tg.RichMessage, text string, spans []EntityS
 	return &out
 }
 
-// RichDocumentStructure omits refreshable media references from the comparison.
+// RichDocumentStructure omits refreshable media references and server-inferred
+// auto-entity wrappers from the comparison.
 func RichDocumentStructure(data []byte) []byte {
 	doc, err := DecodeRichDocument(data)
 	if err != nil {
 		return data
 	}
-	out, err := EncodeRichDocument(&tg.RichMessage{Rtl: doc.Rtl, Blocks: doc.Blocks})
+	blocks, _, _ := sanitizeInputPageBlocks(doc.Blocks, nil, false)
+	out, err := EncodeRichDocument(&tg.RichMessage{Rtl: doc.Rtl, Blocks: blocks})
 	if err != nil {
 		return data
 	}

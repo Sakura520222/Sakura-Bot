@@ -41,7 +41,13 @@ func (r *Runtime) publishRichDistribution(ctx context.Context, b distribution.Ba
 	opts := mtproto.SendOptions{SourceRich: doc, ReplyToMsgID: int(b.ReplyTarget)}
 	id, err := r.richPublisher.SendMessage(ctx, b.Rule.TargetChat, "", opts)
 	if err != nil {
-		return richDistributionError(err, true, m.Attempts)
+		out := richDistributionError(err, true, m.Attempts)
+		if out.Code == "telegram_rejected" && r.logger != nil {
+			r.logger.Warn("频道分发 Rich 消息被 Telegram 拒绝",
+				"rule_id", b.Rule.ID, "source_message_id", m.SourceID,
+				"target_chat_id", b.Rule.TargetChat, "error", err.Error())
+		}
+		return out
 	}
 	if id <= 0 {
 		return distribution.Outcome{Status: "unknown", Code: "partial_or_missing_receipt"}
@@ -62,7 +68,13 @@ func (r *Runtime) editRichDistribution(ctx context.Context, target int64, m dist
 	}
 	err = r.richPublisher.EditMessage(ctx, target, int(m.TargetID), "", mtproto.SendOptions{SourceRich: doc})
 	if err != nil && !tgerr.Is(err, "MESSAGE_NOT_MODIFIED") {
-		return richDistributionError(err, false, m.Attempts)
+		out := richDistributionError(err, false, m.Attempts)
+		if out.Code == "telegram_rejected" && r.logger != nil {
+			r.logger.Warn("频道分发编辑 Rich 消息被 Telegram 拒绝",
+				"source_message_id", m.SourceID, "target_chat_id", target,
+				"target_message_id", m.TargetID, "error", err.Error())
+		}
+		return out
 	}
 	return distribution.Outcome{Status: status, Applied: []distribution.Content{desired}}
 }
