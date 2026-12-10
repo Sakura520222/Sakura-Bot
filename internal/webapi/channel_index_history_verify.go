@@ -32,6 +32,10 @@ type mainIndexHistoryPublicPeerPreparer interface {
 	PreparePublicHistoryPeer(context.Context, int64, string) error
 }
 
+type mainIndexHistoryPrivateReader interface {
+	GetPrivateHistoryMessages(context.Context, int64, int64, []int) ([]*mtproto.IncomingMessage, error)
+}
+
 func (s *Server) mainIndexHistoryReader() MainIndexHistoryReader {
 	if s.deps.MainIndexHistory != nil {
 		return s.deps.MainIndexHistory
@@ -83,7 +87,13 @@ func (s *Server) verifyChannelIndexHistory(ctx context.Context, chat tenant.Mana
 					return nil, channelindex.ErrUnavailable
 				}
 			}
-			messages, err := bot.GetMessages(call, channel, ids)
+			var messages []*mtproto.IncomingMessage
+			var err error
+			if private, ok := bot.(mainIndexHistoryPrivateReader); ok && verifiedUsername == "" {
+				messages, err = private.GetPrivateHistoryMessages(call, mainBotID, channel, ids)
+			} else {
+				messages, err = bot.GetMessages(call, channel, ids)
+			}
 			if err == nil && (!bot.IsConnected() || bot.SelfID() != mainBotID) {
 				return nil, channelindex.ErrUnavailable
 			}

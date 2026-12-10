@@ -53,13 +53,21 @@ func (c *Client) GetMessages(ctx context.Context, target any, messageIDs []int) 
 	if err != nil {
 		return nil, normalizeCallError(err)
 	}
+	result, err := fetchHistoryMessages(ctx, api, peer, messageIDs)
+	if err != nil {
+		return nil, err
+	}
+	return decodeHistoryMessages(result, c.Peers(), c.SelfID()), nil
+}
 
+func fetchHistoryMessages(ctx context.Context, api *tg.Client, peer tg.InputPeerClass, messageIDs []int) (tg.MessagesMessagesClass, error) {
 	inputIDs := make([]tg.InputMessageClass, len(messageIDs))
 	for i, id := range messageIDs {
 		inputIDs[i] = &tg.InputMessageID{ID: id}
 	}
 
 	var res tg.MessagesMessagesClass
+	var err error
 	if chPeer, ok := peer.(*tg.InputPeerChannel); ok {
 		res, err = api.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
 			Channel: &tg.InputChannel{
@@ -71,21 +79,21 @@ func (c *Client) GetMessages(ctx context.Context, target any, messageIDs []int) 
 	} else {
 		res, err = api.MessagesGetMessages(ctx, inputIDs)
 	}
-	if err != nil {
-		return nil, normalizeCallError(err)
-	}
+	return res, normalizeCallError(err)
+}
 
+func decodeHistoryMessages(res tg.MessagesMessagesClass, peers *PeerCache, selfID int64) []*IncomingMessage {
 	msgs, users, chats := unpackMessagesClass(res)
-	c.Peers().ApplyUsersChats(users, chats)
+	peers.ApplyUsersChats(users, chats)
 	entities := tg.EntitiesFrom(users, chats)
 
 	out := make([]*IncomingMessage, 0, len(msgs))
 	for _, mc := range msgs {
 		if m, ok := mc.(*tg.Message); ok && m != nil {
-			out = append(out, convertTGMessage(m, entities, c.Peers(), c.SelfID()))
+			out = append(out, convertTGMessage(m, entities, peers, selfID))
 		}
 	}
-	return out, nil
+	return out
 }
 
 // FetchChannelHistory 抓取指定频道自 startTime 起的历史消息（时间升序 reverse=True，跳过 excludeIDs）。
