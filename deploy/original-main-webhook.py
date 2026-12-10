@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Switch the original :8081 Compose service to Webhook, optionally with an approved local image."""
+"""Switch the original :8081 service to Webhook or upgrade its existing Webhook application."""
 
 import argparse
 from dataclasses import dataclass, field
@@ -434,7 +434,7 @@ def wait_for_health(plan, candidate=None):
     raise CutoverError("the original service did not pass health checks")
 
 
-def wait_for_receivers(plan, expected_mode):
+def wait_for_receivers(plan, expected_mode, *, receipt_after_ms=None):
     expected_url = plan.main_url if expected_mode == "webhook" else ""
     # Allow one provider retry after the worker's one-minute retry delay.
     deadline = time.monotonic() + (90 if expected_mode == "webhook" else 45)
@@ -455,7 +455,9 @@ def wait_for_receivers(plan, expected_mode):
                 qa, _ = receiver(plan.qa_token)
                 mode = mysql(f"SELECT mode FROM main_bot_transport WHERE bot_id={plan.bot}", plan.database)
                 active = qa == plan.qa_url and mode == expected_mode and qa_consumer_active(plan)
-                delivered = active and expected_mode == "webhook" and webhook_delivery_received(plan)
+                delivered = active and expected_mode == "webhook" and (
+                    webhook_delivery_received(plan) if receipt_after_ms is None else webhook_delivery_received(plan, receipt_after_ms)
+                )
             except CutoverError:
                 time.sleep(2)
                 continue
@@ -483,12 +485,13 @@ def wait_for_receivers(plan, expected_mode):
                        f"(main database mode={mode}, Telegram receiver={upstream})")
 
 
-def webhook_delivery_received(plan):
+def webhook_delivery_received(plan, after_ms=None):
     # Capture follows Webhook token validation, including metadata-only receipts.
     # Compare with the active receiver's epoch so an earlier attempt cannot prove delivery.
+    cutoff = "" if after_ms is None else f" AND u.created_ms>{int(after_ms)}"
     return mysql(
         "SELECT EXISTS(SELECT 1 FROM main_bot_transport t JOIN original_main_updates u ON u.bot_id=t.bot_id "
-        f"WHERE t.bot_id={plan.bot} AND t.mode='webhook' AND u.created_ms>=t.changed_ms)",
+        f"WHERE t.bot_id={plan.bot} AND t.mode='webhook' AND u.created_ms>=t.changed_ms{cutoff})",
         plan.database,
     ) == "1"
 
@@ -677,6 +680,117 @@ def apply(settings, image=None, image_id=None):
         return 2
 
 
+def application_schema(plan):
+    value = mysql("SELECT MAX(version) FROM schema_migrations", plan.database)
+    if not value.isdecimal():
+        raise CutoverError("the original database schema version is unavailable")
+    return int(value)
+
+
+def require_no_host_update():
+    import shutil
+
+    if Path("data/.image_update_request").exists():
+        raise CutoverError("the host already has a pending image update")
+    systemctl = shutil.which("systemctl")
+    if systemctl and subprocess.run(
+            [systemctl, "is-active", "--quiet", "sakura-image-deploy.service"],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+    ).returncode == 0:
+        raise CutoverError("the host image updater is already running")
+
+
+def inspect_application_upgrade(settings, image, image_id, current_image_id, source_schema):
+    require_no_host_update()
+    plan = inspect_plan(settings)
+    if plan.observation.mode != "webhook":
+        raise CutoverError("application upgrades require the existing main Webhook receiver")
+    if plan.container["Image"] != current_image_id or application_schema(plan) != source_schema:
+        raise CutoverError("the running image or database schema differs from the rehearsed source")
+    candidate = inspect_candidate(plan, image, image_id)
+    if candidate.image_id == plan.container["Image"]:
+        raise CutoverError("the candidate image is already running")
+    return plan, candidate
+
+
+def container_started_ms(container):
+    from datetime import datetime
+
+    try:
+        raw = container["State"]["StartedAt"]
+        if not isinstance(raw, str):
+            raise ValueError("invalid start time")
+        started = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if started.tzinfo is None or started.year < 1970:
+            raise ValueError("invalid start time")
+        return int(started.timestamp() * 1000)
+    except (KeyError, TypeError, ValueError):
+        raise CutoverError("the container start time is unavailable") from None
+
+
+def application_upgrade(settings, image, image_id, current_image_id, source_schema, target_schema, *, check_only):
+    """Use the already-rehearsed application/schema pair without switching Telegram transport."""
+    import fcntl
+
+    if check_only:
+        plan, candidate = inspect_application_upgrade(settings, image, image_id, current_image_id, source_schema)
+        print(f"current_revision={plan.revision} candidate_revision={candidate.revision} "
+              f"schema={source_schema}->{target_schema} main=webhook qa=webhook")
+        return 0
+
+    backups = Path("backups")
+    backups.mkdir(mode=0o700, exist_ok=True)
+    with (backups / "original-main-cutover.lock").open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        plan, candidate = inspect_application_upgrade(settings, image, image_id, current_image_id, source_schema)
+        backup = Path(tempfile.mkdtemp(prefix="application-upgrade-", dir=backups))
+        (backup / "data.env").write_bytes(plan.original)
+        (backup / "data.env").chmod(0o600)
+        backup_candidate(plan, candidate, backup)
+        print(f"Application upgrade backup: {backup.resolve()}", flush=True)
+
+        confirmed, checked = inspect_application_upgrade(settings, image, image_id, current_image_id, source_schema)
+        if (confirmed.container["Id"] != plan.container["Id"]
+                or confirmed.container["State"]["StartedAt"] != plan.container["State"]["StartedAt"]
+                or confirmed.original != plan.original or checked != candidate):
+            raise CutoverError("the original service or approved Compose configuration changed during backup")
+
+        root_env, data_env = Path(".env"), Path("data/.env")
+        restarted = False
+        try:
+            replace_config(candidate.original, candidate.replacement, root_env)
+            require_no_host_update()
+            check_replacement(plan, candidate)
+            restarted = True
+            recreate(plan, candidate)
+            current = wait_for_health(plan, candidate)
+            if application_schema(plan) != target_schema or data_env.is_symlink() or data_env.read_bytes() != plan.original:
+                raise CutoverError("the candidate schema or original application configuration differs from the plan")
+            verify_webui(current)
+            delivered = wait_for_receivers(plan, "webhook", receipt_after_ms=container_started_ms(current))
+        except (Exception, KeyboardInterrupt):
+            # Restore only the approved image. Never restore a database dump
+            # over additive migrations or messages accepted after the backup.
+            if restarted and (not data_env.is_file() or data_env.is_symlink() or data_env.read_bytes() != plan.original):
+                raise CutoverError("verify the changed application environment before restarting") from None
+            if root_env.is_file() and not root_env.is_symlink() and root_env.read_bytes() == candidate.replacement:
+                replace_config(candidate.replacement, candidate.original, root_env)
+            elif restarted:
+                raise CutoverError("verify the Compose .env that changed during the restart") from None
+            if restarted:
+                if compose_config() != candidate.original_compose:
+                    raise CutoverError("the restored Compose configuration differs from the original service") from None
+                recreate(plan)
+                previous = wait_for_health(plan)
+                verify_webui(previous, hashlib.sha256((backup / "webui" / "index.html").read_bytes()).hexdigest())
+                wait_for_receivers(plan, "webhook", receipt_after_ms=container_started_ms(previous))
+                print("Restored the previous application image with the existing database and Webhooks", flush=True)
+            raise
+        print(f"Application upgrade verified: revision={candidate.revision} schema={target_schema} "
+              f"new_main_receipt={'received' if delivered else 'awaiting_receipt'}")
+        return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -684,13 +798,28 @@ def main():
     mode.add_argument("--apply", action="store_true")
     parser.add_argument("--candidate-image")
     parser.add_argument("--candidate-id")
+    parser.add_argument("--application-upgrade", action="store_true")
+    parser.add_argument("--current-image-id")
+    parser.add_argument("--source-schema", type=int)
+    parser.add_argument("--target-schema", type=int)
     parser.add_argument("settings", type=Path)
     args = parser.parse_args()
     if bool(args.candidate_image) != bool(args.candidate_id):
         parser.error("--candidate-image and --candidate-id must be given together")
+    application_fields = args.current_image_id, args.source_schema, args.target_schema
+    if args.application_upgrade:
+        if (not args.candidate_image or not re.fullmatch(r"sha256:[a-f0-9]{64}", args.current_image_id or "")
+                or args.source_schema is None or args.target_schema is None
+                or not 0 < args.source_schema <= args.target_schema):
+            parser.error("application upgrades require both image IDs and the rehearsed source/target schemas")
+    elif any(field is not None for field in application_fields):
+        parser.error("application schema and current image flags require --application-upgrade")
     os.umask(0o077)
     try:
         settings = private_settings(args.settings)
+        if args.application_upgrade:
+            return application_upgrade(settings, args.candidate_image, args.candidate_id, args.current_image_id,
+                                       args.source_schema, args.target_schema, check_only=args.check)
         plan = inspect_plan(settings)
         candidate = inspect_candidate(plan, args.candidate_image, args.candidate_id) if args.candidate_image else None
         check = plan.observation

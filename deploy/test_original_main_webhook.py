@@ -498,6 +498,74 @@ class OriginalMainWebhookTest(unittest.TestCase):
         processing.assert_called_once_with(plan)
         verify.assert_called_once_with(current)
 
+    def test_application_upgrade_rejects_a_different_source_schema(self):
+        plan = self.plan()
+        plan = replace(plan, observation=replace(plan.observation, mode="webhook"))
+        with patch.object(cutover, "require_no_host_update"), \
+                patch.object(cutover, "inspect_plan", return_value=plan), \
+                patch.object(cutover, "application_schema", return_value=83), \
+                patch.object(cutover, "inspect_candidate") as candidate:
+            with self.assertRaisesRegex(cutover.CutoverError, "rehearsed source"):
+                cutover.inspect_application_upgrade({}, "sakura-bot:candidate", "unused", plan.container["Image"], 82)
+        candidate.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "application upgrade uses POSIX locking and file ownership")
+    def test_application_upgrade_changes_only_the_image_and_rolls_back_on_failed_health(self):
+        plan, candidate = self.plan(), self.candidate()
+        plan = replace(plan, observation=replace(plan.observation, mode="webhook"))
+        current = {"Id": "replacement", "State": {"StartedAt": "2026-12-10T09:00:00.123Z"}}
+
+        def backup(_, __, path):
+            (path / "webui").mkdir()
+            (path / "webui" / "index.html").write_bytes(b"old index")
+
+        for failed in (False, True):
+            with self.subTest(candidate_health_failed=failed), tempfile.TemporaryDirectory() as work:
+                cwd = Path.cwd()
+                try:
+                    os.chdir(work)
+                    Path("data").mkdir()
+                    Path("data/.env").write_bytes(plan.original)
+                    Path(".env").write_bytes(candidate.original)
+                    fcntl = Mock(LOCK_EX=1, LOCK_NB=2)
+                    startup = [cutover.CutoverError("candidate unavailable"), current] if failed else [current]
+                    with patch.dict(sys.modules, {"fcntl": fcntl}), \
+                            patch.object(cutover, "inspect_application_upgrade", return_value=(plan, candidate)), \
+                            patch.object(cutover, "backup_candidate", side_effect=backup), \
+                            patch.object(cutover, "require_no_host_update"), \
+                            patch.object(cutover, "check_replacement"), \
+                            patch.object(cutover, "recreate") as recreate, \
+                            patch.object(cutover, "wait_for_health", side_effect=startup), \
+                            patch.object(cutover, "application_schema", return_value=87), \
+                            patch.object(cutover, "compose_config", return_value=candidate.original_compose), \
+                            patch.object(cutover, "verify_webui"), \
+                            patch.object(cutover, "wait_for_receivers", return_value=False) as receivers, \
+                            patch.object(cutover, "prepare") as prepare, \
+                            patch.object(cutover, "recover") as recover:
+                        args = ({}, "sakura-bot:candidate", candidate.image_id, plan.container["Image"], 82, 87)
+                        if failed:
+                            with self.assertRaisesRegex(cutover.CutoverError, "candidate unavailable"):
+                                cutover.application_upgrade(*args, check_only=False)
+                        else:
+                            self.assertEqual(cutover.application_upgrade(*args, check_only=False), 0)
+                        self.assertEqual(Path(".env").read_bytes(), candidate.original if failed else candidate.replacement)
+                        self.assertEqual(Path("data/.env").read_bytes(), plan.original)
+                        self.assertEqual(recreate.call_count, 2 if failed else 1)
+                        self.assertEqual(recreate.call_args.args, (plan,) if failed else (plan, candidate))
+                        receivers.assert_called_once_with(plan, "webhook", receipt_after_ms=cutover.container_started_ms(current))
+                        prepare.assert_not_called()
+                        recover.assert_not_called()
+                finally:
+                    os.chdir(cwd)
+
+    def test_application_receipt_ignores_updates_before_container_start(self):
+        plan = self.plan()
+        with patch.object(cutover, "mysql", return_value="0") as database:
+            self.assertFalse(cutover.webhook_delivery_received(plan, 1786250000123))
+        query = database.call_args.args[0]
+        self.assertIn("u.created_ms>=t.changed_ms", query)
+        self.assertIn("u.created_ms>1786250000123", query)
+
     @staticmethod
     def plan(observed=86400):
         return cutover.Plan({"Image": "sha256:fixture", "Id": "original", "State": {"StartedAt": "fixture-start"}},

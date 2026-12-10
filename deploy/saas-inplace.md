@@ -87,3 +87,17 @@ Webhook 已启用时，`main_processing_sample` 对本次切换后更新编号�
 要在同一次重建中部署已验收的本地候选镜像，在 `--check` 和 `--apply` 命令中都加入 `--candidate-image <镜像标签> --candidate-id <完整的 sha256 镜像 ID>`。预检核对镜像 ID、运行配置及 Compose 所选的服务镜像。执行时备份两份环境配置、MySQL 和当前实际提供的 WebUI 文件，在原接收器在线时申请交接许可，再用候选镜像重建原服务。
 
 只有主 Bot 的上游 Webhook 地址为空、收件队列已排空且没有启用人工审核的规则时，才允许自动回切旧镜像。回切时一并恢复原环境配置及 WebUI 文件。
+
+### 保留现有 Webhook 升级应用
+
+主 Bot 和 QA 已经使用 Webhook 时，先在隔离数据库演练候选镜像的迁移与应用回切。以下以 V82 升至 V87 为例。`settings` 指向上节的私有配置文件，两个镜像 ID 均使用完整的 `sha256:` 值。
+
+```bash
+python3 deploy/original-main-webhook.py --check --application-upgrade \
+  --candidate-image "$candidate_tag" --candidate-id "$candidate_id" \
+  --current-image-id "$current_image_id" --source-schema 82 --target-schema 87 "$settings"
+```
+
+预检通过后，将 `--check` 换成 `--apply` 可重建原服务。脚本备份数据库、环境文件和当前提供的 WebUI，核对 Compose 只改镜像，重启后检查目标数据库版本、WebUI 和两个 Webhook。`new_main_receipt=awaiting_receipt` 表示应用已启动，仍需观察一条重启后写入的鉴权回执才能确认新进程接到了 Telegram 更新。
+
+自动回切恢复原镜像，保留数据库中的迁移和已接收消息。V87 新增的索引专用任务须等支持该任务的工作器重新上线后继续处理。
