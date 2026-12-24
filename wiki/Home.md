@@ -15,4 +15,4 @@
 | 旧版功能与开发记录 | [历史文档](Archive.md) |
 | 社区贡献 | [行为准则](Code-of-Conduct.md) · [贡献指南](../CONTRIBUTING.md) |
 
-[项目 README](../README.md) · [变更日志](../CHANGELOG.md) · [问题反馈](https://github.com/Sakura520222/Sakura-Bot/issues)
+[项目 README](../README.md) · [变更日志](../CHANGELOG.md) · [问题反馈](https://github.com/CherrySakura0321/Sakura-Bot/issues)

@@ -1,15 +1,15 @@
 # 🌸 Sakura-Bot
 
-[![Release](https://img.shields.io/github/v/release/Sakura520222/Sakura-Bot?style=flat-square)](https://github.com/Sakura520222/Sakura-Bot/releases)
+[![Release](https://img.shields.io/github/v/release/CherrySakura0321/Sakura-Bot?style=flat-square)](https://github.com/CherrySakura0321/Sakura-Bot/releases)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.27+-blue?style=flat-square&logo=go)](https://go.dev/dl/)
 [![Docker](https://img.shields.io/badge/docker-20.10%2B-blue?style=flat-square&logo=docker)](https://www.docker.com/)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square)](https://github.com/Sakura520222/Sakura-Bot/pulls)
-[![Stars](https://img.shields.io/github/stars/Sakura520222/Sakura-Bot?style=flat-square)](https://github.com/Sakura520222/Sakura-Bot/stargazers)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square)](https://github.com/CherrySakura0321/Sakura-Bot/pulls)
+[![Stars](https://img.shields.io/github/stars/CherrySakura0321/Sakura-Bot?style=flat-square)](https://github.com/CherrySakura0321/Sakura-Bot/stargazers)
 
 Sakura-Bot is a Telegram channel management tool: AI summaries and polls, message forwarding, RAG question answering, subscriptions, submission review, and a browser-based admin panel, plus the Sakura Guard moderation module for group chats.
 
-[中文文档](README.md) | [Documentation](https://sakura-bot.pyabunny.com/) | [Getting Started](wiki/User-Getting-Started.md) | [Command Reference](wiki/User-Commands.md) | [Wiki](wiki/Home.md) | [Report Issues](https://github.com/Sakura520222/Sakura-Bot/issues)
+[中文文档](README.md) | [Documentation](https://sakura-bot.pyabunny.com/) | [Getting Started](wiki/User-Getting-Started.md) | [Command Reference](wiki/User-Commands.md) | [Wiki](wiki/Home.md) | [Report Issues](https://github.com/CherrySakura0321/Sakura-Bot/issues)
 
 ---
 
@@ -35,7 +35,7 @@ For the project's ZIP or tar.gz release attachments, see [installing and updatin
 Use Docker Engine with Compose v2, or Go 1.27+ with Node.js 22+. Provision a Telegram bot token, Telegram API credentials, OpenAI-compatible service credentials and a MySQL database. [Configuration and credentials](wiki/User-Getting-Started.md)
 
 ```bash
-git clone https://github.com/Sakura520222/Sakura-Bot.git
+git clone https://github.com/CherrySakura0321/Sakura-Bot.git
 cd Sakura-Bot
 cp data/.env.example data/.env   # Configure Telegram, MySQL and AI
 bash scripts/deploy.sh
@@ -75,7 +75,7 @@ Issues and PRs are welcome. Target the `main` branch, follow [Conventional Commi
 
 ## License
 
-[AGPL-3.0](LICENSE). Modifications and network services must provide source code under the same license; derivatives must retain the origin: https://github.com/Sakura520222/Sakura-Bot . This project is for personal learning only; API costs and compliance are the user's responsibility.
+[AGPL-3.0](LICENSE). Modifications and network services must provide source code under the same license; derivatives must retain the origin: https://github.com/CherrySakura0321/Sakura-Bot . This project is for personal learning only; API costs and compliance are the user's responsibility.
 
 ## Acknowledgments
 
@@ -83,10 +83,10 @@ Issues and PRs are welcome. Target the `main` branch, follow [Conventional Commi
 - [go-telegram/bot](https://github.com/go-telegram/bot) - Telegram Bot API library
 - [DeepSeek](https://www.deepseek.com/) / [OpenAI](https://openai.com/) - LLM APIs
 - [SiliconFlow](https://siliconflow.cn/) - embedding and reranker APIs
-- All [contributors](https://github.com/Sakura520222/Sakura-Bot/graphs/contributors)
+- All [contributors](https://github.com/CherrySakura0321/Sakura-Bot/graphs/contributors)
 
 ## Support
 
-- Issues: [GitHub Issues](https://github.com/Sakura520222/Sakura-Bot/issues)
-- Discussions: [GitHub Discussions](https://github.com/Sakura520222/Sakura-Bot/discussions)
+- Issues: [GitHub Issues](https://github.com/CherrySakura0321/Sakura-Bot/issues)
+- Discussions: [GitHub Discussions](https://github.com/CherrySakura0321/Sakura-Bot/discussions)
 - Email: [sakura520222@outlook.com](mailto:sakura520222@outlook.com)

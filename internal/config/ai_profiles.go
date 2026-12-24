@@ -1,7 +1,7 @@
 // Copyright 2026 Sakura-Bot
 //
 // 本项目采用 GNU Affero General Public License Version 3.0 (AGPL-3.0) 许可
-// 本项目源代码：https://github.com/Sakura520222/Sakura-Bot
+// 本项目源代码：https://github.com/CherrySakura0321/Sakura-Bot
 // 许可证全文：参见 LICENSE 文件
 
 package config

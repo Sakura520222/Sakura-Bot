@@ -1,15 +1,15 @@
 # 🌸 Sakura-Bot
 
-[![Release](https://img.shields.io/github/v/release/Sakura520222/Sakura-Bot?style=flat-square)](https://github.com/Sakura520222/Sakura-Bot/releases)
+[![Release](https://img.shields.io/github/v/release/CherrySakura0321/Sakura-Bot?style=flat-square)](https://github.com/CherrySakura0321/Sakura-Bot/releases)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.27+-blue?style=flat-square&logo=go)](https://go.dev/dl/)
 [![Docker](https://img.shields.io/badge/docker-20.10%2B-blue?style=flat-square&logo=docker)](https://www.docker.com/)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square)](https://github.com/Sakura520222/Sakura-Bot/pulls)
-[![Stars](https://img.shields.io/github/stars/Sakura520222/Sakura-Bot?style=flat-square)](https://github.com/Sakura520222/Sakura-Bot/stargazers)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square)](https://github.com/CherrySakura0321/Sakura-Bot/pulls)
+[![Stars](https://img.shields.io/github/stars/CherrySakura0321/Sakura-Bot?style=flat-square)](https://github.com/CherrySakura0321/Sakura-Bot/stargazers)
 
 Sakura-Bot 是一个 Telegram 频道管理工具：用 AI 总结频道内容、生成投票，支持消息转发、RAG 智能问答、订阅推送、投稿审核和浏览器端管理面板；群聊场景下提供 Sakura Guard 群管模块。
 
-[English](README_EN.md) | [文档站](https://sakura-bot.pyabunny.com/) | [快速开始](wiki/User-Getting-Started.md) | [命令参考](wiki/User-Commands.md) | [Wiki](wiki/Home.md) | [报告问题](https://github.com/Sakura520222/Sakura-Bot/issues)
+[English](README_EN.md) | [文档站](https://sakura-bot.pyabunny.com/) | [快速开始](wiki/User-Getting-Started.md) | [命令参考](wiki/User-Commands.md) | [Wiki](wiki/Home.md) | [报告问题](https://github.com/CherrySakura0321/Sakura-Bot/issues)
 
 ---
 
@@ -35,7 +35,7 @@ Sakura-Bot 是一个 Telegram 频道管理工具：用 AI 总结频道内容、�
 需要 **Docker Engine 和 Compose v2**，或 **Go 1.27+ 和 Node.js 22+**。请准备 Telegram Bot Token、Telegram API 凭证、OpenAI 兼容服务凭证和 MySQL 数据库。[获取凭证及配置说明](wiki/User-Getting-Started.md)
 
 ```bash
-git clone https://github.com/Sakura520222/Sakura-Bot.git
+git clone https://github.com/CherrySakura0321/Sakura-Bot.git
 cd Sakura-Bot
 cp data/.env.example data/.env   # 编辑 Telegram、MySQL 和 AI 配置
 bash scripts/deploy.sh
@@ -75,7 +75,7 @@ wiki/              项目文档站
 
 ## 许可证
 
-[AGPL-3.0](LICENSE)。修改和网络服务形式的使用需以相同许可证提供源代码，衍生作品请保留本仓库来源：https://github.com/Sakura520222/Sakura-Bot 。本项目仅供个人学习使用，API 费用与合规责任由使用者自行承担。
+[AGPL-3.0](LICENSE)。修改和网络服务形式的使用需以相同许可证提供源代码，衍生作品请保留本仓库来源：https://github.com/CherrySakura0321/Sakura-Bot 。本项目仅供个人学习使用，API 费用与合规责任由使用者自行承担。
 
 ## 致谢
 
@@ -83,10 +83,10 @@ wiki/              项目文档站
 - [go-telegram/bot](https://github.com/go-telegram/bot) - Telegram Bot API 库
 - [DeepSeek](https://www.deepseek.com/) / [OpenAI](https://openai.com/) - 大模型 API
 - [SiliconFlow](https://siliconflow.cn/) - Embedding 与 Reranker API
-- 所有[贡献者](https://github.com/Sakura520222/Sakura-Bot/graphs/contributors)
+- 所有[贡献者](https://github.com/CherrySakura0321/Sakura-Bot/graphs/contributors)
 
 ## 支持
 
-- 问题反馈：[GitHub Issues](https://github.com/Sakura520222/Sakura-Bot/issues)
-- 讨论交流：[GitHub Discussions](https://github.com/Sakura520222/Sakura-Bot/discussions)
+- 问题反馈：[GitHub Issues](https://github.com/CherrySakura0321/Sakura-Bot/issues)
+- 讨论交流：[GitHub Discussions](https://github.com/CherrySakura0321/Sakura-Bot/discussions)
 - 邮件：[sakura520222@outlook.com](mailto:sakura520222@outlook.com)

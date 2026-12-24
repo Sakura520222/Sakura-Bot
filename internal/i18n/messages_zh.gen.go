@@ -7,7 +7,7 @@
 // - 署名：必须提供本项目的原始来源链接
 // - 相同方式共享：衍生作品必须采用相同的许可证
 //
-// 本项目源代码：https://github.com/Sakura520222/Sakura-Bot
+// 本项目源代码：https://github.com/CherrySakura0321/Sakura-Bot
 // 许可证全文：参见 LICENSE 文件
 
 package i18n
@@ -1007,6 +1007,6 @@ var MessagesZhCN = map[string]string{
 	"welcome.feature_schedule":                      "• ⏰ 支持每天/每周自动总结",
 	"welcome.feature_summary":                       "• 📊 AI智能总结频道消息",
 	"welcome.features_title":                        "✨ **主要功能**",
-	"welcome.tip":                                   "💡 **提示**\n• 发送 /help 查看完整命令列表\n• 更多信息请访问项目[开源仓库](https://github.com/Sakura520222/Sakura-Bot)",
+	"welcome.tip":                                   "💡 **提示**\n• 发送 /help 查看完整命令列表\n• 更多信息请访问项目[开源仓库](https://github.com/CherrySakura0321/Sakura-Bot)",
 	"welcome.title":                                 "🌸 **欢迎使用 Sakura-Bot**",
 }

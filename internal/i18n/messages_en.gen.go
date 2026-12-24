@@ -7,7 +7,7 @@
 // - 署名：必须提供本项目的原始来源链接
 // - 相同方式共享：衍生作品必须采用相同的许可证
 //
-// 本项目源代码：https://github.com/Sakura520222/Sakura-Bot
+// 本项目源代码：https://github.com/CherrySakura0321/Sakura-Bot
 // 许可证全文：参见 LICENSE 文件
 
 package i18n
@@ -1004,6 +1004,6 @@ var MessagesEnUS = map[string]string{
 	"welcome.feature_schedule":                      "• ⏰ Support for daily/weekly automatic summaries",
 	"welcome.feature_summary":                       "• 📊 AI-powered channel message summarization",
 	"welcome.features_title":                        "✨ **Main Features**",
-	"welcome.tip":                                   "💡 **Tips**\n• Send /help to view complete command list\n• Visit [GitHub repository](https://github.com/Sakura520222/Sakura-Bot) for more information",
+	"welcome.tip":                                   "💡 **Tips**\n• Send /help to view complete command list\n• Visit [GitHub repository](https://github.com/CherrySakura0321/Sakura-Bot) for more information",
 	"welcome.title":                                 "🌸 **Welcome to Sakura-Channel Summary Assistant**",
 }

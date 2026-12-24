@@ -37,7 +37,7 @@ if systemctl list-unit-files 2>/dev/null | grep -q '^sakura-image-deploy\.'; the
 fi
 
 if [[ -z "${SAKURA_BOT_IMAGE:-}" ]]; then
-    default_image=ghcr.io/sakura520222/sakura-bot:main
+    default_image=ghcr.io/cherrysakura0321/sakura-bot:main
     configured_image=$(docker compose config --images)
     if [[ "$configured_image" == "$default_image" ]]; then
         revision=$(git rev-parse HEAD)

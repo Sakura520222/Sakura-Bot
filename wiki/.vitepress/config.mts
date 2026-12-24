@@ -1,6 +1,6 @@
 import { defineConfig } from 'vitepress'
 
-const repository = process.env.GITHUB_REPOSITORY || 'Sakura520222/Sakura-Bot'
+const repository = process.env.GITHUB_REPOSITORY || 'CherrySakura0321/Sakura-Bot'
 const repositoryUrl = `https://github.com/${repository}`
 const base = process.env.DOCS_BASE || '/'
 

@@ -1,10 +1,10 @@
 blank_issues_enabled: true
 contact_links:
   - name: "📖 文档中心"
-    url: "https://github.com/Sakura520222/Sakura-Bot/wiki"
+    url: "https://github.com/CherrySakura0321/Sakura-Bot/wiki"
     about: "查看详细的功能文档、快速开始指南和常见问题"
   - name: "💬 GitHub Discussions"
-    url: "https://github.com/Sakura520222/Sakura-Bot/discussions"
+    url: "https://github.com/CherrySakura0321/Sakura-Bot/discussions"
     about: "在 Discussions 中进行使用咨询、技术讨论和经验分享"
   - name: "🐛 报告安全漏洞"
     url: "mailto:Sakura520222@outlook.com"

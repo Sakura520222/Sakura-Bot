@@ -45,7 +45,7 @@ docker compose logs -f sakura-summary-bot
 从 GitHub Release 下载的自制 ZIP 或 tar.gz 使用附件内的 `RELEASE_REVISION` 匹配镜像。校验同版本的 `SHA256SUMS` 后，在附件目录运行以下命令。
 
 ```bash
-export SAKURA_BOT_IMAGE="ghcr.io/sakura520222/sakura-bot:sha-$(cat RELEASE_REVISION)"
+export SAKURA_BOT_IMAGE="ghcr.io/cherrysakura0321/sakura-bot:sha-$(cat RELEASE_REVISION)"
 docker compose pull sakura-summary-bot
 docker compose up -d --no-build sakura-summary-bot
 ```

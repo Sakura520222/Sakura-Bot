@@ -5,7 +5,7 @@
 // - 署名：必须提供本项目的原始来源链接
 // - 相同方式共享：衍生作品必须采用相同的许可证
 //
-// 本项目源代码：https://github.com/Sakura520222/Sakura-Bot
+// 本项目源代码：https://github.com/CherrySakura0321/Sakura-Bot
 // 许可证全文：参见 LICENSE 文件
 
 package wiki
@@ -48,7 +48,7 @@ const (
 	// DefaultDailySearchBudget 是每日联网检索调用预算上限（200 次）。
 	DefaultDailySearchBudget = 200
 	// ResearchUserAgent 是公开检索出站 User-Agent。
-	ResearchUserAgent = "Sakura-Bot/2.5 (https://github.com/Sakura520222/Sakura-Bot)"
+	ResearchUserAgent = "Sakura-Bot/2.5 (https://github.com/CherrySakura0321/Sakura-Bot)"
 )
 
 // SearchProviderDefaults 定义全部 9 个内置搜索源及其官方 API 根地址（对齐 web_research.py:DEFAULTS）。

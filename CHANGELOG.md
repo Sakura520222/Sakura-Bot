@@ -1,6 +1,6 @@
 # 📋 变更日志
 
-> **查看最新的变更日志，请访问 [GitHub Releases](https://github.com/Sakura520222/Sakura-Bot/releases)**
+> **查看最新的变更日志，请访问 [GitHub Releases](https://github.com/CherrySakura0321/Sakura-Bot/releases)**
 
 本文件仅保留用于历史记录参考。完整的版本发布说明和功能变更记录请查看 GitHub Releases 页面。
 

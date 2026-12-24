@@ -5,7 +5,7 @@
 -- - 署名：本文件自 core/moderation/schema.sql 原样拷贝（go:embed，保留原注释），
 --   仅在文件头追加本 AGPL 头注释（初始化会先剥离整行注释再按分号切分执行）。
 --
--- 本项目源代码：https://github.com/Sakura520222/Sakura-Bot
+-- 本项目源代码：https://github.com/CherrySakura0321/Sakura-Bot
 -- 许可证全文：参见 LICENSE 文件
 
 -- Sakura Guard v1. Only additive, idempotent MySQL/InnoDB tables.

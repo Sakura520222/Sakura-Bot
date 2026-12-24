@@ -1,6 +1,6 @@
 # 从 Release 附件安装和更新
 
-从 [GitHub Releases](https://github.com/Sakura520222/Sakura-Bot/releases) 下载自制附件 `Sakura-Bot-vX.Y.Z.zip` 或 `Sakura-Bot-vX.Y.Z.tar.gz`，并下载同一版本的 `SHA256SUMS`。在下载目录执行 `sha256sum --ignore-missing -c SHA256SUMS`，确认已下载的附件校验通过，再解压到独立目录。GitHub 自动生成的 **Source code** 压缩包使用 GitHub 自己的打包流程。
+从 [GitHub Releases](https://github.com/CherrySakura0321/Sakura-Bot/releases) 下载自制附件 `Sakura-Bot-vX.Y.Z.zip` 或 `Sakura-Bot-vX.Y.Z.tar.gz`，并下载同一版本的 `SHA256SUMS`。在下载目录执行 `sha256sum --ignore-missing -c SHA256SUMS`，确认已下载的附件校验通过，再解压到独立目录。GitHub 自动生成的 **Source code** 压缩包使用 GitHub 自己的打包流程。
 
 自制附件包含项目源码、依赖清单和配置模板。Docker 构建会生成主 Bot、助手 Bot 和 WebUI，匹配提交的官方镜像也提供这三项产物。附件安装支持下文的两种 Docker Compose 路径。
 
@@ -17,12 +17,12 @@ WebUI 默认仅发布到宿主机 `127.0.0.1:8080`。在解压目录根部的 `.
 `RELEASE_REVISION` 记录了附件对应的 Git 提交。使用该提交的镜像标签启动，避免部署到滚动更新的 `:main` 镜像。
 
 ```bash
-export SAKURA_BOT_IMAGE="ghcr.io/sakura520222/sakura-bot:sha-$(cat RELEASE_REVISION)"
+export SAKURA_BOT_IMAGE="ghcr.io/cherrysakura0321/sakura-bot:sha-$(cat RELEASE_REVISION)"
 docker compose pull
 docker compose up -d --no-build
 ```
 
-如需固定镜像内容，可将 `SAKURA_BOT_IMAGE` 设置为拉取时显示的 `ghcr.io/sakura520222/sakura-bot@sha256:…`，并确认该镜像的 `org.opencontainers.image.revision` 标签与 `RELEASE_REVISION` 一致。若 GHCR 要求身份验证，执行 `docker login ghcr.io` 后重试。
+如需固定镜像内容，可将 `SAKURA_BOT_IMAGE` 设置为拉取时显示的 `ghcr.io/cherrysakura0321/sakura-bot@sha256:…`，并确认该镜像的 `org.opencontainers.image.revision` 标签与 `RELEASE_REVISION` 一致。若 GHCR 要求身份验证，执行 `docker login ghcr.io` 后重试。
 
 ## 从附件构建镜像
 

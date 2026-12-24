@@ -1,6 +1,6 @@
 services:
   sakura-summary-bot:
-    image: ${SAKURA_BOT_IMAGE:-ghcr.io/sakura520222/sakura-bot:main}
+    image: ${SAKURA_BOT_IMAGE:-ghcr.io/cherrysakura0321/sakura-bot:main}
     build: .
     container_name: sakura-bot
     restart: unless-stopped

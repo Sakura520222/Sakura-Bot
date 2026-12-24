@@ -54,7 +54,7 @@ npm --prefix wiki run docs:preview
 正式域名为 `sakura-bot.pyabunny.com`，使用以下配置：
 
 - GitHub 仓库 **Settings → Pages → Custom domain**：`sakura-bot.pyabunny.com`。
-- Cloudflare DNS：`sakura-bot.pyabunny.com` 的 `CNAME` 指向 `sakura520222.github.io`，使用 **DNS only**，关闭代理。
+- Cloudflare DNS：`sakura-bot.pyabunny.com` 的 `CNAME` 指向 `cherrysakura0321.github.io`，使用 **DNS only**，关闭代理。
 - GitHub Pages：证书就绪后开启 **Enforce HTTPS**，将 HTTP 请求重定向到 HTTPS。
 - 仓库 **Settings → Secrets and variables → Actions → Variables**：`DOCS_BASE` 为 `/`。本地默认值同样为 `/`。
 

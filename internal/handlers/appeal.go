@@ -5,7 +5,7 @@
 // - 署名：必须提供本项目的原始来源链接
 // - 相同方式共享：衍生作品必须采用相同的许可证
 //
-// 本项目源代码：https://github.com/Sakura520222/Sakura-Bot
+// 本项目源代码：https://github.com/CherrySakura0321/Sakura-Bot
 // 许可证全文：参见 LICENSE 文件
 
 // appeal.go：助手 Bot 自助申诉子系统（组 -1），逐行移植以下 Python 模块

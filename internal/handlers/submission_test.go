@@ -5,7 +5,7 @@
 // - 署名：测试辅助代码，随源码分发，遵循项目 AGPL-3.0 许可
 // - 相同方式共享：衍生作品必须采用相同的许可证
 //
-// 本项目源代码：https://github.com/Sakura520222/Sakura-Bot
+// 本项目源代码：https://github.com/CherrySakura0321/Sakura-Bot
 // 许可证全文：参见 LICENSE 文件
 
 package handlers
